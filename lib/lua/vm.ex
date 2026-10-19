@@ -59,7 +59,7 @@ defmodule Lua.VM do
     # starting a fresh one. The previous value is restored on the way out, so a
     # nested evaluation inside a callback leaves its caller still marked.
     was_running = state.running
-    entry_depth = state.call_depth
+    caller_depth = state.call_depth
 
     # An evaluation nested in a running one is a call: it costs one instruction
     # and one level of `call_depth`, like any host call into Lua, so a chunk
@@ -68,8 +68,10 @@ defmodule Lua.VM do
 
     # Execute the prototype instructions
     {results, _final_regs, final_state} =
-      Executor.execute(proto.instructions, registers, [], proto, %{state | running: true})
+      Executor.execute(proto.instructions, registers, [], proto, State.enter_host(%{state | running: true}))
 
-    {:ok, results, %{final_state | running: was_running, call_depth: entry_depth}}
+    final_state = %{final_state | running: was_running, call_depth: caller_depth}
+
+    {:ok, results, State.exit_host(final_state, state)}
   end
 end

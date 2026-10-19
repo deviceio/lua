@@ -11,6 +11,7 @@ defmodule Lua do
   alias Lua.VM.Bootstrap
   alias Lua.VM.Display
   alias Lua.VM.Executor
+  alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
   alias Lua.VM.ProtectedCall
@@ -986,8 +987,8 @@ defmodule Lua do
   # it keeps charging the running evaluation's tally and depth, so a script
   # cannot reset its own budget through a callback.
   defp charge_and_call(function, args, %State{max_instructions: :infinity, max_call_depth: :infinity} = state) do
-    {results, new_state} = call_uncharged(function, args, %{state | running: true})
-    {:ok, results, %{new_state | running: state.running}}
+    {results, new_state} = call_uncharged(function, args, State.enter_host(%{state | running: true}))
+    {:ok, results, State.exit_host(%{new_state | running: state.running}, state)}
   rescue
     e -> {:error, e, %{recover_state(e, state) | running: state.running}}
   end
@@ -996,8 +997,8 @@ defmodule Lua do
     entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
 
     try do
-      {results, new_state} = call_uncharged(function, args, State.charge_call!(entry))
-      {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
+      {results, new_state} = call_uncharged(function, args, entry |> State.charge_call!() |> State.enter_host())
+      {:ok, results, State.exit_host(%{new_state | call_depth: entry.call_depth, running: running}, entry)}
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
     end
@@ -1352,6 +1353,48 @@ defmodule Lua do
   @spec delete_private(t(), term()) :: t()
   def delete_private(%__MODULE__{state: state} = lua, key) do
     %{lua | state: State.delete_private(state, key)}
+  end
+
+  @doc """
+  Frees tables, closure cells and userdata that Lua can no longer reach.
+
+  The VM has no automatic collector, so a long-lived state that keeps
+  running code grows without bound unless this is called between
+  evaluations. Calling it after every evaluation is cheap: by default it
+  does nothing until enough new objects have been allocated, and then
+  usually traces only the objects created since the previous collection.
+  See `Lua.VM.GC` for the pacing rules.
+
+  Anything reachable from globals, metatables, private storage, Elixir
+  callbacks or `:keep` survives. A table or function reference held only by Elixir code is
+  **not** a root and may dangle afterwards — pass it in `:keep`, or store
+  it in a global first.
+
+  Must be called between evaluations, not from inside an Elixir callback
+  that Lua is running.
+
+  ## Options
+
+    * `:keep` - (default `[]`) extra values to treat as roots.
+    * `:mode` - (default `:auto`) `:auto` paces itself; `:minor` collects
+      only the objects created since the last collection; `:major` traces
+      the whole heap.
+
+        iex> lua = Lua.new()
+        iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
+        iex> lua = Lua.gc(lua, mode: :major)
+        iex> {[42], _} = Lua.eval!(lua, "return 42")
+  """
+  @spec gc(t(), keyword()) :: t()
+  def gc(%__MODULE__{state: state} = lua, opts \\ []) do
+    opts = Keyword.validate!(opts, keep: [], mode: :auto)
+    mode = Keyword.fetch!(opts, :mode)
+
+    if mode not in [:auto, :minor, :major] do
+      raise ArgumentError, ":mode must be :auto, :minor or :major, got: #{inspect(mode)}"
+    end
+
+    %{lua | state: GC.collect(state, Keyword.fetch!(opts, :keep), mode)}
   end
 
   # Note: These functions are called from load_api and always go through set!/3's
