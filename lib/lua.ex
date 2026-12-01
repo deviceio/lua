@@ -1135,6 +1135,71 @@ defmodule Lua do
   end
 
   @doc """
+  Gives Lua code running on `lua` a time limit, in milliseconds from now.
+
+  `timeout` is a non-negative integer, or `:infinity` to remove the limit (the
+  default). Any other value raises `ArgumentError`.
+
+      iex> lua = Lua.new() |> Lua.set_deadline(to_timeout(minute: 1))
+      iex> {[45], _lua} = Lua.eval!(lua, "local s = 0 for i = 1, 9 do s = s + i end return s")
+
+  When the time is up, running Lua raises a catchable `"deadline exceeded"`
+  error. A `0` timeout is already up:
+
+      iex> lua = Lua.new() |> Lua.set_deadline(0)
+      iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
+      iex> message =~ "deadline exceeded"
+      true
+
+  The limit is soft. Lua checks the clock at loop iterations and function
+  calls, a few hundred of them apart, so it can run a little past the time.
+  Nothing interrupts work between two checks: Elixir functions that Lua calls,
+  Lua functions run by the standard library (a `string.gsub` replacement or a
+  `table.sort` comparator), pattern matching and `string.rep`. To stop
+  untrusted code for certain, run it in a process you can kill.
+
+  Once the time is up, it stays up on the state that `eval!/2` returns. Every
+  later evaluation on that state raises again at its first loop or call, until
+  you call `set_deadline/2` again. A `pcall` can catch the error, but any
+  loop or call after it raises again.
+  """
+  @spec set_deadline(t(), timeout()) :: t()
+  def set_deadline(%__MODULE__{state: state} = lua, :infinity), do: %{lua | state: %{state | deadline: :infinity}}
+
+  # A zero timeout is up already, so it takes the same form as a deadline Lua found passed:
+  # every later loop or call raises, not only one that lands on a clock read.
+  def set_deadline(%__MODULE__{state: state} = lua, 0), do: %{lua | state: %{state | deadline: :passed}}
+
+  def set_deadline(%__MODULE__{state: state} = lua, timeout) when is_integer(timeout) and timeout > 0 do
+    %{lua | state: %{state | deadline: System.monotonic_time(:millisecond) + timeout}}
+  end
+
+  def set_deadline(%__MODULE__{}, timeout) do
+    raise ArgumentError,
+          "expected a non-negative integer number of milliseconds or :infinity, got: #{inspect(timeout)}"
+  end
+
+  @doc """
+  Returns the milliseconds left before the deadline, or `:infinity` if none is set.
+
+  It returns `0` once the time is up and never a negative number.
+
+      iex> Lua.new() |> Lua.deadline()
+      :infinity
+
+      iex> Lua.new() |> Lua.set_deadline(60_000) |> Lua.deadline() > 0
+      true
+
+  To give a nested call a shorter limit and then put the old one back, read
+  the time left first and set it again afterwards. The time the nested call
+  used is not taken off it, so subtract that yourself if it matters.
+  """
+  @spec deadline(t()) :: non_neg_integer() | :infinity
+  def deadline(%__MODULE__{state: %{deadline: :infinity}}), do: :infinity
+  def deadline(%__MODULE__{state: %{deadline: :passed}}), do: 0
+  def deadline(%__MODULE__{state: %{deadline: at}}), do: max(at - System.monotonic_time(:millisecond), 0)
+
+  @doc """
   Puts a private value in storage for use in Elixir functions
 
       iex> Lua.new() |> Lua.put_private(:api_key, "1234")
