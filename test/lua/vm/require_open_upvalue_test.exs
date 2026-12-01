@@ -12,7 +12,9 @@ defmodule Lua.VM.RequireOpenUpvalueTest do
   # outer's local to whatever the inner had at that register.
 
   setup do
-    tmp_dir = Path.join(System.tmp_dir!(), "lua_require_upvalue_test_#{System.unique_integer([:positive])}")
+    tmp_dir =
+      Path.join(System.tmp_dir!(), "lua_require_upvalue_test_#{System.pid()}_#{System.unique_integer([:positive])}")
+
     File.mkdir_p!(tmp_dir)
     on_exit(fn -> File.rm_rf!(tmp_dir) end)
     %{tmp_dir: tmp_dir}
