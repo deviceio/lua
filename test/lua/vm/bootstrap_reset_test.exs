@@ -1,11 +1,10 @@
 defmodule Lua.VM.BootstrapResetTest do
   @moduledoc """
-  Pins `Lua.VM.Bootstrap.reset/0`: it erases every memoized boot template,
-  including ones populated by concurrent cold starts, and `Lua.new/1` keeps
-  working afterwards.
-
-  Not async: these tests assert the global `:persistent_term` memo is empty,
-  which a concurrent `Lua.new/1` in any other test would refill.
+  Pins `Lua.VM.Bootstrap.reset/0`. The memoized keys live in `:persistent_term`,
+  which is node-global, and `Lua.new/1` writes them back on any cold start. These
+  tests assert the store is empty right after a reset, so they must not overlap
+  any other test that builds a VM: this module is `async: false`, which ExUnit
+  runs only after every async module has finished.
   """
 
   use ExUnit.Case, async: false

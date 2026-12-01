@@ -3,7 +3,7 @@ defmodule Lua.SuiteRunnerTest do
 
   alias Lua.SuiteRunner
 
-  @tmpdir Path.join(System.tmp_dir!(), "lua_suite_runner_test")
+  @tmpdir Path.join(System.tmp_dir!(), "lua_suite_runner_test_#{System.pid()}")
 
   setup do
     File.rm_rf!(@tmpdir)
