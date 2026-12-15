@@ -55,6 +55,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   past the ceiling in a single allocation. Each raises the same catchable
   `"resulting string too large"` error as `string.rep` and `..`, before the
   result is built (#425).
+- Multiple assignment to locals and parameters now evaluates every value
+  before assigning any, as Lua 5.3 §3.3.3 requires. A value that read a local
+  assigned earlier in the same statement saw the new value, so a swap
+  (`local a, b = 1, 2; a, b = b, a`) returned `2, 2` instead of `2, 1` (#455).
 - `os.time` normalises out-of-range date-table fields the way C `mktime` does
   (e.g. `day = 0` is the last day of the previous month, `month = 13` is
   January of the next year) instead of raising a `MatchError`.
