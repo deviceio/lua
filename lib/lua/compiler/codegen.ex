@@ -433,6 +433,8 @@ defmodule Lua.Compiler.Codegen do
             end
           end)
 
+        {copy_instructions, value_regs, ctx} = copy_overwritten_values(targets, value_regs, ctx)
+
         # Generate assignment instructions for each target
         {assign_instructions, ctx} =
           targets
@@ -453,7 +455,7 @@ defmodule Lua.Compiler.Codegen do
             end
           end)
 
-        {init_instructions ++ multi_instructions ++ assign_instructions, ctx}
+        {init_instructions ++ multi_instructions ++ copy_instructions ++ assign_instructions, ctx}
     end
   end
 
@@ -937,6 +939,40 @@ defmodule Lua.Compiler.Codegen do
         raise "codegen: missing var_map entry for FuncDecl head #{inspect(decl.name)}"
     end
   end
+
+  # Lua 5.3 §3.3.3: every value is evaluated before any assignment. A value
+  # that names a plain local stays in that local's register, so if an earlier
+  # target in the list writes the same local, the later store would read the
+  # new value (`a, b = b, a`). Copy such values to a fresh register before
+  # the first store.
+  defp copy_overwritten_values(targets, value_regs, ctx) do
+    {copies, regs, ctx, _written} =
+      targets
+      |> Enum.zip(value_regs)
+      |> Enum.reduce({[], [], ctx, []}, fn {target, value_reg}, {copies, regs, ctx, written} ->
+        {copies, value_reg, ctx} =
+          if value_reg in written do
+            temp = ctx.next_reg
+            {[Instruction.move(temp, value_reg) | copies], temp, %{ctx | next_reg: temp + 1}}
+          else
+            {copies, value_reg, ctx}
+          end
+
+        {copies, [value_reg | regs], ctx, local_target_regs(target, ctx) ++ written}
+      end)
+
+    {Enum.reverse(copies), Enum.reverse(regs), ctx}
+  end
+
+  defp local_target_regs(%Expr.Var{} = target, ctx) do
+    case Map.get(ctx.scope.var_map, Scope.node_key(target)) do
+      {:register, reg} -> [reg]
+      {:captured_local, reg} -> [reg]
+      _ -> []
+    end
+  end
+
+  defp local_target_regs(_target, _ctx), do: []
 
   # Helpers for assignment target code generation
   defp gen_assign_target(%Expr.Var{} = target_var, value_reg, ctx) do
