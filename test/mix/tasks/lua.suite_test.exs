@@ -5,7 +5,7 @@ defmodule Mix.Tasks.Lua.SuiteTest do
 
   alias Mix.Tasks.Lua.Suite
 
-  @tmpdir Path.join(System.tmp_dir!(), "mix_lua_suite_test")
+  @tmpdir Path.join(System.tmp_dir!(), "mix_lua_suite_test_#{System.pid()}")
 
   setup do
     File.rm_rf!(@tmpdir)

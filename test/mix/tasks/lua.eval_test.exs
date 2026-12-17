@@ -16,7 +16,7 @@ defmodule Mix.Tasks.Lua.EvalTest do
     end
 
     test "captures Lua print() output before the result" do
-      path = Path.join(System.tmp_dir!(), "mix_lua_eval_print.lua")
+      path = Path.join(System.tmp_dir!(), "mix_lua_eval_print_#{System.pid()}.lua")
       File.write!(path, ~s|print("hi from lua")\nreturn 42\n|)
 
       try do
