@@ -42,13 +42,15 @@ defmodule Lua.VM do
     # than accumulating over the whole %Lua{} lifetime. The terminals stamp
     # the per-eval tally back into `state.instruction_count`, so without this reset a
     # long-lived %Lua{} running many small evals would eventually trip the
-    # budget even though no single eval came close. Nested Lua/compiled calls
-    # within this evaluation thread the tally as a bare parameter and never
-    # re-enter here — but `require` does re-enter (it runs a module's chunk
-    # through this function), so it passes `reset_instructions: false` to keep the
-    # module body counting against the same budget.
+    # budget even though no single eval came close. The reset happens only when
+    # no Lua is running on the state: an evaluation started from a host
+    # function that a running script called (`Lua.eval!/2` inside a callback)
+    # keeps charging the running evaluation's tally, so a script cannot refresh
+    # its own budget through a callback. `require` re-enters this function
+    # mid-evaluation too, and passes `reset_instructions: false` to say so
+    # explicitly.
     state =
-      if Keyword.get(opts, :reset_instructions, true),
+      if Keyword.get(opts, :reset_instructions, true) and not state.running,
         do: %{state | instruction_count: 0},
         else: state
 
@@ -57,11 +59,17 @@ defmodule Lua.VM do
     # starting a fresh one. The previous value is restored on the way out, so a
     # nested evaluation inside a callback leaves its caller still marked.
     was_running = state.running
+    entry_depth = state.call_depth
+
+    # An evaluation nested in a running one is a call: it costs one instruction
+    # and one level of `call_depth`, like any host call into Lua, so a chunk
+    # that evaluates itself through a host function runs into the depth limit.
+    state = if was_running, do: State.charge_call!(state), else: state
 
     # Execute the prototype instructions
     {results, _final_regs, final_state} =
       Executor.execute(proto.instructions, registers, [], proto, %{state | running: true})
 
-    {:ok, results, %{final_state | running: was_running}}
+    {:ok, results, %{final_state | running: was_running, call_depth: entry_depth}}
   end
 end

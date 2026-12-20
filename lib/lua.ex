@@ -139,9 +139,10 @@ defmodule Lua do
     cost. The budget is fresh per top-level evaluation and recoverable via `pcall`.
     A top-level `Lua.eval!/2`, `Lua.call_function/3` or `Lua.call_function!/3` starts from a
     fresh budget, so a host that keeps one `%Lua{}` and calls it repeatedly is never charged
-    for earlier calls. A call made from inside a running evaluation (a host function that a
-    script calls, which calls `Lua.call_function/3`) is part of that evaluation: it is
-    charged to the running budget and call depth and cannot reset them.
+    for earlier calls. A call or evaluation made from inside a running evaluation (a host
+    function that a script calls, which calls `Lua.call_function/3` or `Lua.eval!/2`) is part
+    of that evaluation: it is charged to the running budget and call depth and cannot reset
+    them.
 
     Work inside stdlib calls is charged too, one instruction per 16 units: a byte scanned or
     built, an element visited or returned, a pattern-matcher step.

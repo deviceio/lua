@@ -96,6 +96,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `Lua.decode_list!/2`.
 
 ### Fixed
+- A host function that a running script calls can no longer refresh the script's
+  `:max_instructions` budget by calling `Lua.eval!/2` (or evaluating a loaded chunk)
+  on the same state. The nested evaluation is charged to the running budget; a
+  top-level evaluation still starts with a fresh one.
 - A generic `for` whose only expression is not a call, such as `for _ in it do`
   with `it` a local, an upvalue, a parameter, a table field or a function
   literal, now calls that value as the iterator with nil state and control
