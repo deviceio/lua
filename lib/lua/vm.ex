@@ -47,12 +47,21 @@ defmodule Lua.VM do
     # re-enter here — but `require` does re-enter (it runs a module's chunk
     # through this function), so it passes `reset_instructions: false` to keep the
     # module body counting against the same budget.
-    state = if Keyword.get(opts, :reset_instructions, true), do: %{state | instruction_count: 0}, else: state
+    state =
+      if Keyword.get(opts, :reset_instructions, true),
+        do: %{state | instruction_count: 0},
+        else: state
+
+    # Mark the state as running Lua so a host callback that re-enters through
+    # `Lua.call_function/3` charges this evaluation's budget instead of
+    # starting a fresh one. The previous value is restored on the way out, so a
+    # nested evaluation inside a callback leaves its caller still marked.
+    was_running = state.running
 
     # Execute the prototype instructions
     {results, _final_regs, final_state} =
-      Executor.execute(proto.instructions, registers, [], proto, state)
+      Executor.execute(proto.instructions, registers, [], proto, %{state | running: true})
 
-    {:ok, results, final_state}
+    {:ok, results, %{final_state | running: was_running}}
   end
 end

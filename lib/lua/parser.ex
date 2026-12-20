@@ -733,7 +733,7 @@ defmodule Lua.Parser do
     # Parse prefix (primary or unary operator)
     case parse_prefix(tokens) do
       {:ok, left, rest} ->
-        parse_infix(left, rest, min_prec)
+        parse_infix(left, rest, min_prec, suffixable_start?(tokens))
 
       {:error, reason} ->
         {:error, reason}
@@ -832,8 +832,36 @@ defmodule Lua.Parser do
     end
   end
 
-  # Parse infix expressions (binary operators and postfix)
-  defp parse_infix(left, tokens, min_prec) do
+  # Lua 5.3 §3.4.10: calls, indexing and method calls apply only to a
+  # prefix expression (`prefixexp ::= var | functioncall | '(' exp ')'`).
+  # A literal, table constructor, function expression, vararg or
+  # operator expression is not one, so a following `(`, string, `{`,
+  # `[`, `.` or `:` ends the expression instead of continuing it. That is
+  # what makes `local t = {}` followed by `(f)(1)` on the next line two
+  # statements.
+  defp suffixable_start?(tokens) do
+    case peek(tokens) do
+      {:comment, _, _, _} -> suffixable_start?(tl(tokens))
+      {:identifier, _, _} -> true
+      {:delimiter, :lparen, _} -> true
+      _ -> false
+    end
+  end
+
+  @postfix_delimiters [:lparen, :lbrace, :lbracket, :dot, :colon]
+
+  # Parse infix expressions (binary operators and postfix). `suffixable?`
+  # says whether `left` is a prefix expression that postfix operators may
+  # apply to.
+  defp parse_infix(left, tokens, min_prec, suffixable?)
+
+  defp parse_infix(left, tokens, _min_prec, false = _suffixable?)
+       when is_list(tokens) and tokens != [] and
+              (elem(hd(tokens), 0) == :string or
+                 (elem(hd(tokens), 0) == :delimiter and elem(hd(tokens), 1) in @postfix_delimiters)),
+       do: {:ok, left, tokens}
+
+  defp parse_infix(left, tokens, min_prec, _suffixable?) do
     case peek(tokens) do
       {:keyword, op, pos} when op in [:and, :or] ->
         if Pratt.is_binary_op?(op) do
@@ -851,7 +879,7 @@ defmodule Lua.Parser do
                     meta: Meta.new(pos)
                   }
 
-                  parse_infix(new_left, rest2, min_prec)
+                  parse_infix(new_left, rest2, min_prec, false)
 
                 {:error, reason} ->
                   {:error, reason}
@@ -880,7 +908,7 @@ defmodule Lua.Parser do
                     meta: Meta.new(pos)
                   }
 
-                  parse_infix(new_left, rest2, min_prec)
+                  parse_infix(new_left, rest2, min_prec, false)
 
                 {:error, reason} ->
                   {:error, reason}
@@ -898,7 +926,7 @@ defmodule Lua.Parser do
         case parse_call_args(tokens) do
           {:ok, args, rest} ->
             new_left = %Expr.Call{func: left, args: args, meta: nil}
-            parse_infix(new_left, rest, min_prec)
+            parse_infix(new_left, rest, min_prec, true)
 
           {:error, reason} ->
             {:error, reason}
@@ -909,14 +937,14 @@ defmodule Lua.Parser do
         string_arg = %Expr.String{value: value, meta: Meta.new(pos)}
         {_, rest} = consume(tokens)
         new_left = %Expr.Call{func: left, args: [string_arg], meta: nil}
-        parse_infix(new_left, rest, min_prec)
+        parse_infix(new_left, rest, min_prec, true)
 
       # Postfix: function call with table constructor (syntactic sugar)
       {:delimiter, :lbrace, _} ->
         case parse_table(tokens) do
           {:ok, table, rest} ->
             new_left = %Expr.Call{func: left, args: [table], meta: nil}
-            parse_infix(new_left, rest, min_prec)
+            parse_infix(new_left, rest, min_prec, true)
 
           {:error, reason} ->
             {:error, reason}
@@ -927,7 +955,7 @@ defmodule Lua.Parser do
         case parse_index(tokens) do
           {:ok, key, rest} ->
             new_left = %Expr.Index{table: left, key: key, meta: nil}
-            parse_infix(new_left, rest, min_prec)
+            parse_infix(new_left, rest, min_prec, true)
 
           {:error, reason} ->
             {:error, reason}
@@ -940,7 +968,7 @@ defmodule Lua.Parser do
         case expect(rest, :identifier) do
           {:ok, {_, field, _}, rest2} ->
             new_left = %Expr.Property{table: left, field: field, meta: nil}
-            parse_infix(new_left, rest2, min_prec)
+            parse_infix(new_left, rest2, min_prec, true)
 
           {:error, reason} ->
             {:error, reason}
@@ -958,7 +986,7 @@ defmodule Lua.Parser do
                 case parse_call_args(rest2) do
                   {:ok, args, rest3} ->
                     new_left = %Expr.MethodCall{object: left, method: method, args: args, meta: nil}
-                    parse_infix(new_left, rest3, min_prec)
+                    parse_infix(new_left, rest3, min_prec, true)
 
                   {:error, reason} ->
                     {:error, reason}
@@ -968,14 +996,14 @@ defmodule Lua.Parser do
               [{:string, value, pos} | rest3] ->
                 string_arg = %Expr.String{value: value, meta: Meta.new(pos)}
                 new_left = %Expr.MethodCall{object: left, method: method, args: [string_arg], meta: nil}
-                parse_infix(new_left, rest3, min_prec)
+                parse_infix(new_left, rest3, min_prec, true)
 
               # Method call with table constructor (syntactic sugar)
               [{:delimiter, :lbrace, _} | _] ->
                 case parse_table(rest2) do
                   {:ok, table, rest3} ->
                     new_left = %Expr.MethodCall{object: left, method: method, args: [table], meta: nil}
-                    parse_infix(new_left, rest3, min_prec)
+                    parse_infix(new_left, rest3, min_prec, true)
 
                   {:error, reason} ->
                     {:error, reason}

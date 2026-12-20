@@ -91,7 +91,8 @@ defmodule Lua do
   * `:max_call_depth` - (default `:infinity`) caps the depth of nested function calls. When a
     script recurses deeper than this, a catchable `"stack overflow"` runtime error is raised
     instead of letting the recursion exhaust the host process. Accepts a positive integer or
-    `:infinity` for no limit.
+    `:infinity` for no limit. Functions called from library code (`pcall`, `table.sort`,
+    `string.gsub`, metamethods, `__call`) count like direct calls.
 
     Note: this VM does not implement proper tail-call optimization, so a call in tail position
     (`return f(x)`) consumes a frame like any other call. A finite `:max_call_depth` therefore
@@ -136,6 +137,11 @@ defmodule Lua do
     Accepts a positive integer or `:infinity` for no limit. The budget is enforced at loop
     back-edges and call boundaries, so the default `:infinity` path carries no per-instruction
     cost. The budget is fresh per top-level evaluation and recoverable via `pcall`.
+    A top-level `Lua.eval!/2`, `Lua.call_function/3` or `Lua.call_function!/3` starts from a
+    fresh budget, so a host that keeps one `%Lua{}` and calls it repeatedly is never charged
+    for earlier calls. A call made from inside a running evaluation (a host function that a
+    script calls, which calls `Lua.call_function/3`) is part of that evaluation: it is
+    charged to the running budget and call depth and cannot reset them.
 
         iex> lua = Lua.new(max_instructions: 1000)
         iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
@@ -879,39 +885,9 @@ defmodule Lua do
     end
   end
 
-  defp do_call_function({:native_func, fun}, args, state) do
-    {results, new_state} = fun.(args, state)
-    {:ok, List.wrap(results), new_state}
-  rescue
-    e -> {:error, e, recover_state(e, state)}
-  end
-
-  defp do_call_function({:lua_closure, proto, upvalues}, args, state) do
-    callee_regs = Tuple.duplicate(nil, max(proto.max_registers, proto.param_count) + 64)
-
-    callee_regs =
-      args
-      |> Enum.with_index()
-      |> Enum.reduce(callee_regs, fn {arg, i}, regs ->
-        if i < proto.param_count, do: put_elem(regs, i, arg), else: regs
-      end)
-
-    {results, _regs, new_state} =
-      Executor.execute(proto.instructions, callee_regs, upvalues, proto, state)
-
-    {:ok, results, new_state}
-  rescue
-    e -> {:error, e, recover_state(e, state)}
-  end
-
-  defp do_call_function({:compiled_closure, _, _} = closure, args, state) do
-    # Compiled callees route through the dispatcher; same observable
-    # contract as the interpreter branch above.
-    {results, new_state} = Executor.call_function(closure, args, state)
-    {:ok, results, new_state}
-  rescue
-    e -> {:error, e, recover_state(e, state)}
-  end
+  defp do_call_function({:native_func, _} = native, args, state), do: charge_and_call(native, args, state)
+  defp do_call_function({:lua_closure, _, _} = closure, args, state), do: charge_and_call(closure, args, state)
+  defp do_call_function({:compiled_closure, _, _} = closure, args, state), do: charge_and_call(closure, args, state)
 
   # A resolved tuple that isn't one of the callable shapes above — e.g. a
   # table or userdata reference. No name is available at this layer, so the
@@ -926,6 +902,48 @@ defmodule Lua do
   defp do_call_function(other, _args, state) do
     {:error, Executor.call_type_error(other, nil, state), state}
   end
+
+  # A host call into Lua is charged like a library callback: one instruction and
+  # one level of `call_depth`. When no Lua is running on the state, this is a
+  # top-level host call and starts a fresh budget, exactly as `eval!/2` does;
+  # when Lua is running (a host function called by a script calling back in),
+  # it keeps charging the running evaluation's tally and depth, so a script
+  # cannot reset its own budget through a callback.
+  defp charge_and_call(function, args, %State{max_instructions: :infinity, max_call_depth: :infinity} = state) do
+    {results, new_state} = call_uncharged(function, args, state)
+    {:ok, results, new_state}
+  rescue
+    e -> {:error, e, recover_state(e, state)}
+  end
+
+  defp charge_and_call(function, args, %State{running: running} = state) do
+    entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
+
+    try do
+      {results, new_state} = call_uncharged(function, args, State.charge_call!(entry))
+      {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
+    rescue
+      e -> {:error, e, %{recover_state(e, entry) | running: running}}
+    end
+  end
+
+  defp call_uncharged({:lua_closure, proto, upvalues}, args, state) do
+    callee_regs = Tuple.duplicate(nil, max(proto.max_registers, proto.param_count) + 64)
+
+    callee_regs =
+      args
+      |> Enum.with_index()
+      |> Enum.reduce(callee_regs, fn {arg, i}, regs ->
+        if i < proto.param_count, do: put_elem(regs, i, arg), else: regs
+      end)
+
+    {results, _regs, new_state} =
+      Executor.execute(proto.instructions, callee_regs, upvalues, proto, state)
+
+    {results, new_state}
+  end
+
+  defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)
 
   # This is a protected-call boundary like pcall: trapping the error
   # unwinds control state, but heap effects the callee made before raising

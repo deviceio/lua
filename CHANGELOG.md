@@ -77,13 +77,18 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `Lua.decode_list!/2`.
 
 ### Fixed
-
 - A generic `for` whose only expression is not a call, such as `for _ in it do`
   with `it` a local, an upvalue, a parameter, a table field or a function
   literal, now calls that value as the iterator with nil state and control
   values. It used to call whatever the register beside it held, so it raised
   `attempt to call a nil value`, most visibly inside a recursive local function
   iterating over itself, or ran the wrong function.
+- The parser no longer applies a call, index or method call to a literal, table
+  constructor, function expression, vararg or operator expression. Only a
+  variable, a call or a parenthesised expression takes a suffix, as in Lua 5.3
+  §3.4.10. `local t = {}` followed on the next line by `(f)(1)` is now two
+  statements, as in PUC-Lua, instead of a call of the table; `{}{}` and
+  `"s"(f)` are now syntax errors.
 - Storing under a nil table key (`t[nil] = 1`, `rawset(t, nil, 1)`,
   `{[nil] = 1}`) now raises "table index is nil", as in PUC-Lua, instead of
   silently succeeding. Reading `t[nil]` still yields `nil`, and a `__newindex`
@@ -110,6 +115,17 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   past the ceiling in a single allocation. Each raises the same catchable
   `"resulting string too large"` error as `string.rep` and `..`, before the
   result is built (#425).
+- `:max_instructions` now bounds `goto` loops, and keeps the work done in
+  metamethods and before an error trapped by `pcall` (#411).
+- `:max_call_depth` and `:max_instructions` count each re-entry into Lua from
+  native code (`pcall`, `table.sort` comparators, `gsub` callbacks,
+  metamethods, `__call`, `Lua.call_function/3`), so recursion through them
+  raises `"stack overflow"` instead of exhausting the host.
+- A `__call` chain through callable tables is hop-limited like `__index`.
+- A top-level `Lua.call_function/3` or `call_function!/3` starts from a fresh
+  `:max_instructions` budget, like `Lua.eval!/2`, so a host that keeps one
+  `%Lua{}` can call it any number of times. A call made from a host function
+  during an evaluation still charges that evaluation.
 - Decoding walks a shared table once instead of once per path, so a few
   tables referencing each other no longer expand exponentially after the
   script ends (#445).
