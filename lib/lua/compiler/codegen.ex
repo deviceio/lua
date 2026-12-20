@@ -435,6 +435,8 @@ defmodule Lua.Compiler.Codegen do
 
         {copy_instructions, value_regs, ctx} = copy_overwritten_values(targets, value_regs, ctx)
 
+        {operand_instructions, targets, ctx} = evaluate_target_operands(targets, ctx)
+
         # Generate assignment instructions for each target
         {assign_instructions, ctx} =
           targets
@@ -455,7 +457,9 @@ defmodule Lua.Compiler.Codegen do
             end
           end)
 
-        {init_instructions ++ multi_instructions ++ copy_instructions ++ assign_instructions, ctx}
+        {init_instructions ++
+           multi_instructions ++
+           copy_instructions ++ operand_instructions ++ assign_instructions, ctx}
     end
   end
 
@@ -986,7 +990,125 @@ defmodule Lua.Compiler.Codegen do
 
   defp local_target_regs(_target, _ctx), do: []
 
+  # Lua 5.3 §3.3.3: the table and key expressions of an indexed target are
+  # evaluated before any assignment. They are otherwise worked out when the
+  # target is stored, after the targets before it were written, so
+  # `i, a[i] = i+1, 20` would write `a[i]` with the new `i`. An operand that
+  # an earlier target of the same statement could change is evaluated here
+  # into registers no store writes, and the store reads those. Operands that
+  # no earlier target can change, which is the usual case (`t[i], t[j] =
+  # t[j], t[i]`, `a.x, a.y = 1, 2`), are left to the store and compile as
+  # before. Targets are still stored left to right.
+  defp evaluate_target_operands(targets, ctx) do
+    # Operands are evaluated left to right, so once a target needs its
+    # operands evaluated early, the indexed targets before it are evaluated
+    # early too, or a call in a key would run out of order.
+    {_earlier, needed} =
+      targets
+      |> Enum.with_index(1)
+      |> Enum.reduce({new_earlier(), 0}, fn {target, position}, {earlier, needed} ->
+        needed = if operands_changed?(target, earlier, ctx), do: position, else: needed
+        {note_target(earlier, target, ctx), needed}
+      end)
+
+    {instructions, targets, ctx, _earlier} =
+      targets
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], [], ctx, new_earlier()}, fn {target, position}, {instructions, acc, ctx, earlier} ->
+        {target_instructions, evaluated, ctx} =
+          evaluate_target_operand(target, position <= needed, earlier, ctx)
+
+        {[target_instructions | instructions], [evaluated | acc], ctx, note_target(earlier, target, ctx)}
+      end)
+
+    {instructions |> Enum.reverse() |> Enum.concat(), Enum.reverse(targets), ctx}
+  end
+
+  defp new_earlier, do: %{vars: [], tables?: false, env?: false}
+
+  defp operands_changed?(%Expr.Property{table: table}, earlier, ctx), do: changed_by_earlier?(table, earlier, ctx)
+
+  defp operands_changed?(%Expr.Index{table: table, key: key}, earlier, ctx),
+    do: changed_by_earlier?(table, earlier, ctx) or changed_by_earlier?(key, earlier, ctx)
+
+  defp operands_changed?(_target, _earlier, _ctx), do: false
+
+  defp evaluate_target_operand(%Expr.Property{table: table_expr} = target, true, earlier, ctx) do
+    hint = name_hint(table_expr, ctx)
+    {instructions, table_reg, ctx} = gen_stable_operand(table_expr, earlier, ctx)
+    {instructions, {:evaluated, target, table_reg, nil, hint}, ctx}
+  end
+
+  defp evaluate_target_operand(%Expr.Index{table: table_expr, key: key_expr} = target, true, earlier, ctx) do
+    hint = name_hint(table_expr, ctx)
+    {table_instructions, table_reg, ctx} = gen_stable_operand(table_expr, earlier, ctx)
+    {key_instructions, key_reg, ctx} = gen_stable_operand(key_expr, earlier, ctx)
+    {table_instructions ++ key_instructions, {:evaluated, target, table_reg, key_reg, hint}, ctx}
+  end
+
+  defp evaluate_target_operand(target, _early?, _earlier, ctx), do: {[], target, ctx}
+
+  # Evaluate an operand so that its register is not a local that an earlier
+  # target writes. A plain local is read in place, so copy it.
+  defp gen_stable_operand(expr, earlier, ctx) do
+    first_free = ctx.next_reg
+    {instructions, reg, ctx} = gen_expr(expr, ctx)
+
+    if reg < first_free and reg in earlier_registers(earlier) do
+      temp = ctx.next_reg
+      {instructions ++ [Instruction.move(temp, reg)], temp, %{ctx | next_reg: temp + 1}}
+    else
+      {instructions, reg, ctx}
+    end
+  end
+
+  # What the targets before this one can change: the variables they assign
+  # (as scope resolved them), whether any stores into a table, and whether
+  # any assigns `_ENV`.
+  defp note_target(earlier, %Expr.Var{name: name} = target, ctx) do
+    entry = Map.get(ctx.scope.var_map, Scope.node_key(target))
+    %{earlier | vars: [entry | earlier.vars], env?: earlier.env? or name == "_ENV"}
+  end
+
+  defp note_target(earlier, _target, _ctx), do: %{earlier | tables?: true}
+
+  defp earlier_registers(%{vars: vars}) do
+    for {kind, reg} <- vars, kind in [:register, :captured_local], do: reg
+  end
+
+  # An operand is unchanged by earlier targets when it is a constant, or a
+  # variable none of them assigns. A global is also changed by a store into a
+  # table (`_G.x`) and by assigning `_ENV`. Anything else (a call, an index,
+  # an operator, which may run a metamethod) is evaluated early whenever an
+  # earlier target exists.
+  defp changed_by_earlier?(_expr, %{vars: [], tables?: false}, _ctx), do: false
+  defp changed_by_earlier?(%Expr.Number{}, _earlier, _ctx), do: false
+  defp changed_by_earlier?(%Expr.String{}, _earlier, _ctx), do: false
+  defp changed_by_earlier?(%Expr.Bool{}, _earlier, _ctx), do: false
+  defp changed_by_earlier?(%Expr.Nil{}, _earlier, _ctx), do: false
+
+  defp changed_by_earlier?(%Expr.Var{} = var, earlier, ctx) do
+    case Map.get(ctx.scope.var_map, Scope.node_key(var)) do
+      {:env_field, _env_ref, name} ->
+        earlier.tables? or earlier.env? or
+          Enum.any?(earlier.vars, &match?({:env_field, _env_ref, ^name}, &1))
+
+      entry ->
+        entry in earlier.vars
+    end
+  end
+
+  defp changed_by_earlier?(_expr, _earlier, _ctx), do: true
+
   # Helpers for assignment target code generation
+  defp gen_assign_target({:evaluated, %Expr.Property{field: field}, table_reg, nil, hint}, value_reg, ctx) do
+    {[Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
+  end
+
+  defp gen_assign_target({:evaluated, %Expr.Index{}, table_reg, key_reg, hint}, value_reg, ctx) do
+    {[Instruction.set_table(table_reg, key_reg, value_reg, hint)], ctx}
+  end
+
   defp gen_assign_target(%Expr.Var{} = target_var, value_reg, ctx) do
     case Map.get(ctx.scope.var_map, Scope.node_key(target_var)) do
       {:register, local_reg} ->
