@@ -18,6 +18,7 @@ defmodule Lua.VM.Value do
   def type_name(v) when is_boolean(v), do: "boolean"
   def type_name(v) when is_integer(v), do: "number"
   def type_name(v) when is_float(v), do: "number"
+  def type_name(:nan), do: "number"
   def type_name(v) when is_binary(v), do: "string"
   def type_name({:tref, _}), do: "table"
   def type_name({:lua_closure, _, _}), do: "function"
@@ -54,6 +55,7 @@ defmodule Lua.VM.Value do
     end
   end
 
+  def to_string(:nan), do: "nan"
   def to_string(v) when is_binary(v), do: v
 
   def to_string({:tref, id}), do: "table: 0x#{address(id)}"
@@ -232,6 +234,7 @@ defmodule Lua.VM.Value do
   def encode(nil, state, _fun_wrapper), do: {nil, state}
   def encode(value, state, _fun_wrapper) when is_boolean(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_number(value), do: {value, state}
+  def encode(:nan, state, _fun_wrapper), do: {:nan, state}
   def encode(value, state, _fun_wrapper) when is_binary(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_atom(value), do: {Atom.to_string(value), state}
 
@@ -268,7 +271,7 @@ defmodule Lua.VM.Value do
   def encode(map, state, fun_wrapper) when is_map(map) do
     {data, state} =
       Enum.reduce(map, {%{}, state}, fn {k, v}, {data, state} ->
-        key = if is_atom(k), do: Atom.to_string(k), else: k
+        key = table_key(k)
         {encoded_v, state} = encode(v, state, fun_wrapper)
         {Map.put(data, key, encoded_v), state}
       end)
@@ -277,25 +280,42 @@ defmodule Lua.VM.Value do
   end
 
   def encode(list, state, fun_wrapper) when is_list(list) do
-    if keyword_list?(list) do
-      {data, state} =
-        Enum.reduce(list, {%{}, state}, fn {k, v}, {data, state} ->
-          key = Atom.to_string(k)
-          {encoded_v, state} = encode(v, state, fun_wrapper)
-          {Map.put(data, key, encoded_v), state}
-        end)
+    cond do
+      keyword_list?(list) ->
+        {data, state} =
+          Enum.reduce(list, {%{}, state}, fn {k, v}, {data, state} ->
+            key = table_key(k)
+            {encoded_v, state} = encode(v, state, fun_wrapper)
+            {Map.put(data, key, encoded_v), state}
+          end)
 
-      State.alloc_table(state, data)
-    else
-      {data, state} =
-        list
-        |> Enum.with_index(1)
-        |> Enum.reduce({%{}, state}, fn {v, idx}, {data, state} ->
-          {encoded_v, state} = encode(v, state, fun_wrapper)
-          {Map.put(data, idx, encoded_v), state}
-        end)
+        State.alloc_table(state, data)
 
-      State.alloc_table(state, data)
+      # `decode/2` returns a table as a list of `{key, value}` pairs with
+      # binary/number keys. That shape has no positional encoding (each pair
+      # is a bare 2-tuple matching no `encode/3` clause), so it would crash
+      # with a raw `FunctionClauseError`. Refuse it with an actionable message
+      # instead, mirroring the struct and cyclic-tref clauses above.
+      decoded_pair_list?(list) ->
+        raise Lua.RuntimeException, """
+        cannot encode a list of {key, value} pairs into a Lua value. This is the \
+        shape `Lua.eval!/2` and `Lua.decode!/2` produce for a table, and it does \
+        not round-trip back into the VM. Build a map instead (nested tables need \
+        to be maps too, so `Map.new/1` on the top level alone is not enough), or \
+        evaluate with `decode: false` to keep the table reference, which can be \
+        passed back to `Lua.set!/3` unchanged.\
+        """
+
+      true ->
+        {data, state} =
+          list
+          |> Enum.with_index(1)
+          |> Enum.reduce({%{}, state}, fn {v, idx}, {data, state} ->
+            {encoded_v, state} = encode(v, state, fun_wrapper)
+            {Map.put(data, idx, encoded_v), state}
+          end)
+
+        State.alloc_table(state, data)
     end
   end
 
@@ -324,9 +344,24 @@ defmodule Lua.VM.Value do
     {Enum.reverse(reversed), state}
   end
 
+  # Atom keys become Lua strings, except `true`/`false`: those are Lua
+  # booleans, and a boolean key must stay a boolean key.
+  defp table_key(key) when is_boolean(key), do: key
+  defp table_key(key) when is_atom(key), do: Atom.to_string(key)
+  defp table_key(key), do: key
+
   defp keyword_list?([{k, _v} | rest]) when is_atom(k), do: keyword_list?(rest)
   defp keyword_list?([]), do: true
   defp keyword_list?(_), do: false
+
+  # A non-empty list where every element is a `{key, value}` pair with a binary
+  # or number key: the common shape `decode/2` returns for a Lua table (boolean
+  # and table keys decode to other shapes and are not matched). The empty
+  # list is already handled by `keyword_list?/1`, so this never matches `[]`.
+  defp decoded_pair_list?([{k, _v} | rest]) when is_binary(k) or is_number(k), do: decoded_pair_list?(rest)
+
+  defp decoded_pair_list?([]), do: true
+  defp decoded_pair_list?(_), do: false
 
   # --- Decoding (Lua VM → Elixir) ---
 

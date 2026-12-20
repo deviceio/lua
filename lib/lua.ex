@@ -102,12 +102,21 @@ defmodule Lua do
         iex> message =~ "stack overflow"
         true
 
-  * `:max_string_bytes` - (default 256 MiB) ceiling for any single string the VM will build,
-    whether via `..`, `string.rep`, `string.format`, `string.gsub`, `string.pack`,
-    `table.concat`, `os.date`, or a `load` reader. An oversized result raises a catchable
+  * `:max_string_bytes` - (default 256 MiB) ceiling for the strings the VM builds from
+    other values, whether via `..`, `string.rep`, `string.format`, `string.gsub`,
+    `string.pack`, `string.char`, `utf8.char`, `table.concat`, `debug.traceback`,
+    `os.date`, or a `load` reader, and for the line `print` writes. An oversized result raises a catchable
     `"resulting string too large"` error — the size is computed *before* allocating, so the
     bomb is refused rather than detected after the fact. Accepts a positive integer or
     `:infinity` for no limit (matching `:max_call_depth` and `:max_instructions`).
+
+    The ceiling is not a cap on every string a script can hold. A string a script already
+    has is never re-checked, and a string that is only a message may go past it by a
+    bounded amount: `error/2` with a string message prepends a `source:line: ` position
+    prefix (the length of the chunk name plus a few bytes) to a message that was itself
+    already within the ceiling, and `string.format` builds the one conversion piece it is
+    working on (at most 99 bytes of padding, or one escaped `%q` argument) before it
+    refuses. Neither grows with the number of arguments or frames.
 
     When running the VM inside a process capped with `:max_heap_size`, set this comfortably
     below the heap cap: the default ceiling permits strings large enough to trip a smaller
@@ -353,7 +362,7 @@ defmodule Lua do
       if Util.encoded?(value) do
         {value, lua.state}
       else
-        Value.encode(value, lua.state, &wrap_callback(&1, function_name, scope))
+        encode_value!(value, lua.state, &wrap_callback(&1, function_name, scope))
       end
 
     state = do_set_nested(state, keys, encoded)
@@ -985,6 +994,9 @@ defmodule Lua do
   @doc """
   Encodes a Lua value into its internal form
 
+  The atom `:nan` encodes to Lua's NaN number (and decodes back to `:nan`), so
+  it is a number in Lua, not the string `"nan"`.
+
       <!-- Old Luerl implementation returned specific tref IDs: {encoded, _} = Lua.encode!(Lua.new(), %{a: 1}); encoded => {:tref, 14} -->
 
       iex> {encoded, _} = Lua.encode!(Lua.new(), %{a: 1})
@@ -1000,6 +1012,10 @@ defmodule Lua do
     {nil, lua}
   end
 
+  def encode!(%__MODULE__{} = lua, :nan) do
+    {:nan, lua}
+  end
+
   def encode!(%__MODULE__{} = lua, value) when is_atom(value) and not is_boolean(value) do
     {Atom.to_string(value), lua}
   end
@@ -1010,14 +1026,15 @@ defmodule Lua do
     if Util.encoded?(value) do
       {value, lua}
     else
-      {encoded, state} = Value.encode(value, state, &wrap_callback(&1, :anonymous, []))
+      {encoded, state} = encode_value!(value, state, &wrap_callback(&1, :anonymous, []))
       {encoded, %{lua | state: state}}
     end
-  rescue
-    _e in [ArgumentError] ->
-      reraise Lua.RuntimeException, "Failed to encode #{inspect(value)}", __STACKTRACE__
+  end
 
-    _e in [FunctionClauseError] ->
+  defp encode_value!(value, state, fun_wrapper) do
+    Value.encode(value, state, fun_wrapper)
+  rescue
+    _e in [ArgumentError, FunctionClauseError] ->
       reraise Lua.RuntimeException, "Failed to encode #{inspect(value)}", __STACKTRACE__
   end
 

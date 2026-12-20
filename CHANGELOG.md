@@ -50,6 +50,20 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 ## [Unreleased]
 
 ### Fixed
+- `#` on a value with no length (`nil`, a boolean, a number, a function) now
+  raises `attempt to get length of a <type> value`, as Lua 5.3 does, instead of
+  returning `0`. Scripts that relied on `#nil == 0` now fail; guard with
+  `x and #x or 0`.
+- NaN is a number across the boundary: `type(0/0)` is `"number"`,
+  `math.type(0/0)` is `"float"`, `tostring(0/0)` is `"nan"`, and
+  `Lua.decode!/2` returns `:nan` instead of raising. The Elixir atom `:nan`
+  passed to `Lua.set!/3` or `Lua.encode!/2` now becomes a NaN number rather than
+  the string `"nan"`.
+- Map keys `true` and `false` passed to `Lua.set!/3` stay booleans. Previously
+  they became the strings `"true"` and `"false"`, so a script that read
+  `t["true"]` must now read `t[true]`.
+- `Lua.set!/3` raises a `Lua.RuntimeException` (`Failed to encode ...`) for a
+  value it cannot encode, such as a pid, instead of a bare `FunctionClauseError`.
 - `:max_string_bytes` is now enforced by `table.concat`, `string.gsub`,
   `string.format`, `string.pack` and `os.date`, which previously built results
   past the ceiling in a single allocation. Each raises the same catchable
@@ -59,6 +73,23 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   before assigning any, as Lua 5.3 §3.3.3 requires. A value that read a local
   assigned earlier in the same statement saw the new value, so a swap
   (`local a, b = 1, 2; a, b = b, a`) returned `2, 2` instead of `2, 1` (#455).
+- `math.random` and `math.randomseed` use a generator kept in the VM state, so
+  a script can no longer reseed or draw from the host process's `:rand` state.
+- A local captured by a closure no longer goes stale when it is written inside
+  a `for`, `while`, `repeat` or `goto` loop before the closure is created: the
+  write now reaches the closure's cell, so the closure reads the new value like
+  PUC-Lua does (`local x; for i=1,2 do x=i; fns[i]=function() return x end end`
+  printed `1,1` instead of `1,2`).
+- `:max_string_bytes` is now also enforced by `print`, `string.char`,
+  `utf8.char` and `debug.traceback`. `print` previously joined all of its
+  arguments into one string with no check, so a script could make a write far
+  larger than the ceiling; it now raises `"resulting string too large"` before
+  anything is written. The documentation of the option now says which strings
+  it does not bound: the `error/2` position prefix, and the one conversion
+  piece `string.format` is building when it refuses.
+- `string.format` reports a bad argument or invalid conversion with its own
+  error again when `:max_string_bytes` is smaller than the conversion's width,
+  instead of `"resulting string too large"`.
 - `os.time` normalises out-of-range date-table fields the way C `mktime` does
   (e.g. `day = 0` is the last day of the previous month, `month = 13` is
   January of the next year) instead of raising a `MatchError`.
