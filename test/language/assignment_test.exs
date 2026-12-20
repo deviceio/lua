@@ -55,6 +55,149 @@ defmodule Lua.Language.AssignmentTest do
     end
   end
 
+  # A closure created in a later target's operand can capture a local an
+  # earlier target assigns. The write must reach the closure's cell, on the
+  # compiled path and on the interpreter fallback (a function that reads a
+  # global through `_G` is not compiled).
+  describe "a closure in a target operand captures an assigned local" do
+    for {path, prefix} <- [compiled: "", interpreted: "local _fb = _G and _G "] do
+      @prefix prefix
+
+      test "closure in the key (#{path})", %{lua: lua} do
+        code =
+          "return (function() #{@prefix}local i = 1 local t = {} i, t[function() return i end] = 5, 1 return i end)()"
+
+        assert {[5], _} = Lua.eval!(lua, code)
+      end
+
+      test "the closure sees the write (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local i, f = 1, nil
+          local t = {}
+          local function key(g) f = g return "k" end
+          i, t[key(function() return i end)] = 5, 1
+          return i, f(), t.k
+        end)()
+        """
+
+        assert {[5, 5, 1], _} = Lua.eval!(lua, code)
+      end
+
+      test "closure in the table prefix expression (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local i, f = 1, nil
+          local t = {}
+          local function reg(g) f = g return t end
+          i, reg(function() return i end).x = 5, 1
+          return i, f(), t.x
+        end)()
+        """
+
+        assert {[5, 5, 1], _} = Lua.eval!(lua, code)
+      end
+
+      test "closure in a nested index (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local k, f = 1, nil
+          local function reg(g) f = g return 1 end
+          local a = {{}}
+          k, a[reg(function() return k end)][k] = 2, 9
+          return k, f(), a[1][1], a[1][2]
+        end)()
+        """
+
+        assert {[2, 2, 9, nil], _} = Lua.eval!(lua, code)
+      end
+
+      test "a later read of the local in the same key sees the old value (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local k = 1
+          local a = {}
+          k, a[k + (function() return k end)()] = 2, "v"
+          return k, a[2], a[4]
+        end)()
+        """
+
+        assert {[2, "v", nil], _} = Lua.eval!(lua, code)
+      end
+
+      test "a key read before a later closure captures it (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local k = 1
+          local a, b = {}, {}
+          k, a[k], b[function() return k end] = 2, "v", 1
+          return k, a[1], a[2]
+        end)()
+        """
+
+        assert {[2, "v", nil], _} = Lua.eval!(lua, code)
+      end
+
+      test "closure in a value captures a target (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local i, t = 1, {}
+          local f
+          i, t.x = 5, 7
+          f = function() return i end
+          i, t.y = 6, function() return i end
+          return i, f(), t.y(), t.x
+        end)()
+        """
+
+        assert {[6, 6, 6, 7], _} = Lua.eval!(lua, code)
+      end
+
+      test "closures in a loop body capture a fresh local each iteration (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local fs, t = {}, {}
+          for n = 1, 3 do
+            local i = n
+            i, t[function() return i end] = i * 10, n
+            fs[n] = function() return i end
+          end
+          return fs[1](), fs[2](), fs[3]()
+        end)()
+        """
+
+        assert {[10, 20, 30], _} = Lua.eval!(lua, code)
+      end
+
+      test "a closure in a key inside a while loop (#{path})", %{lua: lua} do
+        code = """
+        return (function()
+          #{@prefix}
+          local n, t, out = 0, {}, {}
+          while n < 3 do
+            local i = n
+            local f
+            local function reg(g) f = g return "k" end
+            i, t[reg(function() return i end)] = i + 100, 1
+            out[#out + 1] = f()
+            n = n + 1
+          end
+          return out[1], out[2], out[3]
+        end)()
+        """
+
+        assert {[100, 101, 102], _} = Lua.eval!(lua, code)
+      end
+    end
+  end
+
   # Lua 5.3 §3.3.3: the table and key expressions of an indexed target are
   # evaluated before any assignment is made. Expected values agree with the
   # reference interpreter; the store order of targets is undefined by the

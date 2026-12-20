@@ -142,8 +142,9 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 - Multiple assignment evaluates the table and key of indexed targets before
   any assignment, as Lua 5.3 §3.3.3 requires. `i, a[i] = i+1, 20` now sets
   `a[3]` (with `i` being 3 before), not `a[4]`, and `t, t.x = {}, 1` sets `x` on
-  the old table. Assignments whose targets do not depend on each other compile
-  to the same code as before.
+  the old table, including when a closure in a target's table or key captures a
+  local that an earlier target assigns. Assignments whose targets do not depend
+  on each other compile to the same code as before.
 - `math.random` and `math.randomseed` use a generator kept in the VM state, so
   a script can no longer reseed or draw from the host process's `:rand` state.
 - A local captured by a closure no longer goes stale when it is written inside

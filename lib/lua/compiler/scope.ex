@@ -227,18 +227,26 @@ defmodule Lua.Compiler.Scope do
   defp resolve_statement(%Statement.Assign{targets: targets, values: values}, state) do
     # Resolve all value expressions first
     state = Enum.reduce(values, state, &resolve_expr/2)
-    # Then resolve all target expressions (variables, table fields, index expressions)
-    Enum.reduce(targets, state, fn
-      %Expr.Index{table: table, key: key}, state ->
-        state = resolve_expr(table, state)
-        resolve_expr(key, state)
+    # Then resolve the operands of indexed targets, and only after them the
+    # variable targets. An operand can create a closure that captures a
+    # variable another target assigns; resolving that variable last lets it
+    # see the capture, so its store updates the closure's cell.
+    {variable_targets, indexed_targets} = Enum.split_with(targets, &match?(%Expr.Var{}, &1))
 
-      %Expr.Property{table: table}, state ->
-        resolve_expr(table, state)
+    state =
+      Enum.reduce(indexed_targets, state, fn
+        %Expr.Index{table: table, key: key}, state ->
+          state = resolve_expr(table, state)
+          resolve_expr(key, state)
 
-      target, state ->
-        resolve_expr(target, state)
-    end)
+        %Expr.Property{table: table}, state ->
+          resolve_expr(table, state)
+
+        target, state ->
+          resolve_expr(target, state)
+      end)
+
+    Enum.reduce(variable_targets, state, &resolve_expr/2)
   end
 
   defp resolve_statement(%Statement.Local{names: names, values: values} = local_stmt, state) do
