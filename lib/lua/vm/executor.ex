@@ -2978,6 +2978,12 @@ defmodule Lua.VM.Executor do
   @compile {:inline, tick: 2, stamp_tally: 2}
   defp tick(%State{max_instructions: :infinity} = state, instruction_count), do: {state, instruction_count}
 
+  defp tick(%State{max_instructions: max, instruction_count: recorded} = state, instruction_count)
+       when recorded <= instruction_count and instruction_count + 1 < max do
+    instruction_count = instruction_count + 1
+    {%{state | instruction_count: instruction_count}, instruction_count}
+  end
+
   defp tick(state, instruction_count) do
     instruction_count = State.tick!(state, instruction_count)
     {%{state | instruction_count: instruction_count}, instruction_count}
