@@ -14,6 +14,7 @@ defmodule Lua.Parser do
   alias Lua.Parser.Comments
   alias Lua.Parser.Error
   alias Lua.Parser.Pratt
+  alias Lua.Parser.VarargContext
 
   @type token :: Lexer.token()
   @type parse_result(t) :: {:ok, t, [token()]} | {:error, term()}
@@ -115,7 +116,12 @@ defmodule Lua.Parser do
       {:ok, block, rest} ->
         case rest do
           [{:eof, _}] ->
-            {:ok, Chunk.new(block)}
+            chunk = Chunk.new(block)
+
+            case VarargContext.check(chunk) do
+              :ok -> {:ok, chunk}
+              {:error, pos} -> {:error, {:vararg_outside_vararg_function, pos}}
+            end
 
           [{type, _, pos} | _] ->
             {:error, {:unexpected_token, type, pos, "Expected end of input"}}
@@ -1482,6 +1488,15 @@ defmodule Lua.Parser do
   defp convert_error({:bare_expression, pos, expr_struct}, _code) do
     {message, suggestion} = bare_expression_message(expr_struct)
     Error.new(:invalid_syntax, message, pos, suggestion: suggestion)
+  end
+
+  defp convert_error({:vararg_outside_vararg_function, pos}, _code) do
+    Error.new(
+      :invalid_syntax,
+      "cannot use '...' outside a vararg function near '...'",
+      pos,
+      suggestion: "Declare the function with '...' as its last parameter, or pass the values in as arguments."
+    )
   end
 
   defp convert_error({:invalid_assign_target, pos, _expr_struct}, _code) do
