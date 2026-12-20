@@ -50,6 +50,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 ## [Unreleased]
 
 ### Fixed
+
+- Storing under a NaN table key (`t[0/0] = 1`, `rawset(t, 0/0, 1)`) now raises
+  "table index is NaN", and `#` on a string is always its byte count whatever
+  `__len` the string metatable carries, as in PUC-Lua.
 - `#` on a value with no length (`nil`, a boolean, a number, a function) now
   raises `attempt to get length of a <type> value`, as Lua 5.3 does, instead of
   returning `0`. Scripts that relied on `#nil == 0` now fail; guard with

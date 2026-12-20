@@ -310,7 +310,9 @@ defmodule Lua.VM.Stdlib do
 
   # rawset(table, key, value) — set without metamethods
   defp lua_rawset([{:tref, _} = tref, key, value | _], state) do
-    state = State.update_table(state, tref, fn table -> Table.put(table, key, value) end)
+    state =
+      State.update_table(state, tref, fn table -> Executor.put_checked(table, key, value, state) end)
+
     {[tref], state}
   end
 
