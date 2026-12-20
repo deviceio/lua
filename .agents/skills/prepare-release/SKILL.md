@@ -269,21 +269,35 @@ entry; an unintended one does not. Everything below produces candidates; you
 decide which are regressions by checking each against the changelog and the
 PRs.
 
-### 3a. The full test run, including what CI skips
+### 3a. The test run: read CI, then run what CI skips
 
-CI runs `mix test --include lua53`, `mix format --check-formatted` and
-`mix docs --warnings-as-errors`. It does not run the `:slow` and
-`:differential` tags, dialyzer or `mix hex.build`. Run all of it on the
-candidate, in your worktree after `mix deps.get`:
+`.github/workflows/ci.yml` (re-read it; this list was true when written) runs:
+
+- **Build and test**, on Elixir 1.19.0/OTP 28.1 and 1.20.0/OTP 29.0:
+  `mix test --include lua53`, `mix format --check-formatted`,
+  `mix docs --warnings-as-errors`.
+- **Website tests**: `mix test` and `mix format --check-formatted` in `website/`.
+- **Lua 5.3 suite** (`continue-on-error`, so it can fail and the run stays
+  green): `mix test --only lua53` plus a per-file survey in the job summary.
+- **Dialyzer**: `mix dialyzer` on 1.19.0/OTP 28.1.
+
+It does **not** run the `:slow` and `:differential` tags,
+`mix compile --warnings-as-errors`, `mix hex.build` or any benchmark.
+
+Read CI's result on the candidate sha first (`gh run list --commit "$CAND"`,
+`gh run view <id>`, and the job list). Where CI already covers a check, do not
+rerun it for its own sake; rerun locally only for a reason (the job was
+skipped, flaky, or ran on a different sha; you need the baseline comparison;
+you changed something). Run locally what CI skips, in your worktree after
+`mix deps.get`:
 
 ```bash
 mix compile --warnings-as-errors
-mix format --check-formatted
 mix test --include lua53 --include slow
 mix test --include differential        # needs a reference luac; see 3d
-mix dialyzer                           # first run builds the PLT, which is slow
-mix docs --warnings-as-errors
 mix hex.build --unpack -o "$SCRATCH/pkg"   # then read the file list
+# Only if CI's Dialyzer or docs job is missing, red or stale for the sha:
+# mix dialyzer; mix docs --warnings-as-errors; mix format --check-formatted
 ```
 
 Compare, do not just read pass or fail:
@@ -669,13 +683,16 @@ after publishing). A retired release is shown in the changelog as
 
 ## Quick reference: what runs where
 
-| Check | Runs in CI on PRs | Run here |
+| Check | Runs in CI | Run here |
 |---|---|---|
-| `mix test --include lua53` | yes | yes, compare with baseline |
+| `mix test --include lua53` | yes (1.19/OTP 28.1 and 1.20/OTP 29.0) | read CI; rerun only on the baseline to compare |
+| `mix format --check-formatted` | yes (also in `website/`) | read CI |
+| `mix docs --warnings-as-errors` | yes | read CI; rerun after editing docs or the changelog |
+| website `mix test` | yes | read CI |
+| Lua 5.3 suite (`--only lua53`) | yes, `continue-on-error` | read the result, compare with the baseline |
+| dialyzer | yes (1.19/OTP 28.1) | read CI |
+| `mix compile --warnings-as-errors` | no | yes |
 | `:slow`, `:differential` tests | no | yes |
-| `mix format --check-formatted` | yes | yes |
-| `mix docs --warnings-as-errors` | yes | yes |
-| dialyzer | no | yes |
 | `mix hex.build` and package contents | no | yes |
 | benchmarks | no | yes, serial, against the tag |
 | tests in the Elixir/OTP of the release workflow | no | report if pins drifted |
