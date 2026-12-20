@@ -51,6 +51,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ### Fixed
 
+- Storing under a nil table key (`t[nil] = 1`, `rawset(t, nil, 1)`,
+  `{[nil] = 1}`) now raises "table index is nil", as in PUC-Lua, instead of
+  silently succeeding. Reading `t[nil]` still yields `nil`, and a `__newindex`
+  handler still receives a nil key.
 - Storing under a NaN table key (`t[0/0] = 1`, `rawset(t, 0/0, 1)`) now raises
   "table index is NaN", and `#` on a string is always its byte count whatever
   `__len` the string metatable carries, as in PUC-Lua.

@@ -3508,9 +3508,13 @@ defmodule Lua.VM.Executor do
   end
 
   @doc false
-  # Lua 5.3 §2.1: any value but nil may be a key, and NaN is refused at the
-  # point of the raw store ("table index is NaN").
+  # Lua 5.3 §2.1: any value except nil and NaN may be a key; both are refused
+  # at the point of the raw store ("table index is nil" / "table index is NaN").
   @spec put_checked(Table.t(), term(), term(), State.t()) :: Table.t()
+  def put_checked(_table, nil, _value, state) do
+    raise RuntimeError, value: "table index is nil", state: state
+  end
+
   def put_checked(_table, :nan, _value, state) do
     raise RuntimeError, value: "table index is NaN", state: state
   end
@@ -3537,7 +3541,7 @@ defmodule Lua.VM.Executor do
     end
 
     table = Map.fetch!(state.tables, id)
-    # Only a raw store (no `__newindex` takes the write) rejects a NaN key.
+    # Only a raw store (no `__newindex` takes the write) rejects a nil or NaN key.
     table_newindex_raw(table, id, key, value, state, depth)
   end
 
