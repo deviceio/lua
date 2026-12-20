@@ -78,6 +78,12 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ### Fixed
 
+- A generic `for` whose only expression is not a call, such as `for _ in it do`
+  with `it` a local, an upvalue, a parameter, a table field or a function
+  literal, now calls that value as the iterator with nil state and control
+  values. It used to call whatever the register beside it held, so it raised
+  `attempt to call a nil value`, most visibly inside a recursive local function
+  iterating over itself, or ran the wrong function.
 - Storing under a nil table key (`t[nil] = 1`, `rawset(t, nil, 1)`,
   `{[nil] = 1}`) now raises "table index is nil", as in PUC-Lua, instead of
   silently succeeding. Reading `t[nil]` still yields `nil`, and a `__newindex`

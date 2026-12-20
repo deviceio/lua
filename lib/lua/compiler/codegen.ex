@@ -684,35 +684,33 @@ defmodule Lua.Compiler.Codegen do
     {iter_instructions, ctx} =
       case iterators do
         [single_iter] ->
-          {iter_instr, _iter_reg, ctx} = gen_expr(single_iter, ctx)
+          {iter_instr, iter_reg, ctx} = gen_expr(single_iter, ctx)
 
-          # Patch the call instruction to request 3 results
-          iter_instr =
-            case List.last(iter_instr) do
-              {:call, call_base, arg_count, _result_count, hint} ->
-                List.replace_at(
-                  iter_instr,
-                  length(iter_instr) - 1,
-                  {:call, call_base, arg_count, 3, hint}
-                )
+          case List.last(iter_instr) do
+            {:call, call_base, arg_count, _result_count, hint} ->
+              # A call: request 3 results and move them (at call_base,
+              # call_base+1, call_base+2) into base, base+1, base+2.
+              iter_instr =
+                List.replace_at(iter_instr, length(iter_instr) - 1, {:call, call_base, arg_count, 3, hint})
 
-              _ ->
-                iter_instr
-            end
+              move_instructions =
+                for i <- 0..2, call_base + i != base + i do
+                  Instruction.move(base + i, call_base + i)
+                end
 
-          # Move the 3 results (at call_base, call_base+1, call_base+2) into base, base+1, base+2
-          call_base =
-            case List.last(iter_instr) do
-              {:call, cb, _, _, _} -> cb
-              _ -> base
-            end
+              {iter_instr ++ move_instructions, ctx}
 
-          move_instructions =
-            for i <- 0..2, call_base + i != base + i do
-              Instruction.move(base + i, call_base + i)
-            end
+            _ ->
+              # Not a call (a local, an upvalue, a field, a literal): the one
+              # value is the iterator function, and the state and control
+              # values are nil (Lua 5.3 §3.3.5 adjusts the explist to 3 values).
+              move_instructions =
+                if iter_reg == base, do: [], else: [Instruction.move(base, iter_reg)]
 
-          {iter_instr ++ move_instructions, ctx}
+              {iter_instr ++
+                 move_instructions ++ [Instruction.load_constant(base + 1, nil), Instruction.load_constant(base + 2, nil)],
+               ctx}
+          end
 
         _ ->
           # Multiple iterator expressions — evaluate each and move to base+0,1,2
