@@ -105,7 +105,9 @@ all.
 
    Squash merges put the PR number in the subject, `(#123)`. Make a list of
    PR numbers. For each, you will need the title, author, labels and the
-   files it touched (`gh pr view N --json title,author,authorAssociation,files,body`).
+   files it touched (`gh pr view N --json title,author,files,body,labels`, and
+   `gh api repos/{owner}/{repo}/pulls/N --jq .author_association` for the
+   association).
    The release tag does not always sit on the release commit. Check what is
    actually between the tag and the last release PR (`git log "$TAG" -3`) so
    you do not call a change "new" that shipped already.
@@ -600,7 +602,7 @@ section so there is one source of truth, in this order:
 3. **Full list**: the changelog section as it stands, with PR links.
 4. **Thanks**: contributors from outside the maintainer team, by GitHub
    handle. Find the authors with
-   `gh pr view N --json author,authorAssociation` for each PR in the range;
+   `gh api repos/{owner}/{repo}/pulls/N --jq '[.user.login,.author_association]'` for each PR in the range;
    treat `MEMBER`, `OWNER` and `COLLABORATOR` as the team, and thank the rest
    (`CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `NONE`), marking first
    contributions. Do not guess a handle from a name.

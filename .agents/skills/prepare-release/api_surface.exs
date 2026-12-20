@@ -9,9 +9,11 @@
 # docs, which is noisy but shows internals that leaked into the docs. Lines
 # cover:
 #
-#   function  Mod.fun/arity (kind)
+#   function  Mod.fun/arity (kind), one line per default-argument arity
 #   spec      Mod.fun/arity :: <spec as written>
 #   type      Mod.name/arity
+#   typedef   Mod.name/arity :: <type body as written>
+#   callbackdef Mod.name/arity :: <callback spec as written>
 #   struct    Mod defstruct [{field, default}, ...]
 #   callback  Mod.name/arity
 #
@@ -54,33 +56,65 @@ defmodule ApiSurface do
 
   defp module_facts(module, docs) do
     visible =
-      for {{kind, name, arity}, _anno, _sig, doc, _meta} <- docs, doc != :hidden do
-        {kind, name, arity}
+      for {{kind, name, arity}, _anno, _sig, doc, meta} <- docs, doc != :hidden do
+        {kind, name, arity, Map.get(meta, :defaults, 0)}
       end
 
+    # A function with default arguments is documented once, at its full
+    # arity; every shorter arity it exports is part of the public surface too.
     functions =
-      for {kind, name, arity} <- visible, kind in [:function, :macro] do
-        "function  #{inspect(module)}.#{name}/#{arity} (#{kind})"
+      for {kind, name, arity, defaults} <- visible,
+          kind in [:function, :macro],
+          shown <- (arity - defaults)..arity do
+        "function  #{inspect(module)}.#{name}/#{shown} (#{kind})"
       end
 
     callbacks =
-      for {:callback, name, arity} <- visible do
+      for {:callback, name, arity, _} <- visible do
         "callback  #{inspect(module)}.#{name}/#{arity}"
       end
 
     types =
-      for {:type, name, arity} <- visible do
+      for {:type, name, arity, _} <- visible do
         "type      #{inspect(module)}.#{name}/#{arity}"
+      end
+
+    type_defs =
+      case Code.Typespec.fetch_types(module) do
+        {:ok, defs} ->
+          for {kind, {name, _body, args} = type} <- defs,
+              kind in [:type, :opaque],
+              {:type, name, length(args)} in Enum.map(visible, fn {_k, n, a, _} -> {:type, n, a} end) do
+            text = type |> Code.Typespec.type_to_quoted() |> Macro.to_string()
+            "typedef   #{inspect(module)}.#{name}/#{length(args)} :: #{squash(text)}"
+          end
+
+        :error ->
+          []
+      end
+
+    callback_defs =
+      case Code.Typespec.fetch_callbacks(module) do
+        {:ok, defs} ->
+          for {{name, arity}, spec_list} <- defs,
+              {:callback, name, arity} in Enum.map(visible, fn {k, n, a, _} -> {k, n, a} end),
+              spec <- spec_list do
+            text = name |> Code.Typespec.spec_to_quoted(spec) |> Macro.to_string()
+            "callbackdef #{inspect(module)}.#{name}/#{arity} :: #{squash(text)}"
+          end
+
+        :error ->
+          []
       end
 
     specs =
       case Code.Typespec.fetch_specs(module) do
         {:ok, specs} ->
           for {{name, arity}, spec_list} <- specs,
-              {:function, name, arity} in Enum.map(visible, fn {_k, n, a} -> {:function, n, a} end),
+              {:function, name, arity} in Enum.map(visible, fn {_k, n, a, _} -> {:function, n, a} end),
               spec <- spec_list do
             text = name |> Code.Typespec.spec_to_quoted(spec) |> Macro.to_string()
-            "spec      #{inspect(module)}.#{name}/#{arity} :: #{String.replace(text, ~r/\s+/, " ")}"
+            "spec      #{inspect(module)}.#{name}/#{arity} :: #{squash(text)}"
           end
 
         :error ->
@@ -95,8 +129,10 @@ defmodule ApiSurface do
         []
       end
 
-    functions ++ callbacks ++ types ++ specs ++ struct_facts
+    functions ++ callbacks ++ callback_defs ++ types ++ type_defs ++ specs ++ struct_facts
   end
+
+  defp squash(text), do: String.replace(text, ~r/\s+/, " ")
 end
 
 ApiSurface.run()

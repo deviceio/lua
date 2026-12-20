@@ -44,7 +44,7 @@ defmodule BehaviorProbe do
     "ok " <> inspect(values, limit: 50, printable_limit: 200)
   rescue
     exception ->
-      message = exception |> Exception.message() |> String.split("\n") |> hd()
+      message = exception |> Exception.message() |> String.replace(~r/\s*\n\s*/, " | ") |> String.slice(0, 400)
       "raise #{inspect(exception.__struct__)}: #{message}"
   catch
     kind, reason -> "#{kind} #{inspect(reason, limit: 5)}"
