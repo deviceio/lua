@@ -83,7 +83,6 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   §3.4.10. `local t = {}` followed on the next line by `(f)(1)` is now two
   statements, as in PUC-Lua, instead of a call of the table; `{}{}` and
   `"s"(f)` are now syntax errors.
-
 - Storing under a nil table key (`t[nil] = 1`, `rawset(t, nil, 1)`,
   `{[nil] = 1}`) now raises "table index is nil", as in PUC-Lua, instead of
   silently succeeding. Reading `t[nil]` still yields `nil`, and a `__newindex`
