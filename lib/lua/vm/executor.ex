@@ -467,13 +467,11 @@ defmodule Lua.VM.Executor do
     raise_index_type_error(value, nil, proto.source, name_hint, state)
   end
 
-  # The `_proto` parameter is unused today because `try_unary_metamethod`
-  # doesn't thread a `source` through; B5d-v2 will route `__len` errors
-  # back to `proto.source` (matching the other bridges' attribution),
-  # so the parameter stays in the signature for forward-compat.
   @doc false
   @spec dispatcher_length(term(), State.t(), term()) :: {term(), State.t()}
-  def dispatcher_length(value, state, _proto) do
+  def dispatcher_length(value, state, _proto) when is_binary(value), do: {byte_size(value), state}
+
+  def dispatcher_length(value, state, proto) do
     try_unary_metamethod("__len", value, state, fn ->
       case value do
         {:tref, id} ->
@@ -487,9 +485,21 @@ defmodule Lua.VM.Executor do
           length(v)
 
         _ ->
-          0
+          raise_length_type_error(value, nil, proto.source, state)
       end
     end)
+  end
+
+  # Lua 5.3 §3.4.7: `#` is defined for strings and tables only; any other
+  # operand without a `__len` metamethod is a type error, never 0.
+  defp raise_length_type_error(value, line, source, state) do
+    raise TypeError,
+      value: "attempt to get length of a #{Value.type_name(value)} value",
+      line: line,
+      source: source,
+      error_kind: :length_non_table,
+      value_type: value_type(value),
+      state: state
   end
 
   @doc false
@@ -2584,7 +2594,7 @@ defmodule Lua.VM.Executor do
     value = elem(regs, source)
 
     {result, new_state} =
-      try_unary_metamethod("__len", value, state, fn ->
+      try_length(value, state, fn ->
         case value do
           {:tref, id} ->
             table = Map.fetch!(state.tables, id)
@@ -2597,7 +2607,7 @@ defmodule Lua.VM.Executor do
             length(v)
 
           _ ->
-            0
+            raise_length_type_error(value, line, proto.source, state)
         end
       end)
 
@@ -3497,6 +3507,20 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  @doc false
+  # Lua 5.3 §2.1: any value except nil and NaN may be a key; both are refused
+  # at the point of the raw store ("table index is nil" / "table index is NaN").
+  @spec put_checked(Table.t(), term(), term(), State.t()) :: Table.t()
+  def put_checked(_table, nil, _value, state) do
+    raise RuntimeError, value: "table index is nil", state: state
+  end
+
+  def put_checked(_table, :nan, _value, state) do
+    raise RuntimeError, value: "table index is NaN", state: state
+  end
+
+  def put_checked(table, key, value, _state), do: Table.put(table, key, value)
+
   @doc """
   Writes `t[key] = value` honoring the `__newindex` metamethod chain.
 
@@ -3517,7 +3541,11 @@ defmodule Lua.VM.Executor do
     end
 
     table = Map.fetch!(state.tables, id)
+    # Only a raw store (no `__newindex` takes the write) rejects a nil or NaN key.
+    table_newindex_raw(table, id, key, value, state, depth)
+  end
 
+  defp table_newindex_raw(table, id, key, value, state, depth) do
     # Fast path: no metatable means no `__newindex` to consult and no need
     # to look up the key first to decide whether the metamethod applies.
     # This is the overwhelmingly common case for plain tables and benchmarks
@@ -3525,19 +3553,19 @@ defmodule Lua.VM.Executor do
     # nested case scrutiny.
     case table.metatable do
       nil ->
-        updated = Table.put(table, key, value)
+        updated = put_checked(table, key, value, state)
         %{state | tables: Map.put(state.tables, id, updated)}
 
       {:tref, mt_id} ->
         if Table.has_key?(table, key) do
-          updated = Table.put(table, key, value)
+          updated = put_checked(table, key, value, state)
           %{state | tables: Map.put(state.tables, id, updated)}
         else
           mt = Map.fetch!(state.tables, mt_id)
 
           case Map.get(mt.data, "__newindex") do
             nil ->
-              updated = Table.put(table, key, value)
+              updated = put_checked(table, key, value, state)
               %{state | tables: Map.put(state.tables, id, updated)}
 
             {:tref, _} = newindex_table ->
@@ -3634,6 +3662,11 @@ defmodule Lua.VM.Executor do
       {:tref, mt_id} -> Map.get(Map.fetch!(state.tables, mt_id).data, name)
     end
   end
+
+  # Lua 5.3 §3.4.7: the length of a string is its byte count; a `__len` on the
+  # string metatable is never consulted.
+  defp try_length(value, state, default_fn) when is_binary(value), do: {default_fn.(), state}
+  defp try_length(value, state, default_fn), do: try_unary_metamethod("__len", value, state, default_fn)
 
   defp try_unary_metamethod(metamethod_name, a, state, default_fn) do
     metamethod = lookup_metamethod(a, metamethod_name, state)
@@ -4068,6 +4101,7 @@ defmodule Lua.VM.Executor do
   defp value_type(nil), do: nil
   defp value_type(v) when is_boolean(v), do: :boolean
   defp value_type(v) when is_number(v), do: :number
+  defp value_type(:nan), do: :number
   defp value_type(v) when is_binary(v), do: :string
   defp value_type({:tref, _}), do: :table
   defp value_type({:lua_closure, _, _}), do: :function

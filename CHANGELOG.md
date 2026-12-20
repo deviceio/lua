@@ -49,6 +49,33 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [Unreleased]
 
+### Added
+- `Lua.new/1` option `:max_decode_nodes` caps the expanded size of a decoded
+  result. It is on by default (5,000,000); see the breaking default under
+  "Changed".
+- `Lua.VM.Display.Table`'s public `:peek` field can now be `:truncated`, for a
+  table past `:max_decode_nodes` in a `decode: false` result. Code that matches
+  `:peek` against a list, a map or `:circular` needs a clause for it.
+
+### Changed
+
+- **Breaking default: decoding a result of more than 5,000,000 nodes now
+  raises.** With default options, `Lua.eval!/3`, `Lua.decode!/2` and
+  `Lua.decode_list!/2` raise a `Lua.RuntimeException` ("decoded value exceeds
+  `:max_decode_nodes`") where they used to succeed. The count is over every
+  node, not only nodes repeated by sharing: the value and each table entry
+  count as one, so a plain flat table of 5,000,001 entries raises too. The cap
+  is on by default because most hosts run untrusted scripts. A host that
+  returns large results on purpose raises it with
+  `Lua.new(max_decode_nodes: 20_000_000)`, or removes it with
+  `Lua.new(max_decode_nodes: :infinity)`.
+- The decoded shape of a table on a cycle that is reached by more than one path
+  changed. It is decoded once, with the cuts it got on the first path, and that
+  term is reused on the later paths, so a later path can hold a `{:tref, id}`
+  (a `:circular` mark in a `decode: false` result) where it used to hold the
+  table's contents. This affects `Lua.eval!/3`, `Lua.decode!/2` and
+  `Lua.decode_list!/2`.
+
 ### Fixed
 - The parser no longer applies a call, index or method call to a literal, table
   constructor, function expression, vararg or operator expression. Only a
@@ -56,11 +83,91 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   §3.4.10. `local t = {}` followed on the next line by `(f)(1)` is now two
   statements, as in PUC-Lua, instead of a call of the table; `{}{}` and
   `"s"(f)` are now syntax errors.
+
+- Storing under a nil table key (`t[nil] = 1`, `rawset(t, nil, 1)`,
+  `{[nil] = 1}`) now raises "table index is nil", as in PUC-Lua, instead of
+  silently succeeding. Reading `t[nil]` still yields `nil`, and a `__newindex`
+  handler still receives a nil key.
+- Storing under a NaN table key (`t[0/0] = 1`, `rawset(t, 0/0, 1)`) now raises
+  "table index is NaN", and `#` on a string is always its byte count whatever
+  `__len` the string metatable carries, as in PUC-Lua.
+- `#` on a value with no length (`nil`, a boolean, a number, a function) now
+  raises `attempt to get length of a <type> value`, as Lua 5.3 does, instead of
+  returning `0`. Scripts that relied on `#nil == 0` now fail; guard with
+  `x and #x or 0`.
+- NaN is a number across the boundary: `type(0/0)` is `"number"`,
+  `math.type(0/0)` is `"float"`, `tostring(0/0)` is `"nan"`, and
+  `Lua.decode!/2` returns `:nan` instead of raising. The Elixir atom `:nan`
+  passed to `Lua.set!/3` or `Lua.encode!/2` now becomes a NaN number rather than
+  the string `"nan"`.
+- Map keys `true` and `false` passed to `Lua.set!/3` stay booleans. Previously
+  they became the strings `"true"` and `"false"`, so a script that read
+  `t["true"]` must now read `t[true]`.
+- `Lua.set!/3` raises a `Lua.RuntimeException` (`Failed to encode ...`) for a
+  value it cannot encode, such as a pid, instead of a bare `FunctionClauseError`.
 - `:max_string_bytes` is now enforced by `table.concat`, `string.gsub`,
   `string.format`, `string.pack` and `os.date`, which previously built results
   past the ceiling in a single allocation. Each raises the same catchable
   `"resulting string too large"` error as `string.rep` and `..`, before the
   result is built (#425).
+- Decoding walks a shared table once instead of once per path, so a few
+  tables referencing each other no longer expand exponentially after the
+  script ends (#445).
+- `pcall` and `xpcall` return `"error in host function"` instead of the
+  message of an exception raised by host code, which can quote host data.
+  Errors raised for the script pass through unchanged. The
+  `Failed to encode ...` and `Failed to decode ...` errors from `Lua.encode!/2`
+  and `Lua.decode!/2` are host exceptions too, so a host function that hits one
+  gives `pcall` the generic message. The `Lua.RuntimeException` the host rescues
+  keeps the full text, but its `:original` is now an `%ArgumentError{}` (it was
+  a binary), as it is for a `deflua` that returns unencoded data (it was a
+  keyword list). Code that matched on the old shapes must change.
+- `rawget`, `rawset`, `rawequal`, `next`, `getmetatable`, `setmetatable`,
+  `tostring`, `tonumber` and `select` raise Lua's `"bad argument"` errors
+  instead of an Elixir exception or a silent default.
+- `os.date` raises a Lua error for an out-of-range time instead of an Elixir
+  `ArgumentError`.
+- Long numerals convert in linear time. A long integer literal made
+  `Lua.parse_chunk/1` raise `ArithmeticError`, and `tonumber`, string
+  arithmetic and `string.pack` did quadratic bignum work before failing.
+- Malformed hexadecimal numerals (`0x.`, `0x1p`) are a "Malformed number"
+  parse error instead of evaluating to `0.0` or `1.0`, and hexadecimal floats
+  are correctly rounded.
+- Numerals past the double range are `math.huge` instead of failing: the
+  literal `1e400` is `math.huge` (it was a compile error) and
+  `tonumber("1e400")` is `math.huge` (it was `nil`).
+- `tonumber("--1")` and `tonumber("--5", 10)` return `nil`, as Lua does. They
+  were accepted and returned `1` and `5`.
+- `string.pack` accepts any numeral string for an integer argument, such as
+  `" 0x10 "` or `"1e2"`. It previously accepted only a decimal integer string
+  and raised `bad argument (number expected)` for the rest.
+- Multiple assignment to locals and parameters now evaluates every value
+  before assigning any, as Lua 5.3 §3.3.3 requires. A value that read a local
+  assigned earlier in the same statement saw the new value, so a swap
+  (`local a, b = 1, 2; a, b = b, a`) returned `2, 2` instead of `2, 1` (#455).
+- Multiple assignment evaluates the table and key of indexed targets before
+  any assignment, as Lua 5.3 §3.3.3 requires. `i, a[i] = i+1, 20` now sets
+  `a[3]` (with `i` being 3 before), not `a[4]`, and `t, t.x = {}, 1` sets `x` on
+  the old table, including when a closure in a target's table or key captures a
+  local that an earlier target assigns. Assignments whose targets do not depend
+  on each other compile to the same code as before.
+- `math.random` and `math.randomseed` use a generator kept in the VM state, so
+  a script can no longer reseed or draw from the host process's `:rand` state.
+- A local captured by a closure no longer goes stale when it is written inside
+  a `for`, `while`, `repeat` or `goto` loop before the closure is created: the
+  write now reaches the closure's cell, so the closure reads the new value like
+  PUC-Lua does (`local x; for i=1,2 do x=i; fns[i]=function() return x end end`
+  printed `1,1` instead of `1,2`).
+- `:max_string_bytes` is now also enforced by `print`, `string.char`,
+  `utf8.char` and `debug.traceback`. `print` previously joined all of its
+  arguments into one string with no check, so a script could make a write far
+  larger than the ceiling; it now raises `"resulting string too large"` before
+  anything is written. The documentation of the option now says which strings
+  it does not bound: the `error/2` position prefix, and the one conversion
+  piece `string.format` is building when it refuses.
+- `string.format` reports a bad argument or invalid conversion with its own
+  error again when `:max_string_bytes` is smaller than the conversion's width,
+  instead of `"resulting string too large"`.
 - `os.time` normalises out-of-range date-table fields the way C `mktime` does
   (e.g. `day = 0` is the last day of the previous month, `month = 13` is
   January of the next year) instead of raising a `MatchError`.

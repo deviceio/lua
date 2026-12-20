@@ -7,8 +7,10 @@ defmodule Lua.VM.Value do
   the executor and stdlib.
   """
 
-  alias Lua.VM.Numeric
+  alias Lua.Numeral
+  alias Lua.VM.Limits
   alias Lua.VM.State
+  alias Lua.VM.Table
 
   @doc """
   Returns the Lua type name as a string for the given value.
@@ -18,6 +20,7 @@ defmodule Lua.VM.Value do
   def type_name(v) when is_boolean(v), do: "boolean"
   def type_name(v) when is_integer(v), do: "number"
   def type_name(v) when is_float(v), do: "number"
+  def type_name(:nan), do: "number"
   def type_name(v) when is_binary(v), do: "string"
   def type_name({:tref, _}), do: "table"
   def type_name({:lua_closure, _, _}), do: "function"
@@ -54,6 +57,7 @@ defmodule Lua.VM.Value do
     end
   end
 
+  def to_string(:nan), do: "nan"
   def to_string(v) when is_binary(v), do: v
 
   def to_string({:tref, id}), do: "table: 0x#{address(id)}"
@@ -70,139 +74,14 @@ defmodule Lua.VM.Value do
   defp address(id), do: String.pad_leading(Integer.to_string(id, 16), 14, "0")
 
   @doc """
-  Parses a string to a number (integer or float), supporting hex notation.
-
-  Hex integer literals overflow-wrap into the signed 64-bit range per Lua 5.3
-  §3.1 (e.g. `"0xFFFFFFFFFFFFFFFF"` → `-1`). Hex floats with a fractional
-  part or binary exponent (e.g. `"0xAA.0"`, `"0x1.8p3"`) are also supported.
-
-  Returns `nil` if the string cannot be parsed.
+  Converts a string to a number the way Lua 5.3 coerces strings, ignoring
+  surrounding whitespace. Returns `nil` if the string is not a numeral.
   """
   @spec parse_number(String.t()) :: number() | nil
   def parse_number(str) do
-    str = String.trim(str)
-
-    # A sign must be adjacent to the numeral; Lua's `l_str2d` does not allow
-    # whitespace between the sign and the digits (`tonumber("+ 1")` is nil).
-    {sign, body} =
-      case str do
-        "-" <> rest -> {-1, rest}
-        "+" <> rest -> {1, rest}
-        _ -> {1, str}
-      end
-
-    if String.starts_with?(body, "0x") or String.starts_with?(body, "0X") do
-      # Hex literals wrap modulo 2^64 (Lua 5.3 §3.1); the sign is applied after
-      # wrapping the magnitude into the signed 64-bit range.
-      case parse_hex_number(String.slice(body, 2..-1//1)) do
-        nil -> nil
-        n when sign == 1 -> n
-        n when is_integer(n) -> Numeric.to_signed_int64(-n)
-        n when is_float(n) -> -n
-      end
-    else
-      case Integer.parse(body) do
-        {n, ""} -> decimal_int(sign * n)
-        _ -> parse_float(sign, body)
-      end
-    end
-  end
-
-  # Lua 5.3.3 §3.1: a *decimal* integer literal converts to a float only when
-  # its signed value overflows the 64-bit range (unlike hex literals, which
-  # wrap). The sign is applied before the range check, so `-2^63` stays the
-  # integer `minint` while `2^63` and `-2^63 - 1` become floats.
-  defp decimal_int(n) when is_integer(n) do
-    if Numeric.signed?(n), do: n, else: n * 1.0
-  end
-
-  # Lua's `l_str2d` accepts leading-dot (`.01`) and trailing-dot (`1.`, `1.e2`)
-  # forms that Elixir's stricter `Float.parse` rejects. Normalise the numeral
-  # to a fully-formed decimal before delegating; a body with no digit at all
-  # (`.`, `.e1`) still fails to parse and yields nil.
-  defp parse_float(sign, body) do
-    # Reject numerals with no digit in the mantissa (`.`, `.e1`); after
-    # normalisation these would otherwise parse as 0.0. A digit appearing only
-    # in the exponent (`.e1`) does not count.
-    mantissa = body |> String.split(~r/[eE]/, parts: 2) |> hd()
-
-    if Regex.match?(~r/[0-9]/, mantissa) do
-      normalized =
-        body
-        # "1." → "1.0", "1.e2" → "1.0e2"
-        |> String.replace(~r/\.([eE]|$)/, ".0\\1")
-        # ".01" → "0.01"
-        |> then(fn b -> if String.starts_with?(b, "."), do: "0" <> b, else: b end)
-
-      case Float.parse(normalized) do
-        {f, ""} -> sign * f
-        _ -> nil
-      end
-    end
-  end
-
-  # Parse the body of a hex literal (after "0x"). Supports:
-  #   * integer:        "FF"        → 255 (wrapped to signed int64)
-  #   * fractional:     "FF.8"      → 255.5
-  #   * exponent only:  "FFp4"      → 4080.0
-  #   * fractional+exp: "1.8p3"     → 12.0
-  # `0x.` with no digit at all is not a number.
-  defp parse_hex_number("."), do: nil
-
-  # A leading dot (`.FF`, `.ABCDEFp+24`) is a valid hex float with no integer
-  # part, e.g. `tonumber("0x.1")`. Treat it as integer part 0.
-  defp parse_hex_number("." <> rest), do: parse_hex_frac(0, rest)
-
-  defp parse_hex_number(body) do
-    case parse_hex_int(body) do
-      {int_val, ""} ->
-        Numeric.to_signed_int64(int_val)
-
-      {int_val, "." <> rest} ->
-        parse_hex_frac(int_val, rest)
-
-      {int_val, <<p, rest::binary>>} when p in [?p, ?P] ->
-        parse_hex_exp(int_val + 0.0, rest)
-
-      _ ->
-        nil
-    end
-  end
-
-  defp parse_hex_int(""), do: :error
-  defp parse_hex_int(body), do: Integer.parse(body, 16)
-
-  # A trailing dot with no fractional digits (`FF.`, `1.p3`) is still a valid
-  # hex float; the fractional part contributes 0.
-  defp parse_hex_frac(int_val, ""), do: int_val + 0.0
-
-  defp parse_hex_frac(int_val, <<p, exp_rest::binary>>) when p in [?p, ?P] do
-    parse_hex_exp(int_val + 0.0, exp_rest)
-  end
-
-  defp parse_hex_frac(int_val, frac_and_rest) do
-    case Integer.parse(frac_and_rest, 16) do
-      {frac_int, rest} ->
-        # Determine how many hex digits the fractional part used.
-        digits = byte_size(frac_and_rest) - byte_size(rest)
-        frac = if digits == 0, do: 0.0, else: frac_int / :math.pow(16, digits)
-        base = int_val + frac
-
-        case rest do
-          "" -> base
-          <<p, exp_rest::binary>> when p in [?p, ?P] -> parse_hex_exp(base, exp_rest)
-          _ -> nil
-        end
-
-      :error ->
-        nil
-    end
-  end
-
-  defp parse_hex_exp(base, exp_str) do
-    case Integer.parse(exp_str) do
-      {exp, ""} -> base * :math.pow(2, exp)
-      _ -> nil
+    case Numeral.parse(String.trim(str)) do
+      {:ok, number} -> number
+      :error -> nil
     end
   end
 
@@ -232,6 +111,7 @@ defmodule Lua.VM.Value do
   def encode(nil, state, _fun_wrapper), do: {nil, state}
   def encode(value, state, _fun_wrapper) when is_boolean(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_number(value), do: {value, state}
+  def encode(:nan, state, _fun_wrapper), do: {:nan, state}
   def encode(value, state, _fun_wrapper) when is_binary(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_atom(value), do: {Atom.to_string(value), state}
 
@@ -268,7 +148,7 @@ defmodule Lua.VM.Value do
   def encode(map, state, fun_wrapper) when is_map(map) do
     {data, state} =
       Enum.reduce(map, {%{}, state}, fn {k, v}, {data, state} ->
-        key = if is_atom(k), do: Atom.to_string(k), else: k
+        key = table_key(k)
         {encoded_v, state} = encode(v, state, fun_wrapper)
         {Map.put(data, key, encoded_v), state}
       end)
@@ -281,7 +161,7 @@ defmodule Lua.VM.Value do
       keyword_list?(list) ->
         {data, state} =
           Enum.reduce(list, {%{}, state}, fn {k, v}, {data, state} ->
-            key = Atom.to_string(k)
+            key = table_key(k)
             {encoded_v, state} = encode(v, state, fun_wrapper)
             {Map.put(data, key, encoded_v), state}
           end)
@@ -341,6 +221,12 @@ defmodule Lua.VM.Value do
     {Enum.reverse(reversed), state}
   end
 
+  # Atom keys become Lua strings, except `true`/`false`: those are Lua
+  # booleans, and a boolean key must stay a boolean key.
+  defp table_key(key) when is_boolean(key), do: key
+  defp table_key(key) when is_atom(key), do: Atom.to_string(key)
+  defp table_key(key), do: key
+
   defp keyword_list?([{k, _v} | rest]) when is_atom(k), do: keyword_list?(rest)
   defp keyword_list?([]), do: true
   defp keyword_list?(_), do: false
@@ -359,47 +245,68 @@ defmodule Lua.VM.Value do
   @doc """
   Decodes a Lua VM value into an Elixir-friendly representation.
 
-  Tables are returned as lists of `{key, decoded_value}` tuples.
-  Functions (closures, native) pass through as-is.
+  Tables become lists of `{key, decoded_value}` tuples; functions pass
+  through as-is. Each table is decoded once and reused; a reference back to
+  a table still being decoded stays a `{:tref, id}`.
 
-  Cyclic tables (e.g. the common `T.__index = T` idiom) cannot be
-  represented as acyclic Elixir data, so the walk terminates at the
-  point of recurrence and leaves the table's `{:tref, id}` reference
-  there — mirroring how functions already pass through as opaque
-  references. Shared references that do not form a cycle decode
-  normally.
+  Raises `Lua.RuntimeException` past `state.max_decode_nodes`.
   """
   @spec decode(term(), State.t()) :: term()
-  def decode(value, state), do: decode(value, state, %{})
-
-  defp decode(nil, _state, _ancestors), do: nil
-  defp decode(value, _state, _ancestors) when is_boolean(value), do: value
-  defp decode(value, _state, _ancestors) when is_number(value), do: value
-  defp decode(value, _state, _ancestors) when is_binary(value), do: value
-
-  defp decode({:udref, _} = ref, state, _ancestors) do
-    value = State.get_userdata(state, ref)
-    {:userdata, value}
+  def decode(value, %State{} = state) do
+    [decoded] = decode_list([value], state)
+    decoded
   end
 
-  defp decode({:tref, id} = ref, state, ancestors) do
-    if Map.has_key?(ancestors, id) do
-      ref
-    else
-      table = Map.fetch!(state.tables, id)
-      ancestors = Map.put(ancestors, id, true)
+  @doc """
+  Decodes a list of Lua VM values as one walk, sharing tables and the
+  `max_decode_nodes` budget across them.
+  """
+  @spec decode_list([term()], State.t()) :: [term()]
+  def decode_list(values, %State{} = state) do
+    {decoded, _walk} = Enum.map_reduce(values, {%{}, 0}, &decode_result(&1, state, &2))
+    decoded
+  end
 
-      Enum.map(Lua.VM.Table.to_map(table), fn {k, v} -> {k, decode(v, state, ancestors)} end)
+  defp decode_result(value, state, walk) do
+    decode_value(value, state, reserve_nodes!(walk, 1, state))
+  end
+
+  # A reused table is charged its `subtree_nodes` again, so the budget counts
+  # the expanded size without re-walking it.
+  defp decode_value({:tref, id} = ref, state, {memo, _nodes_used} = walk) do
+    case memo do
+      %{^id => {decoded, subtree_nodes}} -> {decoded, reserve_nodes!(walk, subtree_nodes, state)}
+      %{^id => :in_progress} -> {ref, walk}
+      %{} -> decode_table(ref, state, walk)
     end
   end
 
-  defp decode(value, _state, _ancestors), do: value
+  defp decode_value({:udref, _} = ref, state, walk), do: {{:userdata, State.get_userdata(state, ref)}, walk}
+  defp decode_value(value, _state, walk), do: {value, walk}
 
-  @doc """
-  Decodes a list of Lua VM values.
-  """
-  @spec decode_list([term()], State.t()) :: [term()]
-  def decode_list(values, state) do
-    Enum.map(values, &decode(&1, state))
+  defp decode_table({:tref, id}, state, {memo, nodes_used}) do
+    table = Map.fetch!(state.tables, id)
+    walk = reserve_nodes!({Map.put(memo, id, :in_progress), nodes_used}, Table.entry_count(table), state)
+    {decoded, {memo, nodes_used_after}} = Enum.map_reduce(Table.to_map(table), walk, &decode_entry(&1, state, &2))
+    {decoded, {Map.put(memo, id, {decoded, nodes_used_after - nodes_used}), nodes_used_after}}
+  end
+
+  # Reuse the entry tuple when its value decodes to itself.
+  defp decode_entry({key, {tag, _} = ref}, state, walk) when tag in [:tref, :udref] do
+    {decoded, walk} = decode_value(ref, state, walk)
+    {{key, decoded}, walk}
+  end
+
+  defp decode_entry(entry, _state, walk), do: {entry, walk}
+
+  defp reserve_nodes!({memo, nodes_used}, nodes, %State{max_decode_nodes: max_decode_nodes}) do
+    case Limits.reserve_decode_nodes(nodes_used, nodes, max_decode_nodes) do
+      {:ok, nodes_used} ->
+        {memo, nodes_used}
+
+      :exhausted ->
+        raise Lua.RuntimeException,
+              ArgumentError.exception("decoded value exceeds :max_decode_nodes (#{max_decode_nodes})")
+    end
   end
 end

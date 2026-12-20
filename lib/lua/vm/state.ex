@@ -30,6 +30,8 @@ defmodule Lua.VM.State do
             # cap so an allocation bomb is refused deterministically instead
             # of racing the GC-time heap check.
             max_string_bytes: Limits.max_string_bytes(),
+            # Read only when decoding results to Elixir, never by the executor.
+            max_decode_nodes: Limits.max_decode_nodes(),
             # `max_instructions` is the configured instruction ceiling; `:infinity`
             # (the default) means no limit. The running tally is NOT stored
             # here on the per-opcode hot path — it is threaded as a parameter
@@ -65,13 +67,17 @@ defmodule Lua.VM.State do
             # scanned and spec-parsed once, not every call. Threaded in the
             # struct (not ETS/process dictionary) to preserve value semantics;
             # bounded in `Lua.VM.Stdlib.String`.
-            format_cache: %{}
+            format_cache: %{},
+            # Seeded on first draw: a seed set here would be shared by every
+            # VM built from the memoized bootstrap template.
+            rand_state: nil
 
   @type t :: %__MODULE__{
           call_stack: list(),
           call_depth: non_neg_integer(),
           max_call_depth: pos_integer() | :infinity,
           max_string_bytes: pos_integer() | :infinity,
+          max_decode_nodes: pos_integer() | :infinity,
           max_instructions: pos_integer() | :infinity,
           instruction_count: non_neg_integer(),
           metatables: map(),
@@ -83,7 +89,8 @@ defmodule Lua.VM.State do
           private: map(),
           multi_return_count: non_neg_integer(),
           g_ref: nil | {:tref, non_neg_integer()},
-          format_cache: %{optional(binary()) => list()}
+          format_cache: %{optional(binary()) => list()},
+          rand_state: :rand.state() | nil
         }
 
   @doc """
@@ -173,6 +180,7 @@ defmodule Lua.VM.State do
   | `tables`, `table_next_id`              | `call_stack`, `call_depth`      |
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
+  | `rand_state`                           |                                 |
 
   The instruction tally `instruction_count` is also carried forward (monotonic max), not
   reset to the entry value: the work a protected call burned must still count
@@ -200,6 +208,7 @@ defmodule Lua.VM.State do
         metatables: raised.metatables,
         upvalue_cells: raised.upvalue_cells,
         private: raised.private,
+        rand_state: raised.rand_state,
         instruction_count: max(entry.instruction_count, raised.instruction_count)
     }
   end
