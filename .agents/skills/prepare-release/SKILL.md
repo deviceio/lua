@@ -458,7 +458,7 @@ whose paths do not match the repo's `bench_results/` convention.
 **Before measuring, check the machine is quiet.** A benchmark on a loaded
 machine produces noise that looks like a regression. Check `uptime` (load
 average well under the number of cores), `top -l 1 -n 10 -o cpu` for another
-build or a test run, and, in a shared setup, `docket agents` for other
+build or a test run, and, in a shared setup, the list of other
 sessions that run builds. Do not start another Elixir build while the
 benchmark runs. Laptop on battery or thermally throttled counts as loaded.
 
