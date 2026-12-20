@@ -1,0 +1,685 @@
+---
+name: prepare-release
+description: |
+  Get a new Hex release of the `:lua` package ready, and cut it with Dave's
+  go-ahead. Reviews everything merged since the last release tag, checks the
+  changelog against the code, hunts for regressions, benchmarks against the
+  last release, and gives a ready / not-ready verdict. After Dave says go, it
+  bumps the version, writes the release notes, opens the release PR, and
+  prepares a draft GitHub release. It never publishes, never pushes a tag, and
+  never runs `mix hex.publish`.
+
+  Use this when Dave runs /prepare-release, asks "are we ready to release",
+  "prepare the next release", "cut 1.x", "what would go in the next version",
+  or wants the changelog cleaned up before a release. Also use it for a
+  patch release that fixes a regression in the last one.
+---
+
+# prepare-release
+
+Everything on `main` since the last release tag is about to reach every user of
+the package, and a Hex release cannot be taken back (it can be retired or
+reverted for a short window, and the version number is gone either way). This
+skill is the last careful read before that happens. Its job is to find out
+whether the release is safe and honest, and to say so plainly.
+
+It has two halves with a hard stop between them:
+
+- **Assessment (phases 1 to 5).** Read-only on `main`. Produces a verdict.
+- **Cutting (phase 6).** Starts only after Dave says go, in words, in this
+  conversation.
+
+## Critical rules, read these first and again before phase 6
+
+1. **Never commit to `main`.** Work happens on a branch in your own worktree.
+   Never `git switch` or edit files in the main checkout.
+2. **Nothing irreversible without Dave's explicit go.** The irreversible things
+   are: publishing the GitHub release (which triggers the Hex publish),
+   pushing a tag, `mix hex.publish`, merging. This skill does none of them.
+   It prepares a **draft** release and tells Dave what to press. An "ok" or
+   "looks good" about the verdict is not a go for phase 6; ask.
+3. **No attribution lines** (`Co-Authored-By`, "Generated with") in commit
+   messages, PR descriptions or release notes.
+4. **No plan ids, ticket numbers or internal tracker references in source
+   files, docs, commit subjects or PR titles.** See the repo convention in
+   `CLAUDE.md`, "Don't reference plans in source files". PR numbers `(#123)`
+   in the changelog and release notes are fine and expected.
+5. **Report what you did not verify as plainly as what you did.** A skipped
+   check, a benchmark you could not run quietly, a claim you took from a PR
+   title and did not read the code for: each goes in the verdict by name. A
+   verdict that sounds complete when it is not is worse than a short one.
+6. **Do not change the release workflow, settings, secrets or CI** as part of
+   a release. If one no longer fits `mix.exs`, report it.
+7. **Evidence over impressions.** Every finding cites a command output, a
+   file and line, a PR, or a diff. "Probably fine" is not a finding.
+
+## What good looks like
+
+At the end of the assessment Dave can read one page and decide. He should not
+have to open a PR to learn what a bullet means, redo a check to trust it, or
+wonder what you skipped. The changelog reads as the story of the release for a
+person who upgrades. The version number is argued from specific changes.
+Anything that should block is at the top with evidence and a fix.
+
+## Setup
+
+Use your own worktree off `origin/main` for any file you will change, and a
+second, throwaway detached worktree on the last tag for comparisons. Keep
+scratch output (probe results, benchmark logs, diffs) outside the repository,
+in a scratch directory your environment gives you; never commit it.
+
+```bash
+git fetch origin --tags --prune
+TAG=$(git describe --tags --abbrev=0 origin/main)      # last release tag, e.g. v1.0.2
+CAND=$(git rev-parse origin/main)                       # the candidate commit
+git worktree add --detach ../lua-release-baseline "$TAG"
+```
+
+The baseline worktree is for running the old release (public-API dump,
+behavior probes, benchmarks). Remove it with `git worktree remove` when done.
+Pre-releases (`-rc.N`) are tags too; if the newest tag is one, ask Dave which
+tag to compare against.
+
+Record the candidate sha. Every claim in the verdict is about that sha. If
+`origin/main` moves while you work, say so and decide whether the new commits
+matter.
+
+## Phase 1: Scope
+
+Goal: know exactly what is in the release and whether it can be released at
+all.
+
+1. **Commits and PRs since the tag.**
+
+   ```bash
+   git log --first-parent --format='%h %an %s' "$TAG..$CAND"
+   git diff --stat "$TAG..$CAND" -- lib | tail -1
+   git diff --stat "$TAG..$CAND" -- ':!lib' ':!test' | tail -20   # docs, deps, workflows
+   git diff "$TAG..$CAND" -- mix.exs mix.lock .github          # app list, deps, versions, CI
+   ```
+
+   Read the `mix.exs` and workflow diffs line by line. A change to
+   `extra_applications`, `deps` or `elixir:` is a change for every user, and a
+   new runtime dependency (even an OTP app such as `:crypto`) needs a
+   changelog line whatever the PR title says.
+
+   Squash merges put the PR number in the subject, `(#123)`. Make a list of
+   PR numbers. For each, you will need the title, author, labels and the
+   files it touched (`gh pr view N --json title,author,authorAssociation,files,body`).
+   The release tag does not always sit on the release commit. Check what is
+   actually between the tag and the last release PR (`git log "$TAG" -3`) so
+   you do not call a change "new" that shipped already.
+2. **Is main releasable?**
+   - Tree clean, on the candidate sha.
+   - CI on that exact sha is green: `gh run list --branch main --limit 5` and
+     `gh run view <id>`. Note that the `lua53-suite` job is allowed to fail
+     (`continue-on-error`); look at its result anyway and compare with the
+     last release's.
+   - Open PRs that are about to land (`gh pr list`). Say which of them,
+     if merged first, would change this release's scope or the changelog.
+     Do not wait for them unless Dave says to.
+3. **Propose the version** (see below), with the specific changes that drive it.
+4. **Check that the release pipeline still fits the code.** Read
+   `.github/workflows/release.yml` against `mix.exs`: the Elixir and OTP
+   versions it pins versus `elixir: "~> ..."` and the CI matrix; the steps it
+   runs (it compiles and publishes but does **not** run tests, so only a green
+   CI on the candidate stands between a bug and Hex). Report a pin that has
+   drifted or a feature the lower bound cannot compile. Do not edit it.
+
+### Choosing the version
+
+SemVer 2.0.0 applies, and the package is past 1.0.0, so the rules are strict
+and the changelog says the project follows them:
+
+- **Major** if any backward incompatible change to the public API ships.
+- **Minor** if new backward compatible functionality ships, or anything is
+  deprecated.
+- **Patch** only for backward compatible bug fixes.
+
+The public API is wider than the function list. For this library it includes:
+the functions and typespecs of the modules in `@public_modules` in `mix.exs`;
+the options of `Lua.new/1` and their **defaults**; the `Lua.API`/`deflua`
+contract; what Lua code observes (the Lua 5.3 semantics the VM targets, the
+sandbox, the limits and the error messages scripts and `pcall` see); and the
+shape of exceptions (`Lua.RuntimeException`, `Lua.CompilerException`) and
+their `Exception.message/1` text, which hosts do match on.
+
+The hard cases are the ones where a bug fix or a safety default makes a script
+that used to work fail. A new default cap that rejects a previously accepted
+input is, strictly, an incompatible change even when it is the right thing to
+do and even when it is labelled a fix. Do not decide this quietly. Name each
+such change, say what SemVer strictly requires, say what you recommend and
+what it would cost the other way (a minor that breaks someone's script, or a
+major for a safety default), and let Dave choose. If every change is
+compatible, say that you looked.
+
+Also check how the release is cut from here: a new **minor or major** version
+needs the version strings in the README and guides changed (see phase 6),
+while a patch does not.
+
+## Phase 2: Changelog accuracy
+
+`CHANGELOG.md` is hand-written, follows Keep a Changelog 1.1.0, and every
+release's notes will be derived from it. Keep a Changelog's own warning is the
+reason this phase exists: a changelog that mentions only some of the changes
+can be as dangerous as none, because readers take it for the source of truth.
+
+### Reconcile both ways
+
+Build a table with a row per PR from phase 1 and a row per bullet in
+`[Unreleased]`, then match them.
+
+- **Change with no entry.** A PR that changes behavior a user could observe
+  (anything under `lib/` that is not a pure refactor, a changed default, a new
+  option, an error message, a new limit, a performance change large enough to
+  mention) and has no bullet. Also check `git log -S"<text>" -- CHANGELOG.md`
+  before concluding it is missing: it may be described without a PR number.
+- **Entry with no change behind it.** A bullet whose behavior you cannot find
+  in the diff since the tag. It may already have shipped in the previous
+  release (copied forward), or been reverted, or describe a PR that is still
+  open.
+- **Entry in the wrong section.** Added, Changed, Deprecated, Removed, Fixed,
+  Security. A fix that changes a default is "Changed". A new error for input
+  that used to be accepted is "Changed" (breaking), not "Fixed". A vulnerability
+  is "Security".
+- **Entry that describes the implementation.** "Reworked the dispatcher",
+  "node ids are stamped once", "peephole pass". A user cannot act on these.
+  Say what changed for them (faster, by how much, on what), or drop it.
+- **Changed defaults and new limits not called out.** Search the diff for
+  `Keyword.get(opts, ...)`/`opts[...]` defaults in `Lua.new/1`, new
+  `raise`/`throw` sites in stdlib functions, new "too large" or "budget"
+  messages, and renamed or removed error strings. Each is a behavior change a
+  host may trip over and must be in the changelog with what to do about it.
+- **Missing PR links**, and links pointing at the wrong PR. Fill them in.
+  A `(#N)` can be an issue number: check with `gh pr view N` (an issue fails
+  to resolve) and link the PR that fixed it.
+
+### Verify claims against the code, not the PR title
+
+For each entry that makes a factual claim ("raises X", "now defaults to Y",
+"N times faster"), confirm it. The cheapest check that settles it is usually a
+three-line Lua probe run through `behavior_probe.exs` (phase 3), or a read of
+the changed function. A number in a bullet should match a benchmark you can
+point to. If you could not confirm a claim, rewrite it to what you can support
+or flag it in the verdict. Do not repeat a PR description as fact.
+
+### Rewrite for a human
+
+You may edit `CHANGELOG.md` in your branch; do not touch it on `main`. Rules:
+
+- **Lead with what changed for the user**, in their words. The reader is a
+  developer embedding Lua scripts in an Elixir app and upgrading.
+- **Breaking and behavior-changing entries first** in their section, in bold
+  or under a "Breaking" subsection, each saying what used to happen, what
+  happens now, and what to do about it (the option to set, the call to
+  change). Show before and after code when it is shorter than the prose.
+- **Group related entries** (five bullets about one limit are one bullet with
+  a list), and put the most consequential group first.
+- **Keep PR links**, drop internal noise (CI, refactors, test-only changes,
+  tooling), and keep at most one line for a performance gain, with a figure.
+- Keep it factual. No "massively", no "finally", no promises about the future.
+- Past 1.0, say plainly when the project judges a change a fix even though
+  scripts could notice it.
+
+Example from this repo's own history (`[1.0.2]`, "Changed"). Before:
+
+```markdown
+- The compiler gained a peephole pass that emits fused and constant opcodes
+  (#403), and now does more work once at compile time: node ids are stamped a
+  single time (#416), scope resolution is keyed by node id with deduplicated
+  upvalue descriptors (#400), and the lexer slices tokens directly from the
+  source binary instead of building per-character position maps (#399).
+```
+
+Why it is weak: every clause is how, none is what a user gets, and three
+unrelated PRs hide in one sentence. Better:
+
+```markdown
+- Compiling a script is faster (#399, #400, #403, #416). The measured effect
+  is in the benchmark report linked above; no change to what scripts do.
+```
+
+Another, from `[Unreleased]`, shows the opposite virtue worth keeping: the
+"Breaking default: the element cap is now 1,000,000, was a fixed 10,000,000"
+entry names the old value, the new value, the exact calls that now raise and
+their messages, and the two ways out (`max_table_elements: 10_000_000` and
+`:infinity`). That is the standard for a breaking entry. Where a bullet is
+already like that, leave it alone.
+
+### Mechanics
+
+- Date format is ISO, `YYYY-MM-DD`. Version headings are `## [X.Y.Z] - date`.
+- The compare links at the bottom of the file must include the new version
+  (`[X.Y.Z]: .../compare/vPREV...vX.Y.Z`). The file has no `[Unreleased]`
+  link at the time of writing; add one only if the section heading is linked.
+- A change only in the website, benchmark tooling or CI does not belong in the
+  changelog.
+- If you rewrite entries, keep your edits on a branch and list the substantive
+  ones for Dave (something that was dropped, a claim you softened, a section
+  you moved). Cosmetic rewording does not need a list.
+
+## Phase 3: Regression hunt
+
+This is the phase that needs the most thought. The question is: **did
+something that worked in the last release stop working, change shape, or get
+slower, without the changelog saying so?** An intended change has a changelog
+entry; an unintended one does not. Everything below produces candidates; you
+decide which are regressions by checking each against the changelog and the
+PRs.
+
+### 3a. The full test run, including what CI skips
+
+CI runs `mix test --include lua53`, `mix format --check-formatted` and
+`mix docs --warnings-as-errors`. It does not run the `:slow` and
+`:differential` tags, dialyzer or `mix hex.build`. Run all of it on the
+candidate, in your worktree after `mix deps.get`:
+
+```bash
+mix compile --warnings-as-errors
+mix format --check-formatted
+mix test --include lua53 --include slow
+mix test --include differential        # needs a reference luac; see 3d
+mix dialyzer                           # first run builds the PLT, which is slow
+mix docs --warnings-as-errors
+mix hex.build --unpack -o "$SCRATCH/pkg"   # then read the file list
+```
+
+Compare, do not just read pass or fail:
+
+- The Lua 5.3 suite is allowed to fail in CI. Run it on the baseline too
+  (`mix test --include lua53` in the baseline worktree) and compare the
+  per-file results. A file that passed at the tag and fails now is a
+  regression even though the CI job is green.
+- A skipped or newly excluded test (`@tag :skip`, an edit to
+  `test/lua53_skips.exs`) is a change in coverage, and a reason to read why.
+- Local Elixir and OTP may be older than CI's matrix. Say which you used and
+  that CI covers the other.
+- `mix hex.build`: the package must contain what is promised. Check
+  `files:` in `mix.exs` (`lib`, `mix.exs`, `README.md`, `LICENSE`), that
+  nothing that should not ship is in the tarball (benchmarks, tests,
+  `bench_results`, `.agents`), and that dependency requirements are what you
+  expect. Smoke-test the artifact the way a user gets it: in a scratch Mix
+  project depend on the unpacked package by path, run a script through
+  `Lua.eval!/2`, and compile with warnings as errors.
+
+### 3b. Public API diff since the tag
+
+`api_surface.exs` (next to this file) prints one line per public function,
+macro, type, callback, typespec and struct of the modules `mix.exs` publishes
+in the docs. Run it in both trees and diff:
+
+```bash
+SKILL=.agents/skills/prepare-release; REPO=$(pwd)
+( cd ../lua-release-baseline && mix deps.get && mix compile \
+    && mix run --no-start "$REPO/$SKILL/api_surface.exs" ) > "$SCRATCH/surface-old.txt"
+mix run --no-start "$SKILL/api_surface.exs" > "$SCRATCH/surface-new.txt"
+diff -u "$SCRATCH/surface-old.txt" "$SCRATCH/surface-new.txt"
+```
+
+(The script lives in the candidate tree, so the baseline run points at it by
+absolute path. Each shell call starts fresh in most harnesses: set `SCRATCH`,
+`SKILL` and `REPO` again in every call that uses them, or the redirect lands
+at `/` and fails.) Read the diff like this:
+
+- **Removed line**: a function, type or struct field gone. Breaking unless it
+  was `@doc false` before. Needs a major or a deprecation cycle.
+- **Changed `spec` or `type` line**: narrowed argument types or widened return
+  types break callers and Dialyzer users.
+- **Changed `struct` line**: new fields are fine; a removed field or a changed
+  default is a break for code that pattern matches.
+- **Added line**: new API; it wants an "Added" entry and, being new surface,
+  a close look at its docs and its spec.
+- A changed **option default** does not appear here. Search for it by hand:
+  `git diff "$TAG..$CAND" -- lib/lua.ex lib/lua/api.ex` and read every hunk
+  that touches `opts`, `Keyword.get`, `@default` or a docstring describing a
+  default.
+- Compare the docs of the public modules too (`git diff "$TAG..$CAND" --
+  lib/lua.ex lib/lua/*.ex`): a documented guarantee that was removed is a
+  signal.
+
+Also check **error shapes**. Hosts match on exception structs and sometimes on
+message text. Grep the diff for changed or removed messages
+(`git diff "$TAG..$CAND" -- lib | grep -E '^[-+].*(raise|throw|error\(|"[a-z ]+")'`
+is a start), and for changes in `Lua.RuntimeException` fields or
+`Exception.message/1` format. The host-facing message is allowed to differ
+from the Lua error value a script sees through `pcall`; check each side
+separately and report which one changed.
+
+### 3c. Behavior differences on a set of scripts
+
+Shape is not behavior. Write a small set of probe scripts and run them under
+the tag and under the candidate, then diff the outputs. Two sources of probes:
+
+- **One per behavior claim in `[Unreleased]`.** This also verifies the
+  changelog (phase 2). A probe that gives the same answer in both trees means
+  the entry describes something that did not change.
+- **One per area that changed in the diff but has no changelog entry**,
+  guessing what a user would have noticed: error messages, `tostring` of
+  numbers, `string.format` edge cases, integer/float distinctions, table
+  length with holes, `pcall` and `error` values, `os`/`io` behavior,
+  coroutines, metamethods, limits (`max_instructions`, string and table caps),
+  and the Elixir/Lua boundary (`Lua.encode!`, `Lua.decode!`, `Lua.set!`,
+  `deflua` return values).
+- A few **stable** probes (arithmetic, closures, string library basics) to
+  prove the harness is not hiding everything. If these differ, stop and look.
+
+```bash
+mkdir -p "$SCRATCH/probes"            # write NAME.lua files that `return` what to observe
+( cd ../lua-release-baseline && mix run --no-start "$REPO/$SKILL/behavior_probe.exs" "$SCRATCH/probes" ) > "$SCRATCH/behavior-old.txt"
+mix run --no-start "$SKILL/behavior_probe.exs" "$SCRATCH/probes" > "$SCRATCH/behavior-new.txt"
+diff -u "$SCRATCH/behavior-old.txt" "$SCRATCH/behavior-new.txt"
+```
+
+Probes run in the default sandbox, so `load`, `io` and `os.execute` raise
+"sandboxed"; use `string`/`table`/`math`/`pcall` forms (for a parse claim,
+call a function that raises at parse time via `Lua.parse_chunk/1` in a short
+`mix run -e`, or use `Lua.new(sandboxed: [])` in a variant of the script).
+Some probes hit unbounded loops by design when no `:max_instructions` is set;
+the harness's 10 s timeout reports `TIMEOUT`, and a timeout in both trees is
+not a difference.
+
+Every difference must be explained by a changelog entry. A difference with no
+entry is a finding: either the entry is missing (fix the changelog) or the
+change is unintended (a regression, propose a fix). A probe that errors under
+the tag because the feature is new is expected; record it as such.
+
+### 3d. Differential check against real PUC-Lua
+
+The VM targets **Lua 5.3**. Check which reference interpreters exist
+(`lua -v`, `lua5.3 -v`, `luac -v`). A Homebrew `lua` is often 5.4 or 5.5; they
+differ from 5.3 in integer division and for-loop semantics, `__gc`,
+`string.format('%d')` on floats, `utf8` details and more. Say in the verdict
+which version you compared against and discard differences that are known 5.3
+versus 5.4/5.5 changes (read the reference manual's incompatibility section
+when unsure). The tagged `:differential` tests need a `luac` on the path.
+
+Use the reference for what only it can settle: for a probe whose answer you do
+not know, run it with the reference interpreter and compare with both trees.
+A candidate that moved from agreeing with the reference to disagreeing is a
+regression; one that moved from disagreeing to agreeing is a fix that should
+be in the changelog.
+
+### 3e. Review the risky parts of the diff
+
+Tests catch what someone thought to test. For the parts of the diff where a
+mistake corrupts results silently, read the code.
+
+Risky areas in this codebase, in rough order of blast radius: the compiler and
+code generation (`lib/lua/compiler*`, anything that rewrites or fuses
+opcodes); the VM dispatcher and call convention (`lib/lua/vm*`, `executor`);
+limits and budgets (`max_instructions`, `max_string_bytes`, table and decode
+caps; they run in hot paths and a wrong count either breaks scripts or lets
+runaway ones through); the encode/decode boundary (`Lua.encode!`, `decode!`,
+anything that changes what a Lua value becomes in Elixir and back); the
+standard library (`string`, `table`, `os`, `math`); and the parser. A miscompile
+or a wrong count is much worse than a wrong message.
+
+Size the review to the diff. For a small patch release, read it yourself. For
+a large one, split the risky areas and give each to an **independent
+subagent** with only the diff range (`$TAG..$CAND`), the area's file list and
+a brief: "find behavior this change could break that its tests would not
+catch; for each, show the input that would expose it". Do **not** pass your
+own conclusions along; an agent handed your hypothesis returns it confirmed.
+Run each suspicion it raises as a probe before reporting it. Two readers with
+different models on the highest-risk area is worth the cost. Treat their
+findings as leads, not facts.
+
+### 3f. Things documented or serialized as stable
+
+Search the docs and guides for promises (`guides/`, `@moduledoc`,
+`README.md`, the migration guide) and check the diff does not break one. In
+particular: anything serialized or persisted where an older release must read
+what a newer one wrote or the reverse: `Lua.Chunk` and compiled chunk
+formats (can a chunk compiled by the previous release be loaded and run now,
+and the reverse?), anything stored with `:erlang.term_to_binary`, the shape of
+decoded tables. Compile a chunk under the baseline, keep its binary, and load
+it under the candidate if the API allows it. If it does not and the format
+changed, that is a breaking change worth its own changelog line.
+
+### Telling a regression from an intended change
+
+- **Intended**: a changelog entry (or a PR description) says it, and a probe
+  shows exactly that. Check the entry is accurate and that a breaking one tells
+  users what to do.
+- **Unintended**: no entry, no PR text, and the difference is not what the PR
+  was for. Report it as a regression with the probe that shows it.
+- **Ambiguous**: say so and ask Dave. Never resolve an ambiguity by editing
+  the changelog to match the code, or the code to match the changelog,
+  without saying that you did.
+
+## Phase 4: Benchmarks
+
+The question is whether the candidate is slower than the last release on the
+workloads the project cares about, and whether the changelog's performance
+claims hold. The scripts are in `benchmarks/`, run through `mix lua.bench`.
+This procedure lives here rather than in the `run-bench` skill, which is a stub
+whose paths do not match the repo's `bench_results/` convention.
+
+**Before measuring, check the machine is quiet.** A benchmark on a loaded
+machine produces noise that looks like a regression. Check `uptime` (load
+average well under the number of cores), `top -l 1 -n 10 -o cpu` for another
+build or a test run, and, in a shared setup, `docket agents` for other
+sessions that run builds. Do not start another Elixir build while the
+benchmark runs. Laptop on battery or thermally throttled counts as loaded.
+
+How to notice noise afterwards: **run the baseline twice**. If the two runs of
+the same code differ by more than about 5% on a workload, the machine was not
+quiet enough for that workload. Stop, wait, and rerun, or report the workload
+as not measurable. The Luerl rows in each script are a built-in control that
+runs in the same process: compare the ratio of this VM to Luerl on each side,
+not only absolute numbers, because that ratio survives a slow minute.
+
+Output differs by script. Most print Benchee tables (compare the **median**
+and the ratio to the Luerl row, since averages follow outliers); some print
+a few sections (`string_ops` has several workloads in one run); and
+`encode_decode` prints a plain per-element nanosecond table with no spread, so
+for it the baseline-twice rule is the only noise check. A script that exists in
+the candidate but not in the tag cannot run on the baseline; say it was
+skipped. The scripts take about 15 to 60 seconds in quick mode. Run the
+serial alternation from a script that appends to a progress file, started
+in the background and waited on, not typed one run at a time.
+
+Procedure:
+
+1. In both trees (baseline worktree and candidate worktree), once:
+   `MIX_ENV=benchmark mix deps.get` and `MIX_ENV=benchmark mix compile`.
+2. Run **serially**, never two at once, alternating sides so drift hits both
+   evenly: for each workload, baseline then candidate then baseline again.
+   Quick mode (`mix lua.bench --workload NAME`, about 16 s each) is enough to
+   find candidates for a regression. For any figure that goes into the
+   changelog or release notes, rerun that workload with `LUA_BENCH_MODE=full`
+   (10 s windows plus memory).
+3. Use the workloads in `benchmarks/` as they are: `mix lua.bench --list`.
+   If a changelog entry claims a speedup on something else, run the script it
+   cites (`benchmarks/vm_new.exs` for `Lua.new/1`, for example).
+4. Read the median (and memory where reported), not the mean. Record per
+   workload: baseline median, candidate median, percent change, the Luerl
+   ratio on both sides, and the baseline's run-to-run spread.
+
+**Threshold.** A workload that is more than **10% slower** at the median than
+the baseline, in two runs each, and where the baseline spread is under 5%, is
+"investigate before release". Between 5% and 10% is "note it". Faster by more
+than 10% is a candidate for a changelog line, if it is real and sustained.
+Memory per call up by more than 10% is treated the same way as time. These
+numbers are a starting point; a benchmark whose spread is itself 8% cannot
+support a 10% claim, so say so.
+
+When a workload crosses the line, find the commit before reporting it:
+bisect between the tag and the candidate (`git bisect run` with a script that
+runs the one workload and compares with a threshold) and confirm the blamed
+commit by running that workload on the commit and its parent, plus the Luerl
+control, serially. A regression you cannot attribute is reported as
+unattributed, with the evidence.
+
+Historical records live in `benchmarks/BASELINE.md` (the 1.0.0 gate; do not
+edit) and `bench_results/` (one directory per released version; see its
+README). Use them to sanity-check your baseline numbers; do not substitute
+them for a fresh run on this machine, because hardware and OTP differ.
+Recording the numbers for the new release in `bench_results/` is a **post
+release** step on the tag (see phase 6), not part of the release PR.
+
+## Phase 5: Verdict
+
+Write the report for Dave. Short, in this order:
+
+1. **Verdict**: `ready`, `ready after small fixes`, or `not ready`, in one
+   line, with the candidate sha and the version you propose, and why.
+2. **Things to change first**, ordered by how much each should block. For each:
+   what, the evidence (command, output, file and line, PR), the suggested fix,
+   and who does it. Typical order: regressions and miscompiles; unflagged
+   breaking changes; wrong or missing changelog claims; docs and packaging
+   problems; benchmark regressions; polish.
+3. **The version question**, if it is a judgment call, with the two options and
+   what each costs.
+4. **What I changed**: edits made on the release-prep branch (changelog
+   cleanup, docs fixes) with the branch name and a list of the substantive
+   edits, so Dave can review the diff and not trust a summary.
+5. **Benchmarks**: the table, with spreads, and any workload you could not
+   measure.
+6. **What I did not verify**, by name: skipped checks, tools not installed,
+   reference-interpreter version mismatch, workloads not benchmarked, areas of
+   the diff you did not read and why.
+
+Small, safe fixes (a missing changelog entry, a wrong link, a docs typo, a
+section moved) you make yourself on the branch. Anything in `lib/` you
+**propose and wait**: describe the fix, do not write it into the release
+branch. Never "fix" a failing probe by adjusting the probe.
+
+Then **stop and wait for Dave**. If he wants changes, make them and update the
+verdict. Phase 6 starts only on his explicit go for this version.
+
+## Phase 6: Release notes and the cut (only after Dave says go)
+
+Re-read the critical rules. State back the version, the candidate sha, and the
+steps you are about to take, and what you will not do.
+
+### 6a. The version bump, everywhere it appears
+
+Find every place by search, not from memory:
+
+```bash
+git grep -nE '(~>|==) ?[0-9]+\.[0-9]+(\.[0-9]+)?' -- README.md guides mix.exs
+git grep -n "@version" mix.exs
+git grep -nF "$OLD_VERSION" -- ':!CHANGELOG.md' ':!bench_results' ':!*.lock' ':!*package-lock.json'
+```
+
+At the time of writing the version string lives in `mix.exs` (`@version`), and
+the install snippet appears in `README.md`, `guides/migrating-to-1.0.md` and
+each `.livemd` guide (as `{:lua, "~> 1.0.0"}`, which stays valid for a 1.0.x
+patch and must change for a new minor or major). `mix.exs` derives `source_ref`
+from `@version`, so docs links follow. The website depends on the library by
+path. If a search finds a place this list does not mention, update it and tell
+Dave, then fix this list.
+
+### 6b. The changelog
+
+Rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` (today's date, ISO),
+add a fresh empty `## [Unreleased]` above it with no subsections, and add the
+compare link at the bottom: `[X.Y.Z]: https://github.com/tv-labs/lua/compare/vPREV...vX.Y.Z`.
+Run `mix docs --warnings-as-errors`; the changelog is part of the docs.
+
+### 6c. The release PR
+
+Branch from the candidate sha, change only what 6a and 6b require, run
+`mix format --check-formatted`, `mix compile --warnings-as-errors` and
+`mix test`, and open a PR titled `release: X.Y.Z`, as the previous releases
+did. The body says what the PR contains and links the verdict. No
+attribution lines. **Dave merges it.** Do not merge, approve or comment on
+other PRs.
+
+### 6d. The release notes
+
+Write the body for the GitHub release, derived from the cleaned changelog
+section so there is one source of truth, in this order:
+
+1. **Highlights**: two to five sentences on what this release is about for a
+   person upgrading, then the three or four changes that matter most.
+2. **Upgrade notes**: every breaking or behavior-changing entry, each with
+   what to do, in the same words as the changelog, with before and after code
+   where short. If nothing needs action, say "No action needed" and mean it.
+3. **Full list**: the changelog section as it stands, with PR links.
+4. **Thanks**: contributors from outside the maintainer team, by GitHub
+   handle. Find the authors with
+   `gh pr view N --json author,authorAssociation` for each PR in the range;
+   treat `MEMBER`, `OWNER` and `COLLABORATOR` as the team, and thank the rest
+   (`CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `NONE`), marking first
+   contributions. Do not guess a handle from a name.
+5. The **full changelog link**: `https://github.com/tv-labs/lua/compare/vPREV...vX.Y.Z`.
+
+Keep it plain text and short enough to read in a minute. No emoji, no
+marketing. Save it to a file in the scratch directory and show it to Dave
+before using it.
+
+### 6e. The draft GitHub release, and the commands Dave runs
+
+Publishing a GitHub release is what triggers
+`.github/workflows/release.yml` (event `release: published`), which runs
+`mix hex.publish --yes` with the repository's `HEXPM_SECRET`. So the draft is
+the last thing this skill creates. After Dave has merged the release PR:
+
+```bash
+git fetch origin && git log -1 --format='%H %s' origin/main    # must be the release commit
+gh release create vX.Y.Z --draft --target <release-commit-sha> \
+  --title "vX.Y.Z" --notes-file "$SCRATCH/release-notes.md"
+```
+
+`--target` with the release commit's sha matters: the tag is created on the
+commit you name when the release is published. The previous release tag ended
+up on a later commit because the release was created from `main` after other
+merges; that is how a tag can include changes the changelog does not. If
+`origin/main` has moved past the release commit, still target the release
+commit and tell Dave why.
+
+Then give Dave the exact steps and stop:
+
+1. Open the draft (`gh release view vX.Y.Z --web`), read the notes, and check
+   the target commit.
+2. Publish it: `gh release edit vX.Y.Z --draft=false`, or the button in the
+   UI. This pushes the tag and starts the Hex publish. **Dave does this, not
+   the skill.**
+3. Watch it: `gh run list --workflow release.yml --limit 3`.
+
+Never push a tag by hand, never run `mix hex.publish`, never `gh release edit
+--draft=false` yourself.
+
+### 6f. After the release
+
+When Dave says it is published, verify rather than assume:
+
+- The workflow finished green: `gh run view <id>`.
+- Hex serves the version: `curl -s https://hex.pm/api/packages/lua/releases/X.Y.Z`
+  returns JSON with `"version"`; `mix hex.info lua` lists it.
+- The docs are up: `https://hexdocs.pm/lua/X.Y.Z` loads and the changelog
+  page is the new one.
+- A scratch project that depends on `{:lua, "~> X.Y"}` fetches and compiles.
+- Record the benchmark numbers for the new tag in `bench_results/` following
+  its README (serial, full mode, on the tag), as a separate follow-up PR.
+
+If the workflow fails, read the failed step (`gh run view <id> --log-failed`).
+Likely causes: an Elixir or OTP pin too old for the code (the compile step
+fails), a secret missing or expired (the publish step is unauthorized; only
+Dave can fix it), or a Hex version conflict. A failed run before the publish
+step can be re-run with `gh run rerun <id>`; the version is not on Hex until
+`mix hex.publish` succeeds. A bad release is retired or reverted by Dave with
+`mix hex.retire` or `mix hex.publish --revert` (reverts only work shortly
+after publishing). A retired release is shown in the changelog as
+`## [X.Y.Z] - date [YANKED]`. Do not run either yourself.
+
+## Quick reference: what runs where
+
+| Check | Runs in CI on PRs | Run here |
+|---|---|---|
+| `mix test --include lua53` | yes | yes, compare with baseline |
+| `:slow`, `:differential` tests | no | yes |
+| `mix format --check-formatted` | yes | yes |
+| `mix docs --warnings-as-errors` | yes | yes |
+| dialyzer | no | yes |
+| `mix hex.build` and package contents | no | yes |
+| benchmarks | no | yes, serial, against the tag |
+| tests in the Elixir/OTP of the release workflow | no | report if pins drifted |
+
+## Files next to this skill
+
+- `api_surface.exs`: prints the public API surface for diffing two trees.
+- `behavior_probe.exs`: runs a directory of Lua probe scripts and prints one
+  line each, for diffing two trees.
