@@ -679,60 +679,9 @@ defmodule Lua.Compiler.Codegen do
     base = ctx.next_reg
     ctx = %{ctx | next_reg: base + 3}
 
-    # Generate iterator expression(s)
-    # Typically `pairs(t)` or `ipairs(t)` — a single call that returns 3 values
-    {iter_instructions, ctx} =
-      case iterators do
-        [single_iter] ->
-          {iter_instr, iter_reg, ctx} = gen_expr(single_iter, ctx)
-
-          case List.last(iter_instr) do
-            {:call, call_base, arg_count, _result_count, hint} ->
-              # A call: request 3 results and move them (at call_base,
-              # call_base+1, call_base+2) into base, base+1, base+2.
-              iter_instr =
-                List.replace_at(iter_instr, length(iter_instr) - 1, {:call, call_base, arg_count, 3, hint})
-
-              move_instructions =
-                for i <- 0..2, call_base + i != base + i do
-                  Instruction.move(base + i, call_base + i)
-                end
-
-              {iter_instr ++ move_instructions, ctx}
-
-            _ ->
-              # Not a call (a local, an upvalue, a field, a literal): the one
-              # value is the iterator function, and the state and control
-              # values are nil (Lua 5.3 §3.3.5 adjusts the explist to 3 values).
-              move_instructions =
-                if iter_reg == base, do: [], else: [Instruction.move(base, iter_reg)]
-
-              {iter_instr ++
-                 move_instructions ++ [Instruction.load_constant(base + 1, nil), Instruction.load_constant(base + 2, nil)],
-               ctx}
-          end
-
-        _ ->
-          # Multiple iterator expressions — evaluate each and move to base+0,1,2
-          {instrs, regs, ctx} =
-            Enum.reduce(iterators, {[], [], ctx}, fn expr, {instructions, regs, ctx} ->
-              {expr_instr, expr_reg, ctx} = gen_expr(expr, ctx)
-              {instructions ++ expr_instr, regs ++ [expr_reg], ctx}
-            end)
-
-          move_instructions =
-            regs
-            |> Enum.with_index()
-            |> Enum.flat_map(fn {src_reg, i} ->
-              if i < 3 and src_reg != base + i do
-                [Instruction.move(base + i, src_reg)]
-              else
-                []
-              end
-            end)
-
-          {instrs ++ move_instructions, ctx}
-      end
+    # Evaluate the explist and adjust it to exactly three values (Lua 5.3
+    # §3.3.5): the iterator function, the invariant state and the control value.
+    {iter_instructions, ctx} = gen_for_in_explist(iterators, base, ctx)
 
     # Generate body
     {body_instructions, ctx} = gen_block(body, ctx)
@@ -906,6 +855,62 @@ defmodule Lua.Compiler.Codegen do
 
   # Stub for other statements
   defp gen_statement(_stmt, ctx), do: {[], ctx}
+
+  # Adjusts a generic `for` explist to three values in base, base+1, base+2
+  # (Lua 5.3 §3.3.5): extra expressions are evaluated and dropped, missing
+  # values are nil. Only a bare call or `...` in last position expands to
+  # several values; a parenthesised call is one value (§3.4.11).
+  defp gen_for_in_explist(iterators, base, ctx) do
+    last_index = length(iterators) - 1
+
+    {instructions, filled, ctx} =
+      iterators
+      |> Enum.with_index()
+      |> Enum.reduce({[], 0, ctx}, fn {expr, index}, {acc, filled, ctx} ->
+        {instrs, count, ctx} = gen_for_in_value(expr, index, index == last_index, base, ctx)
+        {acc ++ instrs, max(filled, index + count), ctx}
+      end)
+
+    padding = for slot <- filled..2//1, do: Instruction.load_constant(base + slot, nil)
+    {instructions ++ padding, ctx}
+  end
+
+  # Returns the instructions, how many slots from `index` they filled, and ctx.
+  defp gen_for_in_value(%Expr.Vararg{}, index, true, base, ctx) when index < 3 do
+    wanted = 3 - index
+    vararg_base = ctx.next_reg
+    ctx = %{ctx | next_reg: vararg_base + wanted}
+
+    {[Instruction.vararg(vararg_base, wanted) | gen_for_in_moves(vararg_base, base + index, wanted)], wanted, ctx}
+  end
+
+  defp gen_for_in_value(%call{} = expr, index, true, base, ctx) when index < 3 and call in [Expr.Call, Expr.MethodCall] do
+    wanted = 3 - index
+    {instrs, reg, ctx} = gen_expr(expr, ctx)
+
+    case List.last(instrs) do
+      {:call, call_base, arg_count, _result_count, hint} ->
+        instrs = List.replace_at(instrs, length(instrs) - 1, {:call, call_base, arg_count, wanted, hint})
+        {instrs ++ gen_for_in_moves(call_base, base + index, wanted), wanted, ctx}
+
+      _ ->
+        {instrs ++ gen_for_in_moves(reg, base + index, 1), 1, ctx}
+    end
+  end
+
+  defp gen_for_in_value(expr, index, _last?, base, ctx) do
+    {instrs, reg, ctx} = gen_expr(expr, ctx)
+
+    if index < 3 do
+      {instrs ++ gen_for_in_moves(reg, base + index, 1), 1, ctx}
+    else
+      {instrs, 0, ctx}
+    end
+  end
+
+  defp gen_for_in_moves(source, dest, count) do
+    for j <- 0..(count - 1)//1, source + j != dest + j, do: Instruction.move(dest + j, source + j)
+  end
 
   # Append a `:close_upvalues` to a control-flow block's instruction list so
   # any open-upvalue cell over a register the block's locals occupied is

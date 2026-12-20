@@ -102,6 +102,11 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   values. It used to call whatever the register beside it held, so it raised
   `attempt to call a nil value`, most visibly inside a recursive local function
   iterating over itself, or ran the wrong function.
+- A generic `for` with two expressions, such as `for k, v in f, s do`, now starts
+  with a nil control value instead of whatever a register held, which could
+  raise `invalid key to next`. A call or `...` in last position now fills the
+  remaining state and control slots, and a parenthesised call such as
+  `for x in (f()) do` is cut to its first value, as in Lua 5.3.
 - The parser no longer applies a call, index or method call to a literal, table
   constructor, function expression, vararg or operator expression. Only a
   variable, a call or a parenthesised expression takes a suffix, as in Lua 5.3
