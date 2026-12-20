@@ -894,7 +894,7 @@ defmodule Lua.Compiler.Codegen do
         {instrs ++ gen_for_in_moves(call_base, base + index, wanted), wanted, ctx}
 
       _ ->
-        {instrs ++ gen_for_in_moves(reg, base + index, 1), 1, ctx}
+        raise "codegen: generic for call expression did not end in a :call instruction, got #{inspect(List.last(instrs))} (register #{reg})"
     end
   end
 

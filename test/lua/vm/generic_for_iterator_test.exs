@@ -1,12 +1,19 @@
 defmodule Lua.VM.GenericForIteratorTest do
   @moduledoc """
-  A generic `for` whose explist is one expression that is not a call, such as
-  a local, an upvalue, a table field or a function literal, must take that
-  value as its iterator function and nil as the state and control values
-  (Lua 5.3 §3.3.5), whatever happens to sit in the registers around it.
+  A generic `for` adjusts its explist to exactly three values: the iterator
+  function, the invariant state and the control value (Lua 5.3 §3.3.5).
+
+  A single expression that is not a call, such as a local, an upvalue, a table
+  field or a function literal, is the iterator function, with nil state and
+  control, whatever happens to sit in the registers around it. Missing values
+  are nil and extra expressions are evaluated and dropped. A call or `...` in
+  last position expands to fill the remaining values; anywhere else, and when
+  parenthesised, it is cut to one value (§3.4.11). Expressions are evaluated
+  left to right.
 
   Every case runs on the bytecode dispatcher and on the interpreter fallback.
-  Expected values were checked against PUC-Lua 5.5.
+  Expected values were checked against PUC-Lua 5.5 where it accepts the
+  program.
   """
 
   use ExUnit.Case, async: true
@@ -349,6 +356,20 @@ defmodule Lua.VM.GenericForIteratorTest do
         return seen[1], seen[2], seen[3]
         """,
         [nil, nil, 2]
+      )
+    end
+
+    test "a later expression writing a local an earlier one read does not change what was read" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local x = "old"
+        local function bump() x = "new" return "C" end
+        for k in it, x, bump() do end
+        return seen[1], seen[2], x
+        """,
+        ["old", "C", "new"]
       )
     end
 
