@@ -50,6 +50,12 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 ## [Unreleased]
 
 ### Fixed
+- The parser no longer applies a call, index or method call to a literal, table
+  constructor, function expression, vararg or operator expression. Only a
+  variable, a call or a parenthesised expression takes a suffix, as in Lua 5.3
+  §3.4.10. `local t = {}` followed on the next line by `(f)(1)` is now two
+  statements, as in PUC-Lua, instead of a call of the table; `{}{}` and
+  `"s"(f)` are now syntax errors.
 - `:max_string_bytes` is now enforced by `table.concat`, `string.gsub`,
   `string.format`, `string.pack` and `os.date`, which previously built results
   past the ceiling in a single allocation. Each raises the same catchable
