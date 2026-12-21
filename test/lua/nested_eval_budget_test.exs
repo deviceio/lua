@@ -98,6 +98,42 @@ defmodule Lua.NestedEvalBudgetTest do
     end
   end
 
+  # These pin a documented limitation (see `Lua.new/1`), not desired behavior.
+  # The state is a plain value, so a copy cannot know its evaluation has ended,
+  # and an old copy does not carry work done after it was taken.
+  describe "documented limitations of state handled inside a callback" do
+    test "limitation: a state kept from a callback gets no fresh budget later" do
+      test = self()
+
+      lua =
+        Lua.set!(Lua.new(sandboxed: [], max_instructions: 1000), [:grab], fn _, lua ->
+          send(test, {:kept, lua})
+          []
+        end)
+
+      {_, lua} = run(lua, "for i = 1, 900 do end grab()")
+      assert_received {:kept, kept}
+
+      assert {["ran"], _} = run(lua, "for i = 1, 200 do end return 'ran'")
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        run(kept, "for i = 1, 200 do end return 'ran'")
+      end
+    end
+
+    test "limitation: returning the old state does not charge the nested work" do
+      lua =
+        Lua.set!(Lua.new(sandboxed: [], max_instructions: 1000), [:discard], fn [code], lua ->
+          {results, _ran} = Lua.eval!(lua, code)
+          results
+        end)
+
+      script = "for i = 1, 100 do discard(#{inspect(@inner)}) end return 'done'"
+
+      assert {["done"], _} = run(lua, script)
+    end
+  end
+
   describe "require" do
     @tag :tmp_dir
     test "a module body counts against the running budget", %{tmp_dir: dir} do

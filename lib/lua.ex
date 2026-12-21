@@ -144,6 +144,36 @@ defmodule Lua do
     of that evaluation: it is charged to the running budget and call depth and cannot reset
     them.
 
+    The instructions a nested evaluation ran stay charged only when the callback returns the
+    state that evaluation produced. Returning the state the callback was handed drops them.
+
+        iex> lua = Lua.new(max_instructions: 1000)
+        iex> lua = Lua.set!(lua, [:work], fn _args, state ->
+        ...>   {_, state} = Lua.eval!(state, "for i = 1, 600 do end")
+        ...>   {[], state}
+        ...> end)
+        iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() work() work() end)")
+        iex> message =~ "instruction budget exceeded"
+        true
+
+    The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
+    later, use the state an evaluation returned. A state kept from inside a callback and
+    evaluated later continues from the instruction tally and call depth it had inside the
+    callback, and does not get a fresh budget.
+
+        iex> host = self()
+        iex> lua = Lua.new(max_instructions: 1000)
+        iex> lua = Lua.set!(lua, [:keep], fn _args, state ->
+        ...>   send(host, {:kept, state})
+        ...>   []
+        ...> end)
+        iex> {[], lua} = Lua.eval!(lua, "for i = 1, 900 do end keep()")
+        iex> kept = receive do: ({:kept, state} -> state)
+        iex> {[], _lua} = Lua.eval!(lua, "for i = 1, 200 do end")
+        iex> {[false, message], _lua} = Lua.eval!(kept, "return pcall(function() for i = 1, 200 do end end)")
+        iex> message =~ "instruction budget exceeded"
+        true
+
     Work inside stdlib calls is charged too, one instruction per 16 units: a byte scanned or
     built, an element visited or returned, a pattern-matcher step.
 
