@@ -88,4 +88,35 @@ defmodule Lua.VM.Numeric do
   """
   @spec signed?(integer()) :: boolean()
   def signed?(n) when is_integer(n), do: n >= @min_int and n <= @max_int
+
+  # The BEAM has no float infinity: a result past the float range raises
+  # `ArithmeticError`, which must not reach a script as a host exception.
+
+  @doc false
+  def checked_add(a, b) do
+    a + b
+  rescue
+    ArithmeticError -> :overflow
+  end
+
+  @doc false
+  def checked_sub(a, b) do
+    a - b
+  rescue
+    ArithmeticError -> :overflow
+  end
+
+  @doc false
+  def checked_mul(a, b) do
+    a * b
+  rescue
+    ArithmeticError -> :overflow
+  end
+
+  @doc false
+  def checked_div(a, b) do
+    a / b
+  rescue
+    ArithmeticError -> :overflow
+  end
 end

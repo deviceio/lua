@@ -458,7 +458,16 @@ defmodule Lua.VM.Dispatcher do
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(vb) ->
-            regs = :erlang.setelement(dest + 1, regs, va + vb)
+            regs =
+              case Numeric.checked_add(va, vb) do
+                :overflow ->
+                  synced = sync(state, cs, cd, instruction_count)
+                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+
+                result ->
+                  :erlang.setelement(dest + 1, regs, result)
+              end
+
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -481,7 +490,16 @@ defmodule Lua.VM.Dispatcher do
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(vb) ->
-            regs = :erlang.setelement(dest + 1, regs, va - vb)
+            regs =
+              case Numeric.checked_sub(va, vb) do
+                :overflow ->
+                  synced = sync(state, cs, cd, instruction_count)
+                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+
+                result ->
+                  :erlang.setelement(dest + 1, regs, result)
+              end
+
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -504,7 +522,16 @@ defmodule Lua.VM.Dispatcher do
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(vb) ->
-            regs = :erlang.setelement(dest + 1, regs, va * vb)
+            regs =
+              case Numeric.checked_mul(va, vb) do
+                :overflow ->
+                  synced = sync(state, cs, cd, instruction_count)
+                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+
+                result ->
+                  :erlang.setelement(dest + 1, regs, result)
+              end
+
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -533,7 +560,16 @@ defmodule Lua.VM.Dispatcher do
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(k) ->
-            regs = :erlang.setelement(dest + 1, regs, va + k)
+            regs =
+              case Numeric.checked_add(va, k) do
+                :overflow ->
+                  synced = sync(state, cs, cd, instruction_count)
+                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+
+                result ->
+                  :erlang.setelement(dest + 1, regs, result)
+              end
+
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -555,7 +591,16 @@ defmodule Lua.VM.Dispatcher do
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(k) ->
-            regs = :erlang.setelement(dest + 1, regs, va - k)
+            regs =
+              case Numeric.checked_sub(va, k) do
+                :overflow ->
+                  synced = sync(state, cs, cd, instruction_count)
+                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+
+                result ->
+                  :erlang.setelement(dest + 1, regs, result)
+              end
+
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -577,7 +622,16 @@ defmodule Lua.VM.Dispatcher do
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(k) ->
-            regs = :erlang.setelement(dest + 1, regs, va * k)
+            regs =
+              case Numeric.checked_mul(va, k) do
+                :overflow ->
+                  synced = sync(state, cs, cd, instruction_count)
+                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+
+                result ->
+                  :erlang.setelement(dest + 1, regs, result)
+              end
+
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -2137,10 +2191,13 @@ defmodule Lua.VM.Dispatcher do
        ) do
     counter = :erlang.element(base + 1, regs)
     step = :erlang.element(base + 3, regs)
-    new_counter = counter + step
+    # A float counter that steps past the float range has passed any limit.
+    new_counter = Numeric.checked_add(counter, step)
     regs = :erlang.setelement(base + 1, regs, new_counter)
     limit = :erlang.element(base + 2, regs)
-    should_continue = if step > 0, do: new_counter <= limit, else: new_counter >= limit
+
+    should_continue =
+      new_counter != :overflow and if(step > 0, do: new_counter <= limit, else: new_counter >= limit)
 
     if should_continue do
       instruction_count = tick(state, instruction_count, cs, cd)

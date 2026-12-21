@@ -20,6 +20,7 @@ defmodule Lua.VM.ProtectedCall do
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
   alias Lua.VM.RuntimeError
+  alias Lua.VM.State
   alias Lua.VM.TypeError
 
   @vm_errors [RuntimeError, AssertionError, TypeError, ArgumentError]
@@ -39,6 +40,35 @@ defmodule Lua.VM.ProtectedCall do
 
   defp raised_for_script?(%Lua.RuntimeException{}), do: true
   defp raised_for_script?(_host_exception), do: false
+
+  # The state a protected call continues with: its own control state, plus
+  # the heap and instruction tally at the raise. Budget spent before an error
+  # stays spent, whatever kind of exception carried it.
+  def unwind(%State{} = entry, exception) do
+    state = State.unwind_to(entry, raised_state(exception))
+    %{state | instruction_count: max(state.instruction_count, tally(exception))}
+  end
+
+  # An error leaving a call back into a running evaluation (`Lua.eval!/2` or
+  # `Lua.call_function!/3` inside a host function) is re-wrapped, and the
+  # native call site outside it only knows the count from before the callback.
+  def keep_tally(wrapper, cause, %State{running: true}), do: Map.put(wrapper, :__lua_tally__, tally(cause))
+  def keep_tally(wrapper, _cause, _state), do: wrapper
+
+  # `:state` is the VM's snapshot on its own exceptions. `:__lua_state__` is
+  # what the executor attaches to every other exception.
+  defp raised_state(%{state: %State{} = state}), do: state
+  defp raised_state(%{__lua_state__: %State{} = state}), do: state
+  defp raised_state(_), do: nil
+
+  defp tally(exception) do
+    exception
+    |> Map.take([:state, :__lua_state__])
+    |> Enum.reduce(Map.get(exception, :__lua_tally__, 0), fn
+      {_key, %State{instruction_count: count}}, acc -> max(count, acc)
+      _other, acc -> acc
+    end)
+  end
 
   def error_value(%{lua_value: lv}) when not is_nil(lv), do: lv
   def error_value(%{value: value}), do: value

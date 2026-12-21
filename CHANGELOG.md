@@ -105,6 +105,24 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   holds one.
 
 ### Fixed
+- An error the VM or the standard library raises now reaches `pcall` and
+  `xpcall` with its own message instead of `error in host function`: float
+  overflow in `+`, `-`, `*`, `/`, `//` and `%` ("bad argument in arithmetic
+  expression"), `math` functions outside their domain or range and
+  `os.difftime` ("number out of range"), malformed patterns, `string.find`,
+  `match`, `gmatch` and `gsub` with a missing or non-string pattern, a bad
+  `string.sub` position, and `__index` or `__newindex` set to something that
+  is neither a table nor a function. `math.type` and `math.tointeger` ignore
+  extra arguments, `string.rep` of an empty string with a huge count returns
+  `""`, and `string.sub` accepts a float with an integer value as its start.
+  Exceptions from your own host functions are still hidden from scripts.
+- Work done before an error that `pcall` traps, or that a host function gets
+  back from `Lua.call_function/3`, `Lua.call_function!/3` or `Lua.eval!/3`,
+  stays charged to `:max_instructions`. A script could refund it and run far
+  past its budget. The writes made before the error are kept too, including
+  by `Lua.call_function/3` when a host function raised.
+- `tonumber` accepts a base written as a string, as Lua 5.3 does:
+  `tonumber("10", "16")` is `16`.
 - Line numbers in syntax errors now count a CR, an LF CR pair and a CR LF pair
   as one line break everywhere: in code, after a `--` comment, after `\z` in a
   string and inside long comments (which missed a lone CR). The error line now

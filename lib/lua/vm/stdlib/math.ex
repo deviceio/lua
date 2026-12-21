@@ -107,9 +107,20 @@ defmodule Lua.VM.Stdlib.Math do
     raise ArgumentError.value_expected("math.abs", 1)
   end
 
+  # The BEAM has no NaN or infinity, so a computation that would return one in
+  # C Lua raises `ArithmeticError` here.
+  defp float_result!(function_name, arg_num, fun) do
+    fun.()
+  rescue
+    ArithmeticError ->
+      reraise ArgumentError,
+              [function_name: function_name, arg_num: arg_num, details: "number out of range"],
+              __STACKTRACE__
+  end
+
   # math.acos(x)
   defp math_acos([x], state) when is_number(x) do
-    {[:math.acos(x / 1)], state}
+    {[float_result!("math.acos", 1, fn -> :math.acos(x / 1) end)], state}
   end
 
   defp math_acos([x | _], _state) do
@@ -126,7 +137,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.asin(x)
   defp math_asin([x], state) when is_number(x) do
-    {[:math.asin(x / 1)], state}
+    {[float_result!("math.asin", 1, fn -> :math.asin(x / 1) end)], state}
   end
 
   defp math_asin([x | _], _state) do
@@ -212,7 +223,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.deg(x) — radians to degrees
   defp math_deg([x], state) when is_number(x) do
-    {[x / 1 * (180.0 / :math.pi())], state}
+    {[float_result!("math.deg", 1, fn -> x / 1 * (180.0 / :math.pi()) end)], state}
   end
 
   defp math_deg([x | _], _state) do
@@ -246,7 +257,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.exp(x)
   defp math_exp([x], state) when is_number(x) do
-    {[:math.exp(x / 1)], state}
+    {[float_result!("math.exp", 1, fn -> :math.exp(x / 1) end)], state}
   end
 
   defp math_exp([x | _], _state) do
@@ -360,11 +371,13 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.log(x [, base])
   defp math_log([x], state) when is_number(x) do
-    {[:math.log(x / 1)], state}
+    {[float_result!("math.log", 1, fn -> :math.log(x / 1) end)], state}
   end
 
   defp math_log([x, base], state) when is_number(x) and is_number(base) do
-    result = :math.log(x / 1) / :math.log(base / 1)
+    log_x = float_result!("math.log", 1, fn -> :math.log(x / 1) end)
+    # A base of 1, or one that has no logarithm, is the second argument's fault.
+    result = float_result!("math.log", 2, fn -> log_x / :math.log(base / 1) end)
     {[result], state}
   end
 
@@ -538,7 +551,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.sqrt(x)
   defp math_sqrt([x], state) when is_number(x) do
-    {[:math.sqrt(x / 1)], state}
+    {[float_result!("math.sqrt", 1, fn -> :math.sqrt(x / 1) end)], state}
   end
 
   defp math_sqrt([x | _], _state) do
@@ -573,15 +586,15 @@ defmodule Lua.VM.Stdlib.Math do
   # math.tointeger(x). Returns x as an integer when it has an exact integer
   # value within the signed 64-bit range, otherwise nil. Strings are coerced
   # via the standard numeric-string rules (Lua 5.3 `lua_tointegerx`).
-  defp math_tointeger([x], state) when is_integer(x) do
+  defp math_tointeger([x | _], state) when is_integer(x) do
     {[x], state}
   end
 
-  defp math_tointeger([x], state) when is_float(x) do
+  defp math_tointeger([x | _], state) when is_float(x) do
     {[float_to_integer_or_nil(x)], state}
   end
 
-  defp math_tointeger([x], state) when is_binary(x) do
+  defp math_tointeger([x | _], state) when is_binary(x) do
     state = Limits.charge!(state, byte_size(x))
 
     case Value.parse_number(x) do
@@ -591,7 +604,7 @@ defmodule Lua.VM.Stdlib.Math do
     end
   end
 
-  defp math_tointeger([_x], state) do
+  defp math_tointeger([_x | _], state) do
     {[nil], state}
   end
 
@@ -609,19 +622,19 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.type(x)
-  defp math_type([x], state) when is_integer(x) do
+  defp math_type([x | _], state) when is_integer(x) do
     {["integer"], state}
   end
 
-  defp math_type([x], state) when is_float(x) do
+  defp math_type([x | _], state) when is_float(x) do
     {["float"], state}
   end
 
-  defp math_type([:nan], state) do
+  defp math_type([:nan | _], state) do
     {["float"], state}
   end
 
-  defp math_type([_x], state) do
+  defp math_type([_x | _], state) do
     {[nil], state}
   end
 

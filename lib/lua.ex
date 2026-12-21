@@ -13,6 +13,7 @@ defmodule Lua do
   alias Lua.VM.Executor
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
+  alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Table
@@ -620,16 +621,16 @@ defmodule Lua do
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise Lua.RuntimeException, e, __STACKTRACE__
+      reraise wrap_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{prototype: proto}, opts) do
@@ -657,16 +658,20 @@ defmodule Lua do
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise Lua.RuntimeException, e, __STACKTRACE__
+      reraise wrap_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  defp wrap_error(exception, %__MODULE__{state: state}) do
+    ProtectedCall.keep_tally(Lua.RuntimeException.exception(exception), exception, state)
   end
 
   # Internal-namespace prefixes whose frames are noise to a Lua program
@@ -845,11 +850,13 @@ defmodule Lua do
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, %Lua.CompilerException{} = e, new_state}) do
-    {:error, e, %{lua | state: new_state}}
+    {:error, Map.delete(e, :__lua_state__), %{lua | state: new_state}}
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
-    {:error, Lua.RuntimeException.exception(e), %{lua | state: new_state}}
+    # A host exception carries no `:state`, so the callee's writes and tally
+    # are recovered here.
+    {:error, wrap_error(e, lua), %{lua | state: ProtectedCall.unwind(new_state, e)}}
   end
 
   # Defensive: every `resolve_and_call/3` error path yields an exception today.
@@ -999,7 +1006,7 @@ defmodule Lua do
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
     case resolve_and_call(lua, func, args) do
       {:ok, ret, new_state} -> {ret, %{lua | state: new_state}}
-      {:error, e, _new_state} when is_exception(e) -> raise Lua.RuntimeException, e
+      {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
       {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
   end

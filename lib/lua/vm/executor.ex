@@ -128,7 +128,12 @@ defmodule Lua.VM.Executor do
   # use the same net.
   @spec annotate_frame_state(Exception.t(), State.t()) :: Exception.t()
   def annotate_frame_state(%{state: nil} = e, %State{} = state), do: %{e | state: state}
-  def annotate_frame_state(e, _state), do: e
+  def annotate_frame_state(%{state: %State{}} = e, _state), do: e
+
+  # An exception with no `:state` of its own (a host function's, or an Elixir
+  # exception nobody converted) still has to take the work done before it to
+  # the protected call that traps it. The innermost frame's state wins.
+  def annotate_frame_state(e, %State{} = state), do: Map.put_new(e, :__lua_state__, state)
 
   @doc """
   Calls a function value, or a value with a `__call` metamethod, from host
@@ -822,10 +827,13 @@ defmodule Lua.VM.Executor do
       [{:cps_numeric_for, base, loop_var, body, rest, outer_cont} | _] ->
         counter = elem(regs, base)
         step = elem(regs, base + 2)
-        new_counter = counter + step
+        # A float counter that steps past the float range has passed any limit.
+        new_counter = Numeric.checked_add(counter, step)
         regs = put_elem(regs, base, new_counter)
         limit = elem(regs, base + 1)
-        should_continue = if step > 0, do: new_counter <= limit, else: new_counter >= limit
+
+        should_continue =
+          new_counter != :overflow and if(step > 0, do: new_counter <= limit, else: new_counter >= limit)
 
         if should_continue do
           {state, instruction_count} = tick(state, instruction_count)
@@ -1756,7 +1764,8 @@ defmodule Lua.VM.Executor do
     val_b = elem(regs, b)
 
     if is_number(val_a) and is_number(val_b) do
-      regs = put_elem(regs, dest, val_a + val_b)
+      result = Numeric.checked_add(val_a, val_b)
+      regs = put_elem(regs, dest, arith_result!(result, line, proto.source, state))
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       src = proto.source
@@ -1803,7 +1812,8 @@ defmodule Lua.VM.Executor do
     val_b = elem(regs, b)
 
     if is_number(val_a) and is_number(val_b) do
-      regs = put_elem(regs, dest, val_a - val_b)
+      result = Numeric.checked_sub(val_a, val_b)
+      regs = put_elem(regs, dest, arith_result!(result, line, proto.source, state))
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       src = proto.source
@@ -1850,7 +1860,8 @@ defmodule Lua.VM.Executor do
     val_b = elem(regs, b)
 
     if is_number(val_a) and is_number(val_b) do
-      regs = put_elem(regs, dest, val_a * val_b)
+      result = Numeric.checked_mul(val_a, val_b)
+      regs = put_elem(regs, dest, arith_result!(result, line, proto.source, state))
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       src = proto.source
@@ -2196,7 +2207,8 @@ defmodule Lua.VM.Executor do
     val_a = elem(regs, a)
 
     if is_number(val_a) and is_number(k) do
-      regs = put_elem(regs, dest, val_a + k)
+      result = Numeric.checked_add(val_a, k)
+      regs = put_elem(regs, dest, arith_result!(result, line, proto.source, state))
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       src = proto.source
@@ -2242,7 +2254,8 @@ defmodule Lua.VM.Executor do
     val_a = elem(regs, a)
 
     if is_number(val_a) and is_number(k) do
-      regs = put_elem(regs, dest, val_a - k)
+      result = Numeric.checked_sub(val_a, k)
+      regs = put_elem(regs, dest, arith_result!(result, line, proto.source, state))
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       src = proto.source
@@ -2288,7 +2301,8 @@ defmodule Lua.VM.Executor do
     val_a = elem(regs, a)
 
     if is_number(val_a) and is_number(k) do
-      regs = put_elem(regs, dest, val_a * k)
+      result = Numeric.checked_mul(val_a, k)
+      regs = put_elem(regs, dest, arith_result!(result, line, proto.source, state))
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       src = proto.source
@@ -3340,6 +3354,9 @@ defmodule Lua.VM.Executor do
           func when is_tuple(func) ->
             {results, state} = call_function(func, [value, key], state)
             {List.first(results), state}
+
+          other ->
+            raise_index_type_error(other, line, source, nil, state)
         end
     end
   end
@@ -3462,6 +3479,9 @@ defmodule Lua.VM.Executor do
               func when is_tuple(func) ->
                 {results, state} = call_function(func, [{:tref, id}, key], state)
                 {List.first(results), state}
+
+              other ->
+                raise_index_type_error(other, nil, nil, nil, state)
             end
         end
 
@@ -3537,6 +3557,9 @@ defmodule Lua.VM.Executor do
             func when is_tuple(func) ->
               {_results, state} = call_function(func, [{:tref, id}, key, value], state)
               state
+
+            other ->
+              raise_index_type_error(other, nil, nil, nil, state)
           end
         end
     end
@@ -3696,19 +3719,19 @@ defmodule Lua.VM.Executor do
   defp safe_add(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-    narrow_if_integer(na + nb)
+    na |> Numeric.checked_add(nb) |> arith_result!(line, source, state) |> narrow_if_integer()
   end
 
   defp safe_subtract(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-    narrow_if_integer(na - nb)
+    na |> Numeric.checked_sub(nb) |> arith_result!(line, source, state) |> narrow_if_integer()
   end
 
   defp safe_multiply(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-    narrow_if_integer(na * nb)
+    na |> Numeric.checked_mul(nb) |> arith_result!(line, source, state) |> narrow_if_integer()
   end
 
   # Coerce a value to a number, or raise an arithmetic type error pointing
@@ -3760,7 +3783,7 @@ defmodule Lua.VM.Executor do
         true -> -1.0e308
       end
     else
-      na / nb
+      na |> Numeric.checked_div(nb) |> arith_result!(line, source, state)
     end
   end
 
@@ -3795,7 +3818,7 @@ defmodule Lua.VM.Executor do
         end
 
       true ->
-        Float.floor(na / nb) * 1.0
+        (na |> Numeric.checked_div(nb) |> arith_result!(line, source, state) |> Float.floor()) * 1.0
     end
   end
 
@@ -3818,9 +3841,17 @@ defmodule Lua.VM.Executor do
         :nan
 
       true ->
-        na - Float.floor(na / nb) * nb
+        na - (na |> Numeric.checked_div(nb) |> arith_result!(line, source, state) |> Float.floor()) * nb
     end
   end
+
+  # A float result past the float range, which the BEAM cannot hold.
+  @doc false
+  def arith_result!(:overflow, line, source, state) do
+    raise RuntimeError, value: "bad argument in arithmetic expression", line: line, source: source, state: state
+  end
+
+  def arith_result!(result, _line, _source, _state), do: result
 
   defp lua_idiv(a, b) do
     q = div(a, b)

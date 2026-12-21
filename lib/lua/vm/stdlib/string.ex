@@ -120,21 +120,18 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.sub(s, i [, j]) - returns substring from position i to j
   defp string_sub([str | rest], state) when is_binary(str) do
-    i = Enum.at(rest, 0)
-    j = Enum.at(rest, 1)
+    i = sub_position!(Enum.at(rest, 0), 2)
 
-    if !is_integer(i) do
-      raise ArgumentError,
-        function_name: "string.sub",
-        arg_num: 2,
-        expected: "number"
-    end
+    j =
+      case Enum.at(rest, 1) do
+        nil -> -1
+        value -> sub_position!(value, 3)
+      end
 
     # Mirror PUC-Lua's str_sub: keep 1-based positions, then clamp.
     len = byte_size(str)
     start_pos = posrelat(i, len)
-    end_pos = if j == nil, do: -1, else: j
-    end_pos = posrelat(end_pos, len)
+    end_pos = posrelat(j, len)
 
     start_pos = if start_pos < 1, do: 1, else: start_pos
     end_pos = if end_pos > len, do: len, else: end_pos
@@ -155,6 +152,26 @@ defmodule Lua.VM.Stdlib.String do
 
   defp string_sub([], _state) do
     raise_arg_expected(1, "sub")
+  end
+
+  defp sub_position!(position, _arg_num) when is_integer(position), do: position
+
+  defp sub_position!(position, arg_num) when is_float(position) do
+    if position == Float.floor(position) do
+      trunc(position)
+    else
+      raise ArgumentError,
+        function_name: "string.sub",
+        arg_num: arg_num,
+        details: "number has no integer representation"
+    end
+  end
+
+  defp sub_position!(_position, arg_num) do
+    raise ArgumentError,
+      function_name: "string.sub",
+      arg_num: arg_num,
+      expected: "number"
   end
 
   # string.rep(s, n [, sep]) - repeats string s n times with optional separator
@@ -220,7 +237,9 @@ defmodule Lua.VM.Stdlib.String do
       size = n * byte_size(str) + (n - 1) * byte_size(sep)
       Limits.check_string_size!(size, state.max_string_bytes)
       state = Limits.charge!(state, size)
-      {[build_rep(str, n, sep)], state}
+      # `:binary.copy/2` refuses a huge count even of nothing.
+      result = if size == 0, do: "", else: build_rep(str, n, sep)
+      {[result], state}
     end
   end
 
@@ -1104,6 +1123,9 @@ defmodule Lua.VM.Stdlib.String do
     raise_string_expected(1, "find", other)
   end
 
+  defp string_find([_], _state), do: raise_arg_expected(2, "find")
+  defp string_find([_, other | _], _state), do: raise_string_expected(2, "find", other)
+
   defp string_find([], _state), do: raise_arg_expected(1, "find")
 
   # string.match(s, pattern [, init])
@@ -1120,6 +1142,9 @@ defmodule Lua.VM.Stdlib.String do
   defp string_match([other | _], _state) when not is_binary(other) do
     raise_string_expected(1, "match", other)
   end
+
+  defp string_match([_], _state), do: raise_arg_expected(2, "match")
+  defp string_match([_, other | _], _state), do: raise_string_expected(2, "match", other)
 
   defp string_match([], _state), do: raise_arg_expected(1, "match")
 
@@ -1143,6 +1168,9 @@ defmodule Lua.VM.Stdlib.String do
   defp string_gmatch([other | _], _state) when not is_binary(other) do
     raise_string_expected(1, "gmatch", other)
   end
+
+  defp string_gmatch([_], _state), do: raise_arg_expected(2, "gmatch")
+  defp string_gmatch([_, other | _], _state), do: raise_string_expected(2, "gmatch", other)
 
   defp string_gmatch([], _state), do: raise_arg_expected(1, "gmatch")
 
@@ -1177,10 +1205,7 @@ defmodule Lua.VM.Stdlib.String do
           end
 
         true ->
-          raise ArgumentError,
-            function_name: "string.gsub",
-            arg_num: 3,
-            expected: "string/function/table"
+          raise_bad_replacement()
       end
 
     {result, count, state} = Pattern.gsub_stateful(s, pattern, repl_fn, state, max_n)
@@ -1191,7 +1216,22 @@ defmodule Lua.VM.Stdlib.String do
     raise_string_expected(1, "gsub", other)
   end
 
+  defp string_gsub([_], _state), do: raise_arg_expected(2, "gsub")
+
+  defp string_gsub([_, pattern | _], _state) when not is_binary(pattern) do
+    raise_string_expected(2, "gsub", pattern)
+  end
+
+  defp string_gsub([_, _], _state), do: raise_bad_replacement()
+
   defp string_gsub([], _state), do: raise_arg_expected(1, "gsub")
+
+  defp raise_bad_replacement do
+    raise ArgumentError,
+      function_name: "string.gsub",
+      arg_num: 3,
+      expected: "string/function/table"
+  end
 
   defp apply_width_flags(str, flags, width) do
     width = width || 0

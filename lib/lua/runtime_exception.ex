@@ -79,7 +79,8 @@ defmodule Lua.RuntimeException do
     # (issue #384); freezing their rendered message here would bake in escape
     # codes from the TTY-attached VM process and leak them into log sinks.
     %__MODULE__{
-      original: error,
+      # The VM state the executor attaches to foreign exceptions is internal.
+      original: strip_state(error),
       kind: kind,
       value: kind && ProtectedCall.error_value(error),
       line: line,
@@ -179,6 +180,9 @@ defmodule Lua.RuntimeException do
 
   defp prefix_message(@runtime_prefix <> _ = msg), do: msg
   defp prefix_message(msg), do: @runtime_prefix <> msg
+
+  defp strip_state(error) when is_struct(error), do: Map.delete(error, :__lua_state__)
+  defp strip_state(error), do: error
 
   defp extract_context(error) when is_struct(error) do
     {Map.get(error, :line), Map.get(error, :source), Map.get(error, :call_stack)}
