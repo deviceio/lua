@@ -943,7 +943,7 @@ defmodule Lua do
 
   defp charge_and_call(function, args, %State{} = state) do
     nested? = State.running?(state)
-    entry = if nested?, do: state, else: State.begin_evaluation(%{state | instruction_count: 0})
+    {entry, flag} = State.enter_evaluation(if nested?, do: state, else: %{state | instruction_count: 0})
     running = if nested?, do: state.running
 
     try do
@@ -952,7 +952,7 @@ defmodule Lua do
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
     after
-      if !nested?, do: State.end_evaluation(entry)
+      State.leave_evaluation(flag)
     end
   end
 

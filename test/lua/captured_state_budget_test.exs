@@ -126,6 +126,43 @@ defmodule Lua.CapturedStateBudgetTest do
     end
   end
 
+  test "an evaluation another process started keeps its budget after the outer one returns" do
+    test = self()
+
+    lua =
+      [max_instructions: 1000]
+      |> new_lua()
+      |> Lua.set!([:gate], fn [], lua ->
+        send(test, {:in_worker, self()})
+
+        receive do
+          :go -> {[], lua}
+        end
+      end)
+      |> Lua.set!([:again], fn [], lua ->
+        Lua.eval!(lua, "for i = 1, 200 do end")
+        {[], lua}
+      end)
+      |> Lua.set!([:start_worker], fn [], lua ->
+        task =
+          Task.async(fn ->
+            assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+              Lua.eval!(lua, "gate() for i = 1, 900 do end again()")
+            end
+          end)
+
+        assert_receive {:in_worker, worker}
+        send(test, {:worker, task, worker})
+        {[], lua}
+      end)
+
+    Lua.eval!(lua, "start_worker()")
+
+    assert_received {:worker, task, worker}
+    send(worker, :go)
+    assert %Lua.RuntimeException{} = Task.await(task)
+  end
+
   test "a state returned by a callback stays part of the evaluation that called it" do
     lua =
       [max_instructions: 1000]

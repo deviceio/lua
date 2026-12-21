@@ -51,14 +51,16 @@ defmodule Lua.VM do
     # explicitly.
     nested? = State.running?(state)
 
-    entry =
+    state_to_run =
       cond do
         # An evaluation nested in a running one is a call: it costs one
         # instruction and one level of depth, both checked before it starts.
         nested? -> State.charge_call!(state)
-        Keyword.get(opts, :reset_instructions, true) -> State.begin_evaluation(%{state | instruction_count: 0})
-        true -> State.begin_evaluation(state)
+        Keyword.get(opts, :reset_instructions, true) -> %{state | instruction_count: 0}
+        true -> state
       end
+
+    {entry, flag} = State.enter_evaluation(state_to_run)
 
     # A nested entry hands the state back to the evaluation it belongs to.
     {running, depth} = if nested?, do: {state.running, state.call_depth}, else: {nil, entry.call_depth}
@@ -69,7 +71,7 @@ defmodule Lua.VM do
 
       {:ok, results, %{final_state | running: running, call_depth: depth}}
     after
-      if !nested?, do: State.end_evaluation(entry)
+      State.leave_evaluation(flag)
     end
   end
 end

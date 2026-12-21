@@ -47,11 +47,13 @@ defmodule Lua.VM.State do
             # per opcode.
             instruction_count: 0,
             max_table_elements: Limits.max_element_count(),
-            # Names the evaluation this state was taken from while it ran:
-            # `{flag, owner}`, or `nil` outside one. A host can keep the state
-            # it was handed for longer than the evaluation lasts, and the
-            # struct cannot change under it, so liveness is read from `flag`,
-            # an `:atomics` cell that holds 1 until the evaluation ends. Ask
+            # Names the evaluations this state was taken from while they ran:
+            # a list of `{flag, owner}`, or `nil` outside one. A host can keep
+            # the state it was handed for longer than the evaluation lasts, and
+            # the struct cannot change under it, so liveness is read from
+            # `flag`, an `:atomics` cell that holds 1 until the evaluation
+            # ends. There is more than one only when another process entered:
+            # its evaluation can outlast the one it was started from. Ask
             # `running?/1`; never test this field for truth.
             running: nil,
             metatables: %{},
@@ -88,7 +90,7 @@ defmodule Lua.VM.State do
           max_instructions: pos_integer() | :infinity,
           instruction_count: non_neg_integer(),
           max_table_elements: pos_integer() | :infinity,
-          running: {:atomics.atomics_ref(), pid()} | nil,
+          running: [{:atomics.atomics_ref(), pid()}] | nil,
           metatables: map(),
           upvalue_cells: map(),
           tables: %{optional(non_neg_integer()) => Table.t()},
@@ -214,51 +216,60 @@ defmodule Lua.VM.State do
   end
 
   @doc """
-  Whether the evaluation this state was taken from is still running.
+  Whether an evaluation this state was taken from is still running.
 
   A host callback re-entering Lua during it keeps charging its budget and call
   depth. Anything else is a new top-level evaluation.
   """
   @spec running?(t()) :: boolean()
   def running?(%__MODULE__{running: nil}), do: false
+  def running?(%__MODULE__{running: evaluations}), do: Enum.any?(evaluations, &live?/1)
 
-  def running?(%__MODULE__{running: {flag, owner}}) do
-    # A killed owner never ran `end_evaluation/1`.
+  @doc """
+  Readies `state` for an entry into Lua, top-level or nested. Returns the state
+  to run and a flag to hand to `leave_evaluation/1` when the run is over.
+
+  The flag is `nil` when there is nothing to end: the entry is nested in an
+  evaluation of this process, which outlasts it, or neither `:max_instructions`
+  nor `:max_call_depth` is set, so there is nothing to carry over to a nested
+  entry. On a top-level entry, control state left by an evaluation that has
+  since ended (the call stack and its depth, open upvalues) is dropped.
+  """
+  @spec enter_evaluation(t()) :: {t(), :atomics.atomics_ref() | nil}
+  def enter_evaluation(%__MODULE__{max_instructions: :infinity, max_call_depth: :infinity} = state), do: {state, nil}
+
+  def enter_evaluation(%__MODULE__{running: evaluations} = state) do
+    live = Enum.filter(evaluations || [], &live?/1)
+
+    if Enum.any?(live, fn {_flag, owner} -> owner == self() end) do
+      {state, nil}
+    else
+      state =
+        if evaluations && live == [],
+          do: %{state | call_depth: 0, call_stack: [], open_upvalues: %{}},
+          else: state
+
+      flag = :atomics.new(1, [])
+      :atomics.put(flag, 1, 1)
+      {%{state | running: [{flag, self()} | live]}, flag}
+    end
+  end
+
+  @doc """
+  Ends the evaluation `enter_evaluation/1` started, for every state taken from
+  it.
+  """
+  @spec leave_evaluation(:atomics.atomics_ref() | nil) :: :ok
+  def leave_evaluation(nil), do: :ok
+  def leave_evaluation(flag), do: :atomics.put(flag, 1, 0)
+
+  defp live?({flag, owner}) do
+    # A killed owner never left its evaluation.
     :atomics.get(flag, 1) == 1 and (owner == self() or Process.alive?(owner))
   rescue
     # A state serialized and read back where the flag no longer exists.
     ArgumentError -> false
   end
-
-  @doc """
-  Starts a top-level evaluation on `state`. Pair it with `end_evaluation/1`.
-
-  Control state left by an evaluation that has since ended (the call stack and
-  its depth, open upvalues) is dropped. With neither `:max_instructions` nor
-  `:max_call_depth` set there is nothing to carry over to a nested entry, so
-  the evaluation is not named.
-  """
-  @spec begin_evaluation(t()) :: t()
-  def begin_evaluation(%__MODULE__{max_instructions: :infinity, max_call_depth: :infinity} = state), do: state
-
-  def begin_evaluation(%__MODULE__{} = state) do
-    state =
-      if state.running,
-        do: %{state | call_depth: 0, call_stack: [], open_upvalues: %{}},
-        else: state
-
-    flag = :atomics.new(1, [])
-    :atomics.put(flag, 1, 1)
-    %{state | running: {flag, self()}}
-  end
-
-  @doc """
-  Ends the evaluation that `begin_evaluation/1` started, for every state taken
-  from it.
-  """
-  @spec end_evaluation(t()) :: :ok
-  def end_evaluation(%__MODULE__{running: nil}), do: :ok
-  def end_evaluation(%__MODULE__{running: {flag, _owner}}), do: :atomics.put(flag, 1, 0)
 
   @doc """
   Recovers the state a protected call should continue with after trapping
