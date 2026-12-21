@@ -1,15 +1,15 @@
 ---
 name: prepare-release
 description: |
-  Get a new Hex release of the `:lua` package ready, and cut it with Dave's
-  go-ahead. Reviews everything merged since the last release tag, checks the
+  Get a new Hex release of the `:lua` package ready, and cut it with the
+  user's go-ahead. Reviews everything merged since the last release tag, checks the
   changelog against the code, hunts for regressions, benchmarks against the
-  last release, and gives a ready / not-ready verdict. After Dave says go, it
+  last release, and gives a ready / not-ready verdict. After the user says go, it
   bumps the version, writes the release notes, opens the release PR, and
   prepares a draft GitHub release. It never publishes, never pushes a tag, and
   never runs `mix hex.publish`.
 
-  Use this when Dave runs /prepare-release, asks "are we ready to release",
+  Use this when the user runs /prepare-release, asks "are we ready to release",
   "prepare the next release", "cut 1.x", "what would go in the next version",
   or wants the changelog cleaned up before a release. Also use it for a
   patch release that fixes a regression in the last one.
@@ -26,17 +26,17 @@ whether the release is safe and honest, and to say so plainly.
 It has two halves with a hard stop between them:
 
 - **Assessment (phases 1 to 5).** Read-only on `main`. Produces a verdict.
-- **Cutting (phase 6).** Starts only after Dave says go, in words, in this
+- **Cutting (phase 6).** Starts only after the user says go, in words, in this
   conversation.
 
 ## Critical rules, read these first and again before phase 6
 
 1. **Never commit to `main`.** Work happens on a branch in your own worktree.
    Never `git switch` or edit files in the main checkout.
-2. **Nothing irreversible without Dave's explicit go.** The irreversible things
+2. **Nothing irreversible without the user's explicit go.** The irreversible things
    are: publishing the GitHub release (which triggers the Hex publish),
    pushing a tag, `mix hex.publish`, merging. This skill does none of them.
-   It prepares a **draft** release and tells Dave what to press. An "ok" or
+   It prepares a **draft** release and tells the user what to press. An "ok" or
    "looks good" about the verdict is not a go for phase 6; ask.
 3. **No attribution lines** (`Co-Authored-By`, "Generated with") in commit
    messages, PR descriptions or release notes.
@@ -55,7 +55,7 @@ It has two halves with a hard stop between them:
 
 ## What good looks like
 
-At the end of the assessment Dave can read one page and decide. He should not
+At the end of the assessment the user can read one page and decide. They should not
 have to open a PR to learn what a bullet means, redo a check to trust it, or
 wonder what you skipped. The changelog reads as the story of the release for a
 person who upgrades. The version number is argued from specific changes.
@@ -77,7 +77,7 @@ git worktree add --detach ../lua-release-baseline "$TAG"
 
 The baseline worktree is for running the old release (public-API dump,
 behavior probes, benchmarks). Remove it with `git worktree remove` when done.
-Pre-releases (`-rc.N`) are tags too; if the newest tag is one, ask Dave which
+Pre-releases (`-rc.N`) are tags too; if the newest tag is one, ask the user which
 tag to compare against.
 
 Record the candidate sha. Every claim in the verdict is about that sha. If
@@ -119,7 +119,7 @@ all.
      last release's.
    - Open PRs that are about to land (`gh pr list`). Say which of them,
      if merged first, would change this release's scope or the changelog.
-     Do not wait for them unless Dave says to.
+     Do not wait for them unless the user says to.
 3. **Propose the version** (see below), with the specific changes that drive it.
 4. **Check that the release pipeline still fits the code.** Read
    `.github/workflows/release.yml` against `mix.exs`: the Elixir and OTP
@@ -152,7 +152,7 @@ input is, strictly, an incompatible change even when it is the right thing to
 do and even when it is labelled a fix. Do not decide this quietly. Name each
 such change, say what SemVer strictly requires, say what you recommend and
 what it would cost the other way (a minor that breaks someone's script, or a
-major for a safety default), and let Dave choose. If every change is
+major for a safety default), and let the user choose. If every change is
 compatible, say that you looked.
 
 Also check how the release is cut from here: a new **minor or major** version
@@ -257,7 +257,7 @@ already like that, leave it alone.
 - A change only in the website, benchmark tooling or CI does not belong in the
   changelog.
 - If you rewrite entries, keep your edits on a branch and list the substantive
-  ones for Dave (something that was dropped, a claim you softened, a section
+  ones for the user (something that was dropped, a claim you softened, a section
   you moved). Cosmetic rewording does not need a list.
 
 ## Phase 3: Regression hunt
@@ -459,7 +459,7 @@ changed, that is a breaking change worth its own changelog line.
   users what to do.
 - **Unintended**: no entry, no PR text, and the difference is not what the PR
   was for. Report it as a regression with the probe that shows it.
-- **Ambiguous**: say so and ask Dave. Never resolve an ambiguity by editing
+- **Ambiguous**: say so and ask the user. Never resolve an ambiguity by editing
   the changelog to match the code, or the code to match the changelog,
   without saying that you did.
 
@@ -536,7 +536,7 @@ release** step on the tag (see phase 6), not part of the release PR.
 
 ## Phase 5: Verdict
 
-Write the report for Dave. Short, in this order:
+Write the report for the user. Short, in this order:
 
 1. **Verdict**: `ready`, `ready after small fixes`, or `not ready`, in one
    line, with the candidate sha and the version you propose, and why.
@@ -549,7 +549,7 @@ Write the report for Dave. Short, in this order:
    what each costs.
 4. **What I changed**: edits made on the release-prep branch (changelog
    cleanup, docs fixes) with the branch name and a list of the substantive
-   edits, so Dave can review the diff and not trust a summary.
+   edits, so the user can review the diff and not trust a summary.
 5. **Benchmarks**: the table, with spreads, and any workload you could not
    measure.
 6. **What I did not verify**, by name: skipped checks, tools not installed,
@@ -561,10 +561,10 @@ section moved) you make yourself on the branch. Anything in `lib/` you
 **propose and wait**: describe the fix, do not write it into the release
 branch. Never "fix" a failing probe by adjusting the probe.
 
-Then **stop and wait for Dave**. If he wants changes, make them and update the
-verdict. Phase 6 starts only on his explicit go for this version.
+Then **stop and wait for the user**. If they want changes, make them and update the
+verdict. Phase 6 starts only on their explicit go for this version.
 
-## Phase 6: Release notes and the cut (only after Dave says go)
+## Phase 6: Release notes and the cut (only after the user says go)
 
 Re-read the critical rules. State back the version, the candidate sha, and the
 steps you are about to take, and what you will not do.
@@ -585,7 +585,7 @@ each `.livemd` guide (as `{:lua, "~> 1.0.0"}`, which stays valid for a 1.0.x
 patch and must change for a new minor or major). `mix.exs` derives `source_ref`
 from `@version`, so docs links follow. The website depends on the library by
 path. If a search finds a place this list does not mention, update it and tell
-Dave, then fix this list.
+the user, then fix this list.
 
 ### 6b. The changelog
 
@@ -600,7 +600,7 @@ Branch from the candidate sha, change only what 6a and 6b require, run
 `mix format --check-formatted`, `mix compile --warnings-as-errors` and
 `mix test`, and open a PR titled `release: X.Y.Z`, as the previous releases
 did. The body says what the PR contains and links the verdict. No
-attribution lines. **Dave merges it.** Do not merge, approve or comment on
+attribution lines. **A maintainer merges it.** Do not merge, approve or comment on
 other PRs.
 
 ### 6d. The release notes
@@ -623,15 +623,15 @@ section so there is one source of truth, in this order:
 5. The **full changelog link**: `https://github.com/tv-labs/lua/compare/vPREV...vX.Y.Z`.
 
 Keep it plain text and short enough to read in a minute. No emoji, no
-marketing. Save it to a file in the scratch directory and show it to Dave
+marketing. Save it to a file in the scratch directory and show it to the user
 before using it.
 
-### 6e. The draft GitHub release, and the commands Dave runs
+### 6e. The draft GitHub release, and the commands the maintainer runs
 
 Publishing a GitHub release is what triggers
 `.github/workflows/release.yml` (event `release: published`), which runs
 `mix hex.publish --yes` with the repository's `HEXPM_SECRET`. So the draft is
-the last thing this skill creates. After Dave has merged the release PR:
+the last thing this skill creates. After a maintainer has merged the release PR:
 
 ```bash
 git fetch origin && git log -1 --format='%H %s' origin/main    # must be the release commit
@@ -644,14 +644,14 @@ commit you name when the release is published. The previous release tag ended
 up on a later commit because the release was created from `main` after other
 merges; that is how a tag can include changes the changelog does not. If
 `origin/main` has moved past the release commit, still target the release
-commit and tell Dave why.
+commit and tell the user why.
 
-Then give Dave the exact steps and stop:
+Then give the user the exact steps and stop:
 
 1. Open the draft (`gh release view vX.Y.Z --web`), read the notes, and check
    the target commit.
 2. Publish it: `gh release edit vX.Y.Z --draft=false`, or the button in the
-   UI. This pushes the tag and starts the Hex publish. **Dave does this, not
+   UI. This pushes the tag and starts the Hex publish. **A maintainer with publish rights does this, not
    the skill.**
 3. Watch it: `gh run list --workflow release.yml --limit 3`.
 
@@ -660,7 +660,7 @@ Never push a tag by hand, never run `mix hex.publish`, never `gh release edit
 
 ### 6f. After the release
 
-When Dave says it is published, verify rather than assume:
+When the user says it is published, verify rather than assume:
 
 - The workflow finished green: `gh run view <id>`.
 - Hex serves the version: `curl -s https://hex.pm/api/packages/lua/releases/X.Y.Z`
@@ -674,9 +674,9 @@ When Dave says it is published, verify rather than assume:
 If the workflow fails, read the failed step (`gh run view <id> --log-failed`).
 Likely causes: an Elixir or OTP pin too old for the code (the compile step
 fails), a secret missing or expired (the publish step is unauthorized; only
-Dave can fix it), or a Hex version conflict. A failed run before the publish
+a maintainer with publish rights can fix it), or a Hex version conflict. A failed run before the publish
 step can be re-run with `gh run rerun <id>`; the version is not on Hex until
-`mix hex.publish` succeeds. A bad release is retired or reverted by Dave with
+`mix hex.publish` succeeds. A bad release is retired or reverted by a maintainer with publish rights, using
 `mix hex.retire` or `mix hex.publish --revert` (reverts only work shortly
 after publishing). A retired release is shown in the changelog as
 `## [X.Y.Z] - date [YANKED]`. Do not run either yourself.
