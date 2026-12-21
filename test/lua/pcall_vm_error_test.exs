@@ -60,7 +60,6 @@ defmodule Lua.PcallVMErrorTest do
           "-x - x",
           "x / 1e-308",
           "x // 1e-308",
-          "x % 1e-308",
           "math.huge + math.huge"
         ] do
       test "#{expression} names the arithmetic" do
@@ -241,6 +240,54 @@ defmodule Lua.PcallVMErrorTest do
 
     test "a host exception message stays out of pcall" do
       assert eval!("return pcall(host.boom)") == [false, @host_error_message]
+    end
+  end
+
+  describe "arithmetic at the edge of the float range" do
+    @max "1.7976931348623157e308"
+
+    for {expression, expected} <- [
+          {"x % 3", 2.0},
+          {"x % -3", -1.0},
+          {"-x % 3", 1.0},
+          {"-x % -3", -2.0},
+          {"1e308 % 1e-308", :math.fmod(1.0e308, 1.0e-308)}
+        ] do
+      test "#{expression} returns the floored remainder" do
+        for code <- both_engines("local x = #{@max} return pcall(function() return #{unquote(expression)} end)") do
+          assert eval!(code) == [true, unquote(expected)]
+        end
+      end
+    end
+
+    test "a huge float modulo stays inside the instruction budget" do
+      code = """
+      for _ = 1, 10 do
+        pcall(function()
+          for _ = 1, 4000 do end
+          return #{@max} % 3
+        end)
+      end
+      return 'refunded'
+      """
+
+      for code <- both_engines(code) do
+        assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+          Lua.eval!(lua(max_instructions: 10_000), code)
+        end
+      end
+    end
+
+    test "no operator or numeric for reports a host error at the float limit" do
+      expressions = ~w[x+x x-(-x) x*x x/0.5 x//0.5 x%3 x^2 -x '1e400'+1 -'1e400' '1e308'*10 x//-x x%x]
+      loops = ["for i = x, x, x do end", "for i = -x, x, x do break end", "for i = 1, x, x do end"]
+
+      statements = Enum.map(expressions, &"local _ = #{&1}") ++ loops
+
+      for statement <- statements, code <- both_engines("local x = #{@max} return pcall(function() #{statement} end)") do
+        assert [ok? | rest] = eval!(code)
+        assert ok? or hd(rest) != @host_error_message, statement
+      end
     end
   end
 end

@@ -3841,8 +3841,18 @@ defmodule Lua.VM.Executor do
         :nan
 
       true ->
-        na - (na |> Numeric.checked_div(nb) |> arith_result!(line, source, state) |> Float.floor()) * nb
+        float_modulo(na, nb)
     end
+  end
+
+  # At the edge of the float range the quotient or the product overflows though
+  # the remainder itself fits. `fmod` cannot overflow, so it finishes the job.
+  defp float_modulo(na, nb) do
+    na - Float.floor(na / nb) * nb
+  rescue
+    ArithmeticError ->
+      remainder = :math.fmod(na, nb)
+      if remainder != 0 and remainder < 0 != nb < 0, do: remainder + nb, else: remainder
   end
 
   # A float result past the float range, which the BEAM cannot hold.
