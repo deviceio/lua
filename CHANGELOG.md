@@ -94,8 +94,21 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   (a `:circular` mark in a `decode: false` result) where it used to hold the
   table's contents. This affects `Lua.eval!/3`, `Lua.decode!/2` and
   `Lua.decode_list!/2`.
+- **Breaking: a decimal escape above `\255` and a raw carriage return in a
+  short string are now syntax errors.** `"\256"` used to compile as the two
+  characters `"\25" .. "6"`, and a bare CR inside a `'...'` or `"..."` string
+  used to be accepted as part of the string. Both now fail like PUC-Lua, with
+  `decimal escape too large near '"\256"'` and `Unclosed string literal`, each
+  at the line it occurs. Write `"\0256"` (or `"\25" .. "6"`) for the old
+  meaning of `"\256"`, and `\r` or `\13` for a carriage return inside a short
+  string; a long string `[[...]]` or a `\` followed by the line break still
+  holds one.
 
 ### Fixed
+- Line numbers in syntax errors now count a CR, an LF CR pair and a CR LF pair
+  as one line break everywhere: in code, after a `--` comment, after `\z` in a
+  string and inside long comments (which missed a lone CR). The error line now
+  matches `luac`.
 - `print` no longer crashes on a string that is not valid UTF-8, for example
   `print(string.char(255))` or a `string.gsub` that splits a multi-byte
   character. On a byte (latin1) output device it writes the string's bytes

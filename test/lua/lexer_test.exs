@@ -314,6 +314,15 @@ defmodule Lua.LexerTest do
   end
 
   describe "long comments" do
+    test "counts each line break once without changing the comment text" do
+      for newline <- ["\r", "\n", "\r\n", "\n\r"] do
+        text = "a#{newline}b"
+
+        assert {:ok, [{:comment, :multi, ^text, _}, {:identifier, "x", %{line: 2, column: 4}}, {:eof, _}]} =
+                 Lexer.tokenize("--[[#{text}]]x")
+      end
+    end
+
     test "tokenizes long comments at every bracket level" do
       assert {:ok, [{:comment, :multi, " hi ", _}, {:eof, _}]} =
                Lexer.tokenize("--[[ hi ]]")
@@ -866,8 +875,8 @@ defmodule Lua.LexerTest do
       assert {:ok, [{:string, <<255>>, _}, {:eof, _}]} = Lexer.tokenize(~s("\\255"))
       # Greedy up to 3 digits when they all fit in a byte (102 == 'f')
       assert {:ok, [{:string, <<102>>, _}, {:eof, _}]} = Lexer.tokenize(~s("\\102"))
-      # \\256 overflows a byte so the third digit is not consumed
-      assert {:ok, [{:string, <<25, ?6>>, _}, {:eof, _}]} = Lexer.tokenize(~s("\\256"))
+      assert {:ok, [{:string, <<255, ?6>>, _}, {:eof, _}]} = Lexer.tokenize(~s("\\2556"))
+      assert {:error, {:decimal_escape_too_large, %{column: 2}, ~s("\\256")}} = Lexer.tokenize(~s("\\256"))
       # \\10x — third char isn't a digit, only \\10 is consumed
       assert {:ok, [{:string, <<10, ?x>>, _}, {:eof, _}]} = Lexer.tokenize(~s("\\10x"))
     end
@@ -894,6 +903,7 @@ defmodule Lua.LexerTest do
     test "reports error for string with unescaped newline" do
       assert {:error, {:unclosed_string, _}} = Lexer.tokenize("\"hello\n")
       assert {:error, {:unclosed_string, _}} = Lexer.tokenize("'hello\n")
+      assert {:error, {:unclosed_string, %{column: 3}}} = Lexer.tokenize("'a\rb'")
     end
 
     test "handles trailing dot after number" do

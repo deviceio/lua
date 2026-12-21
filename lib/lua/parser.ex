@@ -1578,6 +1578,12 @@ defmodule Lua.Parser do
     )
   end
 
+  defp convert_lexer_error({:decimal_escape_too_large, pos, near}, _code) do
+    Error.new(:invalid_syntax, "decimal escape too large near '#{near}'", pos,
+      suggestion: "A decimal escape \\ddd must be between \\0 and \\255."
+    )
+  end
+
   defp convert_lexer_error({:unclosed_long_string, pos}, _code) do
     Error.new(:unclosed_delimiter, "Unclosed long string [[...]]", pos,
       suggestion: "Add the closing ]] to finish the long string."

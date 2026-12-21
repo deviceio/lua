@@ -197,12 +197,6 @@
       category: :unimplemented,
       reason: "os.setlocale not implemented; locale-dependent number parsing",
       issue: nil
-    },
-    %{
-      lines: 297..302,
-      category: :stdlib,
-      reason: "load() parse-error format for unterminated strings differs from PUC-Lua",
-      issue: nil
     }
   ],
   "locals.lua" => [],
