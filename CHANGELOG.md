@@ -190,6 +190,9 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `:max_instructions` budget, like `Lua.eval!/2`, so a host that keeps one
   `%Lua{}` can call it any number of times. A call made from a host function
   during an evaluation still charges that evaluation.
+- A `%Lua{}` that a host function keeps and uses after the evaluation has ended
+  starts from a fresh instruction budget and call depth, as in 1.0.2. While the
+  evaluation is still running, it is still charged to it.
 - Decoding walks a shared table once instead of once per path, so a few
   tables referencing each other no longer expand exponentially after the
   script ends (#445).

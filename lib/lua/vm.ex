@@ -40,36 +40,36 @@ defmodule Lua.VM do
     # Reset the instruction-budget tally at the top-level evaluation
     # boundary so `:max_instructions` bounds ONE evaluation's total work rather
     # than accumulating over the whole %Lua{} lifetime. The terminals stamp
-    # the per-eval tally back into `state.instruction_count`, so without this reset a
-    # long-lived %Lua{} running many small evals would eventually trip the
-    # budget even though no single eval came close. The reset happens only when
-    # no Lua is running on the state: an evaluation started from a host
-    # function that a running script called (`Lua.eval!/2` inside a callback)
-    # keeps charging the running evaluation's tally, so a script cannot refresh
+    # the per-eval tally back into `state.instruction_count`, so without this
+    # reset a long-lived %Lua{} running many small evals would eventually trip
+    # the budget even though no single eval came close. There is no reset while
+    # the evaluation the state was taken from is still running: an evaluation
+    # started from a host function that a running script called (`Lua.eval!/2`
+    # inside a callback) keeps charging its tally, so a script cannot refresh
     # its own budget through a callback. `require` re-enters this function
     # mid-evaluation too, and passes `reset_instructions: false` to say so
     # explicitly.
-    state =
-      if Keyword.get(opts, :reset_instructions, true) and not state.running,
-        do: %{state | instruction_count: 0},
-        else: state
+    nested? = State.running?(state)
 
-    # Mark the state as running Lua so a host callback that re-enters through
-    # `Lua.call_function/3` charges this evaluation's budget instead of
-    # starting a fresh one. The previous value is restored on the way out, so a
-    # nested evaluation inside a callback leaves its caller still marked.
-    was_running = state.running
-    entry_depth = state.call_depth
+    entry =
+      cond do
+        # An evaluation nested in a running one is a call: it costs one
+        # instruction and one level of depth, both checked before it starts.
+        nested? -> State.charge_call!(state)
+        Keyword.get(opts, :reset_instructions, true) -> State.begin_evaluation(%{state | instruction_count: 0})
+        true -> State.begin_evaluation(state)
+      end
 
-    # An evaluation nested in a running one is a call: it costs one instruction
-    # and one level of `call_depth`, like any host call into Lua, so a chunk
-    # that evaluates itself through a host function runs into the depth limit.
-    state = if was_running, do: State.charge_call!(state), else: state
+    # A nested entry hands the state back to the evaluation it belongs to.
+    {running, depth} = if nested?, do: {state.running, state.call_depth}, else: {nil, entry.call_depth}
 
-    # Execute the prototype instructions
-    {results, _final_regs, final_state} =
-      Executor.execute(proto.instructions, registers, [], proto, %{state | running: true})
+    try do
+      {results, _final_regs, final_state} =
+        Executor.execute(proto.instructions, registers, [], proto, entry)
 
-    {:ok, results, %{final_state | running: was_running, call_depth: entry_depth}}
+      {:ok, results, %{final_state | running: running, call_depth: depth}}
+    after
+      if !nested?, do: State.end_evaluation(entry)
+    end
   end
 end

@@ -142,7 +142,8 @@ defmodule Lua do
     for earlier calls. A call or evaluation made from inside a running evaluation (a host
     function that a script calls, which calls `Lua.call_function/3` or `Lua.eval!/2`) is part
     of that evaluation: it is charged to the running budget and call depth and cannot reset
-    them.
+    them. This lasts as long as the evaluation does. A `%Lua{}` that a host function kept
+    and uses after it has ended starts fresh like any other.
 
     Work inside stdlib calls is charged too, one instruction per 16 units: a byte scanned or
     built, an element visited or returned, a pattern-matcher step.
@@ -940,14 +941,18 @@ defmodule Lua do
     e -> {:error, e, recover_state(e, state)}
   end
 
-  defp charge_and_call(function, args, %State{running: running} = state) do
-    entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
+  defp charge_and_call(function, args, %State{} = state) do
+    nested? = State.running?(state)
+    entry = if nested?, do: state, else: State.begin_evaluation(%{state | instruction_count: 0})
+    running = if nested?, do: state.running
 
     try do
       {results, new_state} = call_uncharged(function, args, State.charge_call!(entry))
       {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
+    after
+      if !nested?, do: State.end_evaluation(entry)
     end
   end
 
@@ -1421,7 +1426,7 @@ defmodule Lua do
          {value, %__MODULE__{} = lua} ->
            value = List.wrap(value)
            validate_encoded!(value, function_name, scope)
-           {value, lua.state}
+           {value, keep_running(lua.state, state)}
 
          value ->
            value = List.wrap(value)
@@ -1430,6 +1435,11 @@ defmodule Lua do
        end
      end}
   end
+
+  # A callback may return a state it kept from somewhere else; execution goes on
+  # in the evaluation that called it.
+  defp keep_running(%State{running: running} = returned, %State{running: running}), do: returned
+  defp keep_running(%State{} = returned, %State{running: running}), do: %{returned | running: running}
 
   # Raised as a host exception: the message quotes host data.
   defp validate_encoded!(value, function_name, scope) do
