@@ -139,7 +139,12 @@ defmodule Lua.PcallVMErrorTest do
     end
 
     test "repeating an empty string any number of times is empty" do
-      assert eval!("return string.rep('', 1e308)") == [""]
+      assert eval!("return string.rep('', math.maxinteger)") == [""]
+    end
+
+    test "string.rep rejects a count no integer can hold" do
+      assert [false, message] = eval!("return pcall(string.rep, '', 1e308)")
+      assert message =~ "number has no integer representation"
     end
 
     test "math.type and math.tointeger ignore extra arguments" do

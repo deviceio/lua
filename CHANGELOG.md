@@ -113,8 +113,9 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `match`, `gmatch` and `gsub` with a missing or non-string pattern, a bad
   `string.sub` position, and `__index` or `__newindex` set to something that
   is neither a table nor a function. `math.type` and `math.tointeger` ignore
-  extra arguments, `string.rep` of an empty string with a huge count returns
-  `""`, and `string.sub` accepts a float with an integer value as its start.
+  extra arguments, `string.rep` of an empty string with a huge integer count
+  returns `""`, a float count outside the integer range is an argument error,
+  and `string.sub` accepts a float with an integer value as its start.
   Exceptions from your own host functions are still hidden from scripts.
 - Work done before an error that `pcall` traps, or that a host function gets
   back from `Lua.call_function/3`, `Lua.call_function!/3` or `Lua.eval!/3`,

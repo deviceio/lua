@@ -33,6 +33,7 @@ defmodule Lua.VM.Stdlib.String do
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
   alias Lua.VM.Limits
+  alias Lua.VM.Numeric
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Pattern
   alias Lua.VM.Stdlib.String.Pack
@@ -183,7 +184,7 @@ defmodule Lua.VM.Stdlib.String do
   # always yields the float 8.0 in Lua, so without this coercion
   # `string.rep("x", 2^3)` rejects an obviously-valid count.
   defp string_rep([str, n | rest], state) when is_binary(str) and is_float(n) do
-    if n == Float.floor(n) do
+    if n == Float.floor(n) and Numeric.signed?(trunc(n)) do
       do_string_rep(str, trunc(n), rest, state)
     else
       raise ArgumentError,
