@@ -190,8 +190,7 @@ defmodule Lua.VM.Stdlib.String do
       raise ArgumentError,
         function_name: "string.rep",
         arg_num: 2,
-        expected: "number",
-        got: "number has no integer representation"
+        details: "number has no integer representation"
     end
   end
 
