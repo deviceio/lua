@@ -207,6 +207,31 @@ unit, and 16 units count as one instruction. A backtracking pattern such as
 > real second regardless of what it does"), pair it with the process
 > wrapper below.
 
+### Budgets and host functions
+
+The `%Lua{}` handed to a host function belongs to the running evaluation. An
+evaluation made with it is charged to the running budget, and those
+instructions stay charged only when the callback returns the state that
+evaluation produced:
+
+```elixir
+Lua.set!(lua, [:run], fn [code], state ->
+  {results, state} = Lua.eval!(state, code)
+  # Returning `results` alone would drop the instructions `code` ran.
+  {results, state}
+end)
+```
+
+To run more Lua later, use the state an evaluation returned. A state kept from
+inside a callback and evaluated later continues from the instruction tally and
+call depth it had inside the callback, and does not get a fresh budget:
+
+```elixir
+{_, lua} = Lua.eval!(lua, script)
+Lua.eval!(lua, next_script)         # fresh budget
+Lua.eval!(kept_state, next_script)  # kept from a callback: no fresh budget
+```
+
 ## Limiting wall-clock time and total memory
 
 Two limits still live outside the VM: real elapsed time and the host

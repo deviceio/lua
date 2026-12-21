@@ -103,6 +103,12 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   meaning of `"\256"`, and `\r` or `\13` for a carriage return inside a short
   string; a long string `[[...]]` or a `\` followed by the line break still
   holds one.
+- **A `%Lua{}` kept from inside a host function no longer gets a fresh
+  `:max_instructions` budget.** In 1.0.2, evaluating it later started from zero.
+  It now continues from the instruction tally it had inside the callback, and
+  can raise "instruction budget exceeded" early. Its call depth also carries
+  over, as it did in 1.0.2. To run more Lua later, use the state an evaluation
+  returned, not one captured in a callback.
 
 ### Fixed
 - Line numbers in syntax errors now count a CR, an LF CR pair and a CR LF pair
@@ -129,8 +135,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `...` as its last parameter, or pass the values in as arguments.
 - A host function that a running script calls can no longer refresh the script's
   `:max_instructions` budget by calling `Lua.eval!/2` (or evaluating a loaded chunk)
-  on the same state. The nested evaluation is charged to the running budget; a
-  top-level evaluation still starts with a fresh one.
+  on the same state. The nested evaluation is charged to the running budget when
+  the callback returns the state it produced; returning the state the callback
+  was handed drops that count. A top-level evaluation still starts with a fresh
+  one.
 - A generic `for` whose only expression is not a call, such as `for _ in it do`
   with `it` a local, an upvalue, a parameter, a table field or a function
   literal, now calls that value as the iterator with nil state and control
