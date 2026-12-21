@@ -588,7 +588,7 @@ defmodule Lua.Compiler.Codegen do
     # Create while loop instruction
     loop_instruction = Instruction.while_loop(condition_instructions, cond_reg, body_instructions)
 
-    {[loop_instruction], ctx}
+    {append_block_close([loop_instruction], body, ctx), ctx}
   end
 
   defp gen_statement(%Statement.Repeat{body: body, condition: condition}, ctx) do
@@ -608,7 +608,7 @@ defmodule Lua.Compiler.Codegen do
     loop_instruction =
       Instruction.repeat_loop(body_instructions, condition_instructions, cond_reg)
 
-    {[loop_instruction], ctx}
+    {append_block_close([loop_instruction], body, ctx), ctx}
   end
 
   defp gen_statement(
@@ -661,7 +661,7 @@ defmodule Lua.Compiler.Codegen do
        limit_instructions ++
        step_instructions ++
        init_instructions ++
-       [loop_instruction], ctx}
+       [loop_instruction, Instruction.close_upvalues(loop_var_reg)], ctx}
   end
 
   defp gen_statement(%Statement.ForIn{vars: vars, iterators: iterators, body: body} = for_stmt, ctx) do
@@ -690,7 +690,7 @@ defmodule Lua.Compiler.Codegen do
     # Emit generic_for instruction with var_regs as a list of register indices
     loop_instruction = Instruction.generic_for(base, var_regs, body_instructions)
 
-    {iter_instructions ++ [loop_instruction], ctx}
+    {iter_instructions ++ [loop_instruction, Instruction.close_upvalues(hd(var_regs))], ctx}
   end
 
   defp gen_statement(%Statement.CallStmt{call: call}, ctx) do
@@ -921,9 +921,15 @@ defmodule Lua.Compiler.Codegen do
   # the executor's close helper short-circuits when `open_upvalues` is empty.
   #
   # If/elseif/else branches, while/repeat bodies, and for bodies all key on
-  # the block's node id. Loop bodies re-run this close on every iteration
-  # boundary and on loop exit; cells therefore persist within an iteration
-  # and close only at its tail, which is exactly the §3.4.10 contract.
+  # the block's node id. A loop body runs this close at its tail, so cells
+  # persist within an iteration and close between iterations.
+  #
+  # The tail is not the only way out of a loop: `break` skips it, and it
+  # leaves a `for` loop's own variables open because the engines close those
+  # when the next iteration starts. Every loop instruction is therefore
+  # followed by a close as well. Both engines resume there after a normal exit
+  # and after `break`, so it covers each. (`goto` closes to its label's level
+  # and `return` drops the frame's cells.)
   defp append_block_close(instructions, block, ctx) do
     case Map.fetch(ctx.scope.var_map, {:block_close_threshold, Scope.node_key(block)}) do
       {:ok, threshold} -> instructions ++ [Instruction.close_upvalues(threshold)]

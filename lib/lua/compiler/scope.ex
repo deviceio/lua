@@ -337,8 +337,9 @@ defmodule Lua.Compiler.Scope do
     # Stash the post-loop-variable watermark so codegen can close body-local
     # cells at the tail of each iteration. The loop variable's own cells are
     # swept by the per-iteration close in the executor's continuation handler
-    # (keyed on `loop_var_reg`); the body-tail close handles inner-block
-    # locals declared above this watermark.
+    # (keyed on `loop_var_reg`) and, for the last one, by the close codegen
+    # emits after the loop; the body-tail close handles inner-block locals
+    # declared above this watermark.
     state = %{state | var_map: Map.put(state.var_map, {:block_close_threshold, node_key(body)}, state.next_register)}
 
     func_scope = state.functions[state.current_function]
@@ -437,7 +438,8 @@ defmodule Lua.Compiler.Scope do
 
     # Stash the post-loop-variable watermark so codegen can close body-local
     # cells at the tail of each iteration. The loop variables' own cells are
-    # swept by the per-iteration close in the executor's continuation handler.
+    # swept by the per-iteration close in the executor's continuation handler
+    # and, for the last iteration, by the close codegen emits after the loop.
     state = %{state | var_map: Map.put(state.var_map, {:block_close_threshold, node_key(body)}, state.next_register)}
 
     func_scope = state.functions[state.current_function]
