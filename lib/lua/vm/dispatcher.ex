@@ -2548,6 +2548,12 @@ defmodule Lua.VM.Dispatcher do
 
   defp tick(%{max_instructions: :infinity}, instruction_count, _call_stack, _call_depth), do: instruction_count
 
+  # Under a finite budget the common case stays inline: the struct tally is
+  # not ahead of the loop-carried one and the new tally is still under the
+  # limit, so there is no raise to build a state for.
+  defp tick(%{max_instructions: max, instruction_count: recorded}, instruction_count, _call_stack, _call_depth)
+       when recorded <= instruction_count and instruction_count + 1 < max, do: instruction_count + 1
+
   defp tick(state, instruction_count, call_stack, call_depth) do
     State.tick!(sync(state, call_stack, call_depth), instruction_count)
   end

@@ -105,12 +105,21 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   and a function whose parameter list ends in `...` may use it, and a nested
   function without `...` cannot use its parent's. Declare the function with
   `...` as its last parameter, or pass the values in as arguments.
+- A host function that a running script calls can no longer refresh the script's
+  `:max_instructions` budget by calling `Lua.eval!/2` (or evaluating a loaded chunk)
+  on the same state. The nested evaluation is charged to the running budget; a
+  top-level evaluation still starts with a fresh one.
 - A generic `for` whose only expression is not a call, such as `for _ in it do`
   with `it` a local, an upvalue, a parameter, a table field or a function
   literal, now calls that value as the iterator with nil state and control
   values. It used to call whatever the register beside it held, so it raised
   `attempt to call a nil value`, most visibly inside a recursive local function
   iterating over itself, or ran the wrong function.
+- A generic `for` with two expressions, such as `for k, v in f, s do`, now starts
+  with a nil control value instead of whatever a register held, which could
+  raise `invalid key to next`. A call or `...` in last position now fills the
+  remaining state and control slots, and a parenthesised call such as
+  `for x in (f()) do` is cut to its first value, as in Lua 5.3.
 - The parser no longer applies a call, index or method call to a literal, table
   constructor, function expression, vararg or operator expression. Only a
   variable, a call or a parenthesised expression takes a suffix, as in Lua 5.3

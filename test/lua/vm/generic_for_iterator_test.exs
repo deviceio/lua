@@ -1,12 +1,19 @@
 defmodule Lua.VM.GenericForIteratorTest do
   @moduledoc """
-  A generic `for` whose explist is one expression that is not a call, such as
-  a local, an upvalue, a table field or a function literal, must take that
-  value as its iterator function and nil as the state and control values
-  (Lua 5.3 §3.3.5), whatever happens to sit in the registers around it.
+  A generic `for` adjusts its explist to exactly three values: the iterator
+  function, the invariant state and the control value (Lua 5.3 §3.3.5).
+
+  A single expression that is not a call, such as a local, an upvalue, a table
+  field or a function literal, is the iterator function, with nil state and
+  control, whatever happens to sit in the registers around it. Missing values
+  are nil and extra expressions are evaluated and dropped. A call or `...` in
+  last position expands to fill the remaining values; anywhere else, and when
+  parenthesised, it is cut to one value (§3.4.11). Expressions are evaluated
+  left to right.
 
   Every case runs on the bytecode dispatcher and on the interpreter fallback.
-  Expected values were checked against PUC-Lua 5.5.
+  Expected values were checked against PUC-Lua 5.5 where it accepts the
+  program.
   """
 
   use ExUnit.Case, async: true
@@ -232,6 +239,242 @@ defmodule Lua.VM.GenericForIteratorTest do
         return x
         """,
         [5]
+      )
+    end
+  end
+
+  describe "explists of several expressions" do
+    test "two expressions leave the control value nil" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local p, q, r = 7, 8, 9
+        for k, v in it, "S" do end
+        return seen[1], seen[2]
+        """,
+        ["S", nil]
+      )
+    end
+
+    test "two expressions ignore stale registers" do
+      check(
+        """
+        local c = 0
+        local it = function(s, v) if v == nil then c = c + 1 return 1 end end
+        do local x, y, z, w = 1, 2, 3, 4 end
+        for k in it, "S" do end
+        return c
+        """,
+        [1]
+      )
+    end
+
+    test "four expressions evaluate and drop the extras" do
+      check(
+        """
+        local seen, side = nil, 0
+        local it = function(s, c) seen = {s, c} end
+        local function se() side = side + 1 return nil end
+        for k in it, "S", "C", se(), se() do end
+        return seen[1], seen[2], side
+        """,
+        ["S", "C", 2]
+      )
+    end
+
+    test "a non-nil fourth expression is dropped" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        for k in it, "S", "C", "extra" do end
+        return seen[1], seen[2]
+        """,
+        ["S", "C"]
+      )
+    end
+
+    test "a call in last position after one expression supplies state and control" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local function mk() return "S", "C", nil end
+        for k in it, mk() do end
+        return seen[1], seen[2]
+        """,
+        ["S", "C"]
+      )
+    end
+
+    test "a call in last position after two expressions supplies the control" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local function mk() return "C", nil end
+        for k in it, "S", mk() do end
+        return seen[1], seen[2]
+        """,
+        ["S", "C"]
+      )
+    end
+
+    test "a call in last position after three expressions runs once and is dropped" do
+      check(
+        """
+        local seen, side = nil, 0
+        local it = function(s, c) seen = {s, c} end
+        local function mk() side = side + 1 return nil end
+        for k in it, "S", "C", mk() do end
+        return seen[1], seen[2], side
+        """,
+        ["S", "C", 1]
+      )
+    end
+
+    test "a call that is not last is cut to one value" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local function mk() return "A", "B" end
+        for k in it, mk(), "C" do end
+        return seen[1], seen[2]
+        """,
+        ["A", "C"]
+      )
+    end
+
+    test "a lone call that returns one value pads state and control with nil" do
+      check(
+        """
+        local seen
+        local function mk() return function(s, c) seen = {s, c, select("#", s, c)} end end
+        for k in mk() do end
+        return seen[1], seen[2], seen[3]
+        """,
+        [nil, nil, 2]
+      )
+    end
+
+    test "a later expression writing a local an earlier one read does not change what was read" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local x = "old"
+        local function bump() x = "new" return "C" end
+        for k in it, x, bump() do end
+        return seen[1], seen[2], x
+        """,
+        ["old", "C", "new"]
+      )
+    end
+
+    test "a method call in last position expands" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local o = {mk = function(self) return "S", "C" end}
+        for k in it, o:mk() do end
+        return seen[1], seen[2]
+        """,
+        ["S", "C"]
+      )
+    end
+  end
+
+  describe "a parenthesised call" do
+    test "is truncated to its first value" do
+      check(
+        """
+        local seen, n = nil, 0
+        local function mk() return function(s, c) n = n + 1 seen = {s, c} end, "S", "C" end
+        for x in (mk()) do end
+        return n, seen[1], seen[2]
+        """,
+        [1, nil, nil]
+      )
+    end
+
+    test "a bare call still supplies all three values" do
+      check(
+        """
+        local seen
+        local function mk() return function(s, c) seen = {s, c} end, "S", "C" end
+        for x in mk() do end
+        return seen[1], seen[2]
+        """,
+        ["S", "C"]
+      )
+    end
+
+    test "in last position supplies one value" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local function mk() return "S", "C" end
+        for k in it, (mk()) do end
+        return seen[1], seen[2]
+        """,
+        ["S", nil]
+      )
+    end
+  end
+
+  describe "a vararg in last position" do
+    test "alone supplies the iterator, state and control" do
+      check(
+        """
+        local seen, n = nil, 0
+        local function w(...) for k in ... do end end
+        w(function(s, c) n = n + 1 seen = {s, c} end, "S", "C")
+        return n, seen[1], seen[2]
+        """,
+        [1, "S", "C"]
+      )
+    end
+
+    test "after one expression supplies state and control" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local function w(...) for k in it, ... do end end
+        w("S", "C", nil)
+        return seen[1], seen[2]
+        """,
+        ["S", "C"]
+      )
+    end
+
+    test "with no values pads with nil" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local function w(...) for k in it, "S", ... do end end
+        w()
+        return seen[1], seen[2]
+        """,
+        ["S", nil]
+      )
+    end
+
+    test "after three expressions is dropped" do
+      check(
+        """
+        local seen
+        local it = function(s, c) seen = {s, c} end
+        local function w(...) for k in it, "S", "C", ... do end end
+        w(nil)
+        return seen[1], seen[2]
+        """,
+        ["S", "C"]
       )
     end
   end
