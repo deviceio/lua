@@ -38,6 +38,7 @@ defmodule Lua.VM.Stdlib.String do
   alias Lua.VM.Stdlib.Pattern
   alias Lua.VM.Stdlib.String.Pack
   alias Lua.VM.Stdlib.Util
+  alias Lua.VM.Value
 
   @impl true
   def lib_name, do: "string"
@@ -121,12 +122,12 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.sub(s, i [, j]) - returns substring from position i to j
   defp string_sub([str | rest], state) when is_binary(str) do
-    i = sub_position!(Enum.at(rest, 0), 2)
+    i = integer_argument!(Enum.at(rest, 0), "string.sub", 2)
 
     j =
       case Enum.at(rest, 1) do
         nil -> -1
-        value -> sub_position!(value, 3)
+        value -> integer_argument!(value, "string.sub", 3)
       end
 
     # Mirror PUC-Lua's str_sub: keep 1-based positions, then clamp.
@@ -155,29 +156,62 @@ defmodule Lua.VM.Stdlib.String do
     raise_arg_expected(1, "sub")
   end
 
-  defp sub_position!(position, _arg_num) when is_integer(position), do: position
+  # An integer argument. As everywhere in the library, a numeric string counts.
+  defp integer_argument!(value, function_name, arg_num) do
+    case to_integer_argument(value) do
+      integer when is_integer(integer) ->
+        integer
 
-  defp sub_position!(position, arg_num) when is_float(position) do
-    if position == Float.floor(position) and Numeric.signed?(trunc(position)) do
-      trunc(position)
-    else
-      raise ArgumentError,
-        function_name: "string.sub",
-        arg_num: arg_num,
-        details: "number has no integer representation"
+      other ->
+        if is_number(numeric_argument(other)) do
+          raise ArgumentError,
+            function_name: function_name,
+            arg_num: arg_num,
+            details: "number has no integer representation"
+        else
+          raise ArgumentError,
+            function_name: function_name,
+            arg_num: arg_num,
+            expected: "number"
+        end
     end
   end
 
-  defp sub_position!(_position, arg_num) do
-    raise ArgumentError,
-      function_name: "string.sub",
-      arg_num: arg_num,
-      expected: "number"
+  # The integer an argument stands for, or the argument itself when it has none,
+  # which the caller's integer check then rejects.
+  defp to_integer_argument(value) do
+    case numeric_argument(value) do
+      integer when is_integer(integer) ->
+        integer
+
+      float when is_float(float) ->
+        if float == Float.floor(float) and Numeric.signed?(trunc(float)), do: trunc(float), else: value
+
+      _other ->
+        value
+    end
   end
+
+  defp numeric_argument(value) when is_binary(value), do: Value.parse_number(value) || value
+  defp numeric_argument(value), do: value
 
   # string.rep(s, n [, sep]) - repeats string s n times with optional separator
   defp string_rep([str, n | rest], state) when is_binary(str) and is_integer(n) do
     do_string_rep(str, n, rest, state)
+  end
+
+  defp string_rep([str, n | rest], state) when is_binary(str) and is_binary(n) do
+    case numeric_argument(n) do
+      number when is_number(number) ->
+        string_rep([str, number | rest], state)
+
+      _other ->
+        raise ArgumentError,
+          function_name: "string.rep",
+          arg_num: 2,
+          expected: "number",
+          got: Util.typeof(n)
+    end
   end
 
   # Lua 5.3 accepts floats with integer values as integer args. `2^3`
@@ -218,7 +252,11 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   defp do_string_rep(str, n, rest, state) do
-    sep = Enum.at(rest, 0, "")
+    sep =
+      case Enum.at(rest, 0, "") do
+        number when is_number(number) -> Value.to_string(number)
+        other -> other
+      end
 
     if !is_binary(sep) do
       raise ArgumentError,
@@ -273,22 +311,17 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.byte(s [, i [, j]]) - returns byte values of characters at positions i to j
   defp string_byte([str | rest], state) when is_binary(str) do
-    i = Enum.at(rest, 0, 1)
-    j = Enum.at(rest, 1, i)
+    i =
+      case Enum.at(rest, 0) do
+        nil -> 1
+        value -> integer_argument!(value, "string.byte", 2)
+      end
 
-    if !is_integer(i) do
-      raise ArgumentError,
-        function_name: "string.byte",
-        arg_num: 2,
-        expected: "number"
-    end
-
-    if !is_integer(j) do
-      raise ArgumentError,
-        function_name: "string.byte",
-        arg_num: 3,
-        expected: "number"
-    end
+    j =
+      case Enum.at(rest, 1) do
+        nil -> i
+        value -> integer_argument!(value, "string.byte", 3)
+      end
 
     # Per Lua 5.3 §6.4.2, string.byte semantics: posi = max(i, 1) (after
     # normalising negative indices); posj = min(j, #s). If posj < posi the
@@ -318,6 +351,7 @@ defmodule Lua.VM.Stdlib.String do
   # string.char(...) - converts byte values to characters
   defp string_char(args, state) do
     state = Limits.charge_elements!(state, args)
+    args = Enum.map(args, &to_integer_argument/1)
 
     # Every argument is one byte, so the result's size is the argument count.
     # Validate first (a bad argument keeps its own error), then refuse an
@@ -615,7 +649,21 @@ defmodule Lua.VM.Stdlib.String do
   # Render the raw (un-padded, un-signed) conversion for a specifier. Shared by
   # the full parse path above and the bare-specifier fast path in
   # `render_format/3`'s `{:bare, c}` clause.
-  defp convert_raw(specifier, arg, precision, flags, width) do
+  # A numeric string converts for every numeric specifier.
+  defp convert_raw(specifier, arg, precision, flags, width) when is_binary(arg) and specifier in ~c"diuxXoc" do
+    case to_integer_argument(arg) do
+      integer when is_integer(integer) -> convert_raw(specifier, integer, precision, flags, width)
+      _other -> convert_number(specifier, arg, precision, flags, width)
+    end
+  end
+
+  defp convert_raw(specifier, arg, precision, flags, width) when is_binary(arg) and specifier in ~c"feEgGaA" do
+    convert_number(specifier, numeric_argument(arg), precision, flags, width)
+  end
+
+  defp convert_raw(specifier, arg, precision, flags, width), do: convert_number(specifier, arg, precision, flags, width)
+
+  defp convert_number(specifier, arg, precision, flags, width) do
     case specifier do
       ?d -> format_spec_integer(arg)
       ?i -> format_spec_integer(arg)
@@ -1077,14 +1125,26 @@ defmodule Lua.VM.Stdlib.String do
     |> String.replace(~r/0+$/, "")
   end
 
+  # The bytes that make a pattern more than the text it spells.
+  @pattern_specials ["^", "$", "*", "+", "?", ".", "(", "[", "%", "-"]
+
+  defp init_argument(init) do
+    case numeric_argument(init) do
+      number when is_number(number) -> trunc(number)
+      _other -> 1
+    end
+  end
+
   # string.find(s, pattern [, init [, plain]])
   defp string_find([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
     init = Enum.at(rest, 0, 1)
     plain = Enum.at(rest, 1, false)
 
-    init = if is_number(init), do: trunc(init), else: 1
+    init = init_argument(init)
 
-    if plain != nil and plain != false do
+    # Like PUC-Lua's `str_find_aux`, a pattern with nothing to interpret is
+    # searched for as text, so a lone ")" is found rather than rejected.
+    if (plain != nil and plain != false) or not String.contains?(pattern, @pattern_specials) do
       # Plain substring search
       len = byte_size(s)
 
@@ -1100,7 +1160,13 @@ defmodule Lua.VM.Stdlib.String do
 
         state = Limits.charge!(state, len - search_pos + byte_size(pattern))
 
-        case :binary.match(s, pattern, scope: {search_pos, len - search_pos}) do
+        # `:binary.match/3` has no empty needle: it is found where the search starts.
+        found =
+          if pattern == "",
+            do: {search_pos, 0},
+            else: :binary.match(s, pattern, scope: {search_pos, len - search_pos})
+
+        case found do
           {start, found_len} ->
             {[start + 1, start + found_len], state}
 
@@ -1130,8 +1196,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.match(s, pattern [, init])
   defp string_match([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
-    init = Enum.at(rest, 0, 1)
-    init = if is_number(init), do: trunc(init), else: 1
+    init = init_argument(Enum.at(rest, 0, 1))
 
     case Pattern.match(s, pattern, init, state) do
       {{:match, captures}, state} -> {captures, state}
@@ -1176,7 +1241,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.gsub(s, pattern, repl [, n])
   defp string_gsub([s, pattern, repl | rest], state) when is_binary(s) and is_binary(pattern) do
-    max_n = Enum.at(rest, 0)
+    max_n = numeric_argument(Enum.at(rest, 0))
     max_n = if is_number(max_n), do: trunc(max_n)
 
     # Determine stateful replacement: either a binary (literal pattern repl)

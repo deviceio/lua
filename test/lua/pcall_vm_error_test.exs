@@ -386,4 +386,52 @@ defmodule Lua.PcallVMErrorTest do
       end
     end
   end
+
+  describe "string functions given numeric strings" do
+    for {expression, expected} <- [
+          {"('abcdef'):sub(1, '2')", ["ab"]},
+          {"('abcdef'):sub('2', '3.0')", ["bc"]},
+          {"('abcdef'):sub(' 2 ', '0x3')", ["bc"]},
+          {"('ab'):rep('3')", ["ababab"]},
+          {"('ab'):rep('2', ',')", ["ab,ab"]},
+          {"('ab'):rep(2, 5)", ["ab5ab"]},
+          {"('abc'):byte('2')", [98]},
+          {"('abc'):byte(1, '2')", [97, 98]},
+          {"('abc'):byte(1.0, 3.0)", [97, 98, 99]},
+          {"string.char('65', 66.0)", ["AB"]},
+          {"('abc'):find('b', '2')", [2, 2]},
+          {"('abc'):match('b', '2')", ["b"]},
+          {"(('xxx'):gsub('x', 'y', '1'))", ["yxx"]},
+          {"string.format('%d %.1f %x', '3', '2.5', '255')", ["3 2.5 ff"]}
+        ] do
+      test "#{expression} converts them" do
+        assert eval!("return #{unquote(expression)}") == unquote(Macro.escape(expected))
+      end
+    end
+
+    for expression <- ["('a'):sub('x')", "('a'):sub(1, '2.5')", "('a'):rep('x')", "string.format('%d', '3.5')"] do
+      test "#{expression} is still an error" do
+        assert [false, message] = eval!("return pcall(function() return #{unquote(expression)} end)")
+        assert message =~ "bad argument"
+      end
+    end
+  end
+
+  describe "string.find with a pattern that has no special characters" do
+    for {expression, expected} <- [
+          {"(''):find(')')", [nil]},
+          {"('a'):find(')')", [nil]},
+          {"('a)'):find(')')", [2, 2]},
+          {"('a)b'):find('a)')", [1, 2]},
+          {"('\\0a'):find('a)')", [nil]},
+          {"('abc'):find(')', 10)", [nil]},
+          {"('abc'):find('', 4)", [4, 3]},
+          {"('abc'):find('', 5)", [nil]},
+          {"('abc'):find('c', -1)", [3, 3]}
+        ] do
+      test "#{expression} searches for the text" do
+        assert eval!("return #{unquote(expression)}") == unquote(Macro.escape(expected))
+      end
+    end
+  end
 end
