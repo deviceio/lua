@@ -17,8 +17,6 @@ defmodule Lua.VM.Executor do
              never per opcode — so the default `:infinity` budget is free.
   """
 
-  import Lua.VM.Numeric, only: [is_safe_operand: 1]
-
   alias Lua.VM.Dispatcher
   alias Lua.VM.InternalError
   alias Lua.VM.Numeric
@@ -831,9 +829,11 @@ defmodule Lua.VM.Executor do
         step = elem(regs, base + 2)
         # A float counter that steps past the float range has passed any limit.
         new_counter =
-          if is_safe_operand(counter) and is_safe_operand(step),
-            do: counter + step,
-            else: Numeric.checked_add(counter, step)
+          try do
+            counter + step
+          rescue
+            ArithmeticError -> :overflow
+          end
 
         regs = put_elem(regs, base, new_counter)
         limit = elem(regs, base + 1)
@@ -1771,9 +1771,11 @@ defmodule Lua.VM.Executor do
 
     if is_number(val_a) and is_number(val_b) do
       result =
-        if is_safe_operand(val_a) and is_safe_operand(val_b),
-          do: val_a + val_b,
-          else: val_a |> Numeric.checked_add(val_b) |> arith_result!(line, proto.source, state)
+        try do
+          val_a + val_b
+        rescue
+          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+        end
 
       regs = put_elem(regs, dest, result)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
@@ -1823,9 +1825,11 @@ defmodule Lua.VM.Executor do
 
     if is_number(val_a) and is_number(val_b) do
       result =
-        if is_safe_operand(val_a) and is_safe_operand(val_b),
-          do: val_a - val_b,
-          else: val_a |> Numeric.checked_sub(val_b) |> arith_result!(line, proto.source, state)
+        try do
+          val_a - val_b
+        rescue
+          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+        end
 
       regs = put_elem(regs, dest, result)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
@@ -1875,9 +1879,11 @@ defmodule Lua.VM.Executor do
 
     if is_number(val_a) and is_number(val_b) do
       result =
-        if is_safe_operand(val_a) and is_safe_operand(val_b),
-          do: val_a * val_b,
-          else: val_a |> Numeric.checked_mul(val_b) |> arith_result!(line, proto.source, state)
+        try do
+          val_a * val_b
+        rescue
+          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+        end
 
       regs = put_elem(regs, dest, result)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
@@ -2226,9 +2232,11 @@ defmodule Lua.VM.Executor do
 
     if is_number(val_a) and is_number(k) do
       result =
-        if is_safe_operand(val_a) and is_safe_operand(k),
-          do: val_a + k,
-          else: val_a |> Numeric.checked_add(k) |> arith_result!(line, proto.source, state)
+        try do
+          val_a + k
+        rescue
+          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+        end
 
       regs = put_elem(regs, dest, result)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
@@ -2277,9 +2285,11 @@ defmodule Lua.VM.Executor do
 
     if is_number(val_a) and is_number(k) do
       result =
-        if is_safe_operand(val_a) and is_safe_operand(k),
-          do: val_a - k,
-          else: val_a |> Numeric.checked_sub(k) |> arith_result!(line, proto.source, state)
+        try do
+          val_a - k
+        rescue
+          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+        end
 
       regs = put_elem(regs, dest, result)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
@@ -2328,9 +2338,11 @@ defmodule Lua.VM.Executor do
 
     if is_number(val_a) and is_number(k) do
       result =
-        if is_safe_operand(val_a) and is_safe_operand(k),
-          do: val_a * k,
-          else: val_a |> Numeric.checked_mul(k) |> arith_result!(line, proto.source, state)
+        try do
+          val_a * k
+        rescue
+          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+        end
 
       regs = put_elem(regs, dest, result)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)

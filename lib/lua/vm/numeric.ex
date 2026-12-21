@@ -91,19 +91,10 @@ defmodule Lua.VM.Numeric do
 
   # The BEAM has no float infinity: a result past the float range raises
   # `ArithmeticError`, which must not reach a script as a host exception.
-
-  # A number small enough that adding, subtracting or multiplying two of them is
-  # sure to stay inside the float range. The VM's arithmetic tests this and then
-  # applies the operator in place; only the rest take a `checked_*` call, which
-  # costs a stack frame and a `try` on every operation.
   #
-  # Integers are compared with an integer bound and floats with a float bound:
-  # comparing an integer with a very large float is exact on the BEAM and builds
-  # a bignum each time.
-  @doc false
-  defguard is_safe_operand(n)
-           when (is_float(n) and n < 1.0e154 and n > -1.0e154) or
-                  (is_integer(n) and n < 9_007_199_254_740_992 and n > -9_007_199_254_740_992)
+  # The add, subtract and multiply opcodes in `Executor` and `Dispatcher` write
+  # their own `try` around the operator instead of calling these: the call, or a
+  # range test on the operands, is measurably slower in float-heavy loops.
 
   @doc false
   def checked_add(a, b) do

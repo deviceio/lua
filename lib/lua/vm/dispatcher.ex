@@ -20,8 +20,6 @@ defmodule Lua.VM.Dispatcher do
   mode.
   """
 
-  import Lua.VM.Numeric, only: [is_safe_operand: 1]
-
   alias Lua.Compiler.Prototype
   alias Lua.VM.Executor
   alias Lua.VM.InternalError
@@ -459,21 +457,17 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          is_safe_operand(va) and is_safe_operand(vb) ->
-            regs = :erlang.setelement(dest + 1, regs, va + vb)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-
           is_number(va) and is_number(vb) ->
-            regs =
-              case Numeric.checked_add(va, vb) do
-                :overflow ->
+            result =
+              try do
+                va + vb
+              rescue
+                ArithmeticError ->
                   synced = sync(state, cs, cd, instruction_count)
                   Executor.arith_result!(:overflow, nil, proto.source, synced)
-
-                result ->
-                  :erlang.setelement(dest + 1, regs, result)
               end
 
+            regs = :erlang.setelement(dest + 1, regs, result)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -495,21 +489,17 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          is_safe_operand(va) and is_safe_operand(vb) ->
-            regs = :erlang.setelement(dest + 1, regs, va - vb)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-
           is_number(va) and is_number(vb) ->
-            regs =
-              case Numeric.checked_sub(va, vb) do
-                :overflow ->
+            result =
+              try do
+                va - vb
+              rescue
+                ArithmeticError ->
                   synced = sync(state, cs, cd, instruction_count)
                   Executor.arith_result!(:overflow, nil, proto.source, synced)
-
-                result ->
-                  :erlang.setelement(dest + 1, regs, result)
               end
 
+            regs = :erlang.setelement(dest + 1, regs, result)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -531,21 +521,17 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          is_safe_operand(va) and is_safe_operand(vb) ->
-            regs = :erlang.setelement(dest + 1, regs, va * vb)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-
           is_number(va) and is_number(vb) ->
-            regs =
-              case Numeric.checked_mul(va, vb) do
-                :overflow ->
+            result =
+              try do
+                va * vb
+              rescue
+                ArithmeticError ->
                   synced = sync(state, cs, cd, instruction_count)
                   Executor.arith_result!(:overflow, nil, proto.source, synced)
-
-                result ->
-                  :erlang.setelement(dest + 1, regs, result)
               end
 
+            regs = :erlang.setelement(dest + 1, regs, result)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -573,21 +559,17 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          is_safe_operand(va) and is_safe_operand(k) ->
-            regs = :erlang.setelement(dest + 1, regs, va + k)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-
           is_number(va) and is_number(k) ->
-            regs =
-              case Numeric.checked_add(va, k) do
-                :overflow ->
+            result =
+              try do
+                va + k
+              rescue
+                ArithmeticError ->
                   synced = sync(state, cs, cd, instruction_count)
                   Executor.arith_result!(:overflow, nil, proto.source, synced)
-
-                result ->
-                  :erlang.setelement(dest + 1, regs, result)
               end
 
+            regs = :erlang.setelement(dest + 1, regs, result)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -608,21 +590,17 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          is_safe_operand(va) and is_safe_operand(k) ->
-            regs = :erlang.setelement(dest + 1, regs, va - k)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-
           is_number(va) and is_number(k) ->
-            regs =
-              case Numeric.checked_sub(va, k) do
-                :overflow ->
+            result =
+              try do
+                va - k
+              rescue
+                ArithmeticError ->
                   synced = sync(state, cs, cd, instruction_count)
                   Executor.arith_result!(:overflow, nil, proto.source, synced)
-
-                result ->
-                  :erlang.setelement(dest + 1, regs, result)
               end
 
+            regs = :erlang.setelement(dest + 1, regs, result)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -643,21 +621,17 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          is_safe_operand(va) and is_safe_operand(k) ->
-            regs = :erlang.setelement(dest + 1, regs, va * k)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-
           is_number(va) and is_number(k) ->
-            regs =
-              case Numeric.checked_mul(va, k) do
-                :overflow ->
+            result =
+              try do
+                va * k
+              rescue
+                ArithmeticError ->
                   synced = sync(state, cs, cd, instruction_count)
                   Executor.arith_result!(:overflow, nil, proto.source, synced)
-
-                result ->
-                  :erlang.setelement(dest + 1, regs, result)
               end
 
+            regs = :erlang.setelement(dest + 1, regs, result)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           true ->
@@ -2219,7 +2193,11 @@ defmodule Lua.VM.Dispatcher do
     step = :erlang.element(base + 3, regs)
     # A float counter that steps past the float range has passed any limit.
     new_counter =
-      if is_safe_operand(counter) and is_safe_operand(step), do: counter + step, else: Numeric.checked_add(counter, step)
+      try do
+        counter + step
+      rescue
+        ArithmeticError -> :overflow
+      end
 
     regs = :erlang.setelement(base + 1, regs, new_counter)
     limit = :erlang.element(base + 2, regs)
