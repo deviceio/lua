@@ -351,6 +351,54 @@ defmodule Lua.Language.ScopeExitCapturedLocalTest do
      return pick(1), pick(2), pick(3), fs[1](), fs[2](), fs[3]()
      """, ["11/21 12/22 12/22", "11/21 12/22 12/22", "11/21 12/22 12/22", 1, 2, 3]},
 
+    # A loop's exit leaves captured locals declared before it attached. `s` must
+    # be the last local before the loop, so it sits right below the registers
+    # the loop frees.
+    {"numeric for keeps a captured local declared just before it",
+     """
+     local get, inc
+     local s = 0
+     get = function() return s end
+     inc = function() s = s + 1 end
+     for i = 1, 3 do s = s + 10; inc(); if i == 2 then break end end
+     s = s + 1000
+     inc()
+     return s, get()
+     """, [1023, 1023]},
+    {"generic for keeps a captured local declared just before it",
+     """
+     local get, inc
+     local s = 0
+     get = function() return s end
+     inc = function() s = s + 1 end
+     for i in ipairs({1, 2, 3}) do s = s + 10; inc(); if i == 2 then break end end
+     s = s + 1000
+     inc()
+     return s, get()
+     """, [1023, 1023]},
+    {"while keeps a captured local declared just before it",
+     """
+     local get, inc
+     local s = 0
+     get = function() return s end
+     inc = function() s = s + 1 end
+     while true do local a = s + 10; s = a; inc(); if s == 22 then break end end
+     s = s + 1000
+     inc()
+     return s, get()
+     """, [1023, 1023]},
+    {"repeat keeps a captured local declared just before it",
+     """
+     local get, inc
+     local s = 0
+     get = function() return s end
+     inc = function() s = s + 1 end
+     repeat local a = s + 10; s = a; inc(); if s == 22 then break end until false
+     s = s + 1000
+     inc()
+     return s, get()
+     """, [1023, 1023]},
+
     # Each iteration owns its loop variable (§3.3.5).
     {"closures of one iteration share its variable and no other's",
      """
