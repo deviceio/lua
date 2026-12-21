@@ -20,6 +20,8 @@ defmodule Lua.VM.Dispatcher do
   mode.
   """
 
+  import Lua.VM.Numeric, only: [is_safe_operand: 1]
+
   alias Lua.Compiler.Prototype
   alias Lua.VM.Executor
   alias Lua.VM.InternalError
@@ -457,6 +459,10 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
+          is_safe_operand(va) and is_safe_operand(vb) ->
+            regs = :erlang.setelement(dest + 1, regs, va + vb)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
           is_number(va) and is_number(vb) ->
             regs =
               case Numeric.checked_add(va, vb) do
@@ -489,6 +495,10 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
+          is_safe_operand(va) and is_safe_operand(vb) ->
+            regs = :erlang.setelement(dest + 1, regs, va - vb)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
           is_number(va) and is_number(vb) ->
             regs =
               case Numeric.checked_sub(va, vb) do
@@ -519,6 +529,10 @@ defmodule Lua.VM.Dispatcher do
             prod = va * vb
             wrapped = if prod >= @min_int and prod <= @max_int, do: prod, else: Numeric.to_signed_int64(prod)
             regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+          is_safe_operand(va) and is_safe_operand(vb) ->
+            regs = :erlang.setelement(dest + 1, regs, va * vb)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(vb) ->
@@ -559,6 +573,10 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
+          is_safe_operand(va) and is_safe_operand(k) ->
+            regs = :erlang.setelement(dest + 1, regs, va + k)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
           is_number(va) and is_number(k) ->
             regs =
               case Numeric.checked_add(va, k) do
@@ -590,6 +608,10 @@ defmodule Lua.VM.Dispatcher do
             regs = :erlang.setelement(dest + 1, regs, wrapped)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
+          is_safe_operand(va) and is_safe_operand(k) ->
+            regs = :erlang.setelement(dest + 1, regs, va - k)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
           is_number(va) and is_number(k) ->
             regs =
               case Numeric.checked_sub(va, k) do
@@ -619,6 +641,10 @@ defmodule Lua.VM.Dispatcher do
             prod = va * k
             wrapped = if prod >= @min_int and prod <= @max_int, do: prod, else: Numeric.to_signed_int64(prod)
             regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+          is_safe_operand(va) and is_safe_operand(k) ->
+            regs = :erlang.setelement(dest + 1, regs, va * k)
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(k) ->
@@ -2192,7 +2218,9 @@ defmodule Lua.VM.Dispatcher do
     counter = :erlang.element(base + 1, regs)
     step = :erlang.element(base + 3, regs)
     # A float counter that steps past the float range has passed any limit.
-    new_counter = Numeric.checked_add(counter, step)
+    new_counter =
+      if is_safe_operand(counter) and is_safe_operand(step), do: counter + step, else: Numeric.checked_add(counter, step)
+
     regs = :erlang.setelement(base + 1, regs, new_counter)
     limit = :erlang.element(base + 2, regs)
 
