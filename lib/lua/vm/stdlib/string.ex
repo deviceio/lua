@@ -158,7 +158,7 @@ defmodule Lua.VM.Stdlib.String do
   defp sub_position!(position, _arg_num) when is_integer(position), do: position
 
   defp sub_position!(position, arg_num) when is_float(position) do
-    if position == Float.floor(position) do
+    if position == Float.floor(position) and Numeric.signed?(trunc(position)) do
       trunc(position)
     else
       raise ArgumentError,

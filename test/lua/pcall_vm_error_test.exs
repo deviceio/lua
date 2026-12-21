@@ -129,7 +129,9 @@ defmodule Lua.PcallVMErrorTest do
           {"string.gsub('x', 'x')", "bad argument #3 to 'string.gsub'"},
           {"string.find('x', {})", "bad argument #2 to 'string.find'"},
           {"string.sub('abc', 1, 1.5)", "bad argument #3 to 'string.sub'"},
-          {"string.sub('abc', 1.5)", "bad argument #2 to 'string.sub'"}
+          {"string.sub('abc', 1.5)", "bad argument #2 to 'string.sub'"},
+          {"string.sub('abc', 1e308)", "bad argument #2 to 'string.sub'"},
+          {"string.sub('abc', 1, 1e308)", "bad argument #3 to 'string.sub'"}
         ] do
       test "#{expression} names the problem" do
         for message <- pcall_message(unquote(expression)) do
@@ -156,6 +158,14 @@ defmodule Lua.PcallVMErrorTest do
     test "converts a base written as a string" do
       code = ~s|return tonumber("10", "16"), tonumber("10", "2"), tonumber("10", " 16.0 "), tonumber("10", "0x10")|
       assert eval!(code) == [16, 2, 16, 16]
+    end
+
+    test "charges the scan of a long base to the instruction budget" do
+      lua = Lua.set!(lua(max_instructions: 100), [:base], String.duplicate(" ", 16_000) <> "16")
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+        Lua.eval!(lua, ~s|return tonumber("10", base)|)
+      end
     end
 
     test "rejects a base that is not an integer" do

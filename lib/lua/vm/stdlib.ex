@@ -126,12 +126,14 @@ defmodule Lua.VM.Stdlib do
   # tonumber(v [, base]) — converts a string to a number
   defp lua_tonumber([], _state), do: raise(ArgumentError.value_expected("tonumber", 1))
 
-  defp lua_tonumber([value | base], state) when is_binary(value) do
-    state = Limits.charge!(state, byte_size(value))
+  defp lua_tonumber([value | base], state) do
+    # Both the value and a base written as a string are scanned.
+    state = Limits.charge!(state, parsed_bytes(value) + parsed_bytes(List.first(base)))
     {[tonumber(value, base)], state}
   end
 
-  defp lua_tonumber([value | base], state), do: {[tonumber(value, base)], state}
+  defp parsed_bytes(value) when is_binary(value), do: byte_size(value)
+  defp parsed_bytes(_value), do: 0
 
   defp tonumber(value, []), do: to_number_or_nil(value)
   defp tonumber(value, [nil | _]), do: to_number_or_nil(value)
