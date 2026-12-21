@@ -105,6 +105,11 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   holds one.
 
 ### Fixed
+- Compiling deeply nested loops and functions takes time in proportion to the
+  size of the script again. The fix for stale captured locals below had made
+  each level of loop-and-closure nesting cost one more pass over everything
+  inside it, so a script under 30 KB could take many seconds to load, outside
+  what `:max_instructions` bounds. Compiled code is unchanged.
 - Line numbers in syntax errors now count a CR, an LF CR pair and a CR LF pair
   as one line break everywhere: in code, after a `--` comment, after `\z` in a
   string and inside long comments (which missed a lone CR). The error line now
