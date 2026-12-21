@@ -107,6 +107,13 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `ArithmeticError`. The `:state` field of a `Lua.RuntimeException`, and of the
   exception in its `:original`, is now `nil`: the VM state no longer travels on
   an exception that reaches the host.
+- **Behavior change: a nested `Lua.eval!/3` that raises no longer leaves its
+  writes behind.** When a host function calls `Lua.eval!/3` and lets through a
+  `Lua.RuntimeException` raised inside it, for example by another host
+  function's `runtime_exception!`, an enclosing `pcall` used to see what the
+  nested code had written. It now sees the state from before the host function
+  ran, as it already did for a Lua `error`. The writes travelled on the VM state
+  that the exception no longer carries.
 - **Breaking: a decimal escape above `\255` and a raw carriage return in a
   short string are now syntax errors.** `"\256"` used to compile as the two
   characters `"\25" .. "6"`, and a bare CR inside a `'...'` or `"..."` string
@@ -148,9 +155,16 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   trap, as in PUC-Lua, whichever part of the VM or library raised it.
   `Lua.call_function/3` also keeps them when a host function raised. A host
   function that rescues an error from `Lua.call_function!/3` or `Lua.eval!/3`
-  still has the state it held before the call, without those writes.
+  still has the state it held before the call, without those writes. A nested
+  `Lua.eval!/3` that raises into an enclosing `pcall` is the exception; see
+  "Changed".
 - `tonumber` accepts a base written as a string, as Lua 5.3 does:
   `tonumber("10", "16")` is `16`.
+- Compiling deeply nested loops and functions takes time in proportion to the
+  size of the script again. The fix for stale captured locals below had made
+  each level of loop-and-closure nesting cost one more pass over everything
+  inside it, so a script under 30 KB could take many seconds to load, outside
+  what `:max_instructions` bounds. Compiled code is unchanged.
 - Line numbers in syntax errors now count a CR, an LF CR pair and a CR LF pair
   as one line break everywhere: in code, after a `--` comment, after `\z` in a
   string and inside long comments (which missed a lone CR). The error line now
