@@ -243,6 +243,13 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   write now reaches the closure's cell, so the closure reads the new value like
   PUC-Lua does (`local x; for i=1,2 do x=i; fns[i]=function() return x end end`
   printed `1,1` instead of `1,2`).
+- A local declared after a loop no longer shares its value with a closure made
+  inside the loop. When a closure captured a `for` loop's variable, or a local
+  of any loop left by `break`, a later local could read that old value, and
+  writing the later local changed what the closure returned. After
+  `for i=1,2 do fns[i]=function() return i end end`, the code
+  `local x=10; local g=function() return x end` made `g()` return `2` instead of
+  `10`.
 - `:max_string_bytes` is now also enforced by `print`, `string.char`,
   `utf8.char` and `debug.traceback`. `print` previously joined all of its
   arguments into one string with no check, so a script could make a write far
