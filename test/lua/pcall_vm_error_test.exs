@@ -290,4 +290,100 @@ defmodule Lua.PcallVMErrorTest do
       end
     end
   end
+
+  describe "a state on an exception" do
+    defp holds_state?(%Lua.VM.State{}), do: true
+    defp holds_state?(%_{} = struct), do: struct |> Map.from_struct() |> holds_state?()
+    defp holds_state?(map) when is_map(map), do: Enum.any?(Map.to_list(map), &holds_state?/1)
+    defp holds_state?(list) when is_list(list), do: Enum.any?(list, &holds_state?/1)
+    defp holds_state?(tuple) when is_tuple(tuple), do: holds_state?(Tuple.to_list(tuple))
+    defp holds_state?(_), do: false
+
+    @failures [
+      "x = = 1",
+      "local x = nil return x.y",
+      "local x = 1e308 return x * 10",
+      "error('x')",
+      "error({})",
+      "assert(false)",
+      "math.log(-1)",
+      "return ('x'):find('[')",
+      "local x = #{1} + {}",
+      "host.boom()",
+      "host.run('x = = 1')",
+      "host.run('error(1)')",
+      "host.run('local x = nil return x.y')",
+      "host.call(function() error('x') end)",
+      "host.call(function() host.run('x = = 1') end)",
+      "for _ = 1, 100000 do end",
+      "local function f() return 1 + f() end return f()"
+    ]
+
+    test "never reaches a host that rescues eval! or call_function!" do
+      lua = [max_instructions: 10_000, max_call_depth: 50] |> lua() |> Lua.put_private(:secret, "held-privately")
+
+      for code <- @failures, code <- both_engines(code) do
+        calls = [
+          fn -> Lua.eval!(lua, code) end,
+          fn ->
+            {[func], lua} = Lua.eval!(lua, "return function() #{code} end", decode: false)
+            Lua.call_function!(lua, func, [])
+          end
+        ]
+
+        for call <- calls do
+          error =
+            try do
+              call.()
+              nil
+            rescue
+              error -> error
+            end
+
+          if error do
+            refute holds_state?(error), code
+            refute inspect(error, limit: :infinity, printable_limit: :infinity) =~ "held-privately", code
+          end
+        end
+      end
+    end
+
+    test "is not in an error returned by call_function/3" do
+      for code <- @failures do
+        try do
+          [max_instructions: 10_000] |> lua() |> Lua.eval!("return function() #{code} end", decode: false)
+        rescue
+          Lua.CompilerException -> :ok
+        else
+          {[func], lua} ->
+            case Lua.call_function(lua, func, []) do
+              {:ok, _, _} -> :ok
+              {:error, error, _} -> refute holds_state?(error), code
+            end
+        end
+      end
+    end
+  end
+
+  describe "work done in a failing nested call returned by call_function/3" do
+    for {name, turns} <- [
+          {"an error", "for _ = 1, 4000 do end error('x')"},
+          {"a syntax error in eval!", "for _ = 1, 4000 do end host.run('x = = 1')"}
+        ] do
+      test "stays charged after #{name}" do
+        code = """
+        for _ = 1, 10 do
+          host.try_call(function() host.call(function() #{unquote(turns)} end) end)
+        end
+        return 'refunded'
+        """
+
+        for code <- both_engines(code) do
+          assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+            Lua.eval!(lua(max_instructions: 10_000), code)
+          end
+        end
+      end
+    end
+  end
 end

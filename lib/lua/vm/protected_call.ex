@@ -55,6 +55,26 @@ defmodule Lua.VM.ProtectedCall do
   def keep_tally(wrapper, cause, %State{running: true}), do: Map.put(wrapper, :__lua_tally__, tally(cause))
   def keep_tally(wrapper, _cause, _state), do: wrapper
 
+  # The state an exception carries is for unwinding inside the library. It holds
+  # everything the script and the host keep in the VM, so it comes off any
+  # exception before that exception is handed to the host.
+  def strip_state(%_{} = exception) do
+    exception
+    |> Map.drop([:__lua_state__, :__lua_tally__])
+    |> clear_state()
+    |> strip_original()
+  end
+
+  def strip_state(term), do: term
+
+  defp clear_state(%{state: %State{}} = exception), do: %{exception | state: nil}
+  defp clear_state(exception), do: exception
+
+  defp strip_original(%{original: original} = exception) when is_exception(original),
+    do: %{exception | original: strip_state(original)}
+
+  defp strip_original(exception), do: exception
+
   # `:state` is the VM's snapshot on its own exceptions. `:__lua_state__` is
   # what the executor attaches to every other exception.
   defp raised_state(%{state: %State{} = state}), do: state
