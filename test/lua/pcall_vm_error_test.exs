@@ -417,6 +417,41 @@ defmodule Lua.PcallVMErrorTest do
     end
   end
 
+  describe "reading a long numeric string" do
+    @calls [
+      "string.sub('abc', p)",
+      "string.sub('abc', 1, p)",
+      "string.byte('abc', p)",
+      "string.rep('a', p)",
+      "string.char(p)",
+      "string.find('abc', 'b', p)",
+      "string.match('abc', 'b', p)",
+      "string.gsub('abc', 'b', 'c', p)"
+    ]
+
+    defp with_numeral(numeral), do: [max_instructions: 10_000] |> lua() |> Lua.set!(["p"], numeral)
+
+    for call <- @calls do
+      test "#{call} is charged to the budget" do
+        lua = with_numeral(String.duplicate(" ", 16_000) <> "1")
+
+        assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+          Lua.eval!(lua, "for i = 1, 100 do local _ = #{unquote(call)} end")
+        end
+      end
+    end
+
+    for call <- ["string.format('%d', p)" | @calls] do
+      test "#{call} stays charged when the string is not a number" do
+        lua = with_numeral(String.duplicate(" ", 16_000) <> "x")
+
+        assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+          Lua.eval!(lua, "for i = 1, 100 do pcall(function() return #{unquote(call)} end) end")
+        end
+      end
+    end
+  end
+
   describe "string.find with a pattern that has no special characters" do
     for {expression, expected} <- [
           {"(''):find(')')", [nil]},

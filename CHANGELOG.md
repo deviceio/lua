@@ -132,7 +132,8 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 - Numeric strings are accepted where Lua 5.3 takes a number: the positions of
   `string.sub`, `byte`, `find` and `match`, the count and separator of
   `string.rep`, the arguments of `string.char`, the limit of `string.gsub` and
-  the numeric specifiers of `string.format`.
+  the numeric specifiers of `string.format`. Converting one counts against
+  `:max_instructions` in proportion to its length.
 - `string.find` with a pattern that holds no special character searches for it
   as text, as Lua 5.3 does: `(''):find(')')` returns `nil` and
   `('a)'):find(')')` returns `2, 2` instead of failing as malformed patterns.

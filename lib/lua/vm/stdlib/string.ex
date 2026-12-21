@@ -50,16 +50,16 @@ defmodule Lua.VM.Stdlib.String do
       "lower" => {:native_func, &string_lower/2},
       "upper" => {:native_func, &string_upper/2},
       "len" => {:native_func, &string_len/2},
-      "sub" => {:native_func, &string_sub/2},
-      "rep" => {:native_func, &string_rep/2},
+      "sub" => charged(&string_sub/2, 1, 2),
+      "rep" => charged(&string_rep/2, 1, 1),
       "reverse" => {:native_func, &string_reverse/2},
-      "byte" => {:native_func, &string_byte/2},
-      "char" => {:native_func, &string_char/2},
+      "byte" => charged(&string_byte/2, 1, 2),
+      "char" => charged(&string_char/2, 0, :all),
       "format" => {:native_func, &string_format/2},
-      "find" => {:native_func, &string_find/2},
-      "match" => {:native_func, &string_match/2},
+      "find" => charged(&string_find/2, 2, 1),
+      "match" => charged(&string_match/2, 2, 1),
       "gmatch" => {:native_func, &string_gmatch/2},
-      "gsub" => {:native_func, &string_gsub/2},
+      "gsub" => charged(&string_gsub/2, 3, 1),
       "packsize" => {:native_func, &string_packsize/2},
       "pack" => {:native_func, &string_pack/2},
       "unpack" => {:native_func, &string_unpack/2}
@@ -77,6 +77,34 @@ defmodule Lua.VM.Stdlib.String do
 
     # Store as the type metatable for strings
     %{state | metatables: Map.put(state.metatables, "string", mt_ref)}
+  end
+
+  # Reading a numeric string costs work in proportion to its length, so the
+  # `count` arguments after the first `skip`, which a function converts to
+  # numbers, are charged before it runs.
+  defp charged(function, skip, count) do
+    {:native_func,
+     fn
+       args, %State{max_instructions: :infinity} = state ->
+         function.(args, state)
+
+       args, state ->
+         case Limits.charge!(state, numeral_bytes(args, skip, count)) do
+           ^state -> function.(args, state)
+           charged -> keep_charge(charged, &function.(args, &1))
+         end
+     end}
+  end
+
+  defp numeral_bytes([_ | rest], skip, count) when skip > 0, do: numeral_bytes(rest, skip - 1, count)
+  defp numeral_bytes(args, _skip, :all), do: string_argument_bytes(args, 0)
+  defp numeral_bytes(args, _skip, count), do: args |> Enum.take(count) |> string_argument_bytes(0)
+
+  # An error raised after a charge must take the charge to whatever traps it.
+  defp keep_charge(state, fun) do
+    fun.(state)
+  rescue
+    e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
   end
 
   # string.lower(s) - converts string to lowercase
@@ -401,15 +429,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.format(formatstring, ...) - formats strings with C-style format specifiers
   defp string_format([fmt | args], state) when is_binary(fmt) do
-    state = charge_format!(state, fmt, args)
-    {segments, state} = compiled_format(fmt, state)
-    # `argn` is the 1-based position of the next value argument. The format
-    # string is arg #1, so the first conversion consumes arg #2; PUC reports a
-    # missing value against this index ("bad argument #2 ... (no value)").
-    {[render_format(segments, args, [], 2, 0, state.max_string_bytes)], state}
-  rescue
-    e in Lua.VM.RuntimeError ->
-      reraise e, __STACKTRACE__
+    keep_charge(charge_format!(state, fmt, args), &render_charged_format(&1, fmt, args))
   end
 
   defp string_format([other | _], _state) do
@@ -418,6 +438,14 @@ defmodule Lua.VM.Stdlib.String do
 
   defp string_format([], _state) do
     raise_arg_expected(1, "format")
+  end
+
+  defp render_charged_format(state, fmt, args) do
+    {segments, state} = compiled_format(fmt, state)
+    # `argn` is the 1-based position of the next value argument. The format
+    # string is arg #1, so the first conversion consumes arg #2; PUC reports a
+    # missing value against this index ("bad argument #2 ... (no value)").
+    {[render_format(segments, args, [], 2, 0, state.max_string_bytes)], state}
   end
 
   defp charge_format!(%State{max_instructions: :infinity} = state, _fmt, _args), do: state
