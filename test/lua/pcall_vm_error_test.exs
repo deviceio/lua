@@ -450,6 +450,36 @@ defmodule Lua.PcallVMErrorTest do
         end
       end
     end
+
+    test "a rejected base given as a long string stays charged" do
+      lua = with_numeral(String.duplicate(" ", 16_000) <> "x")
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        Lua.eval!(lua, "for i = 1, 100 do pcall(function() return tonumber('1', p) end) end")
+      end
+    end
+
+    for init <- [1, 2] do
+      test "a long pattern searched for from #{init} in an empty string is bounded" do
+        lua = with_numeral(String.duplicate("a", 16_000))
+        code = "for i = 1, 100 do assert(string.find('', p, #{unquote(init)}) == nil) end"
+
+        # From 2 the position is past the string, so the pattern is never read.
+        if unquote(init) == 1 do
+          assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn -> Lua.eval!(lua, code) end
+        else
+          assert {[], _lua} = Lua.eval!(lua, code)
+        end
+      end
+    end
+
+    test "a long malformed pattern stays charged" do
+      lua = with_numeral(String.duplicate("a", 16_000) <> "[")
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        Lua.eval!(lua, "for i = 1, 100 do pcall(string.find, '', p) end")
+      end
+    end
   end
 
   describe "string.find with a pattern that has no special characters" do

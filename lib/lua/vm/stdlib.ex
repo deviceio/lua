@@ -129,7 +129,14 @@ defmodule Lua.VM.Stdlib do
   defp lua_tonumber([value | base], state) do
     # Both the value and a base written as a string are scanned.
     state = Limits.charge!(state, parsed_bytes(value) + parsed_bytes(List.first(base)))
+    charged_tonumber(value, base, state)
+  end
+
+  # Separate from the charge so that a rejected argument stays paid for.
+  defp charged_tonumber(value, base, state) do
     {[tonumber(value, base)], state}
+  rescue
+    e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
   end
 
   defp parsed_bytes(value) when is_binary(value), do: byte_size(value)

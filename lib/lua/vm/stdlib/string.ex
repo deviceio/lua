@@ -1170,46 +1170,13 @@ defmodule Lua.VM.Stdlib.String do
 
     init = init_argument(init)
 
-    # Like PUC-Lua's `str_find_aux`, a pattern with nothing to interpret is
-    # searched for as text, so a lone ")" is found rather than rejected.
-    if (plain != nil and plain != false) or not String.contains?(pattern, @pattern_specials) do
-      # Plain substring search
-      len = byte_size(s)
-
-      if init > len + 1 do
-        {[nil], state}
-      else
-        search_pos =
-          cond do
-            init > 0 -> init - 1
-            init < 0 -> max(len + init, 0)
-            true -> 0
-          end
-
-        state = Limits.charge!(state, len - search_pos + byte_size(pattern))
-
-        # `:binary.match/3` has no empty needle: it is found where the search starts.
-        found =
-          if pattern == "",
-            do: {search_pos, 0},
-            else: :binary.match(s, pattern, scope: {search_pos, len - search_pos})
-
-        case found do
-          {start, found_len} ->
-            {[start + 1, start + found_len], state}
-
-          :nomatch ->
-            {[nil], state}
-        end
-      end
+    # A position past the end finds nothing, and the pattern is never read.
+    if init > byte_size(s) + 1 do
+      {[nil], state}
     else
-      case Pattern.find(s, pattern, init, state) do
-        {{start, stop, captures}, state} ->
-          {[start, stop | captures], state}
-
-        {:nomatch, state} ->
-          {[nil], state}
-      end
+      plain = plain != nil and plain != false
+      state = Limits.charge!(state, byte_size(pattern))
+      keep_charge(state, &find_from(s, pattern, init, plain, &1))
     end
   end
 
@@ -1221,6 +1188,45 @@ defmodule Lua.VM.Stdlib.String do
   defp string_find([_, other | _], _state), do: raise_string_expected(2, "find", other)
 
   defp string_find([], _state), do: raise_arg_expected(1, "find")
+
+  defp find_from(s, pattern, init, plain, state) do
+    # Like PUC-Lua's `str_find_aux`, a pattern with nothing to interpret is
+    # searched for as text, so a lone ")" is found rather than rejected.
+    if plain or not String.contains?(pattern, @pattern_specials) do
+      len = byte_size(s)
+
+      search_pos =
+        cond do
+          init > 0 -> init - 1
+          init < 0 -> max(len + init, 0)
+          true -> 0
+        end
+
+      state = Limits.charge!(state, len - search_pos)
+
+      # `:binary.match/3` has no empty needle: it is found where the search starts.
+      found =
+        if pattern == "",
+          do: {search_pos, 0},
+          else: :binary.match(s, pattern, scope: {search_pos, len - search_pos})
+
+      case found do
+        {start, found_len} ->
+          {[start + 1, start + found_len], state}
+
+        :nomatch ->
+          {[nil], state}
+      end
+    else
+      case Pattern.find(s, pattern, init, state) do
+        {{start, stop, captures}, state} ->
+          {[start, stop | captures], state}
+
+        {:nomatch, state} ->
+          {[nil], state}
+      end
+    end
+  end
 
   # string.match(s, pattern [, init])
   defp string_match([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
