@@ -80,8 +80,9 @@ defmodule Lua.RuntimeException do
     # (issue #384); freezing their rendered message here would bake in escape
     # codes from the TTY-attached VM process and leak them into log sinks.
     %__MODULE__{
-      # The VM state riding on the exception is internal.
-      original: ProtectedCall.strip_state(error),
+      # The VM state riding on the exception is internal. The outermost call
+      # takes it off the rest of a wrapped chain.
+      original: ProtectedCall.strip_outer_state(error),
       kind: kind,
       value: kind && ProtectedCall.error_value(error),
       line: line,
@@ -95,6 +96,8 @@ defmodule Lua.RuntimeException do
   # source location so a log line carries the "where" without a multi-line
   # block. The rich render lives in `format/1`.
   @impl true
+  def message(%__MODULE__{original: %__MODULE__{} = inner} = e), do: wrapped_message(inner, [location_suffix(e)])
+
   def message(%__MODULE__{original: original} = e) when is_exception(original) do
     prefix_message(Exception.message(original)) <> location_suffix(e)
   end
@@ -171,6 +174,14 @@ defmodule Lua.RuntimeException do
       error_kind: nil
     }
   end
+
+  # Nested host callbacks wrap one of these in another at every level, and each
+  # wrapper only adds its location. Rendering level by level would copy the
+  # whole message once per level, so collect the locations and join them once.
+  defp wrapped_message(%__MODULE__{original: %__MODULE__{} = inner} = e, suffixes),
+    do: wrapped_message(inner, [location_suffix(e) | suffixes])
+
+  defp wrapped_message(innermost, suffixes), do: IO.iodata_to_binary([Exception.message(innermost) | suffixes])
 
   defp location_suffix(%__MODULE__{source: source, line: line}) when not is_nil(source) and not is_nil(line),
     do: " (at #{source}:#{line})"
