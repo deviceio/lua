@@ -149,6 +149,13 @@ defmodule Lua.VM.Stdlib.Pattern do
     end
   end
 
+  @doc """
+  What a further call of an exhausted iterator costs, for a caller that has
+  dropped the iterator: nothing, unless the budget is already overspent.
+  """
+  @spec gmatch_exhausted(State.t()) :: State.t()
+  def gmatch_exhausted(%State{} = state), do: settle!(available_fuel(state), state)
+
   # Lua 5.3 §6.4 (`string.gmatch`): a leading `^` does not work as an anchor
   # (it would prevent the iteration). PUC-Lua's gmatch_aux never strips
   # it, so `match` sees it as an ordinary character — recompile the
@@ -241,7 +248,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   # (Lua 5.3 §6.4.1), so gsub performs at most one replacement there and
   # keeps the remainder untouched — PUC-Lua str_gsub's `anchor` flag makes
   # its scan loop run exactly once. An unanchored pattern scans every
-  # position via gsub_from/12.
+  # position via gsub_from/13.
 
   defp do_gsub(subject, true, _pattern, _repl, max_n, state, fuel) when max_n != nil and max_n <= 0 do
     {subject, 0, state, fuel}
@@ -253,7 +260,7 @@ defmodule Lua.VM.Stdlib.Pattern do
         whole_match = binary_part(subject, 0, end_pos)
         {replacement, state, fuel} = apply_replacement(repl, whole_match, captures, 0, state, fuel)
         rest = binary_part(subject, end_pos, byte_size(subject) - end_pos)
-        finish_gsub([replacement], rest, byte_size(replacement), 1, state, fuel)
+        finish_gsub([replacement], rest, byte_size(rest), byte_size(replacement), 1, state, fuel)
 
       fuel ->
         {subject, 0, state, fuel}
@@ -261,7 +268,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   end
 
   defp do_gsub(subject, false, pattern, repl, max_n, state, fuel) do
-    gsub_from(subject, 0, byte_size(subject), pattern, repl, max_n, 0, [], 0, state, false, fuel)
+    gsub_from(subject, 0, byte_size(subject), pattern, repl, max_n, 0, [], 0, state, false, fuel, 0)
   end
 
   # Lua 5.3.3+ semantics: an empty match that starts where the *previous*
@@ -274,73 +281,78 @@ defmodule Lua.VM.Stdlib.Pattern do
   # the next iteration is allowed to fire an empty match only after we've
   # advanced past that boundary.
   #
-  # `size` is the byte count accumulated in `acc`. Replacements can grow the
-  # result without bound relative to the subject, so it is checked against
-  # the string ceiling as each one is produced (see apply_replacement/6) and
-  # once more, with the unmatched remainder, before the result is built.
+  # Unmatched bytes are not copied into `acc` one at a time: `kept` is where
+  # the current run of them starts, and the run is taken as one slice of the
+  # subject when a replacement or the end of the scan closes it.
+  #
+  # `size` is the byte count of the result up to `pos`, the pending run
+  # included. Replacements can grow the result without bound relative to the
+  # subject, so it is checked against the string ceiling as each one is
+  # produced (see apply_replacement/6) and once more, with the unscanned
+  # remainder, before the result is built.
   #
   # A stop value raises here with the latest `state`, keeping the heap
   # effects of earlier replacement callbacks.
 
-  defp gsub_from(subject, pos, len, _pattern, _repl, max_n, count, acc, size, state, _skip_empty?, fuel)
+  defp gsub_from(subject, pos, len, _pattern, _repl, max_n, count, acc, size, state, _skip_empty?, fuel, kept)
        when pos > len or (max_n != nil and count >= max_n) do
-    # Append remaining subject (clamp pos so we never read past end_of_string)
-    remaining =
-      if pos < len, do: binary_part(subject, pos, len - pos), else: ""
+    # Clamp pos so we never count past end_of_string.
+    unscanned = if pos < len, do: len - pos, else: 0
 
-    finish_gsub(acc, remaining, size, count, state, fuel)
+    finish_gsub(acc, binary_part(subject, kept, len - kept), unscanned, size, count, state, fuel)
   end
 
-  defp gsub_from(subject, pos, len, pattern, repl, max_n, count, acc, size, state, skip_empty?, fuel) do
+  defp gsub_from(subject, pos, len, pattern, repl, max_n, count, acc, size, state, skip_empty?, fuel, kept) do
     case match_pattern(subject, pos, pattern, fuel) do
       {:match, end_pos, _captures, fuel} when skip_empty? and end_pos == pos ->
         # Empty match immediately after a previous match — skip without
         # replacing, advance by one byte (or terminate at end of subject).
         if pos < len do
-          char = <<:binary.at(subject, pos)>>
-          gsub_from(subject, pos + 1, len, pattern, repl, max_n, count, [char | acc], size + 1, state, false, fuel)
+          gsub_from(subject, pos + 1, len, pattern, repl, max_n, count, acc, size + 1, state, false, fuel, kept)
         else
-          finish_gsub(acc, "", size, count, state, fuel)
+          finish_gsub(acc, binary_part(subject, kept, len - kept), 0, size, count, state, fuel)
         end
 
       {:match, end_pos, captures, fuel} ->
-        if max_n != nil and count >= max_n do
-          remaining = binary_part(subject, pos, len - pos)
-          finish_gsub(acc, remaining, size, count, state, fuel)
-        else
-          whole_match = binary_part(subject, pos, max(end_pos - pos, 0))
-          {replacement, state, fuel} = apply_replacement(repl, whole_match, captures, size, state, fuel)
-          empty_match? = end_pos == pos
-          next_pos = if empty_match?, do: pos + 1, else: end_pos
-          prefix = if empty_match? and pos < len, do: <<:binary.at(subject, pos)>>, else: ""
+        whole_match = binary_part(subject, pos, max(end_pos - pos, 0))
+        {replacement, state, fuel} = apply_replacement(repl, whole_match, captures, size, state, fuel)
+        acc = if kept < pos, do: [replacement, binary_part(subject, kept, pos - kept) | acc], else: [replacement | acc]
+        empty_match? = end_pos == pos
 
-          # Only flag skip on the next iteration if THIS match was non-empty
-          # — the skip-empty rule guards against an empty match that fires
-          # immediately on the boundary of a prior non-empty match (see
-          # Lua 5.3.3 changelog). Empty matches that already advanced via
-          # `prefix` don't trigger the guard.
-          gsub_from(
-            subject,
-            next_pos,
-            len,
-            pattern,
-            repl,
-            max_n,
-            count + 1,
-            [prefix, replacement | acc],
-            size + byte_size(replacement) + byte_size(prefix),
-            state,
-            not empty_match?,
-            fuel
-          )
-        end
+        # An empty match advances by one byte, which opens the next run.
+        {next_pos, kept, stepped} =
+          cond do
+            not empty_match? -> {end_pos, end_pos, 0}
+            pos < len -> {pos + 1, pos, 1}
+            true -> {pos + 1, pos, 0}
+          end
+
+        # Only flag skip on the next iteration if THIS match was non-empty
+        # — the skip-empty rule guards against an empty match that fires
+        # immediately on the boundary of a prior non-empty match (see
+        # Lua 5.3.3 changelog). Empty matches that already advanced by a
+        # byte don't trigger the guard.
+        gsub_from(
+          subject,
+          next_pos,
+          len,
+          pattern,
+          repl,
+          max_n,
+          count + 1,
+          acc,
+          size + byte_size(replacement) + stepped,
+          state,
+          not empty_match?,
+          fuel,
+          kept
+        )
 
       fuel when is_fuel_left(fuel) ->
         if pos < len do
-          char = <<:binary.at(subject, pos)>>
-          gsub_from(subject, pos + 1, len, pattern, repl, max_n, count, [char | acc], size + 1, state, false, fuel)
+          gsub_from(subject, pos + 1, len, pattern, repl, max_n, count, acc, size + 1, state, false, fuel, kept)
         else
-          finish_gsub(acc, "", size, count, state, fuel)
+          finish_gsub(acc, binary_part(subject, kept, len - kept), 0, size, count, state, fuel)
         end
 
       stop ->
@@ -348,12 +360,14 @@ defmodule Lua.VM.Stdlib.Pattern do
     end
   end
 
-  defp finish_gsub(acc, remaining, size, count, state, fuel) do
-    result_size = size + byte_size(remaining)
+  # `tail` closes the result; `unscanned` is how many of its bytes `size` does
+  # not count yet.
+  defp finish_gsub(acc, tail, unscanned, size, count, state, fuel) do
+    result_size = size + unscanned
     check_result_size!(result_size, state)
 
     case fuel - result_size do
-      fuel when is_fuel_left(fuel) -> {IO.iodata_to_binary([Enum.reverse(acc), remaining]), count, state, fuel}
+      fuel when is_fuel_left(fuel) -> {IO.iodata_to_binary([Enum.reverse(acc), tail]), count, state, fuel}
       overdrawn -> settle!(overdrawn, state)
     end
   end

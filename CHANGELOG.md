@@ -252,6 +252,10 @@ you stored outside the running node, for example with
   now a merge sort, so a comparator with side effects sees the pairs in a
   different order (#447).
 - `string.gmatch` matches lazily, one match per iteration (#447).
+- A `string.gmatch` loop that runs to the end is faster, and its iterator is
+  then dropped from the state, so a script that runs many such loops in one
+  evaluation does not slow down as it goes. `string.gsub` copies each
+  unmatched stretch of the subject once instead of byte by byte (#490).
 - A top-level `Lua.call_function/3` or `call_function!/3` starts from a fresh
   `:max_instructions` budget, like `Lua.eval!/2`, so a host that keeps one
   `%Lua{}` can call it any number of times. A call made from a host function
