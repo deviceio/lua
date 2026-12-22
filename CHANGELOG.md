@@ -130,10 +130,6 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   returned, not one captured in a callback.
 
 ### Fixed
-- `Exception.message/1` on an error that left nested host callbacks
-  (`Lua.call_function!/3` inside a host function, again and again) takes time
-  in proportion to the depth. It grew with the square of the depth, and took
-  seconds from about 25,000 levels. The message itself is unchanged.
 - An error the VM or the standard library raises now reaches `pcall` and
   `xpcall` with its own message instead of `error in host function`: float
   overflow in `+`, `-`, `*`, `/` and `//` ("bad argument in arithmetic
@@ -339,6 +335,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   no longer stays in the state, so a script that runs many `gmatch` loops in
   one evaluation does not slow down as it goes, and `gsub` copies each
   unmatched stretch of the subject once instead of byte by byte.
+- `Exception.message/1` on an error that left nested host callbacks
+  (`Lua.call_function!/3` inside a host function, again and again) takes time
+  in proportion to the depth. It grew with the square of the depth, and took
+  seconds from about 25,000 levels. The message itself is unchanged.
 
 ## [1.0.2] - 2026-07-28
 
