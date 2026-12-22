@@ -2574,21 +2574,33 @@ defmodule Lua.VM.Dispatcher do
   # every iteration (a `t[k] = v` write, an `__index` read) rebuilds the
   # struct once. Under a finite budget each tick advances the tally, so each
   # crossing after a tick re-stamps it.
+  #
+  # Comparing two frame stacks costs as much as they are deep whenever they are
+  # not the same term, so they are compared only at a shallow depth. Deeper
+  # than that the struct is rebuilt, which costs the same at any depth. A
+  # crossing must never do work that grows with the depth: recursion through a
+  # native callback crosses once per level, and the instruction budget would
+  # then take quadratic time to run out. The depths are compared first, and a
+  # stack holds at most one frame per level of depth.
+  @max_compared_depth 64
+
   @compile {:inline, sync: 3, sync: 4}
   defp sync(
-         %{call_stack: call_stack, call_depth: call_depth, instruction_count: recorded} = state,
+         %{call_depth: call_depth, call_stack: recorded_stack, instruction_count: recorded} = state,
          call_stack,
          call_depth,
          instruction_count
        )
-       when recorded >= instruction_count, do: state
+       when call_depth <= @max_compared_depth and recorded >= instruction_count and recorded_stack === call_stack,
+       do: state
 
   defp sync(%{instruction_count: recorded} = state, call_stack, call_depth, instruction_count) do
     %{state | call_stack: call_stack, call_depth: call_depth, instruction_count: max(recorded, instruction_count)}
   end
 
   # Control fields only, for `tick/4`: `State.tick!/2` stamps the tally itself.
-  defp sync(%{call_stack: call_stack, call_depth: call_depth} = state, call_stack, call_depth), do: state
+  defp sync(%{call_depth: call_depth, call_stack: recorded_stack} = state, call_stack, call_depth)
+       when call_depth <= @max_compared_depth and recorded_stack === call_stack, do: state
 
   defp sync(state, call_stack, call_depth) do
     %{state | call_stack: call_stack, call_depth: call_depth}

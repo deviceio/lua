@@ -130,6 +130,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   returned, not one captured in a callback.
 
 ### Fixed
+- Recursion that writes to a table at each level, or that passes through
+  `__index`, `__newindex`, or an arithmetic, comparison, concatenation or length
+  metamethod, takes time in proportion to its depth. In 1.0.2 the time grew with
+  the square of the depth.
 - An error the VM or the standard library raises now reaches `pcall` and
   `xpcall` with its own message instead of `error in host function`: float
   overflow in `+`, `-`, `*`, `/` and `//` ("bad argument in arithmetic
