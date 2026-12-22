@@ -49,6 +49,12 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [Unreleased]
 
+### Fixed
+
+- The "decimal escape too large" syntax error is now always valid UTF-8, so
+  printing or logging it no longer raises. Invalid bytes in the quoted source
+  appear as `\ddd` escapes.
+
 ## [1.1.0] - 2026-12-22
 
 This release makes the VM safer for scripts you don't trust. Size caps are on

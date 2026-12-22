@@ -58,6 +58,25 @@ defmodule Lua.Parser.LexerErrorsAndLineEndingsTest do
       assert message =~ ~S|decimal escape too large near '"ab\300"'|
     end
 
+    # `luac` prints the offending bytes raw. These messages are Elixir strings,
+    # so a byte that is not valid UTF-8 is written as a `\ddd` escape instead.
+    test "escapes bytes that are not valid UTF-8 in the quoted text" do
+      for {code, message} <- [
+            {~S|return "\xC8\256"|, ~S|decimal escape too large near '"\200\256"'|},
+            {"return \"\xC8\\256\"", ~S|decimal escape too large near '"\200\256"'|},
+            {~S|return "\256é"|, ~S|decimal escape too large near '"\256\195'|},
+            {~S|return "é\256"|, ~S|decimal escape too large near '"é\256"'|}
+          ] do
+        assert {1, ^message} = error_line_and_message(code), inspect(code)
+        assert {:error, formatted} = Parser.parse(code)
+        assert String.valid?(formatted)
+
+        error = assert_raise Lua.CompilerException, fn -> Lua.eval!(Lua.new(), code) end
+        assert String.valid?(Exception.message(error))
+        assert String.valid?(Lua.format_exception(error))
+      end
+    end
+
     test "escapes within range still compile" do
       lua = Lua.new()
       assert {[<<255, ?6>>], _} = Lua.eval!(lua, ~S|return "\2556"|)
