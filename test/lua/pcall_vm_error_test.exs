@@ -365,6 +365,20 @@ defmodule Lua.PcallVMErrorTest do
     end
   end
 
+  describe "writes made by a nested eval! before a host-facing error" do
+    @nested "n = 0 pcall(host.run, 'n = 1 load(\\'x\\')') return n"
+
+    for opts <- [[], [max_instructions: 10_000]] do
+      test "are kept by the enclosing pcall with #{inspect(opts)}" do
+        lua = lua(unquote(opts))
+        for code <- both_engines(@nested), do: assert({[1], _} = Lua.eval!(lua, code))
+
+        {[func], lua} = Lua.eval!(lua, "return function() #{@nested} end", decode: false)
+        assert {:ok, [1], _} = Lua.call_function(lua, func, [])
+      end
+    end
+  end
+
   describe "work done in a failing nested call returned by call_function/3" do
     for {name, turns} <- [
           {"an error", "for _ = 1, 4000 do end error('x')"},
