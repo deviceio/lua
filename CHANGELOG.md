@@ -49,7 +49,7 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-12-21
+## [1.1.0] - 2026-12-22
 
 Read the three "Breaking" groups below before upgrading. Scripts, limits or
 host code that worked on 1.0.2 can now raise. Also recompile any `Lua.Chunk`
@@ -318,6 +318,10 @@ you stored outside the running node, for example with
   closure made inside the loop had captured. After
   `for i=1,2 do fns[i]=function() return i end end`, `local x=10` followed by
   a closure returning `x` gave `2` instead of `10` (#479).
+- Recursion that writes to a table at each level, or that passes through
+  `__index`, `__newindex`, or an arithmetic, comparison, concatenation or length
+  metamethod, takes time in proportion to its depth. In 1.0.2 the time grew with
+  the square of the depth (#492).
 
 #### Standard library and host API
 
@@ -381,6 +385,10 @@ you stored outside the running node, for example with
   the nested call are lost too, as in 1.0.2, with one exception that also
   matches 1.0.2: a nested `Lua.eval!/3` keeps them when the error is a
   `Lua.RuntimeException` from a host function or from `load` (#483, #489).
+- `Exception.message/1` on an error that left nested host callbacks
+  (`Lua.call_function!/3` inside a host function, again and again) takes time
+  in proportion to the depth. It grew with the square of the depth, and took
+  about 5 seconds at 50,000 levels. The message itself is unchanged (#493).
 
 #### Sandbox limits
 
