@@ -54,6 +54,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 - The "decimal escape too large" syntax error is now always valid UTF-8, so
   printing or logging it no longer raises. Invalid bytes in the quoted source
   appear as `\ddd` escapes.
+- `Lua.AST.PrettyPrinter` output parses again when a string, table or other
+  literal is called, indexed or used as a method receiver: it now prints
+  `("abc"):upper()`, and keeps a statement that starts with `(` separate from
+  the one before it.
 
 ## [1.1.0] - 2026-12-22
 
