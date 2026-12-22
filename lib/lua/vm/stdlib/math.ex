@@ -37,6 +37,7 @@ defmodule Lua.VM.Stdlib.Math do
   import Bitwise
 
   alias Lua.VM.ArgumentError
+  alias Lua.VM.Limits
   alias Lua.VM.Numeric
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Util
@@ -106,9 +107,20 @@ defmodule Lua.VM.Stdlib.Math do
     raise ArgumentError.value_expected("math.abs", 1)
   end
 
+  # The BEAM has no NaN or infinity, so a computation that would return one in
+  # C Lua raises `ArithmeticError` here.
+  defp float_result!(function_name, arg_num, fun) do
+    fun.()
+  rescue
+    ArithmeticError ->
+      reraise ArgumentError,
+              [function_name: function_name, arg_num: arg_num, details: "number out of range"],
+              __STACKTRACE__
+  end
+
   # math.acos(x)
   defp math_acos([x], state) when is_number(x) do
-    {[:math.acos(x / 1)], state}
+    {[float_result!("math.acos", 1, fn -> :math.acos(x / 1) end)], state}
   end
 
   defp math_acos([x | _], _state) do
@@ -125,7 +137,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.asin(x)
   defp math_asin([x], state) when is_number(x) do
-    {[:math.asin(x / 1)], state}
+    {[float_result!("math.asin", 1, fn -> :math.asin(x / 1) end)], state}
   end
 
   defp math_asin([x | _], _state) do
@@ -211,7 +223,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.deg(x) — radians to degrees
   defp math_deg([x], state) when is_number(x) do
-    {[x / 1 * (180.0 / :math.pi())], state}
+    {[float_result!("math.deg", 1, fn -> x / 1 * (180.0 / :math.pi()) end)], state}
   end
 
   defp math_deg([x | _], _state) do
@@ -245,7 +257,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.exp(x)
   defp math_exp([x], state) when is_number(x) do
-    {[:math.exp(x / 1)], state}
+    {[float_result!("math.exp", 1, fn -> :math.exp(x / 1) end)], state}
   end
 
   defp math_exp([x | _], _state) do
@@ -359,11 +371,13 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.log(x [, base])
   defp math_log([x], state) when is_number(x) do
-    {[:math.log(x / 1)], state}
+    {[float_result!("math.log", 1, fn -> :math.log(x / 1) end)], state}
   end
 
   defp math_log([x, base], state) when is_number(x) and is_number(base) do
-    result = :math.log(x / 1) / :math.log(base / 1)
+    log_x = float_result!("math.log", 1, fn -> :math.log(x / 1) end)
+    # A base of 1, or one that has no logarithm, is the second argument's fault.
+    result = float_result!("math.log", 2, fn -> log_x / :math.log(base / 1) end)
     {[result], state}
   end
 
@@ -388,7 +402,9 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.max(x, ...)
-  defp math_max(args, state) when length(args) > 0 do
+  defp math_max([_ | _] = args, state) do
+    state = Limits.charge_elements!(state, args)
+
     if Enum.all?(args, &is_number/1) do
       {[Enum.max(args)], state}
     else
@@ -408,7 +424,9 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.min(x, ...)
-  defp math_min(args, state) when length(args) > 0 do
+  defp math_min([_ | _] = args, state) do
+    state = Limits.charge_elements!(state, args)
+
     if Enum.all?(args, &is_number/1) do
       {[Enum.min(args)], state}
     else
@@ -429,13 +447,13 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.random([m [, n]])
   defp math_random([], state) do
-    # Returns a float in [0, 1)
-    {[:rand.uniform()], state}
+    {float, rand_state} = :rand.uniform_s(generator(state))
+    {[float], %{state | rand_state: rand_state}}
   end
 
   defp math_random([m], state) when is_integer(m) and m > 0 do
-    # Returns an integer in [1, m]
-    {[:rand.uniform(m)], state}
+    {integer, rand_state} = :rand.uniform_s(m, generator(state))
+    {[integer], %{state | rand_state: rand_state}}
   end
 
   # Lua 5.3 §6.7: the interval `[m, n]` is too large when its span `n - m`
@@ -449,9 +467,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   defp math_random([m, n], state) when is_integer(m) and is_integer(n) and m <= n do
-    # Returns an integer in [m, n]
-    range = n - m + 1
-    {[m + :rand.uniform(range) - 1], state}
+    {offset, rand_state} = :rand.uniform_s(n - m + 1, generator(state))
+    {[m + offset - 1], %{state | rand_state: rand_state}}
   end
 
   defp math_random([m, n | _], _state) when is_integer(m) and is_integer(n) do
@@ -478,13 +495,11 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.randomseed(x [, y])
   defp math_randomseed([x], state) when is_integer(x) do
-    :rand.seed(:exsss, {x, 0, 0})
-    {[], state}
+    {[], seed_generator(state, {x, 0, 0})}
   end
 
   defp math_randomseed([x, y], state) when is_integer(x) and is_integer(y) do
-    :rand.seed(:exsss, {x, y, 0})
-    {[], state}
+    {[], seed_generator(state, {x, y, 0})}
   end
 
   defp math_randomseed([x, y | _], _state) when is_integer(x) do
@@ -507,6 +522,16 @@ defmodule Lua.VM.Stdlib.Math do
     raise ArgumentError.value_expected("math.randomseed", 1)
   end
 
+  defp seed_generator(state, seed), do: %{state | rand_state: :rand.seed_s(:exsss, seed)}
+
+  defp generator(%State{rand_state: nil}), do: :rand.seed_s(:exsss, unpredictable_seed())
+  defp generator(%State{rand_state: rand_state}), do: rand_state
+
+  defp unpredictable_seed do
+    <<a::64, b::64, c::64>> = :crypto.strong_rand_bytes(24)
+    {a, b, c}
+  end
+
   # math.sin(x)
   defp math_sin([x], state) when is_number(x) do
     {[:math.sin(x / 1)], state}
@@ -526,7 +551,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   # math.sqrt(x)
   defp math_sqrt([x], state) when is_number(x) do
-    {[:math.sqrt(x / 1)], state}
+    {[float_result!("math.sqrt", 1, fn -> :math.sqrt(x / 1) end)], state}
   end
 
   defp math_sqrt([x | _], _state) do
@@ -561,15 +586,17 @@ defmodule Lua.VM.Stdlib.Math do
   # math.tointeger(x). Returns x as an integer when it has an exact integer
   # value within the signed 64-bit range, otherwise nil. Strings are coerced
   # via the standard numeric-string rules (Lua 5.3 `lua_tointegerx`).
-  defp math_tointeger([x], state) when is_integer(x) do
+  defp math_tointeger([x | _], state) when is_integer(x) do
     {[x], state}
   end
 
-  defp math_tointeger([x], state) when is_float(x) do
+  defp math_tointeger([x | _], state) when is_float(x) do
     {[float_to_integer_or_nil(x)], state}
   end
 
-  defp math_tointeger([x], state) when is_binary(x) do
+  defp math_tointeger([x | _], state) when is_binary(x) do
+    state = Limits.charge!(state, byte_size(x))
+
     case Value.parse_number(x) do
       n when is_integer(n) -> {[n], state}
       n when is_float(n) -> {[float_to_integer_or_nil(n)], state}
@@ -577,7 +604,7 @@ defmodule Lua.VM.Stdlib.Math do
     end
   end
 
-  defp math_tointeger([_x], state) do
+  defp math_tointeger([_x | _], state) do
     {[nil], state}
   end
 
@@ -595,15 +622,19 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.type(x)
-  defp math_type([x], state) when is_integer(x) do
+  defp math_type([x | _], state) when is_integer(x) do
     {["integer"], state}
   end
 
-  defp math_type([x], state) when is_float(x) do
+  defp math_type([x | _], state) when is_float(x) do
     {["float"], state}
   end
 
-  defp math_type([_x], state) do
+  defp math_type([:nan | _], state) do
+    {["float"], state}
+  end
+
+  defp math_type([_x | _], state) do
     {[nil], state}
   end
 

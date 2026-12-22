@@ -19,8 +19,9 @@ defmodule Lua.VM.State do
   defstruct call_stack: [],
             # Call depth tracked as an O(1) counter that moves in lockstep
             # with `call_stack` — `length(call_stack)` would be O(depth) per
-            # call. `max_call_depth` bounds it; `:infinity` (the default)
-            # means no limit. See `check_call_depth!/1`.
+            # call — plus host calls into Lua, which push no frame (see
+            # `charge_call!/1`). `max_call_depth` bounds it; `:infinity` (the
+            # default) means no limit. See `check_call_depth!/1`.
             call_depth: 0,
             max_call_depth: :infinity,
             # `Lua.VM.GC` refuses to collect while host entry points are active.
@@ -33,6 +34,8 @@ defmodule Lua.VM.State do
             # cap so an allocation bomb is refused deterministically instead
             # of racing the GC-time heap check.
             max_string_bytes: Limits.max_string_bytes(),
+            # Read only when decoding results to Elixir, never by the executor.
+            max_decode_nodes: Limits.max_decode_nodes(),
             # `max_instructions` is the configured instruction ceiling; `:infinity`
             # (the default) means no limit. The running tally is NOT stored
             # here on the per-opcode hot path — it is threaded as a parameter
@@ -42,12 +45,17 @@ defmodule Lua.VM.State do
             max_instructions: :infinity,
             # `instruction_count` carries the running tally ACROSS engine boundaries
             # only. The interpreter and dispatcher each thread their tally as
-            # a loop parameter; at an `Executor`↔`Dispatcher` hand-off (where
-            # the struct is already rebuilt to push a call frame) the crossing
-            # engine writes its tally here and the entered engine seeds from
-            # it, so the budget spans a chain that alternates engines instead
-            # of resetting at each boundary. Never written per opcode.
+            # a loop parameter and stamp it here before leaving the loop; the
+            # higher of the two is live (see `stamp_tally/2`). Never written
+            # per opcode.
             instruction_count: 0,
+            max_table_elements: Limits.max_element_count(),
+            # `true` while Lua code is running on this state (set by
+            # `Lua.VM.execute/3` and by a top-level `Lua.call_function/3`).
+            # A host callback re-entering Lua sees it and keeps charging the
+            # running evaluation's budget; a call made with it `false` is a
+            # new top-level evaluation and starts from a fresh budget.
+            running: false,
             metatables: %{},
             upvalue_cells: %{},
             open_upvalues: %{},
@@ -72,7 +80,10 @@ defmodule Lua.VM.State do
             # scanned and spec-parsed once, not every call. Threaded in the
             # struct (not ETS/process dictionary) to preserve value semantics;
             # bounded in `Lua.VM.Stdlib.String`.
-            format_cache: %{}
+            format_cache: %{},
+            # Seeded on first draw: a seed set here would be shared by every
+            # VM built from the memoized bootstrap template.
+            rand_state: nil
 
   @type t :: %__MODULE__{
           call_stack: list(),
@@ -80,8 +91,11 @@ defmodule Lua.VM.State do
           max_call_depth: pos_integer() | :infinity,
           entry_depth: non_neg_integer(),
           max_string_bytes: pos_integer() | :infinity,
+          max_decode_nodes: pos_integer() | :infinity,
           max_instructions: pos_integer() | :infinity,
           instruction_count: non_neg_integer(),
+          max_table_elements: pos_integer() | :infinity,
+          running: boolean(),
           metatables: map(),
           upvalue_cells: map(),
           tables: %{optional(non_neg_integer()) => Table.t()},
@@ -98,7 +112,8 @@ defmodule Lua.VM.State do
             userdata_from: non_neg_integer(),
             major_at: non_neg_integer()
           },
-          format_cache: %{optional(binary()) => list()}
+          format_cache: %{optional(binary()) => list()},
+          rand_state: :rand.state() | nil
         }
 
   @doc """
@@ -147,8 +162,8 @@ defmodule Lua.VM.State do
   this one call. When a finite budget is set it increments the tally and,
   once the new tally reaches `max_instructions`, raises a catchable Lua
   `"instruction budget exceeded"` runtime error. The clauses are ordered so
-  both the `:infinity` and under-budget cases resolve in a single
-  function-head match.
+  both the `:infinity` and under-budget cases resolve in function-head
+  matches.
 
   The raise reuses the same `Lua.VM.RuntimeError` used by `"stack
   overflow"`, carrying the raise-time `state:` so `pcall`/`xpcall` recover
@@ -156,9 +171,15 @@ defmodule Lua.VM.State do
   threaded `instruction_count` is not otherwise in `%State{}`), so `unwind_to/2` can
   carry it forward and a caught budget error stays spent — a protected call
   cannot refund the work it burned.
+
+  When `state.instruction_count` is ahead of the threaded tally, the tick
+  starts from it.
   """
   @spec tick!(t(), non_neg_integer()) :: non_neg_integer()
   def tick!(%__MODULE__{max_instructions: :infinity}, instruction_count), do: instruction_count
+
+  def tick!(%__MODULE__{instruction_count: recorded} = state, instruction_count) when recorded > instruction_count,
+    do: tick!(state, recorded)
 
   def tick!(%__MODULE__{max_instructions: max}, instruction_count) when instruction_count + 1 < max,
     do: instruction_count + 1
@@ -170,6 +191,40 @@ defmodule Lua.VM.State do
       value: "instruction budget exceeded",
       call_stack: call_stack,
       state: %{state | instruction_count: instruction_count}
+  end
+
+  @doc """
+  Stamps a loop-carried tally into the struct unless the struct's count is higher.
+  """
+  @spec stamp_tally(t(), non_neg_integer()) :: t()
+  def stamp_tally(%__MODULE__{instruction_count: recorded} = state, instruction_count) when recorded >= instruction_count,
+    do: state
+
+  def stamp_tally(%__MODULE__{} = state, instruction_count), do: %{state | instruction_count: instruction_count}
+
+  @doc """
+  Charges a host call into a function value as one tick and one `call_depth`
+  level, without a `call_stack` frame. The caller restores `call_depth`.
+  """
+  @spec charge_call!(t()) :: t()
+  def charge_call!(%__MODULE__{max_instructions: :infinity, max_call_depth: max, call_depth: call_depth} = state)
+      when call_depth < max, do: %{state | call_depth: call_depth + 1}
+
+  def charge_call!(
+        %__MODULE__{max_instructions: limit, instruction_count: tally, max_call_depth: max, call_depth: call_depth} =
+          state
+      )
+      when tally + 1 < limit and call_depth < max, do: %{state | instruction_count: tally + 1, call_depth: call_depth + 1}
+
+  def charge_call!(%__MODULE__{max_call_depth: :infinity, instruction_count: recorded} = state),
+    do: %{state | instruction_count: tick!(state, recorded), call_depth: state.call_depth + 1}
+
+  def charge_call!(%__MODULE__{call_depth: call_depth, max_call_depth: max, instruction_count: recorded} = state)
+      when call_depth < max, do: %{state | instruction_count: tick!(state, recorded), call_depth: call_depth + 1}
+
+  def charge_call!(%__MODULE__{instruction_count: recorded} = state) do
+    ticked_state = %{state | instruction_count: tick!(state, recorded)}
+    check_call_depth!(ticked_state)
   end
 
   @doc """
@@ -188,6 +243,7 @@ defmodule Lua.VM.State do
   | `tables`, `table_next_id`              | `call_stack`, `call_depth`, `entry_depth` |
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
+  | `rand_state`                           |                                 |
   | `gc_remembered`, `gc_young_from`, `gc` |                                 |
 
   The collector's bookkeeping (`gc_young_from`, `gc_remembered` and the
@@ -226,6 +282,7 @@ defmodule Lua.VM.State do
         gc_remembered: raised.gc_remembered,
         gc_young_from: raised.gc_young_from,
         gc: raised.gc,
+        rand_state: raised.rand_state,
         instruction_count: max(entry.instruction_count, raised.instruction_count)
     }
   end
@@ -362,6 +419,17 @@ defmodule Lua.VM.State do
       | tables: :maps.put(id, table, state.tables),
         gc_remembered: :maps.put(id, true, state.gc_remembered)
     }
+  end
+
+  @doc """
+  Removes an upvalue cell that nothing will read again.
+
+  The only way to drop a cell outside `Lua.VM.GC`: the collector reads every
+  cell it has promoted, so a promoted one must leave its records too.
+  """
+  @spec delete_cell(t(), reference()) :: t()
+  def delete_cell(%__MODULE__{upvalue_cells: cells, gc: gc} = state, ref) do
+    %{state | upvalue_cells: Map.delete(cells, ref), gc: %{gc | old_cells: Map.delete(gc.old_cells, ref)}}
   end
 
   @doc """

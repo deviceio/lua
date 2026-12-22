@@ -197,21 +197,15 @@
       category: :unimplemented,
       reason: "os.setlocale not implemented; locale-dependent number parsing",
       issue: nil
-    },
-    %{
-      lines: 297..302,
-      category: :stdlib,
-      reason: "load() parse-error format for unterminated strings differs from PUC-Lua",
-      issue: nil
     }
   ],
   "locals.lua" => [],
   "math.lua" => [
     %{
-      lines: 409..422,
+      lines: 412..413,
       category: :unimplemented,
       reason:
-        "very-long hex/decimal numerals (2^1200, 16^301) exceed the BEAM IEEE-754 float range (~2^1023), so tonumber and 2.0^exp overflow where PUC-Lua produces a finite or inf result",
+        "`2.0^1200` and `2.0^2000` overflow the double range; `^` yields the :nan sentinel instead of the 1.0e308 infinity stand-in that tonumber returns for the same magnitude",
       issue: nil
     },
     %{
@@ -242,12 +236,6 @@
       category: :unimplemented,
       reason:
         "pattern backreferences %0 and %1 inside a capture body should raise 'invalid capture index' (pattern-engine gap, not gsub replacement validation)",
-      issue: 257
-    },
-    %{
-      lines: 250..250,
-      category: :unimplemented,
-      reason: "'pattern too complex' recursion-depth limit not yet implemented",
       issue: 257
     },
     %{
@@ -286,14 +274,14 @@
       lines: 201..209,
       category: :semantic,
       reason:
-        "table.sort with a deliberately-inconsistent comparator should raise 'invalid order function'; our insertion sort never detects it (PUC's quicksort-specific bounds check)",
+        "table.sort with a deliberately-inconsistent comparator should raise 'invalid order function'; our merge sort never detects it (PUC's quicksort-specific bounds check)",
       issue: 262
     },
     %{
       lines: 260..308,
       category: :performance,
       reason:
-        "50000-element table.sort timing block: the comparator path is O(n^2) and one comparator calls load() (excluded in the sandbox). The perm block above (lines 240-249) and test/lua/vm/stdlib/table_test.exs cover plain `<` ordering on numbers/strings and explicit-comparator dispatch (including a comparator that drives a __lt metamethod). The trailing `setmetatable(.., {__lt=..}); table.sort(a)` case is NOT covered: our default (no-comparator) sort compares only numbers and strings and never dispatches __lt, so a default sort over table elements raises 'attempt to compare table with table' instead of ordering through __lt.",
+        "50000-element table.sort timing block: one comparator calls load() (excluded in the sandbox). The perm block above (lines 240-249) and test/lua/vm/stdlib/table_test.exs cover plain `<` ordering on numbers/strings and explicit-comparator dispatch (including a comparator that drives a __lt metamethod). The trailing `setmetatable(.., {__lt=..}); table.sort(a)` case is NOT covered: our default (no-comparator) sort compares only numbers and strings and never dispatches __lt, so a default sort over table elements raises 'attempt to compare table with table' instead of ordering through __lt.",
       issue: 262
     }
   ],

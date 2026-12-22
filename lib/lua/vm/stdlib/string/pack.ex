@@ -18,6 +18,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
+  alias Lua.VM.Value
 
   # Platform constants. We run on the 64-bit BEAM, so these match the
   # standard 64-bit C ABI that Lua 5.3 was specced against.
@@ -54,10 +55,16 @@ defmodule Lua.VM.Stdlib.String.Pack do
     do_pack(ops, args, <<>>, max_bytes)
   end
 
-  @doc "Implements string.unpack(fmt, s [, pos])."
-  def unpack(fmt, s, pos) when is_binary(fmt) and is_binary(s) and is_integer(pos) do
+  @doc """
+  Implements string.unpack(fmt, s [, pos]).
+
+  `max_results` is the element ceiling (a state's `max_table_elements`); a
+  format that would return more values raises "too many results".
+  """
+  def unpack(fmt, s, pos, max_results) when is_binary(fmt) and is_binary(s) and is_integer(pos) do
     init_pos = normalize_init_pos(pos, byte_size(s))
     ops = parse(fmt)
+    Limits.check_result_count!(Enum.count(ops, &value_op?/1) + 1, max_results)
     do_unpack(ops, s, init_pos, [])
   end
 
@@ -475,6 +482,10 @@ defmodule Lua.VM.Stdlib.String.Pack do
     end
   end
 
+  defp value_op?({:align, _alignment}), do: false
+  defp value_op?({:padding, _n}), do: false
+  defp value_op?(_op), do: true
+
   defp ensure_available(s, pos, size, msg) do
     if pos + size > byte_size(s) do
       raise_runtime(msg)
@@ -669,10 +680,10 @@ defmodule Lua.VM.Stdlib.String.Pack do
     end
   end
 
-  defp to_integer(s, _) when is_binary(s) do
-    case Integer.parse(s) do
-      {n, ""} -> n
-      _ -> raise_runtime("bad argument (number expected)")
+  defp to_integer(s, fname) when is_binary(s) do
+    case Value.parse_number(s) do
+      nil -> raise_runtime("bad argument (number expected)")
+      number -> to_integer(number, fname)
     end
   end
 

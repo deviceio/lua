@@ -38,6 +38,12 @@ defmodule Lua.VM.ValueTest do
       assert {"hello", _state} = Value.encode(:hello, new_state())
       assert {"Elixir.MyApp", _state} = Value.encode(MyApp, new_state())
     end
+
+    test "the nan sentinel passes through as a number" do
+      assert {:nan, _state} = Value.encode(:nan, new_state())
+      assert Value.decode(:nan, new_state()) == :nan
+      assert Value.type_name(:nan) == "number"
+    end
   end
 
   describe "encode/2 functions" do
@@ -78,6 +84,15 @@ defmodule Lua.VM.ValueTest do
       assert table.data["name"] == "Alice"
       assert table.data["age"] == 30
       assert table.data["status"] == "married"
+    end
+
+    test "keeps boolean keys as booleans" do
+      {{:tref, id}, state} = Value.encode(%{true => "yes", false => "no"}, new_state())
+
+      table = Map.fetch!(state.tables, id)
+      assert table.data[true] == "yes"
+      assert table.data[false] == "no"
+      refute Map.has_key?(table.data, "true")
     end
 
     test "encodes empty map" do
@@ -122,6 +137,14 @@ defmodule Lua.VM.ValueTest do
       assert table.data["age"] == 25
     end
 
+    test "keeps boolean keys of a keyword-shaped list as booleans" do
+      {{:tref, id}, state} = Value.encode([{true, "yes"}, {false, "no"}], new_state())
+
+      table = Map.fetch!(state.tables, id)
+      assert table.data[true] == "yes"
+      assert table.data[false] == "no"
+    end
+
     test "recursively encodes list elements" do
       {{:tref, id}, state} = Value.encode([%{x: 1}], new_state())
 
@@ -129,6 +152,39 @@ defmodule Lua.VM.ValueTest do
       {:tref, inner_id} = Table.get(table, 1)
       inner_table = Map.fetch!(state.tables, inner_id)
       assert inner_table.data["x"] == 1
+    end
+
+    test "refuses a decoded table (list of {key, value} pairs) with a clear error" do
+      assert_raise Lua.RuntimeException, ~r/list of \{key, value\} pairs/, fn ->
+        Value.encode([{"x", 1}, {"y", 2}], new_state())
+      end
+
+      assert_raise Lua.RuntimeException, ~r/list of \{key, value\} pairs/, fn ->
+        Value.encode([{1, "a"}, {2, "b"}], new_state())
+      end
+    end
+
+    test "the decoded-table error names public functions and the nested-table caveat" do
+      error =
+        assert_raise Lua.RuntimeException, fn ->
+          Value.encode([{"x", 1}], new_state())
+        end
+
+      message = Exception.message(error)
+      assert message =~ "Lua.eval!/2"
+      assert message =~ "decode: false"
+      assert message =~ "nested"
+      refute message =~ "`decode/2`"
+    end
+
+    test "refuses a decoded table nested inside a map or a list" do
+      assert_raise Lua.RuntimeException, ~r/list of \{key, value\} pairs/, fn ->
+        Value.encode(%{t: [{"b", 1}]}, new_state())
+      end
+
+      assert_raise Lua.RuntimeException, ~r/list of \{key, value\} pairs/, fn ->
+        Value.encode([[{"b", 1}]], new_state())
+      end
     end
   end
 

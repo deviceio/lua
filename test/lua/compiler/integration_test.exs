@@ -1359,6 +1359,53 @@ defmodule Lua.Compiler.IntegrationTest do
       assert {:ok, [255], _state} = VM.execute(proto, state)
     end
 
+    test "print() writes Lua's bytes unchanged on a latin1 device" do
+      output =
+        ExUnit.CaptureIO.capture_io([encoding: :latin1], fn ->
+          Lua.eval!(~s|print(("日本"):gsub("^.", "X"))|)
+          Lua.eval!(~s|print("日本", string.char(255)) print("é")|)
+        end)
+
+      assert output ==
+               <<"X", 0x97, 0xA5, "本\t1\n", "日本", ?\t, 0xFF, ?\n, "é\n"::binary>>
+    end
+
+    test "print() leaves valid UTF-8 unchanged on a Unicode device" do
+      output =
+        ExUnit.CaptureIO.capture_io(fn ->
+          Lua.eval!(~s|print("日本", "é", 1)|)
+        end)
+
+      assert output == "日本\té\t1\n"
+    end
+
+    test "print() on a Unicode device maps invalid bytes to Latin-1 and keeps valid arguments" do
+      # A Unicode device cannot take a raw invalid byte, so this is a fallback
+      # and not Lua's bytes: each invalid byte is written as the character
+      # with that code. Valid text in the same call stays as it was.
+      output =
+        ExUnit.CaptureIO.capture_io(fn ->
+          Lua.eval!(~s|print("日本", string.char(255)) print(("日本"):gsub("^.", "X"))|)
+        end)
+
+      assert output == "日本\tÿ\nX\u0097¥本\t1\n"
+    end
+
+    test "print() writes to the calling process's group leader" do
+      {:ok, device} = StringIO.open("")
+      original = Process.group_leader()
+      Process.group_leader(self(), device)
+
+      try do
+        Lua.eval!(~s|print("日本", string.char(255), "é")|)
+      after
+        Process.group_leader(self(), original)
+      end
+
+      {:ok, {_, output}} = StringIO.close(device)
+      assert output == "日本\tÿ\té\n"
+    end
+
     test "print() outputs to console", %{state: state} do
       code = ~s[print("hello", "world")]
 

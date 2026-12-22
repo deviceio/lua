@@ -69,7 +69,7 @@ defmodule Lua.VM.Stdlib.Os do
 
   # os.difftime(t2, t1) — t2 - t1 as a float number of seconds.
   defp os_difftime([t2, t1 | _], state) when is_number(t2) and is_number(t1) do
-    {[(t2 - t1) / 1], state}
+    {[difference(t2, t1)], state}
   end
 
   defp os_difftime([t2 | _], state) when is_number(t2) do
@@ -82,6 +82,16 @@ defmodule Lua.VM.Stdlib.Os do
 
   defp os_difftime([], _state) do
     raise ArgumentError.value_expected("os.difftime", 1)
+  end
+
+  # A float difference past the float range has no BEAM representation.
+  defp difference(t2, t1) do
+    (t2 - t1) / 1
+  rescue
+    ArithmeticError ->
+      reraise ArgumentError,
+              [function_name: "os.difftime", arg_num: 1, details: "number out of range"],
+              __STACKTRACE__
   end
 
   # os.time([table]) — current epoch seconds, or seconds for the given
@@ -138,6 +148,7 @@ defmodule Lua.VM.Stdlib.Os do
   defp os_date([nil | rest], state), do: os_date(["%c" | rest], state)
 
   defp os_date([format | rest], state) when is_binary(format) do
+    state = Limits.charge!(state, byte_size(format))
     {format, utc?} = strip_utc_flag(format)
 
     time =
@@ -270,7 +281,10 @@ defmodule Lua.VM.Stdlib.Os do
   # treated as identical. The utc? flag is parsed for compatibility with
   # the leading '!' but does not change the result.
   defp to_datetime(time, _utc?) do
-    DateTime.from_unix!(time, :second)
+    case DateTime.from_unix(time, :second) do
+      {:ok, datetime} -> datetime
+      {:error, _reason} -> raise RuntimeError, value: "time result cannot be represented in this installation"
+    end
   end
 
   defp date_table(%DateTime{} = dt, state) do

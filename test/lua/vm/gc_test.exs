@@ -316,6 +316,21 @@ defmodule Lua.VM.GCTest do
     assert {map_size(lua.state.private), map_size(lua.state.upvalue_cells)} == baseline
   end
 
+  test "a string.gmatch iterator that survives a collection can be run to the end" do
+    {_, lua} =
+      Lua.eval!(Lua.new(), """
+      words = string.gmatch("a b", "%a")
+      first = words()
+      """)
+
+    lua = Lua.gc(lua, mode: :major)
+    {["a", "b", nil], lua} = Lua.eval!(lua, "return first, words(), words()")
+
+    lua = Lua.gc(lua, mode: :minor)
+    assert {[nil], lua} = Lua.eval!(lua, "return words()")
+    assert Lua.gc(lua, mode: :major)
+  end
+
   test "rejects an unknown mode" do
     assert_raise ArgumentError, ~r/:mode must be/, fn -> Lua.gc(Lua.new(), mode: :full) end
   end
@@ -365,9 +380,24 @@ defmodule Lua.VM.GCTest do
     end
 
     test "from a callback inside a pcall'd function", %{lua: lua} do
-      assert {[false, message], _} =
+      test_pid = self()
+
+      lua =
+        Lua.set!(lua, [:collect], fn _args, lua ->
+          try do
+            {[], Lua.gc(lua, mode: :major)}
+          rescue
+            error in ArgumentError ->
+              send(test_pid, {:refused, Exception.message(error)})
+              reraise error, __STACKTRACE__
+          end
+        end)
+
+      # The script sees only the generic text of a host exception.
+      assert {[false, "error in host function"], _} =
                Lua.eval!(lua, "local t = {v = 42} return pcall(function() collect() end)")
 
+      assert_received {:refused, message}
       assert message =~ "must not be called while Lua code is running"
     end
 

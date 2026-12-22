@@ -85,6 +85,18 @@ defmodule Lua.API do
 
   Keep in mind that if you want to work with values passed to `deflua` functions,
   they still need to be decoded first.
+
+  ## Errors
+
+  Call `runtime_exception!/1` or return `{:error, reason}` to give `pcall` a
+  readable error. Other exceptions reach `pcall` as `"error in host function"`.
+
+  > #### Warning {: .warning}
+  >
+  > The `reason` in `{:error, reason}` is handed to the script as is, and
+  > `tostring` prints it. Do not put private host values in it, such as a
+  > changeset, a database error or a struct holding credentials. The message
+  > given to `runtime_exception!/1` reaches the script the same way.
   """
 
   defmacro __using__(opts) do

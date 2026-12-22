@@ -96,8 +96,10 @@ These guards are always on and need no configuration. They cover:
 | :-------- | :---- | :----------------------------- |
 | `string.rep`, the `..` operator, `string.format`, `string.gsub`, `string.pack`, `table.concat`, `os.date` | result larger than the string ceiling (default ~256 MiB) | `resulting string too large` |
 | `string.format` width/precision | field wider than 99 | `invalid conversion` |
-| `table.unpack` | more than 10M results | `too many results to unpack` |
-| `table.concat`, `table.move` | range wider than 10M | `range too large` |
+| `table.unpack`, `string.byte`, `utf8.codepoint`, `string.unpack` | more than 1M results (`:max_table_elements`) | `too many results to unpack`, `string slice too long`, `too many results` (`string.unpack`) |
+| `table.concat`, `table.move`, and the shift in `table.insert` / `table.remove` | range wider than 1M (`:max_table_elements`) | `range too large` |
+| `table.sort` | list longer than 1M (`:max_table_elements`) | `array too big` |
+| Patterns | more than 32 captures, or more than 200 levels of backtracking | `too many captures`, `pattern too complex` |
 | `load` (when enabled) | reader returns more than the string ceiling in total | `resulting string too large` |
 
 ```elixir
@@ -110,6 +112,16 @@ message =~ "resulting string too large"
 
 Because these surface as ordinary Lua errors, a script can even recover
 from them with `pcall`.
+
+The element ceiling is on by default at 1,000,000, and `:max_table_elements`
+changes it. It was a fixed 10,000,000 before, so `table.concat`,
+`table.move`, `table.insert`, `table.remove` and `table.sort` on a list of
+more than 1,000,000 elements now raise unless you raise it. Pass
+`:infinity` to remove it:
+
+```elixir
+lua = Lua.new(max_table_elements: 10_000_000)
+```
 
 The string ceiling is configurable via `:max_string_bytes`:
 
@@ -177,12 +189,48 @@ just like it does from the allocation guards above. Because the budget is
 enforced inside the VM, it needs no extra process and it bounds CPU work
 even for code that never yields to the scheduler.
 
+Pattern matching and stdlib work are charged to the same budget: a pattern
+step, a byte scanned or built, or an element visited or returned costs one
+unit, and 16 units count as one instruction. A backtracking pattern such as
+`string.find(("a"):rep(30), ("a*"):rep(10) .. "b")` therefore raises
+`"instruction budget exceeded"` instead of running for minutes.
+
+> #### Set `:max_instructions` for untrusted scripts {: .warning}
+> With `:max_instructions` unset (`:infinity`, the default), nothing bounds
+> that work: an exponential pattern still runs until it finishes. A host that
+> runs untrusted scripts must set a finite `:max_instructions`.
+
 > #### Instruction budget vs wall-clock time {: .info}
 > `:max_instructions` bounds *work*, not *elapsed time* — a fixed budget
 > executes the same number of instructions no matter how loaded the host
 > is. For a hard wall-clock ceiling ("no script may run longer than one
 > real second regardless of what it does"), pair it with the process
 > wrapper below.
+
+### Budgets and host functions
+
+The `%Lua{}` handed to a host function belongs to the running evaluation. An
+evaluation made with it is charged to the running budget, and those
+instructions stay charged only when the callback returns the state that
+evaluation produced:
+
+```elixir
+Lua.set!(lua, [:run], fn [code], state ->
+  {results, state} = Lua.eval!(state, code)
+  # Returning `results` alone would drop the instructions `code` ran.
+  {results, state}
+end)
+```
+
+To run more Lua later, use the state an evaluation returned. A state kept from
+inside a callback and evaluated later continues from the instruction tally and
+call depth it had inside the callback, and does not get a fresh budget:
+
+```elixir
+{_, lua} = Lua.eval!(lua, script)
+Lua.eval!(lua, next_script)         # fresh budget
+Lua.eval!(kept_state, next_script)  # kept from a callback: no fresh budget
+```
 
 ## Limiting wall-clock time and total memory
 

@@ -49,6 +49,8 @@ defmodule Lua.Compiler.Scope do
               locals: %{},
               parent_scopes: [],
               captured_locals: MapSet.new(),
+              loop_captures: nil,
+              loop_summaries: %{},
               block_path: [],
               block_counter: 0
 
@@ -60,6 +62,8 @@ defmodule Lua.Compiler.Scope do
             locals: %{optional(binary()) => non_neg_integer()},
             parent_scopes: [%{locals: map(), function: term()}],
             captured_locals: MapSet.t(),
+            loop_captures: nil | :trial | MapSet.t(),
+            loop_summaries: %{optional(term()) => {boolean(), MapSet.t()}},
             block_path: [non_neg_integer()],
             block_counter: non_neg_integer()
           }
@@ -133,8 +137,80 @@ defmodule Lua.Compiler.Scope do
     {:ok, state}
   end
 
-  defp resolve_block(%Block{stmts: stmts}, state) do
-    Enum.reduce(stmts, state, &resolve_statement/2)
+  defp resolve_block(%Block{stmts: stmts} = block, state) do
+    resolve_stmts = fn state -> Enum.reduce(stmts, state, &resolve_block_statement/2) end
+
+    # A block holding a label can be re-entered by a backward `goto`, so every
+    # captured name counts for the whole block, whichever local it names.
+    if Enum.any?(stmts, &match?(%Statement.Label{}, &1)) do
+      with_loop_captures(state, block, :all, resolve_stmts)
+    else
+      resolve_stmts.(state)
+    end
+  end
+
+  # A loop body runs more than once, so a local declared outside the loop can
+  # be written there before a closure later in the body (or in a later
+  # iteration) captures it. A plain register write made at that point would
+  # miss the cell the first closure opened. Which names get captured is only
+  # known after the body has been resolved, so a loop that contains a function
+  # is resolved with them already marked, after a trial pass that finds them.
+  defp resolve_block_statement(%stmt_type{} = stmt, state)
+       when stmt_type in [Statement.While, Statement.Repeat, Statement.ForNum, Statement.ForIn] do
+    with_loop_captures(state, stmt, {:visible, state.locals}, &resolve_statement(stmt, &1))
+  end
+
+  defp resolve_block_statement(stmt, state), do: resolve_statement(stmt, state)
+
+  # `node` is a loop or a block holding a label. `scope` is `:all`, or
+  # `{:visible, locals}`: the locals declared outside the loop. Locals declared
+  # inside the body get a fresh slot, and a closed cell, on every iteration, so
+  # they need no early marking.
+  #
+  # A trial pass records, for every such node it walks through, whether the node
+  # contains a function and which names were captured by the time it ended. One
+  # trial therefore serves the whole subtree, nested function bodies included,
+  # and nesting costs no further passes over it.
+  defp with_loop_captures(%{loop_captures: :trial} = state, node, _scope, resolve) do
+    resolved = resolve.(state)
+    function? = map_size(resolved.functions) > map_size(state.functions)
+    summary = {function?, resolved.captured_locals}
+
+    %{resolved | loop_summaries: Map.put(resolved.loop_summaries, node_key(node), summary)}
+  end
+
+  defp with_loop_captures(state, node, scope, resolve) do
+    key = node_key(node)
+
+    # A node no earlier trial reached is the outermost of its subtree. Only the
+    # summaries of its trial are kept.
+    state =
+      if Map.has_key?(state.loop_summaries, key) do
+        state
+      else
+        trial = with_loop_captures(%{state | loop_captures: :trial}, node, scope, resolve)
+        %{state | loop_summaries: trial.loop_summaries}
+      end
+
+    case Map.fetch!(state.loop_summaries, key) do
+      {false, _captured} -> resolve.(state)
+      {true, captured} -> resolve_with_marks(state, captured, scope, resolve)
+    end
+  end
+
+  # Within one function body the outermost loop decides the names to mark, and
+  # the loops inside it reuse them.
+  defp resolve_with_marks(%{loop_captures: outer} = state, captured, scope, resolve) do
+    captures = outer || MapSet.union(state.captured_locals, captured)
+
+    marked =
+      case scope do
+        :all -> captures
+        {:visible, locals} -> MapSet.filter(captures, &is_map_key(locals, &1))
+      end
+
+    state = resolve.(%{state | loop_captures: captures, captured_locals: MapSet.union(state.captured_locals, marked)})
+    %{state | loop_captures: outer}
   end
 
   # Per Lua 5.3 §3.3.4, each control-flow block (then/else, while/repeat
@@ -164,18 +240,26 @@ defmodule Lua.Compiler.Scope do
   defp resolve_statement(%Statement.Assign{targets: targets, values: values}, state) do
     # Resolve all value expressions first
     state = Enum.reduce(values, state, &resolve_expr/2)
-    # Then resolve all target expressions (variables, table fields, index expressions)
-    Enum.reduce(targets, state, fn
-      %Expr.Index{table: table, key: key}, state ->
-        state = resolve_expr(table, state)
-        resolve_expr(key, state)
+    # Then resolve the operands of indexed targets, and only after them the
+    # variable targets. An operand can create a closure that captures a
+    # variable another target assigns; resolving that variable last lets it
+    # see the capture, so its store updates the closure's cell.
+    {variable_targets, indexed_targets} = Enum.split_with(targets, &match?(%Expr.Var{}, &1))
 
-      %Expr.Property{table: table}, state ->
-        resolve_expr(table, state)
+    state =
+      Enum.reduce(indexed_targets, state, fn
+        %Expr.Index{table: table, key: key}, state ->
+          state = resolve_expr(table, state)
+          resolve_expr(key, state)
 
-      target, state ->
-        resolve_expr(target, state)
-    end)
+        %Expr.Property{table: table}, state ->
+          resolve_expr(table, state)
+
+        target, state ->
+          resolve_expr(target, state)
+      end)
+
+    Enum.reduce(variable_targets, state, &resolve_expr/2)
   end
 
   defp resolve_statement(%Statement.Local{names: names, values: values} = local_stmt, state) do
@@ -266,8 +350,9 @@ defmodule Lua.Compiler.Scope do
     # Stash the post-loop-variable watermark so codegen can close body-local
     # cells at the tail of each iteration. The loop variable's own cells are
     # swept by the per-iteration close in the executor's continuation handler
-    # (keyed on `loop_var_reg`); the body-tail close handles inner-block
-    # locals declared above this watermark.
+    # (keyed on `loop_var_reg`) and, for the last one, by the close codegen
+    # emits after the loop; the body-tail close handles inner-block locals
+    # declared above this watermark.
     state = %{state | var_map: Map.put(state.var_map, {:block_close_threshold, node_key(body)}, state.next_register)}
 
     func_scope = state.functions[state.current_function]
@@ -366,7 +451,8 @@ defmodule Lua.Compiler.Scope do
 
     # Stash the post-loop-variable watermark so codegen can close body-local
     # cells at the tail of each iteration. The loop variables' own cells are
-    # swept by the per-iteration close in the executor's continuation handler.
+    # swept by the per-iteration close in the executor's continuation handler
+    # and, for the last iteration, by the close codegen emits after the loop.
     state = %{state | var_map: Map.put(state.var_map, {:block_close_threshold, node_key(body)}, state.next_register)}
 
     func_scope = state.functions[state.current_function]
@@ -682,6 +768,7 @@ defmodule Lua.Compiler.Scope do
     saved_function = state.current_function
     saved_parent_scopes = state.parent_scopes
     saved_captured_locals = state.captured_locals
+    saved_loop_captures = state.loop_captures
 
     # Push current scope onto parent_scopes for upvalue resolution
     parent_scope_entry = %{locals: state.locals, function: state.current_function}
@@ -711,6 +798,9 @@ defmodule Lua.Compiler.Scope do
         # in a loop can then never reuse an open cell that a plain register
         # write to `_ENV` did not update.
         captured_locals: MapSet.new(["_ENV"]),
+        # A trial pass only collects captured names, so it never needs the
+        # nested function's own trial passes.
+        loop_captures: if(saved_loop_captures == :trial, do: :trial),
         block_path: []
     }
 
@@ -756,6 +846,7 @@ defmodule Lua.Compiler.Scope do
         current_function: saved_function,
         parent_scopes: saved_parent_scopes,
         captured_locals: MapSet.union(saved_captured_locals, newly_captured),
+        loop_captures: saved_loop_captures,
         block_path: saved_block_path
     }
   end

@@ -365,6 +365,7 @@ defmodule Lua.VM.Stdlib.MathTest do
       assert run!(~s|return tonumber("-1.")|) == [-1.0]
       assert run!(~s|return tonumber("+ 0.01")|) == [nil]
       assert run!(~s|return tonumber(".e1")|) == [nil]
+      assert run!(~s|return tonumber("--1"), tonumber("+-1"), tonumber("--1", 10)|) == [nil, nil, nil]
     end
 
     test "tonumber with a base handles whitespace and signs (math.lua:390)" do
@@ -373,10 +374,82 @@ defmodule Lua.VM.Stdlib.MathTest do
       assert run!(~s|return tonumber("  +1Z  ", 36)|) == [71]
     end
 
+    test "an overflowing decimal string of any length converts to the infinity stand-in" do
+      code = ~s"""
+      local s = string.rep("9", 1000000)
+      local n = tonumber(s)
+      return n == math.huge, s + 1 == math.huge, tostring(n) == tostring(math.huge)
+      """
+
+      assert run!(code) == [true, true, true]
+    end
+
+    test "tonumber with a base wraps modulo 2^64 however long the digits" do
+      assert run!(~s|return tonumber(string.rep("z", 1000000), 36)|) === [-1]
+    end
+
+    test "a hexadecimal string of any length wraps modulo 2^64" do
+      code = ~s|return string.format("%d", tonumber("0x" .. string.rep("f", 1000000)))|
+      assert run!(code) == ["-1"]
+      assert run!(~s|return tonumber("0x" .. string.rep("f", 2000000))|) === [-1]
+    end
+
     test "hex float strings with leading or trailing dots parse (math.lua:491, 498)" do
       assert run!(~s|return tonumber("0x1.")|) == [1.0]
       assert run!(~s|return tonumber("0x.1")|) == [0.0625]
       assert run!(~s|return tonumber("0x.")|) == [nil]
+    end
+  end
+
+  describe "math.random generator state" do
+    test "seeding and drawing leave the host process's :rand state untouched" do
+      :rand.seed(:exsss, {1, 2, 3})
+      host_state = :rand.export_seed()
+
+      Lua.eval!(Lua.new(), """
+      local first = math.random()
+      math.randomseed(42)
+      return first, math.random(), math.random(10), math.random(5, 15)
+      """)
+
+      assert :rand.export_seed() == host_state
+    end
+
+    test "the same seed replays the same sequence, across evaluations and host :rand calls" do
+      {in_one_evaluation, _lua} =
+        Lua.eval!(Lua.new(), "math.randomseed(42) return math.random(1 << 40), math.random(1 << 40)")
+
+      {[], lua} = Lua.eval!(Lua.new(), "math.randomseed(42)")
+      :rand.seed(:exsss, {1, 2, 3})
+      {[first], lua} = Lua.eval!(lua, "return math.random(1 << 40)")
+      :rand.uniform()
+      {[second], _lua} = Lua.eval!(lua, "return math.random(1 << 40)")
+
+      assert [first, second] == in_one_evaluation
+    end
+
+    test "unseeded VMs from the same template draw different sequences under the same host seed" do
+      draw = fn ->
+        :rand.seed(:exsss, {1, 2, 3})
+        {values, _lua} = Lua.eval!(Lua.new(), "return math.random(1 << 40), math.random(1 << 40)")
+        values
+      end
+
+      refute draw.() == draw.()
+    end
+
+    test "a draw made inside a failed pcall is not replayed after it" do
+      {direct, _lua} = Lua.eval!(Lua.new(), "math.randomseed(7) return math.random(1 << 40), math.random(1 << 40)")
+
+      {through_pcall, _lua} =
+        Lua.eval!(Lua.new(), """
+        math.randomseed(7)
+        local inside
+        pcall(function() inside = math.random(1 << 40) error("boom") end)
+        return inside, math.random(1 << 40)
+        """)
+
+      assert through_pcall == direct
     end
   end
 end

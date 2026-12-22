@@ -33,10 +33,12 @@ defmodule Lua.VM.Stdlib.String do
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
   alias Lua.VM.Limits
+  alias Lua.VM.Numeric
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Pattern
   alias Lua.VM.Stdlib.String.Pack
   alias Lua.VM.Stdlib.Util
+  alias Lua.VM.Value
 
   @impl true
   def lib_name, do: "string"
@@ -48,16 +50,16 @@ defmodule Lua.VM.Stdlib.String do
       "lower" => {:native_func, &string_lower/2},
       "upper" => {:native_func, &string_upper/2},
       "len" => {:native_func, &string_len/2},
-      "sub" => {:native_func, &string_sub/2},
-      "rep" => {:native_func, &string_rep/2},
+      "sub" => charged(&string_sub/2, 1, 2),
+      "rep" => charged(&string_rep/2, 1, 1),
       "reverse" => {:native_func, &string_reverse/2},
-      "byte" => {:native_func, &string_byte/2},
-      "char" => {:native_func, &string_char/2},
+      "byte" => charged(&string_byte/2, 1, 2),
+      "char" => charged(&string_char/2, 0, :all),
       "format" => {:native_func, &string_format/2},
-      "find" => {:native_func, &string_find/2},
-      "match" => {:native_func, &string_match/2},
+      "find" => charged(&string_find/2, 2, 1),
+      "match" => charged(&string_match/2, 2, 1),
       "gmatch" => {:native_func, &string_gmatch/2},
-      "gsub" => {:native_func, &string_gsub/2},
+      "gsub" => charged(&string_gsub/2, 3, 1),
       "packsize" => {:native_func, &string_packsize/2},
       "pack" => {:native_func, &string_pack/2},
       "unpack" => {:native_func, &string_unpack/2}
@@ -77,8 +79,49 @@ defmodule Lua.VM.Stdlib.String do
     %{state | metatables: Map.put(state.metatables, "string", mt_ref)}
   end
 
+  # Reading a numeric string costs work in proportion to its length, so the
+  # `count` arguments after the first `skip`, which a function converts to
+  # numbers, are charged before it runs.
+  defp charged(function, skip, count) do
+    {:native_func,
+     fn
+       args, %State{max_instructions: :infinity} = state ->
+         function.(args, state)
+
+       args, state ->
+         # Arguments that are already numbers, the usual case, cost nothing.
+         case numeral_bytes(args, skip, count) do
+           0 ->
+             function.(args, state)
+
+           bytes ->
+             case Limits.charge!(state, bytes) do
+               ^state -> function.(args, state)
+               charged -> keep_charge(charged, &function.(args, &1))
+             end
+         end
+     end}
+  end
+
+  defp numeral_bytes([_ | rest], skip, count) when skip > 0, do: numeral_bytes(rest, skip - 1, count)
+  defp numeral_bytes(args, _skip, :all), do: string_argument_bytes(args, 0)
+
+  defp numeral_bytes([arg | rest], 0, count) when count > 0 and is_binary(arg),
+    do: byte_size(arg) + numeral_bytes(rest, 0, count - 1)
+
+  defp numeral_bytes([_ | rest], 0, count) when count > 0, do: numeral_bytes(rest, 0, count - 1)
+  defp numeral_bytes(_args, _skip, _count), do: 0
+
+  # An error raised after a charge must take the charge to whatever traps it.
+  defp keep_charge(state, fun) do
+    fun.(state)
+  rescue
+    e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
+  end
+
   # string.lower(s) - converts string to lowercase
   defp string_lower([str | _], state) when is_binary(str) do
+    state = Limits.charge!(state, byte_size(str))
     {[String.downcase(str)], state}
   end
 
@@ -92,6 +135,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.upper(s) - converts string to uppercase
   defp string_upper([str | _], state) when is_binary(str) do
+    state = Limits.charge!(state, byte_size(str))
     {[String.upcase(str)], state}
   end
 
@@ -118,21 +162,18 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.sub(s, i [, j]) - returns substring from position i to j
   defp string_sub([str | rest], state) when is_binary(str) do
-    i = Enum.at(rest, 0)
-    j = Enum.at(rest, 1)
+    i = integer_argument!(Enum.at(rest, 0), "string.sub", 2)
 
-    if !is_integer(i) do
-      raise ArgumentError,
-        function_name: "string.sub",
-        arg_num: 2,
-        expected: "number"
-    end
+    j =
+      case Enum.at(rest, 1) do
+        nil -> -1
+        value -> integer_argument!(value, "string.sub", 3)
+      end
 
     # Mirror PUC-Lua's str_sub: keep 1-based positions, then clamp.
     len = byte_size(str)
     start_pos = posrelat(i, len)
-    end_pos = if j == nil, do: -1, else: j
-    end_pos = posrelat(end_pos, len)
+    end_pos = posrelat(j, len)
 
     start_pos = if start_pos < 1, do: 1, else: start_pos
     end_pos = if end_pos > len, do: len, else: end_pos
@@ -155,23 +196,75 @@ defmodule Lua.VM.Stdlib.String do
     raise_arg_expected(1, "sub")
   end
 
+  # An integer argument. As everywhere in the library, a numeric string counts.
+  defp integer_argument!(value, function_name, arg_num) do
+    case to_integer_argument(value) do
+      integer when is_integer(integer) ->
+        integer
+
+      other ->
+        if is_number(numeric_argument(other)) do
+          raise ArgumentError,
+            function_name: function_name,
+            arg_num: arg_num,
+            details: "number has no integer representation"
+        else
+          raise ArgumentError,
+            function_name: function_name,
+            arg_num: arg_num,
+            expected: "number"
+        end
+    end
+  end
+
+  # The integer an argument stands for, or the argument itself when it has none,
+  # which the caller's integer check then rejects.
+  defp to_integer_argument(value) do
+    case numeric_argument(value) do
+      integer when is_integer(integer) ->
+        integer
+
+      float when is_float(float) ->
+        if float == Float.floor(float) and Numeric.signed?(trunc(float)), do: trunc(float), else: value
+
+      _other ->
+        value
+    end
+  end
+
+  defp numeric_argument(value) when is_binary(value), do: Value.parse_number(value) || value
+  defp numeric_argument(value), do: value
+
   # string.rep(s, n [, sep]) - repeats string s n times with optional separator
   defp string_rep([str, n | rest], state) when is_binary(str) and is_integer(n) do
     do_string_rep(str, n, rest, state)
+  end
+
+  defp string_rep([str, n | rest], state) when is_binary(str) and is_binary(n) do
+    case numeric_argument(n) do
+      number when is_number(number) ->
+        string_rep([str, number | rest], state)
+
+      _other ->
+        raise ArgumentError,
+          function_name: "string.rep",
+          arg_num: 2,
+          expected: "number",
+          got: Util.typeof(n)
+    end
   end
 
   # Lua 5.3 accepts floats with integer values as integer args. `2^3`
   # always yields the float 8.0 in Lua, so without this coercion
   # `string.rep("x", 2^3)` rejects an obviously-valid count.
   defp string_rep([str, n | rest], state) when is_binary(str) and is_float(n) do
-    if n == Float.floor(n) do
+    if n == Float.floor(n) and Numeric.signed?(trunc(n)) do
       do_string_rep(str, trunc(n), rest, state)
     else
       raise ArgumentError,
         function_name: "string.rep",
         arg_num: 2,
-        expected: "number",
-        got: "number has no integer representation"
+        details: "number has no integer representation"
     end
   end
 
@@ -199,7 +292,11 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   defp do_string_rep(str, n, rest, state) do
-    sep = Enum.at(rest, 0, "")
+    sep =
+      case Enum.at(rest, 0, "") do
+        number when is_number(number) -> Value.to_string(number)
+        other -> other
+      end
 
     if !is_binary(sep) do
       raise ArgumentError,
@@ -209,18 +306,19 @@ defmodule Lua.VM.Stdlib.String do
         got: Util.typeof(sep)
     end
 
-    result =
-      if n <= 0 do
-        ""
-      else
-        # Compute the result size from the count *before* building it, so an
-        # oversized request fails with a catchable error instead of trying to
-        # allocate (and OOM the host on) a multi-petabyte binary.
-        Limits.check_string_size!(n * byte_size(str) + (n - 1) * byte_size(sep), state.max_string_bytes)
-        build_rep(str, n, sep)
-      end
-
-    {[result], state}
+    if n <= 0 do
+      {[""], state}
+    else
+      # Compute the result size from the count *before* building it, so an
+      # oversized request fails with a catchable error instead of trying to
+      # allocate (and OOM the host on) a multi-petabyte binary.
+      size = n * byte_size(str) + (n - 1) * byte_size(sep)
+      Limits.check_string_size!(size, state.max_string_bytes)
+      state = Limits.charge!(state, size)
+      # `:binary.copy/2` refuses a huge count even of nothing.
+      result = if size == 0, do: "", else: build_rep(str, n, sep)
+      {[result], state}
+    end
   end
 
   # Build the repeated string with allocation proportional to the *result*
@@ -238,6 +336,7 @@ defmodule Lua.VM.Stdlib.String do
   # byte arrays, not codepoint sequences — so a NUL or non-UTF-8 byte
   # must come back at the mirror position).
   defp string_reverse([str | _], state) when is_binary(str) do
+    state = Limits.charge!(state, byte_size(str))
     reversed = str |> :binary.bin_to_list() |> Enum.reverse() |> :binary.list_to_bin()
     {[reversed], state}
   end
@@ -252,22 +351,17 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.byte(s [, i [, j]]) - returns byte values of characters at positions i to j
   defp string_byte([str | rest], state) when is_binary(str) do
-    i = Enum.at(rest, 0, 1)
-    j = Enum.at(rest, 1, i)
+    i =
+      case Enum.at(rest, 0) do
+        nil -> 1
+        value -> integer_argument!(value, "string.byte", 2)
+      end
 
-    if !is_integer(i) do
-      raise ArgumentError,
-        function_name: "string.byte",
-        arg_num: 2,
-        expected: "number"
-    end
-
-    if !is_integer(j) do
-      raise ArgumentError,
-        function_name: "string.byte",
-        arg_num: 3,
-        expected: "number"
-    end
+    j =
+      case Enum.at(rest, 1) do
+        nil -> i
+        value -> integer_argument!(value, "string.byte", 3)
+      end
 
     # Per Lua 5.3 §6.4.2, string.byte semantics: posi = max(i, 1) (after
     # normalising negative indices); posj = min(j, #s). If posj < posi the
@@ -276,14 +370,14 @@ defmodule Lua.VM.Stdlib.String do
     posi = if i < 0, do: max(len + i + 1, 1), else: max(i, 1)
     posj = if j < 0, do: len + j + 1, else: min(j, len)
 
-    bytes =
-      if posj < posi or posi > len or posj < 1 do
-        []
-      else
-        Enum.map(posi..posj//1, fn idx -> :binary.at(str, idx - 1) end)
-      end
-
-    {bytes, state}
+    if posj < posi or posi > len or posj < 1 do
+      {[], state}
+    else
+      count = posj - posi + 1
+      Limits.check_slice_count!(count, state.max_table_elements)
+      state = Limits.charge!(state, count)
+      {:binary.bin_to_list(str, posi - 1, count), state}
+    end
   end
 
   defp string_byte([other | _], _state) do
@@ -296,21 +390,30 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.char(...) - converts byte values to characters
   defp string_char(args, state) do
+    state = Limits.charge_elements!(state, args)
+    args = Enum.map(args, &to_integer_argument/1)
+
+    # Every argument is one byte, so the result's size is the argument count.
+    # Validate first (a bad argument keeps its own error), then refuse an
+    # oversized result before building it.
     result =
       args
       |> Enum.with_index(1)
-      |> Enum.reduce_while("", fn {arg, idx}, acc ->
+      |> Enum.find_value(fn {arg, idx} ->
         cond do
-          not is_integer(arg) ->
-            {:halt, {:error, idx, "number expected"}}
-
-          arg < 0 or arg > 255 ->
-            {:halt, {:error, idx, "value out of range"}}
-
-          true ->
-            {:cont, acc <> <<arg>>}
+          not is_integer(arg) -> {:error, idx, "number expected"}
+          arg < 0 or arg > 255 -> {:error, idx, "value out of range"}
+          true -> nil
         end
       end)
+      |> case do
+        nil ->
+          Limits.check_string_size!(length(args), state.max_string_bytes, state)
+          :erlang.list_to_binary(args)
+
+        error ->
+          error
+      end
 
     case result do
       {:error, arg_num, "number expected"} ->
@@ -338,14 +441,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.format(formatstring, ...) - formats strings with C-style format specifiers
   defp string_format([fmt | args], state) when is_binary(fmt) do
-    {segments, state} = compiled_format(fmt, state)
-    # `argn` is the 1-based position of the next value argument. The format
-    # string is arg #1, so the first conversion consumes arg #2; PUC reports a
-    # missing value against this index ("bad argument #2 ... (no value)").
-    {[render_format(segments, args, [], 2, 0, state.max_string_bytes)], state}
-  rescue
-    e in Lua.VM.RuntimeError ->
-      reraise e, __STACKTRACE__
+    keep_charge(charge_format!(state, fmt, args), &render_charged_format(&1, fmt, args))
   end
 
   defp string_format([other | _], _state) do
@@ -355,6 +451,23 @@ defmodule Lua.VM.Stdlib.String do
   defp string_format([], _state) do
     raise_arg_expected(1, "format")
   end
+
+  defp render_charged_format(state, fmt, args) do
+    {segments, state} = compiled_format(fmt, state)
+    # `argn` is the 1-based position of the next value argument. The format
+    # string is arg #1, so the first conversion consumes arg #2; PUC reports a
+    # missing value against this index ("bad argument #2 ... (no value)").
+    {[render_format(segments, args, [], 2, 0, state.max_string_bytes)], state}
+  end
+
+  defp charge_format!(%State{max_instructions: :infinity} = state, _fmt, _args), do: state
+  defp charge_format!(state, fmt, args), do: Limits.charge!(state, byte_size(fmt) + string_argument_bytes(args, 0))
+
+  defp string_argument_bytes([arg | rest], total) when is_binary(arg),
+    do: string_argument_bytes(rest, total + byte_size(arg))
+
+  defp string_argument_bytes([_arg | rest], total), do: string_argument_bytes(rest, total)
+  defp string_argument_bytes([], total), do: total
 
   # Look the format string up in the per-VM template cache, compiling and
   # memoizing it on a miss. The parse (literal splitting + spec scanning) is
@@ -424,8 +537,8 @@ defmodule Lua.VM.Stdlib.String do
   # ceiling, not after the rest of it has been built. A conversion that makes
   # a fresh binary (width padding, a large `%f`, `%q` escaping) is held in the
   # iolist until the flatten, so the check must come before the next piece is
-  # built. A padded field is at least `width` bytes, which is known before
-  # anything is built, so `%99s` is refused without making the padding.
+  # built. One piece (at most 99 bytes of padding, or an escaped `%q`
+  # argument) can still be built before the call is refused.
   defp render_format([], _args, acc, _argn, _size, _max_bytes) do
     IO.iodata_to_binary(acc)
   end
@@ -444,7 +557,6 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   defp render_format([{:spec, spec} | rest], [arg | remaining_args], acc, argn, size, max_bytes) do
-    Limits.check_string_size!(size + padded_width(spec), max_bytes)
     piece = apply_format_spec(spec, arg)
     size = size + piece_size(piece)
     Limits.check_string_size!(size, max_bytes)
@@ -563,11 +675,6 @@ defmodule Lua.VM.Stdlib.String do
   # corrupt that literal, so %q never threads through the width/sign machinery
   # (PUC-Lua likewise refuses to apply modifiers to %q). Every other conversion
   # takes the padding pipeline below.
-  # Lower bound on a conversion's output from its width alone, known before the
-  # padding is built. %q ignores width, so it contributes nothing.
-  defp padded_width({_flags, _width, _precision, ?q}), do: 0
-  defp padded_width({_flags, width, _precision, _specifier}), do: width || 0
-
   defp apply_format_spec({_flags, _width, _precision, ?q}, arg) do
     format_quoted(arg)
   end
@@ -582,7 +689,21 @@ defmodule Lua.VM.Stdlib.String do
   # Render the raw (un-padded, un-signed) conversion for a specifier. Shared by
   # the full parse path above and the bare-specifier fast path in
   # `render_format/3`'s `{:bare, c}` clause.
-  defp convert_raw(specifier, arg, precision, flags, width) do
+  # A numeric string converts for every numeric specifier.
+  defp convert_raw(specifier, arg, precision, flags, width) when is_binary(arg) and specifier in ~c"diuxXoc" do
+    case to_integer_argument(arg) do
+      integer when is_integer(integer) -> convert_raw(specifier, integer, precision, flags, width)
+      _other -> convert_number(specifier, arg, precision, flags, width)
+    end
+  end
+
+  defp convert_raw(specifier, arg, precision, flags, width) when is_binary(arg) and specifier in ~c"feEgGaA" do
+    convert_number(specifier, numeric_argument(arg), precision, flags, width)
+  end
+
+  defp convert_raw(specifier, arg, precision, flags, width), do: convert_number(specifier, arg, precision, flags, width)
+
+  defp convert_number(specifier, arg, precision, flags, width) do
     case specifier do
       ?d -> format_spec_integer(arg)
       ?i -> format_spec_integer(arg)
@@ -1044,43 +1165,36 @@ defmodule Lua.VM.Stdlib.String do
     |> String.replace(~r/0+$/, "")
   end
 
+  # The bytes that make a pattern more than the text it spells.
+  @pattern_specials ~c"^$*+?.([%-"
+
+  # A byte walk, not `String.contains?/2`: that builds a matcher for the list of
+  # specials on every call, which costs far more than a typical search.
+  defp plain_text?(<<byte, _::binary>>) when byte in @pattern_specials, do: false
+  defp plain_text?(<<_, rest::binary>>), do: plain_text?(rest)
+  defp plain_text?(<<>>), do: true
+
+  defp init_argument(init) do
+    case numeric_argument(init) do
+      number when is_number(number) -> trunc(number)
+      _other -> 1
+    end
+  end
+
   # string.find(s, pattern [, init [, plain]])
   defp string_find([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
     init = Enum.at(rest, 0, 1)
     plain = Enum.at(rest, 1, false)
 
-    init = if is_number(init), do: trunc(init), else: 1
+    init = init_argument(init)
 
-    if plain != nil and plain != false do
-      # Plain substring search
-      len = byte_size(s)
-
-      if init > len + 1 do
-        {[nil], state}
-      else
-        search_pos =
-          cond do
-            init > 0 -> init - 1
-            init < 0 -> max(len + init, 0)
-            true -> 0
-          end
-
-        case :binary.match(s, pattern, scope: {search_pos, len - search_pos}) do
-          {start, found_len} ->
-            {[start + 1, start + found_len], state}
-
-          :nomatch ->
-            {[nil], state}
-        end
-      end
+    # A position past the end finds nothing, and the pattern is never read.
+    if init > byte_size(s) + 1 do
+      {[nil], state}
     else
-      case Pattern.find(s, pattern, init) do
-        {start, stop, captures} ->
-          {[start, stop | captures], state}
-
-        :nomatch ->
-          {[nil], state}
-      end
+      plain = plain != nil and plain != false
+      state = Limits.charge!(state, byte_size(pattern))
+      keep_charge(state, &find_from(s, pattern, init, plain, &1))
     end
   end
 
@@ -1088,16 +1202,57 @@ defmodule Lua.VM.Stdlib.String do
     raise_string_expected(1, "find", other)
   end
 
+  defp string_find([_], _state), do: raise_arg_expected(2, "find")
+  defp string_find([_, other | _], _state), do: raise_string_expected(2, "find", other)
+
   defp string_find([], _state), do: raise_arg_expected(1, "find")
+
+  defp find_from(s, pattern, init, plain, state) do
+    # Like PUC-Lua's `str_find_aux`, a pattern with nothing to interpret is
+    # searched for as text, so a lone ")" is found rather than rejected.
+    if plain or plain_text?(pattern) do
+      len = byte_size(s)
+
+      search_pos =
+        cond do
+          init > 0 -> init - 1
+          init < 0 -> max(len + init, 0)
+          true -> 0
+        end
+
+      state = Limits.charge!(state, len - search_pos)
+
+      # `:binary.match/3` has no empty needle: it is found where the search starts.
+      found =
+        if pattern == "",
+          do: {search_pos, 0},
+          else: :binary.match(s, pattern, scope: {search_pos, len - search_pos})
+
+      case found do
+        {start, found_len} ->
+          {[start + 1, start + found_len], state}
+
+        :nomatch ->
+          {[nil], state}
+      end
+    else
+      case Pattern.find(s, pattern, init, state) do
+        {{start, stop, captures}, state} ->
+          {[start, stop | captures], state}
+
+        {:nomatch, state} ->
+          {[nil], state}
+      end
+    end
+  end
 
   # string.match(s, pattern [, init])
   defp string_match([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
-    init = Enum.at(rest, 0, 1)
-    init = if is_number(init), do: trunc(init), else: 1
+    init = init_argument(Enum.at(rest, 0, 1))
 
-    case Pattern.match(s, pattern, init) do
-      {:match, captures} -> {captures, state}
-      :nomatch -> {[nil], state}
+    case Pattern.match(s, pattern, init, state) do
+      {{:match, captures}, state} -> {captures, state}
+      {:nomatch, state} -> {[nil], state}
     end
   end
 
@@ -1105,29 +1260,21 @@ defmodule Lua.VM.Stdlib.String do
     raise_string_expected(1, "match", other)
   end
 
+  defp string_match([_], _state), do: raise_arg_expected(2, "match")
+  defp string_match([_, other | _], _state), do: raise_string_expected(2, "match", other)
+
   defp string_match([], _state), do: raise_arg_expected(1, "match")
 
   # string.gmatch(s, pattern) - returns iterator function
   defp string_gmatch([s, pattern | _], state) when is_binary(s) and is_binary(pattern) do
-    # Pre-compute all matches, return an iterator that yields them one by one
-    # The collector frees the cursor cell together with the iterator.
-    matches = Pattern.gmatch(s, pattern)
-    idx_ref = make_ref()
-    state = %{state | upvalue_cells: Map.put(state.upvalue_cells, idx_ref, {matches, 0})}
+    {iterator, state} = Pattern.gmatch_start(pattern, state)
 
-    iter_func =
-      {:native_func,
-       fn _args, st ->
-         {match_list, current_idx} = Map.fetch!(st.upvalue_cells, idx_ref)
+    # A cell and not a private value: private values are collector roots, so an
+    # abandoned iterator would never be freed.
+    iterator_key = make_ref()
+    state = %{state | upvalue_cells: Map.put(state.upvalue_cells, iterator_key, iterator)}
 
-         if current_idx >= length(match_list) do
-           {[nil], st}
-         else
-           result = Enum.at(match_list, current_idx)
-           st = %{st | upvalue_cells: Map.put(st.upvalue_cells, idx_ref, {match_list, current_idx + 1})}
-           {result, st}
-         end
-       end}
+    iter_func = {:native_func, fn _args, call_state -> gmatch_advance(s, iterator_key, call_state) end}
 
     {[iter_func], state}
   end
@@ -1136,11 +1283,33 @@ defmodule Lua.VM.Stdlib.String do
     raise_string_expected(1, "gmatch", other)
   end
 
+  defp string_gmatch([_], _state), do: raise_arg_expected(2, "gmatch")
+  defp string_gmatch([_, other | _], _state), do: raise_string_expected(2, "gmatch", other)
+
   defp string_gmatch([], _state), do: raise_arg_expected(1, "gmatch")
+
+  # An exhausted iterator's state is dropped, so a loop over many `gmatch`
+  # calls does not grow the state with each one. A missing entry therefore
+  # means there is nothing left to match.
+  defp gmatch_advance(s, iterator_key, %State{upvalue_cells: cells} = state) do
+    case cells do
+      %{^iterator_key => iterator} ->
+        case Pattern.gmatch_next(s, iterator, state) do
+          {nil, _iterator, state} ->
+            {[nil], State.delete_cell(state, iterator_key)}
+
+          {result, iterator, state} ->
+            {result, %{state | upvalue_cells: Map.put(state.upvalue_cells, iterator_key, iterator)}}
+        end
+
+      _ ->
+        {[nil], Pattern.gmatch_exhausted(state)}
+    end
+  end
 
   # string.gsub(s, pattern, repl [, n])
   defp string_gsub([s, pattern, repl | rest], state) when is_binary(s) and is_binary(pattern) do
-    max_n = Enum.at(rest, 0)
+    max_n = numeric_argument(Enum.at(rest, 0))
     max_n = if is_number(max_n), do: trunc(max_n)
 
     # Determine stateful replacement: either a binary (literal pattern repl)
@@ -1169,10 +1338,7 @@ defmodule Lua.VM.Stdlib.String do
           end
 
         true ->
-          raise ArgumentError,
-            function_name: "string.gsub",
-            arg_num: 3,
-            expected: "string/function/table"
+          raise_bad_replacement()
       end
 
     {result, count, state} = Pattern.gsub_stateful(s, pattern, repl_fn, state, max_n)
@@ -1183,7 +1349,22 @@ defmodule Lua.VM.Stdlib.String do
     raise_string_expected(1, "gsub", other)
   end
 
+  defp string_gsub([_], _state), do: raise_arg_expected(2, "gsub")
+
+  defp string_gsub([_, pattern | _], _state) when not is_binary(pattern) do
+    raise_string_expected(2, "gsub", pattern)
+  end
+
+  defp string_gsub([_, _], _state), do: raise_bad_replacement()
+
   defp string_gsub([], _state), do: raise_arg_expected(1, "gsub")
+
+  defp raise_bad_replacement do
+    raise ArgumentError,
+      function_name: "string.gsub",
+      arg_num: 3,
+      expected: "string/function/table"
+  end
 
   defp apply_width_flags(str, flags, width) do
     width = width || 0
@@ -1262,8 +1443,11 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   # string.pack(fmt, v1, v2, ...) — pack values per fmt
+  # Padding and `c<n>` make the result's size unknown until it is built.
   defp string_pack([fmt | args], state) when is_binary(fmt) do
-    {[Pack.pack(fmt, args, state.max_string_bytes)], state}
+    state = Limits.charge!(state, byte_size(fmt))
+    packed = Pack.pack(fmt, args, state.max_string_bytes)
+    {[packed], Limits.charge!(state, byte_size(packed))}
   end
 
   defp string_pack([other | _], _state), do: raise_string_expected(1, "pack", other)
@@ -1279,8 +1463,8 @@ defmodule Lua.VM.Stdlib.String do
         _ -> raise ArgumentError, function_name: "string.unpack", arg_num: 3, expected: "number"
       end
 
-    results = Pack.unpack(fmt, s, pos)
-    {results, state}
+    state = Limits.charge!(state, byte_size(fmt))
+    {Pack.unpack(fmt, s, pos, state.max_table_elements), state}
   end
 
   defp string_unpack([fmt, other | _], _state) when is_binary(fmt) do
@@ -1292,6 +1476,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.packsize(fmt) — return size in bytes for fixed-size formats
   defp string_packsize([fmt | _], state) when is_binary(fmt) do
+    state = Limits.charge!(state, byte_size(fmt))
     {[Pack.packsize(fmt)], state}
   end
 

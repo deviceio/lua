@@ -433,6 +433,10 @@ defmodule Lua.Compiler.Codegen do
             end
           end)
 
+        {copy_instructions, value_regs, ctx} = copy_overwritten_values(targets, value_regs, ctx)
+
+        {operand_instructions, targets, ctx} = evaluate_target_operands(targets, ctx)
+
         # Generate assignment instructions for each target
         {assign_instructions, ctx} =
           targets
@@ -453,7 +457,9 @@ defmodule Lua.Compiler.Codegen do
             end
           end)
 
-        {init_instructions ++ multi_instructions ++ assign_instructions, ctx}
+        {init_instructions ++
+           multi_instructions ++
+           copy_instructions ++ operand_instructions ++ assign_instructions, ctx}
     end
   end
 
@@ -582,7 +588,7 @@ defmodule Lua.Compiler.Codegen do
     # Create while loop instruction
     loop_instruction = Instruction.while_loop(condition_instructions, cond_reg, body_instructions)
 
-    {[loop_instruction], ctx}
+    {append_block_close([loop_instruction], body, ctx), ctx}
   end
 
   defp gen_statement(%Statement.Repeat{body: body, condition: condition}, ctx) do
@@ -602,7 +608,7 @@ defmodule Lua.Compiler.Codegen do
     loop_instruction =
       Instruction.repeat_loop(body_instructions, condition_instructions, cond_reg)
 
-    {[loop_instruction], ctx}
+    {append_block_close([loop_instruction], body, ctx), ctx}
   end
 
   defp gen_statement(
@@ -655,7 +661,7 @@ defmodule Lua.Compiler.Codegen do
        limit_instructions ++
        step_instructions ++
        init_instructions ++
-       [loop_instruction], ctx}
+       [loop_instruction, Instruction.close_upvalues(loop_var_reg)], ctx}
   end
 
   defp gen_statement(%Statement.ForIn{vars: vars, iterators: iterators, body: body} = for_stmt, ctx) do
@@ -673,62 +679,9 @@ defmodule Lua.Compiler.Codegen do
     base = ctx.next_reg
     ctx = %{ctx | next_reg: base + 3}
 
-    # Generate iterator expression(s)
-    # Typically `pairs(t)` or `ipairs(t)` — a single call that returns 3 values
-    {iter_instructions, ctx} =
-      case iterators do
-        [single_iter] ->
-          {iter_instr, _iter_reg, ctx} = gen_expr(single_iter, ctx)
-
-          # Patch the call instruction to request 3 results
-          iter_instr =
-            case List.last(iter_instr) do
-              {:call, call_base, arg_count, _result_count, hint} ->
-                List.replace_at(
-                  iter_instr,
-                  length(iter_instr) - 1,
-                  {:call, call_base, arg_count, 3, hint}
-                )
-
-              _ ->
-                iter_instr
-            end
-
-          # Move the 3 results (at call_base, call_base+1, call_base+2) into base, base+1, base+2
-          call_base =
-            case List.last(iter_instr) do
-              {:call, cb, _, _, _} -> cb
-              _ -> base
-            end
-
-          move_instructions =
-            for i <- 0..2, call_base + i != base + i do
-              Instruction.move(base + i, call_base + i)
-            end
-
-          {iter_instr ++ move_instructions, ctx}
-
-        _ ->
-          # Multiple iterator expressions — evaluate each and move to base+0,1,2
-          {instrs, regs, ctx} =
-            Enum.reduce(iterators, {[], [], ctx}, fn expr, {instructions, regs, ctx} ->
-              {expr_instr, expr_reg, ctx} = gen_expr(expr, ctx)
-              {instructions ++ expr_instr, regs ++ [expr_reg], ctx}
-            end)
-
-          move_instructions =
-            regs
-            |> Enum.with_index()
-            |> Enum.flat_map(fn {src_reg, i} ->
-              if i < 3 and src_reg != base + i do
-                [Instruction.move(base + i, src_reg)]
-              else
-                []
-              end
-            end)
-
-          {instrs ++ move_instructions, ctx}
-      end
+    # Evaluate the explist and adjust it to exactly three values (Lua 5.3
+    # §3.3.5): the iterator function, the invariant state and the control value.
+    {iter_instructions, ctx} = gen_for_in_explist(iterators, base, ctx)
 
     # Generate body
     {body_instructions, ctx} = gen_block(body, ctx)
@@ -737,7 +690,7 @@ defmodule Lua.Compiler.Codegen do
     # Emit generic_for instruction with var_regs as a list of register indices
     loop_instruction = Instruction.generic_for(base, var_regs, body_instructions)
 
-    {iter_instructions ++ [loop_instruction], ctx}
+    {iter_instructions ++ [loop_instruction, Instruction.close_upvalues(hd(var_regs))], ctx}
   end
 
   defp gen_statement(%Statement.CallStmt{call: call}, ctx) do
@@ -776,7 +729,19 @@ defmodule Lua.Compiler.Codegen do
               {instrs, ctx}
 
             {:captured_local, local_reg} ->
-              {[Instruction.set_open_upvalue(local_reg, closure_reg)], ctx}
+              # Write the register as well: set_open_upvalue is a no-op until a
+              # cell exists, and a later closure captures the register's value.
+              instrs =
+                if local_reg == closure_reg do
+                  [Instruction.set_open_upvalue(local_reg, closure_reg)]
+                else
+                  [
+                    Instruction.move(local_reg, closure_reg),
+                    Instruction.set_open_upvalue(local_reg, closure_reg)
+                  ]
+                end
+
+              {instrs, ctx}
 
             {:upvalue, index} ->
               {[Instruction.set_upvalue(index, closure_reg)], ctx}
@@ -891,6 +856,62 @@ defmodule Lua.Compiler.Codegen do
   # Stub for other statements
   defp gen_statement(_stmt, ctx), do: {[], ctx}
 
+  # Adjusts a generic `for` explist to three values in base, base+1, base+2
+  # (Lua 5.3 §3.3.5): extra expressions are evaluated and dropped, missing
+  # values are nil. Only a bare call or `...` in last position expands to
+  # several values; a parenthesised call is one value (§3.4.11).
+  defp gen_for_in_explist(iterators, base, ctx) do
+    last_index = length(iterators) - 1
+
+    {instructions, filled, ctx} =
+      iterators
+      |> Enum.with_index()
+      |> Enum.reduce({[], 0, ctx}, fn {expr, index}, {acc, filled, ctx} ->
+        {instrs, count, ctx} = gen_for_in_value(expr, index, index == last_index, base, ctx)
+        {acc ++ instrs, max(filled, index + count), ctx}
+      end)
+
+    padding = for slot <- filled..2//1, do: Instruction.load_constant(base + slot, nil)
+    {instructions ++ padding, ctx}
+  end
+
+  # Returns the instructions, how many slots from `index` they filled, and ctx.
+  defp gen_for_in_value(%Expr.Vararg{}, index, true, base, ctx) when index < 3 do
+    wanted = 3 - index
+    vararg_base = ctx.next_reg
+    ctx = %{ctx | next_reg: vararg_base + wanted}
+
+    {[Instruction.vararg(vararg_base, wanted) | gen_for_in_moves(vararg_base, base + index, wanted)], wanted, ctx}
+  end
+
+  defp gen_for_in_value(%call{} = expr, index, true, base, ctx) when index < 3 and call in [Expr.Call, Expr.MethodCall] do
+    wanted = 3 - index
+    {instrs, reg, ctx} = gen_expr(expr, ctx)
+
+    case List.last(instrs) do
+      {:call, call_base, arg_count, _result_count, hint} ->
+        instrs = List.replace_at(instrs, length(instrs) - 1, {:call, call_base, arg_count, wanted, hint})
+        {instrs ++ gen_for_in_moves(call_base, base + index, wanted), wanted, ctx}
+
+      _ ->
+        raise "codegen: generic for call expression did not end in a :call instruction, got #{inspect(List.last(instrs))} (register #{reg})"
+    end
+  end
+
+  defp gen_for_in_value(expr, index, _last?, base, ctx) do
+    {instrs, reg, ctx} = gen_expr(expr, ctx)
+
+    if index < 3 do
+      {instrs ++ gen_for_in_moves(reg, base + index, 1), 1, ctx}
+    else
+      {instrs, 0, ctx}
+    end
+  end
+
+  defp gen_for_in_moves(source, dest, count) do
+    for j <- 0..(count - 1)//1, source + j != dest + j, do: Instruction.move(dest + j, source + j)
+  end
+
   # Append a `:close_upvalues` to a control-flow block's instruction list so
   # any open-upvalue cell over a register the block's locals occupied is
   # detached when the block exits (Lua 5.3 §3.4.10). The threshold is the
@@ -900,9 +921,15 @@ defmodule Lua.Compiler.Codegen do
   # the executor's close helper short-circuits when `open_upvalues` is empty.
   #
   # If/elseif/else branches, while/repeat bodies, and for bodies all key on
-  # the block's node id. Loop bodies re-run this close on every iteration
-  # boundary and on loop exit; cells therefore persist within an iteration
-  # and close only at its tail, which is exactly the §3.4.10 contract.
+  # the block's node id. A loop body runs this close at its tail, so cells
+  # persist within an iteration and close between iterations.
+  #
+  # The tail is not the only way out of a loop: `break` skips it, and it
+  # leaves a `for` loop's own variables open because the engines close those
+  # when the next iteration starts. Every loop instruction is therefore
+  # followed by a close as well. Both engines resume there after a normal exit
+  # and after `break`, so it covers each. (`goto` closes to its label's level
+  # and `return` drops the frame's cells.)
   defp append_block_close(instructions, block, ctx) do
     case Map.fetch(ctx.scope.var_map, {:block_close_threshold, Scope.node_key(block)}) do
       {:ok, threshold} -> instructions ++ [Instruction.close_upvalues(threshold)]
@@ -938,7 +965,159 @@ defmodule Lua.Compiler.Codegen do
     end
   end
 
+  # Lua 5.3 §3.3.3: every value is evaluated before any assignment. A value
+  # that names a plain local stays in that local's register, so if an earlier
+  # target in the list writes the same local, the later store would read the
+  # new value (`a, b = b, a`). Copy such values to a fresh register before
+  # the first store.
+  defp copy_overwritten_values(targets, value_regs, ctx) do
+    {copies, regs, ctx, _written} =
+      targets
+      |> Enum.zip(value_regs)
+      |> Enum.reduce({[], [], ctx, []}, fn {target, value_reg}, {copies, regs, ctx, written} ->
+        {copies, value_reg, ctx} =
+          if value_reg in written do
+            temp = ctx.next_reg
+            {[Instruction.move(temp, value_reg) | copies], temp, %{ctx | next_reg: temp + 1}}
+          else
+            {copies, value_reg, ctx}
+          end
+
+        {copies, [value_reg | regs], ctx, local_target_regs(target, ctx) ++ written}
+      end)
+
+    {Enum.reverse(copies), Enum.reverse(regs), ctx}
+  end
+
+  defp local_target_regs(%Expr.Var{} = target, ctx) do
+    case Map.get(ctx.scope.var_map, Scope.node_key(target)) do
+      {:register, reg} -> [reg]
+      {:captured_local, reg} -> [reg]
+      _ -> []
+    end
+  end
+
+  defp local_target_regs(_target, _ctx), do: []
+
+  # Lua 5.3 §3.3.3: the table and key expressions of an indexed target are
+  # evaluated before any assignment. They are otherwise worked out when the
+  # target is stored, after the targets before it were written, so
+  # `i, a[i] = i+1, 20` would write `a[i]` with the new `i`. An operand that
+  # an earlier target of the same statement could change is evaluated here
+  # into registers no store writes, and the store reads those. Operands that
+  # no earlier target can change, which is the usual case (`t[i], t[j] =
+  # t[j], t[i]`, `a.x, a.y = 1, 2`), are left to the store and compile as
+  # before. Targets are still stored left to right.
+  defp evaluate_target_operands(targets, ctx) do
+    # Operands are evaluated left to right, so once a target needs its
+    # operands evaluated early, the indexed targets before it are evaluated
+    # early too, or a call in a key would run out of order.
+    {_earlier, needed} =
+      targets
+      |> Enum.with_index(1)
+      |> Enum.reduce({new_earlier(), 0}, fn {target, position}, {earlier, needed} ->
+        needed = if operands_changed?(target, earlier, ctx), do: position, else: needed
+        {note_target(earlier, target, ctx), needed}
+      end)
+
+    {instructions, targets, ctx, _earlier} =
+      targets
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], [], ctx, new_earlier()}, fn {target, position}, {instructions, acc, ctx, earlier} ->
+        {target_instructions, evaluated, ctx} =
+          evaluate_target_operand(target, position <= needed, earlier, ctx)
+
+        {[target_instructions | instructions], [evaluated | acc], ctx, note_target(earlier, target, ctx)}
+      end)
+
+    {instructions |> Enum.reverse() |> Enum.concat(), Enum.reverse(targets), ctx}
+  end
+
+  defp new_earlier, do: %{vars: [], tables?: false, env?: false}
+
+  defp operands_changed?(%Expr.Property{table: table}, earlier, ctx), do: changed_by_earlier?(table, earlier, ctx)
+
+  defp operands_changed?(%Expr.Index{table: table, key: key}, earlier, ctx),
+    do: changed_by_earlier?(table, earlier, ctx) or changed_by_earlier?(key, earlier, ctx)
+
+  defp operands_changed?(_target, _earlier, _ctx), do: false
+
+  defp evaluate_target_operand(%Expr.Property{table: table_expr} = target, true, earlier, ctx) do
+    hint = name_hint(table_expr, ctx)
+    {instructions, table_reg, ctx} = gen_stable_operand(table_expr, earlier, ctx)
+    {instructions, {:evaluated, target, table_reg, nil, hint}, ctx}
+  end
+
+  defp evaluate_target_operand(%Expr.Index{table: table_expr, key: key_expr} = target, true, earlier, ctx) do
+    hint = name_hint(table_expr, ctx)
+    {table_instructions, table_reg, ctx} = gen_stable_operand(table_expr, earlier, ctx)
+    {key_instructions, key_reg, ctx} = gen_stable_operand(key_expr, earlier, ctx)
+    {table_instructions ++ key_instructions, {:evaluated, target, table_reg, key_reg, hint}, ctx}
+  end
+
+  defp evaluate_target_operand(target, _early?, _earlier, ctx), do: {[], target, ctx}
+
+  # Evaluate an operand so that its register is not a local that an earlier
+  # target writes. A plain local is read in place, so copy it.
+  defp gen_stable_operand(expr, earlier, ctx) do
+    first_free = ctx.next_reg
+    {instructions, reg, ctx} = gen_expr(expr, ctx)
+
+    if reg < first_free and reg in earlier_registers(earlier) do
+      temp = ctx.next_reg
+      {instructions ++ [Instruction.move(temp, reg)], temp, %{ctx | next_reg: temp + 1}}
+    else
+      {instructions, reg, ctx}
+    end
+  end
+
+  # What the targets before this one can change: the variables they assign
+  # (as scope resolved them), whether any stores into a table, and whether
+  # any assigns `_ENV`.
+  defp note_target(earlier, %Expr.Var{name: name} = target, ctx) do
+    entry = Map.get(ctx.scope.var_map, Scope.node_key(target))
+    %{earlier | vars: [entry | earlier.vars], env?: earlier.env? or name == "_ENV"}
+  end
+
+  defp note_target(earlier, _target, _ctx), do: %{earlier | tables?: true}
+
+  defp earlier_registers(%{vars: vars}) do
+    for {kind, reg} <- vars, kind in [:register, :captured_local], do: reg
+  end
+
+  # An operand is unchanged by earlier targets when it is a constant, or a
+  # variable none of them assigns. A global is also changed by a store into a
+  # table (`_G.x`) and by assigning `_ENV`. Anything else (a call, an index,
+  # an operator, which may run a metamethod) is evaluated early whenever an
+  # earlier target exists.
+  defp changed_by_earlier?(_expr, %{vars: [], tables?: false}, _ctx), do: false
+  defp changed_by_earlier?(%Expr.Number{}, _earlier, _ctx), do: false
+  defp changed_by_earlier?(%Expr.String{}, _earlier, _ctx), do: false
+  defp changed_by_earlier?(%Expr.Bool{}, _earlier, _ctx), do: false
+  defp changed_by_earlier?(%Expr.Nil{}, _earlier, _ctx), do: false
+
+  defp changed_by_earlier?(%Expr.Var{} = var, earlier, ctx) do
+    case Map.get(ctx.scope.var_map, Scope.node_key(var)) do
+      {:env_field, _env_ref, name} ->
+        earlier.tables? or earlier.env? or
+          Enum.any?(earlier.vars, &match?({:env_field, _env_ref, ^name}, &1))
+
+      entry ->
+        entry in earlier.vars
+    end
+  end
+
+  defp changed_by_earlier?(_expr, _earlier, _ctx), do: true
+
   # Helpers for assignment target code generation
+  defp gen_assign_target({:evaluated, %Expr.Property{field: field}, table_reg, nil, hint}, value_reg, ctx) do
+    {[Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
+  end
+
+  defp gen_assign_target({:evaluated, %Expr.Index{}, table_reg, key_reg, hint}, value_reg, ctx) do
+    {[Instruction.set_table(table_reg, key_reg, value_reg, hint)], ctx}
+  end
+
   defp gen_assign_target(%Expr.Var{} = target_var, value_reg, ctx) do
     case Map.get(ctx.scope.var_map, Scope.node_key(target_var)) do
       {:register, local_reg} ->

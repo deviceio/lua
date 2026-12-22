@@ -13,6 +13,8 @@ defmodule Lua do
   alias Lua.VM.Executor
   alias Lua.VM.GC
   alias Lua.VM.InternalError
+  alias Lua.VM.Limits
+  alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Table
@@ -91,7 +93,8 @@ defmodule Lua do
   * `:max_call_depth` - (default `:infinity`) caps the depth of nested function calls. When a
     script recurses deeper than this, a catchable `"stack overflow"` runtime error is raised
     instead of letting the recursion exhaust the host process. Accepts a positive integer or
-    `:infinity` for no limit.
+    `:infinity` for no limit. Functions called from library code (`pcall`, `table.sort`,
+    `string.gsub`, metamethods, `__call`) count like direct calls.
 
     Note: this VM does not implement proper tail-call optimization, so a call in tail position
     (`return f(x)`) consumes a frame like any other call. A finite `:max_call_depth` therefore
@@ -103,12 +106,21 @@ defmodule Lua do
         iex> message =~ "stack overflow"
         true
 
-  * `:max_string_bytes` - (default 256 MiB) ceiling for any single string the VM will build,
-    whether via `..`, `string.rep`, `string.format`, `string.gsub`, `string.pack`,
-    `table.concat`, `os.date`, or a `load` reader. An oversized result raises a catchable
+  * `:max_string_bytes` - (default 256 MiB) ceiling for the strings the VM builds from
+    other values, whether via `..`, `string.rep`, `string.format`, `string.gsub`,
+    `string.pack`, `string.char`, `utf8.char`, `table.concat`, `debug.traceback`,
+    `os.date`, or a `load` reader, and for the line `print` writes. An oversized result raises a catchable
     `"resulting string too large"` error — the size is computed *before* allocating, so the
     bomb is refused rather than detected after the fact. Accepts a positive integer or
     `:infinity` for no limit (matching `:max_call_depth` and `:max_instructions`).
+
+    The ceiling is not a cap on every string a script can hold. A string a script already
+    has is never re-checked, and a string that is only a message may go past it by a
+    bounded amount: `error/2` with a string message prepends a `source:line: ` position
+    prefix (the length of the chunk name plus a few bytes) to a message that was itself
+    already within the ceiling, and `string.format` builds the one conversion piece it is
+    working on (at most 99 bytes of padding, or one escaped `%q` argument) before it
+    refuses. Neither grows with the number of arguments or frames.
 
     When running the VM inside a process capped with `:max_heap_size`, set this comfortably
     below the heap cap: the default ceiling permits strings large enough to trip a smaller
@@ -127,11 +139,68 @@ defmodule Lua do
     Accepts a positive integer or `:infinity` for no limit. The budget is enforced at loop
     back-edges and call boundaries, so the default `:infinity` path carries no per-instruction
     cost. The budget is fresh per top-level evaluation and recoverable via `pcall`.
+    A top-level `Lua.eval!/2`, `Lua.call_function/3` or `Lua.call_function!/3` starts from a
+    fresh budget, so a host that keeps one `%Lua{}` and calls it repeatedly is never charged
+    for earlier calls. A call or evaluation made from inside a running evaluation (a host
+    function that a script calls, which calls `Lua.call_function/3` or `Lua.eval!/2`) is part
+    of that evaluation: it is charged to the running budget and call depth and cannot reset
+    them.
+
+    The instructions a nested evaluation ran stay charged only when the callback returns the
+    state that evaluation produced. Returning the state the callback was handed drops them.
+
+        iex> lua = Lua.new(max_instructions: 1000)
+        iex> lua = Lua.set!(lua, [:work], fn _args, state ->
+        ...>   {_, state} = Lua.eval!(state, "for i = 1, 600 do end")
+        ...>   {[], state}
+        ...> end)
+        iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() work() work() end)")
+        iex> message =~ "instruction budget exceeded"
+        true
+
+    The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
+    later, use the state an evaluation returned. A state kept from inside a callback and
+    evaluated later continues from the instruction tally and call depth it had inside the
+    callback, and does not get a fresh budget.
+
+        iex> host = self()
+        iex> lua = Lua.new(max_instructions: 1000)
+        iex> lua = Lua.set!(lua, [:keep], fn _args, state ->
+        ...>   send(host, {:kept, state})
+        ...>   []
+        ...> end)
+        iex> {[], lua} = Lua.eval!(lua, "for i = 1, 900 do end keep()")
+        iex> kept = receive do: ({:kept, state} -> state)
+        iex> {[], _lua} = Lua.eval!(lua, "for i = 1, 200 do end")
+        iex> {[false, message], _lua} = Lua.eval!(kept, "return pcall(function() for i = 1, 200 do end end)")
+        iex> message =~ "instruction budget exceeded"
+        true
+
+    Work inside stdlib calls is charged too, one instruction per 16 units: a byte scanned or
+    built, an element visited or returned, a pattern-matcher step.
 
         iex> lua = Lua.new(max_instructions: 1000)
         iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
         iex> message =~ "instruction budget exceeded"
         true
+
+  * `:max_table_elements` - (default 1,000,000) the most elements one stdlib call may produce
+    or walk (`table.unpack`, `table.concat`, `string.byte`, …), checked before the work starts.
+    Accepts a positive integer or `:infinity`.
+
+        iex> lua = Lua.new(max_table_elements: 100)
+        iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(table.unpack, {}, 1, 1000)")
+        iex> message =~ "too many results to unpack"
+        true
+
+  * `:max_decode_nodes` - (default 5,000,000) caps the expanded size of a result decoded to
+    Elixir, counting the value and every table entry as one node. Past it, decoding raises
+    `Lua.RuntimeException`. On by default, so a result of more than 5,000,000 nodes raises
+    unless the host raises the cap. Accepts a positive integer, or `:infinity` for no limit.
+
+        iex> lua = Lua.new(max_decode_nodes: 100)
+        iex> Lua.eval!(lua, "local t = {} for i = 1, 20 do t = {t, t} end return t")
+        ** (Lua.RuntimeException) Lua runtime error: decoded value exceeds :max_decode_nodes (100)
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
@@ -141,8 +210,10 @@ defmodule Lua do
         exclude: [],
         debug: false,
         max_call_depth: :infinity,
-        max_string_bytes: Lua.VM.Limits.max_string_bytes(),
-        max_instructions: :infinity
+        max_string_bytes: Limits.max_string_bytes(),
+        max_instructions: :infinity,
+        max_table_elements: Limits.max_element_count(),
+        max_decode_nodes: Limits.max_decode_nodes()
       )
 
     sandboxed = Keyword.fetch!(opts, :sandboxed)
@@ -151,6 +222,8 @@ defmodule Lua do
     max_call_depth = validate_max_call_depth!(Keyword.fetch!(opts, :max_call_depth))
     max_string_bytes = validate_max_string_bytes!(Keyword.fetch!(opts, :max_string_bytes))
     max_instructions = validate_max_instructions!(Keyword.fetch!(opts, :max_instructions))
+    max_table_elements = validate_max_table_elements!(Keyword.fetch!(opts, :max_table_elements))
+    max_decode_nodes = validate_max_decode_nodes!(Keyword.fetch!(opts, :max_decode_nodes))
 
     lua = template(sandboxed, exclude)
 
@@ -161,7 +234,9 @@ defmodule Lua do
           lua.state
           | max_call_depth: max_call_depth,
             max_string_bytes: max_string_bytes,
-            max_instructions: max_instructions
+            max_instructions: max_instructions,
+            max_table_elements: max_table_elements,
+            max_decode_nodes: max_decode_nodes
         }
     }
   end
@@ -216,6 +291,22 @@ defmodule Lua do
   defp validate_max_instructions!(other) do
     raise ArgumentError,
           ":max_instructions must be a positive integer or :infinity, got: #{inspect(other)}"
+  end
+
+  defp validate_max_table_elements!(:infinity), do: :infinity
+  defp validate_max_table_elements!(count) when is_integer(count) and count > 0, do: count
+
+  defp validate_max_table_elements!(other) do
+    raise ArgumentError,
+          ":max_table_elements must be a positive integer or :infinity, got: #{inspect(other)}"
+  end
+
+  defp validate_max_decode_nodes!(:infinity), do: :infinity
+  defp validate_max_decode_nodes!(nodes) when is_integer(nodes) and nodes > 0, do: nodes
+
+  defp validate_max_decode_nodes!(other) do
+    raise ArgumentError,
+          ":max_decode_nodes must be a positive integer or :infinity, got: #{inspect(other)}"
   end
 
   @doc """
@@ -354,7 +445,7 @@ defmodule Lua do
       if Util.encoded?(value) do
         {value, lua.state}
       else
-        Value.encode(value, lua.state, &wrap_callback(&1, function_name, scope))
+        encode_value!(value, lua.state, &wrap_callback(&1, function_name, scope))
       end
 
     state = do_set_nested(state, keys, encoded)
@@ -556,21 +647,21 @@ defmodule Lua do
     end
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise e, __STACKTRACE__
+      reraise pass_through(e, lua), __STACKTRACE__
 
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise Lua.RuntimeException, e, __STACKTRACE__
+      reraise wrap_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{prototype: proto}, opts) do
@@ -593,21 +684,43 @@ defmodule Lua do
     {results, %{lua | state: new_state}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise e, __STACKTRACE__
+      reraise pass_through(e, lua), __STACKTRACE__
 
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise Lua.RuntimeException, e, __STACKTRACE__
+      reraise wrap_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  defp wrap_error(exception, %__MODULE__{state: state}) do
+    wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
+    ProtectedCall.keep_tally(wrapper, exception, state)
+  end
+
+  # Takes the VM state off an exception on its way out of a call on `state`. A
+  # call made from inside a running evaluation is not the last stop, so it leaves
+  # the rest of a wrapped chain to the outermost call.
+  defp strip_for(exception, %State{running: true}), do: ProtectedCall.strip_outer_state(exception)
+  defp strip_for(exception, %State{}), do: ProtectedCall.strip_state(exception)
+
+  # Raised by a host function or `load` inside a nested evaluation: the error is
+  # still inside the running script, and an enclosing `pcall` continues with the
+  # writes on its `:state`. The outermost call takes the state off.
+  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true}}), do: exception
+
+  # An exception that is already host-facing keeps its type, but not the VM
+  # state the executor put on it.
+  defp pass_through(exception, %__MODULE__{state: state}) do
+    ProtectedCall.keep_tally(ProtectedCall.strip_state(exception), exception, state)
   end
 
   # Internal-namespace prefixes whose frames are noise to a Lua program
@@ -773,7 +886,7 @@ defmodule Lua do
   # exception is wrapped so callers pattern-match one type, read the raised Lua
   # value off `:value` and the category off `:kind`, and render with
   # `Exception.message/1`. In-Lua `pcall`/`xpcall` still project the raw §6.1
-  # value via `ProtectedCall.error_value/1` inside the VM; they never reach
+  # value inside the VM (`ProtectedCall.caught_value/1`); they never reach
   # this boundary.
   defp finish_call(%__MODULE__{} = lua, {:ok, results, new_state}) do
     {:ok, results, %{lua | state: new_state}}
@@ -781,16 +894,15 @@ defmodule Lua do
 
   # Already a host-facing exception (a nested eval, or a compiler error from
   # `load`) — carry it out unchanged rather than re-wrapping.
-  defp finish_call(%__MODULE__{} = lua, {:error, %Lua.RuntimeException{} = e, new_state}) do
-    {:error, e, %{lua | state: new_state}}
-  end
-
-  defp finish_call(%__MODULE__{} = lua, {:error, %Lua.CompilerException{} = e, new_state}) do
-    {:error, e, %{lua | state: new_state}}
+  defp finish_call(%__MODULE__{} = lua, {:error, %module{} = e, new_state})
+       when module in [Lua.RuntimeException, Lua.CompilerException] do
+    {:error, strip_for(e, lua.state), %{lua | state: ProtectedCall.unwind(new_state, e)}}
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
-    {:error, Lua.RuntimeException.exception(e), %{lua | state: new_state}}
+    # A host exception carries no `:state`, so the callee's writes and tally
+    # are recovered here.
+    {:error, wrap_error(e, lua), %{lua | state: ProtectedCall.unwind(new_state, e)}}
   end
 
   # Defensive: every `resolve_and_call/3` error path yields an exception today.
@@ -850,39 +962,9 @@ defmodule Lua do
     end
   end
 
-  defp do_call_function({:native_func, fun}, args, state) do
-    {results, new_state} = fun.(args, State.enter_host(state))
-    {:ok, List.wrap(results), State.exit_host(new_state, state)}
-  rescue
-    e -> {:error, e, recover_state(e, state)}
-  end
-
-  defp do_call_function({:lua_closure, proto, upvalues}, args, state) do
-    callee_regs = Tuple.duplicate(nil, max(proto.max_registers, proto.param_count) + 64)
-
-    callee_regs =
-      args
-      |> Enum.with_index()
-      |> Enum.reduce(callee_regs, fn {arg, i}, regs ->
-        if i < proto.param_count, do: put_elem(regs, i, arg), else: regs
-      end)
-
-    {results, _regs, new_state} =
-      Executor.execute(proto.instructions, callee_regs, upvalues, proto, State.enter_host(state))
-
-    {:ok, results, State.exit_host(new_state, state)}
-  rescue
-    e -> {:error, e, recover_state(e, state)}
-  end
-
-  defp do_call_function({:compiled_closure, _, _} = closure, args, state) do
-    # Compiled callees route through the dispatcher; same observable
-    # contract as the interpreter branch above.
-    {results, new_state} = Executor.call_function(closure, args, State.enter_host(state))
-    {:ok, results, State.exit_host(new_state, state)}
-  rescue
-    e -> {:error, e, recover_state(e, state)}
-  end
+  defp do_call_function({:native_func, _} = native, args, state), do: charge_and_call(native, args, state)
+  defp do_call_function({:lua_closure, _, _} = closure, args, state), do: charge_and_call(closure, args, state)
+  defp do_call_function({:compiled_closure, _, _} = closure, args, state), do: charge_and_call(closure, args, state)
 
   # A resolved tuple that isn't one of the callable shapes above — e.g. a
   # table or userdata reference. No name is available at this layer, so the
@@ -897,6 +979,48 @@ defmodule Lua do
   defp do_call_function(other, _args, state) do
     {:error, Executor.call_type_error(other, nil, state), state}
   end
+
+  # A host call into Lua is charged like a library callback: one instruction and
+  # one level of `call_depth`. When no Lua is running on the state, this is a
+  # top-level host call and starts a fresh budget, exactly as `eval!/2` does;
+  # when Lua is running (a host function called by a script calling back in),
+  # it keeps charging the running evaluation's tally and depth, so a script
+  # cannot reset its own budget through a callback.
+  defp charge_and_call(function, args, %State{max_instructions: :infinity, max_call_depth: :infinity} = state) do
+    {results, new_state} = call_uncharged(function, args, State.enter_host(%{state | running: true}))
+    {:ok, results, State.exit_host(%{new_state | running: state.running}, state)}
+  rescue
+    e -> {:error, e, %{recover_state(e, state) | running: state.running}}
+  end
+
+  defp charge_and_call(function, args, %State{running: running} = state) do
+    entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
+
+    try do
+      {results, new_state} = call_uncharged(function, args, entry |> State.charge_call!() |> State.enter_host())
+      {:ok, results, State.exit_host(%{new_state | call_depth: entry.call_depth, running: running}, entry)}
+    rescue
+      e -> {:error, e, %{recover_state(e, entry) | running: running}}
+    end
+  end
+
+  defp call_uncharged({:lua_closure, proto, upvalues}, args, state) do
+    callee_regs = Tuple.duplicate(nil, max(proto.max_registers, proto.param_count) + 64)
+
+    callee_regs =
+      args
+      |> Enum.with_index()
+      |> Enum.reduce(callee_regs, fn {arg, i}, regs ->
+        if i < proto.param_count, do: put_elem(regs, i, arg), else: regs
+      end)
+
+    {results, _regs, new_state} =
+      Executor.execute(proto.instructions, callee_regs, upvalues, proto, state)
+
+    {results, new_state}
+  end
+
+  defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)
 
   # This is a protected-call boundary like pcall: trapping the error
   # unwinds control state, but heap effects the callee made before raising
@@ -928,7 +1052,7 @@ defmodule Lua do
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
     case resolve_and_call(lua, func, args) do
       {:ok, ret, new_state} -> {ret, %{lua | state: new_state}}
-      {:error, e, _new_state} when is_exception(e) -> raise Lua.RuntimeException, e
+      {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
       {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
   end
@@ -986,6 +1110,9 @@ defmodule Lua do
   @doc """
   Encodes a Lua value into its internal form
 
+  The atom `:nan` encodes to Lua's NaN number (and decodes back to `:nan`), so
+  it is a number in Lua, not the string `"nan"`.
+
       <!-- Old Luerl implementation returned specific tref IDs: {encoded, _} = Lua.encode!(Lua.new(), %{a: 1}); encoded => {:tref, 14} -->
 
       iex> {encoded, _} = Lua.encode!(Lua.new(), %{a: 1})
@@ -1001,6 +1128,10 @@ defmodule Lua do
     {nil, lua}
   end
 
+  def encode!(%__MODULE__{} = lua, :nan) do
+    {:nan, lua}
+  end
+
   def encode!(%__MODULE__{} = lua, value) when is_atom(value) and not is_boolean(value) do
     {Atom.to_string(value), lua}
   end
@@ -1011,15 +1142,18 @@ defmodule Lua do
     if Util.encoded?(value) do
       {value, lua}
     else
-      {encoded, state} = Value.encode(value, state, &wrap_callback(&1, :anonymous, []))
+      {encoded, state} = encode_value!(value, state, &wrap_callback(&1, :anonymous, []))
       {encoded, %{lua | state: state}}
     end
-  rescue
-    _e in [ArgumentError] ->
-      reraise Lua.RuntimeException, "Failed to encode #{inspect(value)}", __STACKTRACE__
+  end
 
-    _e in [FunctionClauseError] ->
-      reraise Lua.RuntimeException, "Failed to encode #{inspect(value)}", __STACKTRACE__
+  defp encode_value!(value, state, fun_wrapper) do
+    Value.encode(value, state, fun_wrapper)
+  rescue
+    _e in [ArgumentError, FunctionClauseError] ->
+      reraise Lua.RuntimeException,
+              ArgumentError.exception("Failed to encode #{inspect(value)}"),
+              __STACKTRACE__
   end
 
   @doc """
@@ -1041,19 +1175,25 @@ defmodule Lua do
       iex> Lua.decode!(lua, encoded)
       [{"a", 1}]
 
+  A shared table is decoded once and its term reused wherever it appears again.
+  A reference back to a table still being decoded is left as its `{:tref, id}`.
+
+  A table that lies on a cycle and is reached by more than one path keeps the
+  cuts it got on the first path. When a later path reaches it, it decodes to that
+  same term, with its `{:tref, id}` where the first path cut, and it is not
+  expanded again from the later path's point of view. For
+  `local a = {} local b = {a = a} a.b = b return a, b`, the first result is `a`
+  with `b` inside it, and the second result is `b` holding only the `{:tref, id}`
+  of `a`, not `a` expanded again.
   """
   @spec decode!(t(), term()) :: term()
   def decode!(%__MODULE__{state: state}, value) do
-    value = Display.unwrap(value)
-
-    if not Util.encoded?(value) do
-      raise Lua.RuntimeException, "Failed to decode #{inspect(value)}"
-    end
-
-    Value.decode(value, state)
+    value |> unwrap_encoded!() |> Value.decode(state)
   rescue
     _e in [ArgumentError, KeyError] ->
-      reraise Lua.RuntimeException, "Failed to decode #{inspect(value)}", __STACKTRACE__
+      reraise Lua.RuntimeException,
+              ArgumentError.exception("Failed to decode #{inspect(value)}"),
+              __STACKTRACE__
   end
 
   @doc """
@@ -1064,10 +1204,39 @@ defmodule Lua do
       iex> {encoded, lua} = Lua.encode_list!(Lua.new(), [1, %{a: 2}, true])
       iex> Lua.decode_list!(lua, encoded)
       [1, [{"a", 2}], true]
+
+  The values share one walk, so `:max_decode_nodes` applies to the whole list.
   """
   @spec decode_list!(t(), [term()]) :: [term()]
-  def decode_list!(%__MODULE__{} = lua, list) when is_list(list) do
-    Enum.map(list, &decode!(lua, &1))
+  def decode_list!(%__MODULE__{state: state}, list) when is_list(list) do
+    list |> Enum.map(&unwrap_encoded!/1) |> Value.decode_list(state)
+  rescue
+    _e in [ArgumentError, KeyError] ->
+      reraise Lua.RuntimeException,
+              ArgumentError.exception("Failed to decode #{inspect(undecodable_element(list, state))}"),
+              __STACKTRACE__
+  end
+
+  # The element that fails when decoded on its own, so the error names it
+  # instead of printing the whole list. Falls back to the list if none does.
+  defp undecodable_element(list, state), do: Enum.find(list, list, &undecodable?(&1, state))
+
+  defp undecodable?(element, state) do
+    element |> unwrap_encoded!() |> Value.decode(state)
+    false
+  rescue
+    _e in [ArgumentError, KeyError] -> true
+    _e in Lua.RuntimeException -> false
+  end
+
+  defp unwrap_encoded!(value) do
+    value = Display.unwrap(value)
+
+    if not Util.encoded?(value) do
+      raise Lua.RuntimeException, ArgumentError.exception("Failed to decode #{inspect(value)}")
+    end
+
+    value
   end
 
   @doc """
@@ -1338,26 +1507,12 @@ defmodule Lua do
 
       {data, %Lua{} = returned_lua} ->
         data = List.wrap(data)
-
-        if not Util.list_encoded?(data) do
-          raise Lua.RuntimeException,
-            function: function_name,
-            scope: module.scope(),
-            message: "deflua functions must return encoded data, got #{inspect(data)}"
-        end
-
+        validate_encoded!(data, function_name, module.scope())
         {data, returned_lua}
 
       data ->
         data = List.wrap(data)
-
-        if not Util.list_encoded?(data) do
-          raise Lua.RuntimeException,
-            function: function_name,
-            scope: module.scope(),
-            message: "deflua functions must return encoded data, got #{inspect(data)}"
-        end
-
+        validate_encoded!(data, function_name, module.scope())
         {data, lua}
     end
   catch
@@ -1413,14 +1568,21 @@ defmodule Lua do
      end}
   end
 
+  # Raised as a host exception: the message quotes host data.
   defp validate_encoded!(value, function_name, scope) do
     if not Util.list_encoded?(value) do
-      raise Lua.RuntimeException,
-        function: function_name,
-        scope: scope,
-        message: "deflua functions must return encoded data, got #{inspect(value)}"
+      unencoded_return =
+        ArgumentError.exception(
+          "#{callback_label(scope, function_name)} failed, " <>
+            "deflua functions must return encoded data, got #{inspect(value)}"
+        )
+
+      raise Lua.RuntimeException, unencoded_return
     end
   end
+
+  defp callback_label([], function_name), do: "#{function_name}()"
+  defp callback_label(scope, function_name), do: "#{Enum.join(scope, ".")}.#{function_name}()"
 
   defp to_lua_key(key) when is_atom(key), do: Atom.to_string(key)
   defp to_lua_key(key) when is_binary(key), do: key

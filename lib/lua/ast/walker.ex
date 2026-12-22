@@ -262,8 +262,10 @@ defmodule Lua.AST.Walker do
     |> Enum.reduce(acc, fn child, acc -> do_reduce(child, acc, reducer) end)
   end
 
-  # Extract children for traversal
-  defp children(node) do
+  # Not part of the public API: shared with Lua.Parser.VarargContext.
+  @doc false
+  @spec children(ast_node) :: [ast_node]
+  def children(node) do
     case node do
       # Chunk
       %Chunk{block: block} ->
