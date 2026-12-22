@@ -49,300 +49,502 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [Unreleased]
 
-### Added
-- `Lua.new/1` option `:max_table_elements` caps the elements one stdlib call
-  may produce or walk, now also for `string.byte`, `string.unpack`,
-  `utf8.codepoint` and `table.insert`/`remove`. It is on by default; see the
-  breaking default under "Changed".
-- `Lua.new/1` option `:max_decode_nodes` caps the expanded size of a decoded
-  result. It is on by default (5,000,000); see the breaking default under
-  "Changed".
-- `Lua.VM.Display.Table`'s public `:peek` field can now be `:truncated`, for a
-  table past `:max_decode_nodes` in a `decode: false` result. Code that matches
-  `:peek` against a list, a map or `:circular` needs a clause for it.
+## [1.1.0] - 2026-12-22
+
+This release makes the VM safer for scripts you don't trust. Size caps are on
+by default, and the instruction and call-depth limits count work that used to
+be free. Many places where scripts behaved differently from PUC-Lua 5.3 now
+match it, and several operations no longer slow down badly on large inputs.
+
+Scripts, limits or host code that worked on 1.0.2 can now raise, so read the
+breaking changes before you upgrade.
+
+### Upgrading from 1.0.2
+
+Check these first:
+
+- List functions such as `table.concat` and `table.sort` on more than 1,000,000 elements,
+  and results of more than 5,000,000 nodes, now [raise by default](#changed-breaking-limits).
+- `:max_instructions` and `:max_call_depth` [count more work](#changed-breaking-limits),
+  so a limit you tuned closely may now be too low.
+- `pcall` [hides the message](#changed-breaking-host-code) of an exception raised by your
+  own functions. `:original` and `:state` on a `Lua.RuntimeException` changed too.
+- `math.random` [has its own generator](#changed-breaking-host-code). It ignores
+  `:rand.seed`. Once a state has drawn or seeded, evaluating from that same `%Lua{}`
+  again repeats the numbers.
+- `"abc":upper()`, and `...` outside a vararg function,
+  [no longer compile](#changed-breaking-source-that-no-longer-compiles).
+- `#nil` and `t[nil] = 1` [raise](#changed-breaking-scripts) instead of passing silently.
+- Recompile any `Lua.Chunk` you stored outside the running node, for example with
+  `:erlang.term_to_binary/1`. A chunk that uses `goto`, compiled by 1.0.2, raises
+  `"goto target not found"` on this release, and the other way round.
+
+### Changed (breaking): limits
+
+The size caps below are on by default because most hosts run untrusted scripts. Every
+limit is an option to `Lua.new/1`. Pass a larger number to raise it, or `:infinity` to
+remove it:
+
+```elixir
+Lua.new(max_table_elements: 10_000_000, max_decode_nodes: :infinity)
+```
+
+#### List operations stop at 1,000,000 elements
+
+The cap was fixed at 10,000,000. It is now the `:max_table_elements` option, and
+these calls raise past it (#447):
+
+| Function | Error |
+| --- | --- |
+| `table.concat`, `table.move` | `range too large` |
+| `table.insert`, `table.remove`, when they shift elements | `range too large` |
+| `table.sort`, with or without a comparator | `array too big` |
+| `table.unpack` | `too many results to unpack` |
+| `string.byte`, `utf8.codepoint`, `string.unpack` | also raise; they had no element cap before |
+
+#### Decoding stops at 5,000,000 nodes
+
+`Lua.eval!/3`, `Lua.decode!/2`, `Lua.decode_list!/2` and `Lua.get!/3` (unless given
+`decode: false`) raise a `Lua.RuntimeException` ("decoded value exceeds
+`:max_decode_nodes`") for a larger result. The value and each table entry count as one
+node, shared or not, so a flat table of 5,000,001 entries raises. If you return large
+results on purpose, raise the cap: `max_decode_nodes: 20_000_000`. (#445)
+
+#### More functions respect `:max_string_bytes`
+
+These used to build or write results past the default of 256 MiB:
+
+- `table.concat`
+- `string.gsub`, `string.format`, `string.pack`, `string.char`, `utf8.char`
+- `os.date`, `print`, `debug.traceback`
+
+They now raise `"resulting string too large"` before building the result, the same
+catchable error as `string.rep` and `..`. (#426, #440)
+
+#### More work counts against `:max_instructions` and `:max_call_depth`
+
+A script near either limit may now exceed it. These used to be free:
+
+- `goto` loops and metamethods
+- work done before an error trapped by `pcall`
+- every re-entry into Lua from native code: `pcall`, `table.sort` comparators,
+  `gsub` callbacks, `__call`, `Lua.call_function/3`
+- pattern matching, and stdlib calls whose work grows with their input, at one
+  instruction per 16 units of work
+
+Recursion through metamethods or native code raises `"stack overflow"` instead of
+exhausting the host. A backtracking pattern raises `"instruction budget exceeded"`
+instead of running for minutes.
+
+Each of these needed a budget of 1,000 on 1.0.2 (#446, #447):
+
+| 1,000-iteration loop | Budget needed now |
+| --- | --- |
+| empty | 1,000 |
+| calls `pcall` | about 2,000 |
+| calls an `__index` function | about 2,000 |
+| fills a table, then sorts it with a comparator | about 10,000 |
+| runs `string.gsub(("a"):rep(100), "a", "b")` | about 26,000 |
+
+#### A state kept from a callback gets no fresh budget
+
+Evaluating on a `%Lua{}` that a host function saved used to start its
+`:max_instructions` count from zero. It now continues from the count inside the
+callback, and can raise "instruction budget exceeded" early. Its call depth carries
+over too, as on 1.0.2. To run more Lua later, use the state an evaluation returned
+(#483):
+
+```elixir
+{_, lua} = Lua.eval!(lua, script)
+
+Lua.eval!(lua, next_script)        # fresh budget
+Lua.eval!(kept_state, next_script) # saved in a callback: continues the old count
+```
+
+### Changed (breaking): source that no longer compiles
+
+#### `...` outside a vararg function is a syntax error
+
+This used to compile, and `f()` saw no varargs:
+
+```lua
+local function f() return select('#', ...) end
+```
+
+It now fails, as in PUC-Lua, with
+`cannot use '...' outside a vararg function near '...'` and the line of the `...`.
+Declare the function with `...` as its last parameter, or pass the values as
+arguments. Only such functions and the main chunk may use `...`; a nested function
+can't use its parent's.
+
+`Lua.eval!/3` raises a `Lua.CompilerException`, `Lua.parse_chunk/1` returns it, and
+`load` returns `nil` plus the message. (#469)
+
+#### `"\256"` and raw carriage returns in short strings are syntax errors
+
+```lua
+local s = "\256"
+-- 1.0.2: the two characters "\25" and "6"
+-- 1.1.0: decimal escape too large near '"\256"'
+```
+
+The limit is `\255`. For the old value, write `"\0256"` or `"\25" .. "6"`.
+
+A bare CR inside `'...'` or `"..."` used to be part of the string and now gives
+`Unclosed string literal`. Write `\r` or `\13`. A long string `[[...]]`, or a `\`
+followed by the line break, still holds one. Both errors match PUC-Lua and report
+the line they occur on. (#468)
+
+#### A literal can't be called or indexed directly
+
+```lua
+local a = "abc":upper()   -- syntax error; write ("abc"):upper()
+local b = "s"(f)          -- syntax error
+local c = {}{}            -- syntax error
+
+local t = {}
+(f)(1)                    -- a new statement, as in PUC-Lua; 1.0.2 called the table
+```
+
+Only a variable, a call or a parenthesised expression takes a call, index or method
+call, as in Lua 5.3 §3.4.10. Literals, table constructors, function expressions,
+`...` and operator expressions don't. (#462)
+
+### Changed (breaking): host code
+
+#### `pcall` hides the message of a host exception
+
+The message can quote host data, so `pcall` and `xpcall` no longer return it:
+
+```elixir
+lua = Lua.set!(Lua.new(), [:lookup], fn _args -> raise "no row for user 42" end)
+{[false, message], _lua} = Lua.eval!(lua, "return pcall(lookup)")
+
+# 1.0.2: message is "no row for user 42"
+# 1.1.0: message is "error in host function"
+```
+
+Errors raised for the script pass through unchanged. To show a script your own
+message, use `runtime_exception!/1` or return `{:error, reason}`; see "Errors" in
+the `Lua.API` docs.
+
+`Failed to encode ...` and `Failed to decode ...`, from `Lua.encode!/2` and
+`Lua.decode!/2`, are host exceptions too and are hidden the same way. The
+`Lua.RuntimeException` you rescue keeps the full text, but its `:original` is now an
+`%ArgumentError{}` instead of a binary.
+
+The same goes for a host function that returns a value Lua can't take, such as a pid or a
+tuple; there `:original` was a keyword list. One case is unchanged: a `deflua` that
+returns a map, a struct or a list of pairs without encoding it still gives a keyword list,
+and `pcall` still sees the message. That message asks for `Lua.encode!/2` and doesn't
+quote the value.
+
+Update code that matched the old `:original`. (#443)
+
+#### VM errors reach the host as VM errors
+
+A float overflow, `math.log(-1)` or a malformed pattern used to be a
+`Lua.RuntimeException` around a raw Elixir exception. Its fields are now:
+
+| Field | 1.0.2 | 1.1.0 |
+| --- | --- | --- |
+| `:kind`, `:value` | `nil` | filled |
+| `:line`, `:source` | `nil` | filled when known |
+| `:original` | for example `ArithmeticError` or `FunctionClauseError` | `Lua.VM.RuntimeError`, `Lua.VM.ArgumentError` or `Lua.VM.TypeError` |
+
+Errors no longer carry the VM state to the host either. When a top-level
+`Lua.eval!/3` or `Lua.call_function!/3` raises, `:state` is `nil` on the
+`Lua.RuntimeException` and on the exception in its `:original`. Inside a running
+evaluation, or when evaluating a `%Lua{}` kept from inside a callback, a
+`Lua.RuntimeException` carries the state it carried in 1.0.2.
+
+Update code that matched the old `:original` or read that `:state`. (#483, #489)
+
+#### `math.random` no longer follows the host's `:rand`
+
+The generator is now part of the `%Lua{}` value. If you call `:rand.seed` to make
+scripts reproducible, call `math.randomseed` in Lua instead.
+
+Once a state has drawn a number or been seeded, evaluating from that same `%Lua{}`
+again repeats the same numbers:
+
+```elixir
+{_, lua} = Lua.eval!(Lua.new(), "return math.random()")
+
+for _ <- 1..4 do
+  {[n], _lua} = Lua.eval!(lua, "return math.random(1000000)")
+  n
+end
+
+# 1.0.2: four different numbers
+# 1.1.0: the same number four times
+```
+
+Pass the returned state to the next evaluation, or seed per evaluation. (#442)
+
+#### Booleans and NaN keep their type
+
+Map keys `true` and `false` passed to `Lua.set!/3` used to become the strings
+`"true"` and `"false"`. A script that read `t["true"]` must now read `t[true]`. (#422)
+
+NaN is a number on both sides (#422):
+
+- `type(0/0)` is `"number"`, `math.type(0/0)` is `"float"` and `tostring(0/0)` is
+  `"nan"`.
+- `Lua.decode!/2` returns `:nan` instead of raising.
+- The atom `:nan` passed to `Lua.set!/3` or `Lua.encode!/2` becomes a NaN number, not
+  the string `"nan"`.
+
+### Changed (breaking): scripts
+
+#### `#` raises on a value with no length
+
+`#` on `nil`, a boolean, a number or a function returned `0`. It now raises
+`attempt to get length of a <type> value`, as Lua 5.3 does. If a script relied on
+`#nil == 0`, add a guard (#422):
+
+```lua
+local n = x and #x or 0
+```
+
+`#` on a string is always its byte count, as in PUC-Lua, whatever `__len` the string
+metatable carries. (#458)
+
+#### Storing under a nil or NaN key raises
+
+All of these silently succeeded on 1.0.2 (#458, #460):
+
+```lua
+t[nil] = 1          -- table index is nil
+rawset(t, nil, 1)   -- table index is nil
+t = {[nil] = 1}     -- table index is nil
+t[0/0] = 1          -- table index is NaN
+rawset(t, 0/0, 1)   -- table index is NaN
+```
+
+The nil errors match PUC-Lua. Reading `t[nil]` still yields `nil`, and a `__newindex`
+handler still receives a nil key.
+
+#### Multiple assignment follows Lua's evaluation order
+
+Every value, and the table and key of every indexed target, is evaluated before
+anything is assigned, as Lua 5.3 §3.3.3 requires. The old order broke swaps of locals
+and parameters:
+
+```lua
+local a, b = 1, 2
+a, b = b, a           -- 1.0.2: 2, 2         1.1.0: 2, 1
+
+local i, list = 3, {}
+i, list[i] = i+1, 20  -- 1.0.2: sets list[4]  1.1.0: sets list[3]
+```
+
+Likewise `t, t.x = {}, 1` sets `x` on the old table. This includes a closure in a
+target's table or key that captures a local an earlier target assigns. Assignments
+whose targets don't depend on each other compile to the same code as before.
+(#456, #459)
+
+#### String functions stop ignoring some arguments
+
+A numeric string was silently ignored as the start position of `string.find` and
+`string.match`, the end position of `string.sub` and the limit of `string.gsub`. Now
+it counts:
+
+```lua
+string.gsub("aaa", "a", "b", "1")   -- 1.0.2: "bbb", 3   1.1.0: "baa", 1
+```
+
+Other calls that used to return something now raise (#483, #489):
+
+| Call | 1.0.2 | 1.1.0 |
+| --- | --- | --- |
+| `s:sub(i, {})`, or another end that is not a number | rest of the string | raises |
+| `s:sub(i, math.huge)`, `s:sub(i, 1e19)` | rest of the string | `number has no integer representation` |
+| `('x'):rep(-1e308)`, also `-1e100` and `-math.huge` | `""` | `number has no integer representation`, as in Lua 5.3 |
+| `tonumber("10", "x")` | `nil` | raises |
+
+For the rest of a string, write `s:sub(i)` or `s:sub(i, -1)`.
+
+#### Bad arguments to some built-ins raise Lua errors
+
+`rawget`, `rawset`, `rawequal`, `next`, `getmetatable`, `setmetatable`, `tostring`,
+`tonumber` and `select` raise Lua's `"bad argument"` errors instead of an Elixir
+exception or a silent default. (#443)
+
+`tonumber("--1")` and `tonumber("--5", 10)` returned `1` and `5`. They now return
+`nil`, as Lua does. (#444)
+
+#### Upvalue numbers changed in the `debug` library
+
+A closure now captures `_ENV` only if it uses a global, and at its first use, as in
+PUC-Lua:
+
+```lua
+local n = 1
+local function f() return n end
+print((debug.getupvalue(f, 1)))   -- 1.0.2: _ENV   1.1.0: n
+```
+
+`debug.setupvalue(f, 1, v)` can therefore change a different variable than before.
+Look upvalues up by name. Both functions are available in the default sandbox. (#433)
+
+#### Some runtime errors report a different line
+
+In a source with LF CR line breaks, or a lone CR inside a long comment, the line in a
+runtime error and in `:line` now matches PUC-Lua. An error on the third line of an
+LF CR source reported line 5 and now reports 3. (#468)
 
 ### Changed
 
-- **Breaking default: the element cap is now 1,000,000, was a fixed
-  10,000,000.** With default options these calls now raise on a list of more
-  than 1,000,000 elements, where they used to succeed up to 10,000,000:
-  `table.concat` and `table.move` ("range too large"), the shift in
-  `table.insert` and `table.remove` ("range too large"), and `table.sort`
-  ("array too big", with or without a comparator). `table.unpack` raises "too
-  many results to unpack" at the same limit. The cap is on by default because
-  most hosts run untrusted scripts. A host that works on larger lists raises
-  it with `Lua.new(max_table_elements: 10_000_000)`, or removes it with
-  `Lua.new(max_table_elements: :infinity)`.
-- Pattern matching and stdlib calls whose work grows with their input are
-  charged to `:max_instructions`, one instruction per 16 units of work, so a
-  backtracking pattern raises `"instruction budget exceeded"` instead of
-  running for minutes.
-- `string.gmatch` matches lazily, one match per iteration.
-- **Breaking default: decoding a result of more than 5,000,000 nodes now
-  raises.** With default options, `Lua.eval!/3`, `Lua.decode!/2` and
-  `Lua.decode_list!/2` raise a `Lua.RuntimeException` ("decoded value exceeds
-  `:max_decode_nodes`") where they used to succeed. The count is over every
-  node, not only nodes repeated by sharing: the value and each table entry
-  count as one, so a plain flat table of 5,000,001 entries raises too. The cap
-  is on by default because most hosts run untrusted scripts. A host that
-  returns large results on purpose raises it with
-  `Lua.new(max_decode_nodes: 20_000_000)`, or removes it with
-  `Lua.new(max_decode_nodes: :infinity)`.
-- The decoded shape of a table on a cycle that is reached by more than one path
-  changed. It is decoded once, with the cuts it got on the first path, and that
-  term is reused on the later paths, so a later path can hold a `{:tref, id}`
-  (a `:circular` mark in a `decode: false` result) where it used to hold the
-  table's contents. This affects `Lua.eval!/3`, `Lua.decode!/2` and
-  `Lua.decode_list!/2`.
-- **Behavior change: `string.sub` now rejects an end position with no integer
-  value.** `s:sub(i, math.huge)` returned the rest of the string in 1.0.2; it
-  now raises `number has no integer representation`, as Lua 5.3 does. Write
-  `s:sub(i)` or `s:sub(i, -1)` for the rest of a string.
-- **Behavior change: `string.rep` now rejects a huge negative float count.**
-  `('x'):rep(-1e308)`, `-1e100` or `-math.huge` returned `""` in 1.0.2; it now
-  raises `number has no integer representation`, as Lua 5.3 does.
-- **The exceptions a host rescues for some errors changed.** Errors that used
-  to be raw Elixir exceptions inside a `Lua.RuntimeException`, such as float
-  overflow, `math.log(-1)` or a malformed pattern, are now VM errors: `:kind`
-  and `:value` are filled where they were `nil`, `:line` and `:source` are
-  filled when known, and `:original` is a `Lua.VM.RuntimeError`,
-  `Lua.VM.ArgumentError` or `Lua.VM.TypeError` instead of an exception such as
-  `ArithmeticError`. The `:state` field of a `Lua.RuntimeException`, and of the
-  exception in its `:original`, is now `nil` on an exception raised by a
-  top-level `Lua.eval!/3` or `Lua.call_function!/3`: the VM state no longer
-  travels to the host with it. Inside a running evaluation, and when evaluating
-  a `%Lua{}` kept from inside a callback, a `Lua.RuntimeException` carries the
-  state it carried in 1.0.2.
-- **Breaking: a decimal escape above `\255` and a raw carriage return in a
-  short string are now syntax errors.** `"\256"` used to compile as the two
-  characters `"\25" .. "6"`, and a bare CR inside a `'...'` or `"..."` string
-  used to be accepted as part of the string. Both now fail like PUC-Lua, with
-  `decimal escape too large near '"\256"'` and `Unclosed string literal`, each
-  at the line it occurs. Write `"\0256"` (or `"\25" .. "6"`) for the old
-  meaning of `"\256"`, and `\r` or `\13` for a carriage return inside a short
-  string; a long string `[[...]]` or a `\` followed by the line break still
-  holds one.
-- **A `%Lua{}` kept from inside a host function no longer gets a fresh
-  `:max_instructions` budget.** In 1.0.2, evaluating it later started from zero.
-  It now continues from the instruction tally it had inside the callback, and
-  can raise "instruction budget exceeded" early. Its call depth also carries
-  over, as it did in 1.0.2. To run more Lua later, use the state an evaluation
-  returned, not one captured in a callback.
+- `:lua` now lists `:crypto` in `extra_applications`; `math.random` seeds from it. A
+  release or an escript includes it through the application dependencies, and the
+  Erlang/OTP install that builds it must provide `crypto`. (#442)
+- A top-level `Lua.call_function/3` or `call_function!/3` starts from a fresh
+  `:max_instructions` budget, like `Lua.eval!/2`, so you can call one kept `%Lua{}` any
+  number of times. The call itself counts as one instruction and one level of
+  `:max_call_depth`. A call from a host function during an evaluation still charges
+  that evaluation. (#446)
+- `table.sort` is now a merge sort. It calls a comparator O(n log n) times, not O(n²),
+  and in a different order, which a comparator with side effects will notice. (#447)
+- `string.gmatch` matches lazily, one match per iteration. (#447)
+- A `string.gmatch` loop that runs to the end is faster, and its iterator is then
+  dropped from the state, so running many such loops in one evaluation does not slow it
+  down. (#490)
+- `Lua.decode!/2` of nested tables takes about 40 to 70% longer than on 1.0.2, about
+  0.2 µs more per nested record. That is the cost of the decode cap. (#445)
+
+### Added
+
+- `Lua.new/1` option `:max_table_elements` caps the elements one stdlib call may produce
+  or walk, now also for `string.byte`, `string.unpack`, `utf8.codepoint` and
+  `table.insert`/`remove`. On by default, at 1,000,000. (#447)
+- `Lua.new/1` option `:max_decode_nodes` caps the expanded size of a decoded result. On by
+  default, at 5,000,000. (#445)
+- The public `:peek` field of `Lua.VM.Display.Table` can now be `:truncated`, for a table
+  past `:max_decode_nodes` in a `decode: false` result. If you match `:peek` against a
+  list, a map or `:circular`, add a clause for it. (#445)
 
 ### Fixed
-- Recursion that writes to a table at each level, or that passes through
-  `__index`, `__newindex`, or an arithmetic, comparison, concatenation or length
-  metamethod, takes time in proportion to its depth. In 1.0.2 the time grew with
-  the square of the depth.
-- An error the VM or the standard library raises now reaches `pcall` and
-  `xpcall` with its own message instead of `error in host function`: float
-  overflow in `+`, `-`, `*`, `/` and `//` ("bad argument in arithmetic
-  expression"), `math` functions outside their domain or range and
-  `os.difftime` ("number out of range"), malformed patterns, `string.find`,
-  `match`, `gmatch` and `gsub` with a missing or non-string pattern, a bad
-  `string.sub` position, and `__index` or `__newindex` set to something that
-  is neither a table nor a function. Exceptions from your own host functions
-  are still hidden from scripts.
-- `%` with a dividend near either end of the float range returns its remainder
-  instead of failing: `1.7976931348623157e308 % 3` is `2.0`.
-- Numeric strings are accepted where Lua 5.3 takes a number: the positions of
-  `string.sub`, `byte`, `find` and `match`, the count and separator of
-  `string.rep`, the arguments of `string.char`, the limit of `string.gsub` and
-  the numeric specifiers of `string.format`. Converting one counts against
-  `:max_instructions` in proportion to its length.
-- `string.find` with a pattern that holds no special character searches for it
-  as text, as Lua 5.3 does: `(''):find(')')` returns `nil` and
-  `('a)'):find(')')` returns `2, 2` instead of failing as malformed patterns.
-- `math.type` and `math.tointeger` ignore extra arguments, `string.rep` of an
-  empty string with a huge integer count returns `""`, and `string.sub` accepts
-  a float with an integer value as its start.
-- Work done before an error that `pcall` or `xpcall` traps, or that a host
-  function gets back from `Lua.call_function/3`, `Lua.call_function!/3` or
-  `Lua.eval!/3`, stays charged to `:max_instructions`. A script could refund
-  it and run far past its budget.
-- `pcall` and `xpcall` keep the writes a function made before the error they
-  trap, as in PUC-Lua, whichever part of the VM or library raised it.
-  `Lua.call_function/3` also keeps them when a host function raised. A host
-  function that rescues an error from `Lua.call_function!/3` or `Lua.eval!/3`
-  still has the state it held before the call, without those writes. When it
-  lets the error through to an enclosing `pcall`, the writes of the nested call
-  are lost too, as in 1.0.2, with one exception that also matches 1.0.2: a
-  nested `Lua.eval!/3` keeps them when the error is a `Lua.RuntimeException`
-  from a host function or from `load`.
-- `tonumber` accepts a base written as a string, as Lua 5.3 does:
-  `tonumber("10", "16")` is `16`.
-- Compiling deeply nested loops and functions takes time in proportion to the
-  size of the script again. The fix for stale captured locals below had made
-  each level of loop-and-closure nesting cost one more pass over everything
-  inside it, so a script under 30 KB could take many seconds to load, outside
-  what `:max_instructions` bounds. Compiled code is unchanged.
-- Line numbers in syntax errors now count a CR, an LF CR pair and a CR LF pair
-  as one line break everywhere: in code, after a `--` comment, after `\z` in a
-  string and inside long comments (which missed a lone CR). The error line now
-  matches `luac`.
-- `print` no longer crashes on a string that is not valid UTF-8, for example
-  `print(string.char(255))` or a `string.gsub` that splits a multi-byte
-  character. On a byte (latin1) output device it writes the string's bytes
-  exactly as Lua does, which also fixes `print("日本")` raising there and
-  `print("é")` writing `e9` instead of `c3 a9`. A Unicode device (the usual
-  stdout, `capture_io`) cannot take an invalid byte, so each run of invalid
-  bytes is written as the Latin-1 characters with those byte values
-  (`string.char(255)` prints `ÿ`, not byte `ff`); valid UTF-8 in the same call
-  is written unchanged and a line is still written in one request.
-- **Behavior change: `...` outside a vararg function is now a syntax error.**
-  Source such as `local function f() return select('#', ...) end` used to
-  compile, and `f()` saw no varargs. It now fails to compile with `cannot use
-  '...' outside a vararg function near '...'` and the line of the `...`, as in
-  PUC-Lua, so `Lua.eval!/3` raises a `Lua.CompilerException`, `Lua.parse_chunk/1`
-  returns it, and `load` returns `nil` plus the message. Only the main chunk
-  and a function whose parameter list ends in `...` may use it, and a nested
-  function without `...` cannot use its parent's. Declare the function with
-  `...` as its last parameter, or pass the values in as arguments.
-- A host function that a running script calls can no longer refresh the script's
-  `:max_instructions` budget by calling `Lua.eval!/2` (or evaluating a loaded chunk)
-  on the same state. The nested evaluation is charged to the running budget when
-  the callback returns the state it produced; returning the state the callback
-  was handed drops that count. A top-level evaluation still starts with a fresh
-  one.
-- A generic `for` whose only expression is not a call, such as `for _ in it do`
-  with `it` a local, an upvalue, a parameter, a table field or a function
-  literal, now calls that value as the iterator with nil state and control
-  values. It used to call whatever the register beside it held, so it raised
-  `attempt to call a nil value`, most visibly inside a recursive local function
-  iterating over itself, or ran the wrong function.
-- A generic `for` with two expressions, such as `for k, v in f, s do`, now starts
-  with a nil control value instead of whatever a register held, which could
-  raise `invalid key to next`. A call or `...` in last position now fills the
-  remaining state and control slots, and a parenthesised call such as
-  `for x in (f()) do` is cut to its first value, as in Lua 5.3.
-- The parser no longer applies a call, index or method call to a literal, table
-  constructor, function expression, vararg or operator expression. Only a
-  variable, a call or a parenthesised expression takes a suffix, as in Lua 5.3
-  §3.4.10. `local t = {}` followed on the next line by `(f)(1)` is now two
-  statements, as in PUC-Lua, instead of a call of the table; `{}{}` and
-  `"s"(f)` are now syntax errors.
-- Storing under a nil table key (`t[nil] = 1`, `rawset(t, nil, 1)`,
-  `{[nil] = 1}`) now raises "table index is nil", as in PUC-Lua, instead of
-  silently succeeding. Reading `t[nil]` still yields `nil`, and a `__newindex`
-  handler still receives a nil key.
-- Storing under a NaN table key (`t[0/0] = 1`, `rawset(t, 0/0, 1)`) now raises
-  "table index is NaN", and `#` on a string is always its byte count whatever
-  `__len` the string metatable carries, as in PUC-Lua.
-- `#` on a value with no length (`nil`, a boolean, a number, a function) now
-  raises `attempt to get length of a <type> value`, as Lua 5.3 does, instead of
-  returning `0`. Scripts that relied on `#nil == 0` now fail; guard with
-  `x and #x or 0`.
-- NaN is a number across the boundary: `type(0/0)` is `"number"`,
-  `math.type(0/0)` is `"float"`, `tostring(0/0)` is `"nan"`, and
-  `Lua.decode!/2` returns `:nan` instead of raising. The Elixir atom `:nan`
-  passed to `Lua.set!/3` or `Lua.encode!/2` now becomes a NaN number rather than
-  the string `"nan"`.
-- Map keys `true` and `false` passed to `Lua.set!/3` stay booleans. Previously
-  they became the strings `"true"` and `"false"`, so a script that read
-  `t["true"]` must now read `t[true]`.
-- `Lua.set!/3` raises a `Lua.RuntimeException` (`Failed to encode ...`) for a
-  value it cannot encode, such as a pid, instead of a bare `FunctionClauseError`.
-- `:max_string_bytes` is now enforced by `table.concat`, `string.gsub`,
-  `string.format`, `string.pack` and `os.date`, which previously built results
-  past the ceiling in a single allocation. Each raises the same catchable
-  `"resulting string too large"` error as `string.rep` and `..`, before the
-  result is built (#425).
-- `:max_instructions` now bounds `goto` loops, and keeps the work done in
-  metamethods and before an error trapped by `pcall` (#411).
-- `:max_call_depth` and `:max_instructions` count each re-entry into Lua from
-  native code (`pcall`, `table.sort` comparators, `gsub` callbacks,
-  metamethods, `__call`, `Lua.call_function/3`), so recursion through them
-  raises `"stack overflow"` instead of exhausting the host.
-- A `__call` chain through callable tables is hop-limited like `__index`.
-- `table.sort` with a comparator calls it O(n log n) times, not O(n²).
-- Passing many values through a call (`table.unpack`, `...`) is linear, not
-  quadratic.
-- Patterns raise `"too many captures"` past 32 captures and
-  `"pattern too complex"` past 200 nested backtracks, as in PUC-Lua.
-- A top-level `Lua.call_function/3` or `call_function!/3` starts from a fresh
-  `:max_instructions` budget, like `Lua.eval!/2`, so a host that keeps one
-  `%Lua{}` can call it any number of times. A call made from a host function
-  during an evaluation still charges that evaluation.
-- Decoding walks a shared table once instead of once per path, so a few
-  tables referencing each other no longer expand exponentially after the
-  script ends (#445).
-- `pcall` and `xpcall` return `"error in host function"` instead of the
-  message of an exception raised by host code, which can quote host data.
-  Errors raised for the script pass through unchanged. The
-  `Failed to encode ...` and `Failed to decode ...` errors from `Lua.encode!/2`
-  and `Lua.decode!/2` are host exceptions too, so a host function that hits one
-  gives `pcall` the generic message. The `Lua.RuntimeException` the host rescues
-  keeps the full text, but its `:original` is now an `%ArgumentError{}` (it was
-  a binary), as it is for a `deflua` that returns unencoded data (it was a
-  keyword list). Code that matched on the old shapes must change.
-- `rawget`, `rawset`, `rawequal`, `next`, `getmetatable`, `setmetatable`,
-  `tostring`, `tonumber` and `select` raise Lua's `"bad argument"` errors
-  instead of an Elixir exception or a silent default.
+
+#### Loops and closures
+
+- A closure sees the current value of a local that a `for`, `while`, `repeat` or `goto`
+  loop wrote before creating the closure, as in PUC-Lua. It used to read a stale one
+  (#441):
+
+  ```lua
+  local x
+  for i = 1, 2 do
+    x = i
+    local get = function() return x end
+    print(get())   -- 1.0.2: 1, 1   1.1.0: 1, 2
+  end
+  ```
+
+- A local declared after a loop could read a variable captured by a closure made inside
+  the loop. After `for i=1,2 do fns[i]=function() return i end end`, `local x=10` followed
+  by a closure returning `x` gave `2` instead of `10`. (#479)
+- `for _ in it do`, or any generic `for` whose only expression is not a call, now calls
+  that value as the iterator, with nil state and control values. It could run the wrong
+  function or raise `attempt to call a nil value`, most visibly in a recursive local
+  function iterating over itself. (#463)
+- `for k, v in f, s do` starts with a nil control value. It could raise
+  `invalid key to next`. A call or `...` in last position now fills the remaining state and
+  control slots, and a parenthesised call such as `for x in (f()) do` is cut to its first
+  value, as in Lua 5.3. (#465)
+
+#### Sandbox limits
+
+- Work done before an error that `pcall` or `xpcall` traps stays charged to
+  `:max_instructions`, including an error from the library or one that passes through a
+  host function. A script could refund it and run far past its budget. A host function that
+  rescues an error itself and returns the state it was handed still drops that count.
+  (#483)
+- When a host function calls `Lua.eval!/2`, or evaluates a loaded chunk, on the state it
+  was given and returns the result, that work is charged to the running budget instead of
+  refreshing it. A top-level evaluation still starts with a fresh budget, and a callback
+  that returns the state it was handed still drops the nested count, as on 1.0.2.
+  (#466, #481)
+- `math.random` and `math.randomseed` use a generator kept in the VM state, so a script can
+  no longer reseed or draw from the host process's `:rand` state. (#442)
+- Decoding walks a shared table once, not once per path, so a few tables referencing each
+  other no longer expand exponentially after the script ends. (#445)
+- Patterns raise `"too many captures"` past 32 captures and `"pattern too complex"` past
+  200 nested backtracks, as in PUC-Lua. (#447)
+- A `__call` chain through callable tables is hop-limited like `__index`. (#446)
+- Converting a numeric string argument to a number counts against `:max_instructions` in
+  proportion to its length. (#483)
+
+#### Speed
+
+The time these take used to grow with the square of their input or depth. It is now linear:
+
+- Recursion that writes to a table at each level, or that passes through `__index`,
+  `__newindex`, or an arithmetic, comparison, concatenation or length metamethod. (#492)
+- `Exception.message/1` on an error that left deeply nested `Lua.call_function!/3`
+  callbacks. It took about 5 seconds at 50,000 levels. The message is unchanged. (#493)
+- Passing many values through a call (`table.unpack`, `...`). (#447)
+- Converting long numerals in `tonumber`, string arithmetic and `string.pack`. A long
+  integer literal also no longer makes `Lua.parse_chunk/1` raise `ArithmeticError`. (#444)
+
+#### Errors
+
+- `pcall` and `xpcall` keep the writes a function made before the error they trap, as in
+  PUC-Lua. Writes were lost when the error came from inside the library, such as a
+  malformed pattern or a float overflow, or from a host function. `Lua.call_function/3`
+  also keeps them when a host function raised. (#483, #489)
+- Errors raised inside the VM or standard library reach `pcall` and `xpcall` with a Lua
+  message instead of an Elixir one (#483):
+  - A missing or malformed pattern gave "no function clause matching ...".
+  - An `__index` or `__newindex` that is neither a table nor a function gave "no case clause
+    matching ...".
+  - `math` functions outside their domain or range, and `os.difftime`, gave "bad argument in
+    arithmetic expression". They now say "number out of range".
 - `os.date` raises a Lua error for an out-of-range time instead of an Elixir
-  `ArgumentError`.
-- Long numerals convert in linear time. A long integer literal made
-  `Lua.parse_chunk/1` raise `ArithmeticError`, and `tonumber`, string
-  arithmetic and `string.pack` did quadratic bignum work before failing.
-- Malformed hexadecimal numerals (`0x.`, `0x1p`) are a "Malformed number"
-  parse error instead of evaluating to `0.0` or `1.0`, and hexadecimal floats
-  are correctly rounded.
-- Numerals past the double range are `math.huge` instead of failing: the
-  literal `1e400` is `math.huge` (it was a compile error) and
-  `tonumber("1e400")` is `math.huge` (it was `nil`).
-- `tonumber("--1")` and `tonumber("--5", 10)` return `nil`, as Lua does. They
-  were accepted and returned `1` and `5`.
-- `string.pack` accepts any numeral string for an integer argument, such as
-  `" 0x10 "` or `"1e2"`. It previously accepted only a decimal integer string
-  and raised `bad argument (number expected)` for the rest.
-- Multiple assignment to locals and parameters now evaluates every value
-  before assigning any, as Lua 5.3 §3.3.3 requires. A value that read a local
-  assigned earlier in the same statement saw the new value, so a swap
-  (`local a, b = 1, 2; a, b = b, a`) returned `2, 2` instead of `2, 1` (#455).
-- Multiple assignment evaluates the table and key of indexed targets before
-  any assignment, as Lua 5.3 §3.3.3 requires. `i, a[i] = i+1, 20` now sets
-  `a[3]` (with `i` being 3 before), not `a[4]`, and `t, t.x = {}, 1` sets `x` on
-  the old table, including when a closure in a target's table or key captures a
-  local that an earlier target assigns. Assignments whose targets do not depend
-  on each other compile to the same code as before.
-- `math.random` and `math.randomseed` use a generator kept in the VM state, so
-  a script can no longer reseed or draw from the host process's `:rand` state.
-- A local captured by a closure no longer goes stale when it is written inside
-  a `for`, `while`, `repeat` or `goto` loop before the closure is created: the
-  write now reaches the closure's cell, so the closure reads the new value like
-  PUC-Lua does (`local x; for i=1,2 do x=i; fns[i]=function() return x end end`
-  printed `1,1` instead of `1,2`).
-- A local declared after a loop no longer shares its value with a closure made
-  inside the loop. When a closure captured a `for` loop's variable, or a local
-  of any loop left by `break`, a later local could read that old value, and
-  writing the later local changed what the closure returned. After
-  `for i=1,2 do fns[i]=function() return i end end`, the code
-  `local x=10; local g=function() return x end` made `g()` return `2` instead of
-  `10`.
-- `:max_string_bytes` is now also enforced by `print`, `string.char`,
-  `utf8.char` and `debug.traceback`. `print` previously joined all of its
-  arguments into one string with no check, so a script could make a write far
-  larger than the ceiling; it now raises `"resulting string too large"` before
-  anything is written. The documentation of the option now says which strings
-  it does not bound: the `error/2` position prefix, and the one conversion
-  piece `string.format` is building when it refuses.
-- `string.format` reports a bad argument or invalid conversion with its own
-  error again when `:max_string_bytes` is smaller than the conversion's width,
-  instead of `"resulting string too large"`.
-- `os.time` normalises out-of-range date-table fields the way C `mktime` does
-  (e.g. `day = 0` is the last day of the previous month, `month = 13` is
-  January of the next year) instead of raising a `MatchError`.
-  Date-table fields are now validated like PUC-Lua's `os.time`: a field that
-  does not convert to an integer raises `field 'X' is not an integer`, and one
-  outside the C `int` range raises `field 'X' is out-of-bound` instead of
-  returning an integer beyond 64 bits.
-- `string.gmatch` and `string.gsub` are faster. An exhausted `gmatch` iterator
-  no longer stays in the state, so a script that runs many `gmatch` loops in
-  one evaluation does not slow down as it goes, and `gsub` copies each
-  unmatched stretch of the subject once instead of byte by byte.
-- `Exception.message/1` on an error that left nested host callbacks
-  (`Lua.call_function!/3` inside a host function, again and again) takes time
-  in proportion to the depth. It grew with the square of the depth, and took
-  about 5 seconds at 50,000 levels. The message itself is unchanged.
+  `ArgumentError`. (#443)
+- Line numbers in syntax errors match `luac`. A CR, an LF CR pair and a CR LF pair each count
+  as one line break everywhere, including after `\z` in a string and in comments. (#468)
+
+#### Strings, numbers and dates
+
+- More functions accept a numeric string where Lua 5.3 takes a number: the positions of
+  `string.sub` and `string.byte`, the count and separator of `string.rep`, the arguments of
+  `string.char` and the numeric specifiers of `string.format`. `string.sub` also accepts a
+  float with an integer value, such as `2.0`, as a position. (#483)
+- `string.pack` accepts any numeral string for an integer argument, such as `" 0x10 "` or
+  `"1e2"`. It took only decimal integer strings. (#444)
+- `tonumber` accepts a base written as a string, as Lua 5.3 does: `tonumber("10", "16")` is
+  `16`. (#483)
+- `string.find` searches for a pattern with no special character as text, as Lua 5.3 does.
+  `("a"):find(")")` returns `nil` and `("a)"):find(")")` returns `2, 2`; both failed. (#483)
+- `math.type` and `math.tointeger` ignore extra arguments instead of failing. (#483)
+- `%` with a very large dividend or a very small divisor returns the remainder instead of
+  failing: `1.7976931348623157e308 % 3` is `2.0` and `1.0 % 5e-324` is `0.0`. (#483)
+- Numerals past the double range are `math.huge`, which is `1.0e308` in this VM. The literal
+  `1e400` was a compile error and `tonumber("1e400")` was `nil`. (#444)
+- Malformed hexadecimal numerals such as `0x.` and `0x1p` are a "Malformed number" parse
+  error; those two were `0.0` and `1.0`. Hexadecimal floats are now correctly
+  rounded. (#444)
+- `os.time` normalises out-of-range fields the way C `mktime` does instead of raising a
+  `MatchError`: `day = 0` is the last day of the previous month, `month = 13` is January of
+  the next year. (#439)
+- `os.time` validates fields like PUC-Lua: `field 'X' is not an integer`, or
+  `field 'X' is out-of-bound` for one outside the C `int` range. (#439)
+
+#### Host API and `print`
+
+- `print` no longer crashes on a string that is not valid UTF-8, such as `string.char(255)`
+  or the result of a `string.gsub` that splits a multi-byte character. (#467)
+  - A Unicode device (the usual stdout, `capture_io`) can't take an invalid byte, so each is
+    written as the Latin-1 character with that value: `string.char(255)` prints `ÿ`, not
+    byte `ff`. Valid UTF-8 in the same call is unchanged.
+  - A byte (latin1) device gets the string's bytes exactly as Lua writes them. This also
+    fixes `print("日本")` raising there, and `print("é")` writing `e9` instead of `c3 a9`.
+- Passing a decoded table (a list of `{key, value}` pairs) back to `Lua.set!/3` or
+  `Lua.encode!/2` raises a `Lua.RuntimeException` that says to build a map with `Map.new/1`,
+  instead of a bare `FunctionClauseError`. (#421)
+- `Lua.set!/3` raises a `Lua.RuntimeException` (`Failed to encode ...`) for a value it cannot
+  encode, such as a pid, instead of a bare `FunctionClauseError`. (#422)
 
 ## [1.0.2] - 2026-07-28
 
@@ -967,6 +1169,7 @@ API is intended to be stable. Please report any regressions before final.
 - Upgrade to Luerl 1.4.1
 - Tables must now be explicitly decoded when receiving as arguments `deflua` and other Elixir callbacks
 
+[1.1.0]: https://github.com/tv-labs/lua/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/tv-labs/lua/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/tv-labs/lua/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/tv-labs/lua/compare/v0.4.0...v1.0.0

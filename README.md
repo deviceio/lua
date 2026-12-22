@@ -31,7 +31,7 @@ Add `lua` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:lua, "~> 1.0.0"}
+    {:lua, "~> 1.1.0"}
   ]
 end
 ```
