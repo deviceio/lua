@@ -130,6 +130,11 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   returned, not one captured in a callback.
 
 ### Fixed
+- Deep recursion takes time in proportion to its depth. A script that recursed
+  through a `table.sort` comparator, a `gsub` callback, `pcall` or a metamethod,
+  or that wrote to a table or called a library function at each level, could
+  take seconds to reach `:max_instructions` or to finish, the time growing with
+  the square of the depth.
 - An error the VM or the standard library raises now reaches `pcall` and
   `xpcall` with its own message instead of `error in host function`: float
   overflow in `+`, `-`, `*`, `/` and `//` ("bad argument in arithmetic
