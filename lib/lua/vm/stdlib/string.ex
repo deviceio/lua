@@ -89,16 +89,28 @@ defmodule Lua.VM.Stdlib.String do
          function.(args, state)
 
        args, state ->
-         case Limits.charge!(state, numeral_bytes(args, skip, count)) do
-           ^state -> function.(args, state)
-           charged -> keep_charge(charged, &function.(args, &1))
+         # Arguments that are already numbers, the usual case, cost nothing.
+         case numeral_bytes(args, skip, count) do
+           0 ->
+             function.(args, state)
+
+           bytes ->
+             case Limits.charge!(state, bytes) do
+               ^state -> function.(args, state)
+               charged -> keep_charge(charged, &function.(args, &1))
+             end
          end
      end}
   end
 
   defp numeral_bytes([_ | rest], skip, count) when skip > 0, do: numeral_bytes(rest, skip - 1, count)
   defp numeral_bytes(args, _skip, :all), do: string_argument_bytes(args, 0)
-  defp numeral_bytes(args, _skip, count), do: args |> Enum.take(count) |> string_argument_bytes(0)
+
+  defp numeral_bytes([arg | rest], 0, count) when count > 0 and is_binary(arg),
+    do: byte_size(arg) + numeral_bytes(rest, 0, count - 1)
+
+  defp numeral_bytes([_ | rest], 0, count) when count > 0, do: numeral_bytes(rest, 0, count - 1)
+  defp numeral_bytes(_args, _skip, _count), do: 0
 
   # An error raised after a charge must take the charge to whatever traps it.
   defp keep_charge(state, fun) do
@@ -1154,7 +1166,13 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   # The bytes that make a pattern more than the text it spells.
-  @pattern_specials ["^", "$", "*", "+", "?", ".", "(", "[", "%", "-"]
+  @pattern_specials ~c"^$*+?.([%-"
+
+  # A byte walk, not `String.contains?/2`: that builds a matcher for the list of
+  # specials on every call, which costs far more than a typical search.
+  defp plain_text?(<<byte, _::binary>>) when byte in @pattern_specials, do: false
+  defp plain_text?(<<_, rest::binary>>), do: plain_text?(rest)
+  defp plain_text?(<<>>), do: true
 
   defp init_argument(init) do
     case numeric_argument(init) do
@@ -1192,7 +1210,7 @@ defmodule Lua.VM.Stdlib.String do
   defp find_from(s, pattern, init, plain, state) do
     # Like PUC-Lua's `str_find_aux`, a pattern with nothing to interpret is
     # searched for as text, so a lone ")" is found rather than rejected.
-    if plain or not String.contains?(pattern, @pattern_specials) do
+    if plain or plain_text?(pattern) do
       len = byte_size(s)
 
       search_pos =
