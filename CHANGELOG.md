@@ -428,7 +428,8 @@ LF CR source reported line 5 and now reports 3. (#468)
 #### Loops and closures
 
 - A closure sees the current value of a local that a `for`, `while`, `repeat` or `goto`
-  loop wrote before creating the closure. It used to read a stale one (#441):
+  loop wrote before creating the closure, as in PUC-Lua. It used to read a stale one
+  (#441):
 
   ```lua
   local x
@@ -441,7 +442,7 @@ LF CR source reported line 5 and now reports 3. (#468)
 
 - A local declared after a loop could read a variable captured by a closure made inside
   the loop. After `for i=1,2 do fns[i]=function() return i end end`, `local x=10` followed
-  by a closure returning `x` gave `2`. (#479)
+  by a closure returning `x` gave `2` instead of `10`. (#479)
 - `for _ in it do`, or any generic `for` whose only expression is not a call, now calls
   that value as the iterator, with nil state and control values. `it` can be a local, an
   upvalue, a parameter, a table field or a function literal. The loop used to call
@@ -537,8 +538,8 @@ The time these take used to grow with the square of their input or depth. It is 
 - A decimal integer too large for 64 bits converts to the nearest float. Some past 2^64 were
   one unit in the last place off. (#444)
 - `0x.` and `0x1p` are a "Malformed number" parse error instead of `0.0` and `1.0`, as are
-  other malformed hexadecimal numerals. Hexadecimal floats are now
-  correctly rounded. (#444)
+  other malformed hexadecimal numerals. Hexadecimal floats are now correctly rounded.
+  (#444)
 - `os.time` normalises out-of-range fields the way C `mktime` does instead of raising a
   `MatchError`: `day = 0` is the last day of the previous month, `month = 13` is January of
   the next year. (#439)
