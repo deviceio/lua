@@ -161,9 +161,14 @@ you stored outside the running node, for example with
   `:value` are filled where they were `nil`, `:line` and `:source` are filled
   when known, and `:original` is a `Lua.VM.RuntimeError`,
   `Lua.VM.ArgumentError` or `Lua.VM.TypeError` instead of, for example,
-  `ArithmeticError` or `FunctionClauseError`. The exception in `:original` no
-  longer carries the VM state: its `:state` is `nil`. Code that matched the old
-  `:original` or read that `:state` must change (#483).
+  `ArithmeticError` or `FunctionClauseError`. The `:state` field of a
+  `Lua.RuntimeException`, and of the exception in its `:original`, is now `nil`
+  on an exception raised by a top-level `Lua.eval!/3` or
+  `Lua.call_function!/3`: the VM state no longer travels to the host with it.
+  Inside a running evaluation, and when evaluating a `%Lua{}` kept from inside a
+  callback, a `Lua.RuntimeException` carries the state it carried in 1.0.2. Code
+  that matched the old `:original` or read that `:state` must change (#483,
+  #489).
 - **Some string arguments that were ignored now count.** On 1.0.2 a numeric
   string was silently ignored as the start position of `string.find` and
   `string.match`, the end position of `string.sub` and the limit of
@@ -173,6 +178,9 @@ you stored outside the running node, for example with
   returned the rest of the string and now raises
   `number has no integer representation`; write `s:sub(i)` or `s:sub(i, -1)`.
   `tonumber("10", "x")` returned `nil` and now raises (#483).
+- **`string.rep` rejects a huge negative float count.** `('x'):rep(-1e308)`,
+  `-1e100` or `-math.huge` returned `""` on 1.0.2; it now raises
+  `number has no integer representation`, as Lua 5.3 does (#483, #489).
 - **`math.random` no longer follows the host's `:rand`.** The generator is
   part of the `%Lua{}` value. A host that calls `:rand.seed` to make scripts
   reproducible must call `math.randomseed` in Lua instead. Once a state has
@@ -365,7 +373,10 @@ you stored outside the running node, for example with
   used to be lost. `Lua.call_function/3` also keeps them when a host function
   raised. A host function that rescues an error from `Lua.call_function!/3` or
   `Lua.eval!/3` still has the state it held before the call, without those
-  writes (#483).
+  writes. When it lets the error through to an enclosing `pcall`, the writes of
+  the nested call are lost too, as in 1.0.2, with one exception that also
+  matches 1.0.2: a nested `Lua.eval!/3` keeps them when the error is a
+  `Lua.RuntimeException` from a host function or from `load` (#483, #489).
 
 #### Sandbox limits
 
