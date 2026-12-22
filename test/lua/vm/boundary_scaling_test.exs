@@ -6,14 +6,13 @@ defmodule Lua.VM.BoundaryScalingTest do
   # its square.
   #
   # Reductions cannot show this: comparing two deep terms is not counted. So the
-  # test compares two timings from the same run instead. Eight times the budget
-  # should take about eight times as long (a little more, because a deeper heap
-  # costs more to collect); quadratic work takes about sixty-four times as long.
-  # Each timing is the fastest of several, which discards pauses from a busy
-  # machine.
-  @shallow 8_000
-  @deep 64_000
-  @allowed_ratio 24
+  # test compares time, against plain Lua recursion run to the same budget in the
+  # same test. Linear work through a boundary costs a small multiple of that;
+  # quadratic work costs hundreds of times as much. Each timing is the fastest of
+  # several, which discards pauses from a busy machine.
+  @budget 64_000
+  @allowed_ratio 100
+  @plain_recursion "local function f() local x = f() return x end f()"
 
   for {shape, source} <- [
         {"a table.sort comparator", "local function f() table.sort({1, 2}, function(a, b) f() return a < b end) end f()"},
@@ -28,22 +27,22 @@ defmodule Lua.VM.BoundaryScalingTest do
          "local t = {} local function f(n) t[1] = n local x = math.abs(n) local r = f(n + 1) return r end f(1)"}
       ] do
     test "recursion through #{shape} reaches the budget in linear time" do
-      shallow = fastest(unquote(source), @shallow)
-      deep = fastest(unquote(source), @deep)
+      plain = fastest(@plain_recursion)
+      crossing = fastest(unquote(source))
 
-      assert deep < shallow * @allowed_ratio,
-             "a budget of #{@shallow} took #{shallow}us, a budget of #{@deep} took #{deep}us"
+      assert crossing < plain * @allowed_ratio,
+             "plain recursion took #{plain}us, this recursion took #{crossing}us"
     end
   end
 
-  defp fastest(source, budget) do
-    1..3 |> Enum.map(fn _ -> microseconds(source, budget) end) |> Enum.min()
+  defp fastest(source) do
+    1..3 |> Enum.map(fn _ -> microseconds(source) end) |> Enum.min()
   end
 
-  defp microseconds(source, budget) do
+  defp microseconds(source) do
     # A fresh process, so no earlier heap adds to the collection cost.
     fn ->
-      lua = Lua.new(max_instructions: budget)
+      lua = Lua.new(max_instructions: @budget)
       started = System.monotonic_time(:microsecond)
       assert_raise Lua.RuntimeException, ~r/instruction budget/, fn -> Lua.eval!(lua, source) end
       max(System.monotonic_time(:microsecond) - started, 1)
