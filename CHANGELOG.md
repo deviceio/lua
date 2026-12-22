@@ -248,7 +248,7 @@ you stored outside the running node, for example with
   `{:tref, id}` (a `:circular` mark in a `decode: false` result) where it used
   to hold the table's contents. This affects `Lua.eval!/3`, `Lua.decode!/2`
   and `Lua.decode_list!/2` (#445).
-- `Lua.decode!/2` of nested tables takes about 35 to 70% longer than 1.0.2
+- `Lua.decode!/2` of nested tables takes about 40 to 70% longer than 1.0.2
   (about 0.2 µs more per nested record), the cost of the decode size cap
   (#445).
 - `table.sort` with a comparator calls it O(n log n) times, not O(n²). It is
