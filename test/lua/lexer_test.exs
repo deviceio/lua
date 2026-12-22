@@ -1149,5 +1149,45 @@ defmodule Lua.LexerTest do
         end
       end
     end
+
+    test "an AST or compiled chunk does not keep the source alive" do
+      long = String.duplicate("a", 100)
+
+      src = """
+      -- #{long}
+      local #{long} = "#{long}"
+      local t = { #{long} = [[#{long}]], f = 'x\\n#{long}' }
+      function t.#{long}:#{long}() return math.#{long} end
+      """
+
+      src = src <> String.duplicate("t.x = 1\n", 400)
+
+      assert referenced_after_gc(src, &Lua.Parser.parse/1) == []
+      assert referenced_after_gc(src, &Lua.parse_chunk/1) == []
+      # The check does see a reference when there is one
+      assert referenced_after_gc(src, &{:ok, binary_part(&1, 0, 100)}) != []
+    end
+  end
+
+  # Sizes of the binaries at least as large as `src` that are still referenced
+  # by a process which holds only what `fun` built from a copy of it.
+  defp referenced_after_gc(src, fun) do
+    size = byte_size(src)
+
+    holder =
+      Task.async(fn ->
+        receive do
+          {:built, {:ok, result}} ->
+            :erlang.garbage_collect()
+            {:binary, binaries} = Process.info(self(), :binary)
+            # `result` must still be live at the GC above
+            _ = :erlang.phash2(result)
+            for {_id, bytes, _count} <- binaries, bytes >= size, do: bytes
+        end
+      end)
+
+    # The source stays in this process; only the built term is sent on
+    Task.await(Task.async(fn -> send(holder.pid, {:built, fun.(:binary.copy(src))}) end))
+    Task.await(holder)
   end
 end
