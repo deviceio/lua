@@ -63,23 +63,21 @@ breaking changes before you upgrade.
 
 Check these first:
 
-- **Large data.** Lists of more than 1,000,000 elements, and results of more than
-  5,000,000 entries, now [raise by default](#changed-breaking-limits).
-- **Tuned limits.** `:max_instructions` and `:max_call_depth`
-  [count more work](#changed-breaking-limits).
-- **Error handling.** `pcall` hides the message of an exception from your own
-  functions, and `:original` and `:state` on a `Lua.RuntimeException`
-  [have changed](#changed-breaking-host-code).
-- **Random numbers.** `math.random`
-  [ignores `:rand.seed`](#changed-breaking-host-code), and repeats itself if you
-  keep evaluating from the same `%Lua{}`.
-- **Scripts.** `"abc":upper()` and a stray `...`
+- List functions such as `table.concat` and `table.sort` on more than 1,000,000 elements,
+  and results of more than 5,000,000 nodes, now [raise by default](#changed-breaking-limits).
+- `:max_instructions` and `:max_call_depth` [count more work](#changed-breaking-limits),
+  so a limit you tuned closely may now be too low.
+- `pcall` [hides the message](#changed-breaking-host-code) of an exception raised by your
+  own functions. `:original` and `:state` on a `Lua.RuntimeException` changed too.
+- `math.random` [has its own generator](#changed-breaking-host-code). It ignores
+  `:rand.seed`. Once a state has drawn or seeded, evaluating from that same `%Lua{}`
+  again repeats the numbers.
+- `"abc":upper()`, and `...` outside a vararg function,
   [no longer compile](#changed-breaking-source-that-no-longer-compiles).
-  `#nil` and `t[nil] = 1` [now raise](#changed-breaking-scripts).
-- **Stored chunks.** Recompile any `Lua.Chunk` you stored outside the running
-  node, for example with `:erlang.term_to_binary/1`. A chunk that uses `goto`,
-  compiled by 1.0.2, raises `"goto target not found"` on this release, and the
-  other way round.
+- `#nil` and `t[nil] = 1` [raise](#changed-breaking-scripts) instead of passing silently.
+- Recompile any `Lua.Chunk` you stored outside the running node, for example with
+  `:erlang.term_to_binary/1`. A chunk that uses `goto`, compiled by 1.0.2, raises
+  `"goto target not found"` on this release, and the other way round.
 
 ### Changed (breaking): limits
 
@@ -106,11 +104,11 @@ these calls raise past it (#447):
 
 #### Decoding stops at 5,000,000 nodes
 
-`Lua.eval!/3`, `Lua.decode!/2`, `Lua.decode_list!/2` and `Lua.get!/3` raise a
-`Lua.RuntimeException` ("decoded value exceeds `:max_decode_nodes`") for a larger
-result, unless given `decode: false`. The value and each table entry count as one
-node, shared or not, so a flat table of 5,000,001 entries raises. If you return
-large results on purpose, raise the cap: `max_decode_nodes: 20_000_000`. (#445)
+`Lua.eval!/3`, `Lua.decode!/2`, `Lua.decode_list!/2` and `Lua.get!/3` (unless given
+`decode: false`) raise a `Lua.RuntimeException` ("decoded value exceeds
+`:max_decode_nodes`") for a larger result. The value and each table entry count as one
+node, shared or not, so a flat table of 5,000,001 entries raises. If you return large
+results on purpose, raise the cap: `max_decode_nodes: 20_000_000`. (#445)
 
 #### More functions respect `:max_string_bytes`
 
@@ -280,17 +278,15 @@ Pass the returned state to the next evaluation, or seed per evaluation. (#442)
 #### Booleans and NaN keep their type
 
 Map keys `true` and `false` passed to `Lua.set!/3` used to become the strings
-`"true"` and `"false"`. A script that read `t["true"]` must now read `t[true]`.
+`"true"` and `"false"`. A script that read `t["true"]` must now read `t[true]`. (#422)
 
-NaN is a number on both sides:
+NaN is a number on both sides (#422):
 
 - `type(0/0)` is `"number"`, `math.type(0/0)` is `"float"` and `tostring(0/0)` is
   `"nan"`.
 - `Lua.decode!/2` returns `:nan` instead of raising.
 - The atom `:nan` passed to `Lua.set!/3` or `Lua.encode!/2` becomes a NaN number, not
   the string `"nan"`.
-
-(#422)
 
 ### Changed (breaking): scripts
 
