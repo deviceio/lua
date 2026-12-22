@@ -49,6 +49,8 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 Read the three "Breaking" groups below before upgrading. Scripts, limits or
 host code that worked on 1.0.2 can now raise. Also recompile any `Lua.Chunk`
 you stored outside the running node, for example with
@@ -71,7 +73,8 @@ you stored outside the running node, for example with
   with `Lua.new(max_table_elements: 10_000_000)`, or removes it with
   `Lua.new(max_table_elements: :infinity)` (#447).
 - **Decoding a result of more than 5,000,000 nodes now raises.** With default
-  options, `Lua.eval!/3`, `Lua.decode!/2` and `Lua.decode_list!/2` raise a
+  options, `Lua.eval!/3`, `Lua.decode!/2`, `Lua.decode_list!/2` and
+  `Lua.get!/3` (unless given `decode: false`) raise a
   `Lua.RuntimeException` ("decoded value exceeds `:max_decode_nodes`") where
   they used to succeed. The count is over every node, not only nodes repeated
   by sharing: the value and each table entry count as one, so a plain flat
@@ -101,6 +104,13 @@ you stored outside the running node, for example with
   `string.gsub` over 100 characters. The empty loop still needs 1,000; the
   others now need about 2,000, 2,000, 10,000 and 26,000. Check limits you have
   tuned closely (#446, #447).
+- **A `%Lua{}` kept from inside a host function no longer gets a fresh
+  `:max_instructions` budget.** On 1.0.2, evaluating on it later with
+  `Lua.eval!/3` started from zero. It now continues from the instruction tally
+  it had inside the callback, and can raise "instruction budget exceeded"
+  early. Its call depth also carries over, as it did on 1.0.2. To run more Lua
+  later, use the state an evaluation returned, not one captured in a callback
+  (#483).
 
 #### Breaking: source that no longer compiles
 
@@ -145,14 +155,43 @@ you stored outside the running node, for example with
   matched on the old shapes must change. To show a script your own message,
   use `runtime_exception!/1` or return `{:error, reason}`; see "Errors" in the
   `Lua.API` docs (#443).
+- **Errors from inside the VM and standard library reach the host as VM
+  errors.** A float overflow, `math.log(-1)` or a malformed pattern used to be
+  a `Lua.RuntimeException` around a raw Elixir exception. Now `:kind` and
+  `:value` are filled where they were `nil`, `:line` and `:source` are filled
+  when known, and `:original` is a `Lua.VM.RuntimeError`,
+  `Lua.VM.ArgumentError` or `Lua.VM.TypeError` instead of, for example,
+  `ArithmeticError` or `FunctionClauseError`. The exception in `:original` no
+  longer carries the VM state: its `:state` is `nil`. Code that matched the old
+  `:original` or read that `:state` must change (#483).
+- **Some string arguments that were ignored now count.** On 1.0.2 a numeric
+  string was silently ignored as the start position of `string.find` and
+  `string.match`, the end position of `string.sub` and the limit of
+  `string.gsub`: `string.gsub("aaa", "a", "b", "1")` replaced all three and now
+  replaces one. An end position that is not a number, such as a table, was
+  also ignored by `string.sub` and now raises. An end of `math.huge` or `1e19`
+  returned the rest of the string and now raises
+  `number has no integer representation`; write `s:sub(i)` or `s:sub(i, -1)`.
+  `tonumber("10", "x")` returned `nil` and now raises (#483).
+- **`math.random` no longer follows the host's `:rand`.** The generator is
+  part of the `%Lua{}` value. A host that calls `:rand.seed` to make scripts
+  reproducible must call `math.randomseed` in Lua instead. Once a state has
+  drawn or seeded, evaluating from that same `%Lua{}` again repeats the same
+  numbers: after a warm-up `math.random()`, four evaluations on the kept state
+  gave four different numbers on 1.0.2 and give one number now. Pass the
+  returned state to the next evaluation, or seed per evaluation (#442).
+- **Runtime error line numbers moved for some line breaks.** In a source with
+  LF CR line breaks, or with a lone CR inside a long comment, the line in a
+  runtime error and in `:line` now matches PUC-Lua. An error on the third line
+  of an LF CR source reported line 5 and now reports 3 (#468).
 - **Storing under a nil key raises.** `t[nil] = 1`, `rawset(t, nil, 1)` and
   `{[nil] = 1}` now raise "table index is nil", as in PUC-Lua, instead of
   silently succeeding. Reading `t[nil]` still yields `nil`, and a `__newindex`
   handler still receives a nil key (#460).
 - **Storing under a NaN key raises.** `t[0/0] = 1` and `rawset(t, 0/0, 1)` now
-  raise "table index is NaN". Separately, and `#` on a string is always its
-  byte count whatever `__len` the string metatable carries, as in PUC-Lua
-  (#458).
+  raise "table index is NaN" (#458).
+- `#` on a string is always its byte count, whatever `__len` the string
+  metatable carries, as in PUC-Lua (#458).
 - **`#` on a value with no length raises.** `#` on `nil`, a boolean, a number
   or a function now raises `attempt to get length of a <type> value`, as Lua
   5.3 does, instead of returning `0`. Scripts that relied on `#nil == 0` now
@@ -258,6 +297,12 @@ you stored outside the running node, for example with
 - Numerals past the double range no longer fail: the literal `1e400` is now
   `math.huge`, which is `1.0e308` in this VM (it was a compile error) and
   `tonumber("1e400")` returns the same (it was `nil`) (#444).
+- A decimal integer too large for 64 bits converts to the nearest float. Some
+  of those past 2^64 were one unit in the last place off (#444).
+- A local declared after a loop could read the value of a variable that a
+  closure made inside the loop had captured. After
+  `for i=1,2 do fns[i]=function() return i end end`, `local x=10` followed by
+  a closure returning `x` gave `2` instead of `10` (#479).
 
 #### Standard library and host API
 
@@ -292,6 +337,35 @@ you stored outside the running node, for example with
 - `string.format` reports a bad argument or invalid conversion with its own
   error again when `:max_string_bytes` is smaller than the conversion's width,
   instead of `"resulting string too large"` (#440).
+- An error the VM or the standard library raises internally reaches `pcall` and
+  `xpcall` with a Lua message instead of an Elixir one. A missing or malformed
+  pattern gave "no function clause matching ...", and an `__index` or
+  `__newindex` that is neither a table nor a function gave "no case clause
+  matching ...". `math` functions outside their domain or range and
+  `os.difftime` now say "number out of range" instead of "bad argument in
+  arithmetic expression" (#483).
+- `%` with a very large dividend or a very small divisor returns the remainder
+  instead of failing: `1.7976931348623157e308 % 3` is `2.0` and `1.0 % 5e-324`
+  is `0.0` (#483).
+- Numeric strings are accepted where Lua 5.3 takes a number and they used to
+  be rejected: the positions of `string.sub` and `string.byte`, the count and
+  separator of `string.rep`, the arguments of `string.char` and the numeric
+  specifiers of `string.format`. `string.sub` also accepts a float with an
+  integer value, such as `2.0`, as a position (#483).
+- `string.find` with a pattern that holds no special character searches for it
+  as text, as Lua 5.3 does: `("a"):find(")")` returns `nil` and
+  `("a)"):find(")")` returns `2, 2` instead of failing (#483).
+- `math.type` and `math.tointeger` ignore extra arguments instead of failing
+  (#483).
+- `tonumber` accepts a base written as a string, as Lua 5.3 does:
+  `tonumber("10", "16")` is `16` (#483).
+- `pcall` and `xpcall` keep the writes a function made before the error they
+  trap, as in PUC-Lua. Writes made before an error from inside the library,
+  such as a malformed pattern or a float overflow, or from a host function,
+  used to be lost. `Lua.call_function/3` also keeps them when a host function
+  raised. A host function that rescues an error from `Lua.call_function!/3` or
+  `Lua.eval!/3` still has the state it held before the call, without those
+  writes (#483).
 
 #### Sandbox limits
 
@@ -299,7 +373,15 @@ you stored outside the running node, for example with
   `:max_instructions` budget when it calls `Lua.eval!/2` (or evaluating a
   loaded chunk) on the state it was given and returns the resulting state. The
   nested evaluation is charged to the running budget; a top-level evaluation
-  still starts with a fresh one (#466).
+  still starts with a fresh one. A callback that returns the state it was
+  handed instead still drops the nested count, as on 1.0.2 (#466, #481).
+- Work done before an error that `pcall` or `xpcall` traps stays charged to
+  `:max_instructions`, including an error from the library or one that passes
+  through a host function. A script could refund it and run far past its
+  budget. A host function that rescues an error itself and returns the state
+  it was handed still drops that count (#483).
+- Converting a numeric string argument to a number counts against
+  `:max_instructions` in proportion to its length (#483).
 - `math.random` and `math.randomseed` use a generator kept in the VM state, so
   a script can no longer reseed or draw from the host process's `:rand` state
   (#442).
@@ -936,6 +1018,7 @@ API is intended to be stable. Please report any regressions before final.
 - Upgrade to Luerl 1.4.1
 - Tables must now be explicitly decoded when receiving as arguments `deflua` and other Elixir callbacks
 
+[1.1.0]: https://github.com/tv-labs/lua/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/tv-labs/lua/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/tv-labs/lua/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/tv-labs/lua/compare/v0.4.0...v1.0.0

@@ -13,6 +13,7 @@ defmodule Lua do
   alias Lua.VM.Executor
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
+  alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Table
@@ -143,6 +144,36 @@ defmodule Lua do
     function that a script calls, which calls `Lua.call_function/3` or `Lua.eval!/2`) is part
     of that evaluation: it is charged to the running budget and call depth and cannot reset
     them.
+
+    The instructions a nested evaluation ran stay charged only when the callback returns the
+    state that evaluation produced. Returning the state the callback was handed drops them.
+
+        iex> lua = Lua.new(max_instructions: 1000)
+        iex> lua = Lua.set!(lua, [:work], fn _args, state ->
+        ...>   {_, state} = Lua.eval!(state, "for i = 1, 600 do end")
+        ...>   {[], state}
+        ...> end)
+        iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() work() work() end)")
+        iex> message =~ "instruction budget exceeded"
+        true
+
+    The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
+    later, use the state an evaluation returned. A state kept from inside a callback and
+    evaluated later continues from the instruction tally and call depth it had inside the
+    callback, and does not get a fresh budget.
+
+        iex> host = self()
+        iex> lua = Lua.new(max_instructions: 1000)
+        iex> lua = Lua.set!(lua, [:keep], fn _args, state ->
+        ...>   send(host, {:kept, state})
+        ...>   []
+        ...> end)
+        iex> {[], lua} = Lua.eval!(lua, "for i = 1, 900 do end keep()")
+        iex> kept = receive do: ({:kept, state} -> state)
+        iex> {[], _lua} = Lua.eval!(lua, "for i = 1, 200 do end")
+        iex> {[false, message], _lua} = Lua.eval!(kept, "return pcall(function() for i = 1, 200 do end end)")
+        iex> message =~ "instruction budget exceeded"
+        true
 
     Work inside stdlib calls is charged too, one instruction per 16 units: a byte scanned or
     built, an element visited or returned, a pattern-matcher step.
@@ -615,21 +646,21 @@ defmodule Lua do
     end
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise e, __STACKTRACE__
+      reraise pass_through(e, lua), __STACKTRACE__
 
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise Lua.RuntimeException, e, __STACKTRACE__
+      reraise wrap_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{prototype: proto}, opts) do
@@ -652,21 +683,31 @@ defmodule Lua do
     {results, %{lua | state: new_state}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise e, __STACKTRACE__
+      reraise pass_through(e, lua), __STACKTRACE__
 
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise Lua.RuntimeException, e, __STACKTRACE__
+      reraise wrap_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise Lua.RuntimeException, e, prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  defp wrap_error(exception, %__MODULE__{state: state}) do
+    ProtectedCall.keep_tally(Lua.RuntimeException.exception(exception), exception, state)
+  end
+
+  # An exception that is already host-facing keeps its type, but not the VM
+  # state the executor put on it.
+  defp pass_through(exception, %__MODULE__{state: state}) do
+    ProtectedCall.keep_tally(ProtectedCall.strip_state(exception), exception, state)
   end
 
   # Internal-namespace prefixes whose frames are noise to a Lua program
@@ -840,16 +881,15 @@ defmodule Lua do
 
   # Already a host-facing exception (a nested eval, or a compiler error from
   # `load`) — carry it out unchanged rather than re-wrapping.
-  defp finish_call(%__MODULE__{} = lua, {:error, %Lua.RuntimeException{} = e, new_state}) do
-    {:error, e, %{lua | state: new_state}}
-  end
-
-  defp finish_call(%__MODULE__{} = lua, {:error, %Lua.CompilerException{} = e, new_state}) do
-    {:error, e, %{lua | state: new_state}}
+  defp finish_call(%__MODULE__{} = lua, {:error, %module{} = e, new_state})
+       when module in [Lua.RuntimeException, Lua.CompilerException] do
+    {:error, ProtectedCall.strip_state(e), %{lua | state: ProtectedCall.unwind(new_state, e)}}
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
-    {:error, Lua.RuntimeException.exception(e), %{lua | state: new_state}}
+    # A host exception carries no `:state`, so the callee's writes and tally
+    # are recovered here.
+    {:error, wrap_error(e, lua), %{lua | state: ProtectedCall.unwind(new_state, e)}}
   end
 
   # Defensive: every `resolve_and_call/3` error path yields an exception today.
@@ -999,7 +1039,7 @@ defmodule Lua do
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
     case resolve_and_call(lua, func, args) do
       {:ok, ret, new_state} -> {ret, %{lua | state: new_state}}
-      {:error, e, _new_state} when is_exception(e) -> raise Lua.RuntimeException, e
+      {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
       {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
   end

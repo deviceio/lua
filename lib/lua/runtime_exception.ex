@@ -24,7 +24,8 @@ defmodule Lua.RuntimeException do
       host-side API errors that don't originate from a Lua value
     * `:value`       — the raised Lua value (per §6.1), as `pcall`/`xpcall`
       would hand it back; `nil` when there is no Lua-side value
-    * `:state`       — the internal VM state at the point of failure
+    * `:state`       — `nil` on an exception the library raises or returns: the
+      VM state never leaves it
     * `:line`        — line number where the error was raised
     * `:source`      — source name (filename or the default `<eval>`)
     * `:call_stack`  — list of Lua frames at failure
@@ -79,7 +80,8 @@ defmodule Lua.RuntimeException do
     # (issue #384); freezing their rendered message here would bake in escape
     # codes from the TTY-attached VM process and leak them into log sinks.
     %__MODULE__{
-      original: error,
+      # The VM state riding on the exception is internal.
+      original: ProtectedCall.strip_state(error),
       kind: kind,
       value: kind && ProtectedCall.error_value(error),
       line: line,

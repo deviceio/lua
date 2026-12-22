@@ -126,16 +126,29 @@ defmodule Lua.VM.Stdlib do
   # tonumber(v [, base]) — converts a string to a number
   defp lua_tonumber([], _state), do: raise(ArgumentError.value_expected("tonumber", 1))
 
-  defp lua_tonumber([value | base], state) when is_binary(value) do
-    state = Limits.charge!(state, byte_size(value))
-    {[tonumber(value, base)], state}
+  defp lua_tonumber([value | base], state) do
+    # Both the value and a base written as a string are scanned.
+    state = Limits.charge!(state, parsed_bytes(value) + parsed_bytes(List.first(base)))
+    charged_tonumber(value, base, state)
   end
 
-  defp lua_tonumber([value | base], state), do: {[tonumber(value, base)], state}
+  # Separate from the charge so that a rejected argument stays paid for.
+  defp charged_tonumber(value, base, state) do
+    {[tonumber(value, base)], state}
+  rescue
+    e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
+  end
+
+  defp parsed_bytes(value) when is_binary(value), do: byte_size(value)
+  defp parsed_bytes(_value), do: 0
 
   defp tonumber(value, []), do: to_number_or_nil(value)
   defp tonumber(value, [nil | _]), do: to_number_or_nil(value)
-  defp tonumber(value, [base | _]), do: tonumber_in_base(value, integer_argument!(base, "tonumber", 2))
+  defp tonumber(value, [base | _]), do: tonumber_in_base(value, integer_argument!(base_number(base), "tonumber", 2))
+
+  # As `luaL_checkinteger` does, a base written as a numeric string is converted.
+  defp base_number(base) when is_binary(base), do: Value.parse_number(base) || base
+  defp base_number(base), do: base
 
   defp to_number_or_nil(value) when is_number(value), do: value
   defp to_number_or_nil(value) when is_binary(value), do: Value.parse_number(value)
@@ -291,13 +304,13 @@ defmodule Lua.VM.Stdlib do
   # pcall(f [, arg1, ...]) — calls function in protected mode
   # Returns true, result(s) on success or false, error_message on error.
   # The trapped error unwinds control state only: heap effects the callee
-  # made before raising are kept via the exception's `:state` snapshot
-  # (Lua 5.3 §2.3) — see `State.unwind_to/2`.
+  # made before raising are kept via the exception's state snapshot
+  # (Lua 5.3 §2.3) — see `Lua.VM.ProtectedCall.unwind/2`.
   defp lua_pcall([func | args], state) do
     {results, state} = Executor.call_function(func, args, state)
     {[true | results], state}
   rescue
-    exception -> {[false, ProtectedCall.caught_value(exception)], State.unwind_to(state, raised_state(exception))}
+    exception -> {[false, ProtectedCall.caught_value(exception)], ProtectedCall.unwind(state, exception)}
   end
 
   defp lua_pcall([], state), do: {[false, "bad argument #1 to 'pcall' (value expected)"], state}
@@ -313,7 +326,7 @@ defmodule Lua.VM.Stdlib do
     {[true | results], state}
   rescue
     exception ->
-      run_xpcall_handler(handler, ProtectedCall.caught_value(exception), State.unwind_to(state, raised_state(exception)))
+      run_xpcall_handler(handler, ProtectedCall.caught_value(exception), ProtectedCall.unwind(state, exception))
   end
 
   defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
@@ -325,13 +338,8 @@ defmodule Lua.VM.Stdlib do
     {[false | handler_results], state}
   rescue
     e ->
-      {[false, error_msg], State.unwind_to(state, raised_state(e))}
+      {[false, error_msg], ProtectedCall.unwind(state, e)}
   end
-
-  # Raise-time state ferried out on VM exceptions; `nil` for anything else
-  # (plain Elixir exceptions carry no Lua state).
-  defp raised_state(%{state: %State{} = state}), do: state
-  defp raised_state(_), do: nil
 
   # rawget(table, key) — get without metamethods
   defp lua_rawget([{:tref, id}, key | _], state) do

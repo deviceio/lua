@@ -532,8 +532,10 @@ defmodule Lua.VM.Stdlib.Pattern do
     cond do
       c == ?b ->
         # Balanced match %bxy
-        <<x, y, rest2::binary>> = rest
-        {{:balanced, x, y}, rest2}
+        case rest do
+          <<x, y, rest2::binary>> -> {{:balanced, x, y}, rest2}
+          _ -> malformed!("missing arguments to '%b'")
+        end
 
       c in ?1..?9 ->
         {{:backref, c - ?0}, rest}
@@ -586,6 +588,14 @@ defmodule Lua.VM.Stdlib.Pattern do
 
     {<<mask::little-size(256)>>, classes}
   end
+
+  # The subject of the error is the script's pattern, so it is a Lua error.
+  defp malformed!(reason) do
+    raise RuntimeError, value: "malformed pattern (#{reason})"
+  end
+
+  defp compile_set("", _acc), do: malformed!("missing ']'")
+  defp compile_set("%", _acc), do: malformed!("ends with '%'")
 
   defp compile_set("]" <> rest, acc) when acc != [] do
     {Enum.reverse(acc), rest}
@@ -669,6 +679,9 @@ defmodule Lua.VM.Stdlib.Pattern do
     captures = List.replace_at(captures, index, {:done, captured})
     match_elements(subject, pos, rest, cstack, captures, fuel - 1, depth)
   end
+
+  # A ')' with no capture open to close.
+  defp match_elements(_subject, _pos, [:capture_end | _rest], [], _captures, _fuel, _depth), do: "invalid pattern capture"
 
   # Greedy star (0 or more, greedy). One step per byte scanned.
   defp match_elements(subject, pos, [{:greedy_star, elem} | rest], cstack, captures, fuel, depth) do
