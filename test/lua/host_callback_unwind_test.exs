@@ -6,6 +6,13 @@ defmodule Lua.HostCallbackUnwindTest do
   """
   use ExUnit.Case, async: true
 
+  defmodule HostError do
+    @moduledoc false
+    defexception [:original]
+
+    def message(_error), do: "host error"
+  end
+
   defp lua do
     Lua.set!(Lua.new(), [:host], fn [callback], state -> Lua.call_function!(state, callback, []) end)
   end
@@ -50,6 +57,8 @@ defmodule Lua.HostCallbackUnwindTest do
     deep = unwind_reductions(4000)
 
     # Eight times the depth: about 8 times the work when linear, 64 when quadratic.
+    # Reductions leave out native work such as comparing two terms, so this is
+    # not a bound on the elapsed time of the whole evaluation.
     assert deep < shallow * 20
   end
 
@@ -80,5 +89,72 @@ defmodule Lua.HostCallbackUnwindTest do
       refute Map.has_key?(level, :__lua_tally__)
       assert Map.get(level, :state) == nil
     end
+  end
+
+  defp hand_built(:literal, error, _state),
+    do: raise(%Lua.RuntimeException{original: error, source: "plugin.lua", line: 7})
+
+  defp hand_built(:nested_literal, error, _state),
+    do: raise(%Lua.RuntimeException{original: %Lua.RuntimeException{original: error}})
+
+  defp hand_built(:lua_error, error, state), do: raise(Lua.RuntimeException, {:lua_error, error, state})
+
+  defp hand_built(:struct_update, error, _state), do: raise(%{error | original: error})
+
+  defp hand_built(:host_exception, error, _state), do: raise(%Lua.RuntimeException{original: %HostError{original: error}})
+
+  # A host function can put the exception it rescued from a nested evaluation,
+  # which still holds the VM state, into an exception it builds by hand.
+  for form <- [:literal, :nested_literal, :lua_error, :struct_update, :host_exception],
+      script <- ["run('check()')", "host(function() run('check()') end)"] do
+    test "no VM state reaches the host through #{form}, running #{script}" do
+      lua =
+        lua()
+        |> Lua.put_private(:secret, "host-only-secret")
+        |> Lua.set!([:check], fn _, _ -> raise Lua.RuntimeException, "bad input" end)
+        |> Lua.set!([:run], fn [code], state ->
+          try do
+            Lua.eval!(state, code)
+          rescue
+            error in Lua.RuntimeException -> hand_built(unquote(form), error, state)
+          end
+        end)
+
+      {[function], with_function} = Lua.eval!(lua, "return function() #{unquote(script)} end", decode: false)
+
+      from_eval = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, unquote(script)) end
+      from_raising_call = assert_raise Lua.RuntimeException, fn -> Lua.call_function!(with_function, function, []) end
+      assert {:error, from_call, _lua} = Lua.call_function(with_function, function, [])
+
+      for error <- [from_eval, from_raising_call, from_call] do
+        refute :erlang.term_to_binary(error) =~ "host-only-secret"
+      end
+    end
+  end
+
+  test "call_function/3 inside a callback returns no VM state in a hand-built chain" do
+    test = self()
+
+    lua =
+      lua()
+      |> Lua.put_private(:secret, "host-only-secret")
+      |> Lua.set!([:check], fn _, _ -> raise Lua.RuntimeException, "bad input" end)
+      |> Lua.set!([:wrap], fn _, state ->
+        try do
+          Lua.eval!(state, "check()")
+        rescue
+          error in Lua.RuntimeException -> hand_built(:literal, error, state)
+        end
+      end)
+      |> Lua.set!([:probe], fn [function], state ->
+        {:error, error, _state} = Lua.call_function(state, function, [])
+        send(test, {:error_seen, error})
+        {[], state}
+      end)
+
+    Lua.eval!(lua, "probe(function() wrap() end)")
+
+    assert_received {:error_seen, error}
+    refute :erlang.term_to_binary(error) =~ "host-only-secret"
   end
 end

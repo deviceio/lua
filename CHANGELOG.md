@@ -338,7 +338,7 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 - `Exception.message/1` on an error that left nested host callbacks
   (`Lua.call_function!/3` inside a host function, again and again) takes time
   in proportion to the depth. It grew with the square of the depth, and took
-  seconds from about 25,000 levels. The message itself is unchanged.
+  about 5 seconds at 50,000 levels. The message itself is unchanged.
 
 ## [1.0.2] - 2026-07-28
 

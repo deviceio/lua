@@ -701,8 +701,15 @@ defmodule Lua do
   end
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
-    ProtectedCall.keep_tally(Lua.RuntimeException.exception(exception), exception, state)
+    wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
+    ProtectedCall.keep_tally(wrapper, exception, state)
   end
+
+  # Takes the VM state off an exception on its way out of a call on `state`. A
+  # call made from inside a running evaluation is not the last stop, so it leaves
+  # the rest of a wrapped chain to the outermost call.
+  defp strip_for(exception, %State{running: true}), do: ProtectedCall.strip_outer_state(exception)
+  defp strip_for(exception, %State{}), do: ProtectedCall.strip_state(exception)
 
   # Raised by a host function or `load` inside a nested evaluation: the error is
   # still inside the running script, and an enclosing `pcall` continues with the

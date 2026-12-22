@@ -80,8 +80,9 @@ defmodule Lua.RuntimeException do
     # (issue #384); freezing their rendered message here would bake in escape
     # codes from the TTY-attached VM process and leak them into log sinks.
     %__MODULE__{
-      # The VM state riding on the exception is internal.
-      original: ProtectedCall.strip_state(error),
+      # The VM state riding on the exception is internal. The outermost call
+      # takes it off the rest of a wrapped chain.
+      original: ProtectedCall.strip_outer_state(error),
       kind: kind,
       value: kind && ProtectedCall.error_value(error),
       line: line,

@@ -58,27 +58,33 @@ defmodule Lua.VM.ProtectedCall do
   # The state an exception carries is for unwinding inside the library. It holds
   # everything the script and the host keep in the VM, so it comes off any
   # exception before that exception is handed to the host.
-  def strip_state(%_{} = exception) do
+  def strip_state(term), do: strip(term, :all)
+
+  # For an error that is still inside a running evaluation: stops at the first
+  # `Lua.RuntimeException`. Walking the whole chain at every level of nested
+  # host callbacks would take time with the square of the depth, so the
+  # outermost call walks it once, with `strip_state/1`. A host can build a chain
+  # that carries state anywhere, so that walk cannot stop early.
+  def strip_outer_state(term), do: strip(term, :outer)
+
+  defp strip(%_{} = exception, depth) do
     exception
     |> Map.drop([:__lua_state__, :__lua_tally__])
     |> clear_state()
-    |> strip_original()
+    |> strip_original(depth)
   end
 
-  def strip_state(term), do: term
+  defp strip(term, _depth), do: term
 
   defp clear_state(%{state: %State{}} = exception), do: %{exception | state: nil}
   defp clear_state(exception), do: exception
 
-  # `Lua.RuntimeException.exception/1` strips what it wraps, and nothing writes to
-  # `:original` afterwards. Walking it again would visit the whole chain of
-  # wrappers at every level of nested host callbacks.
-  defp strip_original(%Lua.RuntimeException{} = exception), do: exception
+  defp strip_original(%Lua.RuntimeException{} = exception, :outer), do: exception
 
-  defp strip_original(%{original: original} = exception) when is_exception(original),
-    do: %{exception | original: strip_state(original)}
+  defp strip_original(%{original: original} = exception, depth) when is_exception(original),
+    do: %{exception | original: strip(original, depth)}
 
-  defp strip_original(exception), do: exception
+  defp strip_original(exception, _depth), do: exception
 
   # `:state` is the VM's snapshot on its own exceptions. `:__lua_state__` is
   # what the executor attaches to every other exception.
