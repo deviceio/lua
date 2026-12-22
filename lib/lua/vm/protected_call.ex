@@ -70,6 +70,11 @@ defmodule Lua.VM.ProtectedCall do
   defp clear_state(%{state: %State{}} = exception), do: %{exception | state: nil}
   defp clear_state(exception), do: exception
 
+  # `Lua.RuntimeException.exception/1` strips what it wraps, and nothing writes to
+  # `:original` afterwards. Walking it again would visit the whole chain of
+  # wrappers at every level of nested host callbacks.
+  defp strip_original(%Lua.RuntimeException{} = exception), do: exception
+
   defp strip_original(%{original: original} = exception) when is_exception(original),
     do: %{exception | original: strip_state(original)}
 
