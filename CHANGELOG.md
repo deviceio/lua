@@ -66,6 +66,9 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 - A `deflua` can return a list that starts with a table, userdata or native function
   reference, such as `[table]`. It was refused as a keyword list.
+- `string.gsub` reports an out-of-range capture in the replacement string as
+  `invalid capture index %2`, as Lua 5.3 does, without the trailing
+  `in replacement string`.
 
 ## [1.1.0] - 2026-12-22
 
