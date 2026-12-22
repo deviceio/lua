@@ -28,6 +28,7 @@ jobs:
             bootstrap_beam: false
           # OTP 29 RC's :httpc can't reach builds.hex.pm, so we tell setup-beam
           # to skip Hex/Rebar autoinstall and curl them ourselves below.
+          # release.yml publishes on this newest pair: change both together.
           - elixir: "1.20.0"
             otp: "29.0"
             bootstrap_beam: true
@@ -86,6 +87,27 @@ jobs:
 
       - name: Docs
         run: mix docs --warnings-as-errors
+
+  oldest:
+    # The lower bound of the `elixir:` requirement in mix.exs.
+    name: Oldest supported (${{ matrix.elixir }} / OTP ${{ matrix.otp }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - elixir: "1.16.0"
+            otp: "26.2"
+            bootstrap_beam: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - *install-luajit
+      - *setup-beam
+      - *cache-deps
+      - *install-deps
+      - name: Run tests
+        run: mix test --include lua53
 
   website:
     name: Website tests
