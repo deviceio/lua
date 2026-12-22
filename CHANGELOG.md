@@ -228,7 +228,7 @@ you stored outside the running node, for example with
   global, and at its first use, so upvalue 1 of a closure over a local is that
   local, not `_ENV`. `debug.setupvalue(f, 1, v)` can therefore change a
   different variable than before; look upvalues up by name. Both functions are
-  only available when `debug` is not sandboxed (#433).
+  available in the default sandbox (#433).
 - **Bad arguments to some built-ins raise.** `rawget`, `rawset`, `rawequal`,
   `next`, `getmetatable`, `setmetatable`, `tostring`, `tonumber` and `select`
   raise Lua's `"bad argument"` errors instead of an Elixir exception or a
@@ -248,6 +248,9 @@ you stored outside the running node, for example with
   `{:tref, id}` (a `:circular` mark in a `decode: false` result) where it used
   to hold the table's contents. This affects `Lua.eval!/3`, `Lua.decode!/2`
   and `Lua.decode_list!/2` (#445).
+- `Lua.decode!/2` of nested tables takes about 35 to 70% longer than 1.0.2
+  (about 0.2 µs more per nested record), the cost of the decode size cap
+  (#445).
 - `table.sort` with a comparator calls it O(n log n) times, not O(n²). It is
   now a merge sort, so a comparator with side effects sees the pairs in a
   different order (#447).
@@ -346,9 +349,6 @@ you stored outside the running node, for example with
 - `string.pack` accepts any numeral string for an integer argument, such as
   `" 0x10 "` or `"1e2"`. It previously accepted only a decimal integer string
   and raised `bad argument (number expected)` for the rest (#444).
-- `string.format` reports a bad argument or invalid conversion with its own
-  error again when `:max_string_bytes` is smaller than the conversion's width,
-  instead of `"resulting string too large"` (#440).
 - An error the VM or the standard library raises internally reaches `pcall` and
   `xpcall` with a Lua message instead of an Elixir one. A missing or malformed
   pattern gave "no function clause matching ...", and an `__index` or
