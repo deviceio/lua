@@ -231,8 +231,15 @@ the `Lua.API` docs.
 `Failed to encode ...` and `Failed to decode ...`, from `Lua.encode!/2` and
 `Lua.decode!/2`, are host exceptions too and are hidden the same way. The
 `Lua.RuntimeException` you rescue keeps the full text, but its `:original` is now an
-`%ArgumentError{}`. It was a binary, or a keyword list for a `deflua` that returned
-unencoded data. Update code that matched those. (#443)
+`%ArgumentError{}` instead of a binary.
+
+The same goes for a host function that returns a value Lua can't take, such as a pid or a
+tuple; there `:original` was a keyword list. One case is unchanged: a `deflua` that
+returns a map, a struct or a list of pairs without encoding it still gives a keyword list,
+and `pcall` still sees the message. That message asks for `Lua.encode!/2` and doesn't
+quote the value.
+
+Update code that matched the old `:original`. (#443)
 
 #### VM errors reach the host as VM errors
 
@@ -402,15 +409,9 @@ LF CR source reported line 5 and now reports 3. (#468)
 - `string.gmatch` matches lazily, one match per iteration. (#447)
 - A `string.gmatch` loop that runs to the end is faster, and its iterator is then
   dropped from the state, so running many such loops in one evaluation does not slow it
-  down. `string.gsub` copies each unmatched stretch of the subject once instead of byte
-  by byte. (#490)
+  down. (#490)
 - `Lua.decode!/2` of nested tables takes about 40 to 70% longer than on 1.0.2, about
   0.2 µs more per nested record. That is the cost of the decode cap. (#445)
-- A table on a cycle that is reached by more than one path can decode differently. It is
-  decoded once, with the cuts it got on the first path, and later paths reuse that term.
-  They can hold a `{:tref, id}` (a `:circular` mark in a `decode: false` result) where
-  they used to hold the table's contents. This affects `Lua.eval!/3`, `Lua.decode!/2`
-  and `Lua.decode_list!/2`. (#445)
 
 ### Added
 
@@ -444,15 +445,13 @@ LF CR source reported line 5 and now reports 3. (#468)
   the loop. After `for i=1,2 do fns[i]=function() return i end end`, `local x=10` followed
   by a closure returning `x` gave `2` instead of `10`. (#479)
 - `for _ in it do`, or any generic `for` whose only expression is not a call, now calls
-  that value as the iterator, with nil state and control values. `it` can be a local, an
-  upvalue, a parameter, a table field or a function literal. The loop used to call
-  whatever the register beside it held, so it ran the wrong function or raised
-  `attempt to call a nil value`, most visibly in a recursive local function iterating over
-  itself. (#463)
-- `for k, v in f, s do` starts with a nil control value instead of whatever a register
-  held, which could raise `invalid key to next`. A call or `...` in last position now fills
-  the remaining state and control slots, and a parenthesised call such as
-  `for x in (f()) do` is cut to its first value, as in Lua 5.3. (#465)
+  that value as the iterator, with nil state and control values. It could run the wrong
+  function or raise `attempt to call a nil value`, most visibly in a recursive local
+  function iterating over itself. (#463)
+- `for k, v in f, s do` starts with a nil control value. It could raise
+  `invalid key to next`. A call or `...` in last position now fills the remaining state and
+  control slots, and a parenthesised call such as `for x in (f()) do` is cut to its first
+  value, as in Lua 5.3. (#465)
 
 #### Sandbox limits
 
@@ -462,14 +461,14 @@ LF CR source reported line 5 and now reports 3. (#468)
   rescues an error itself and returns the state it was handed still drops that count.
   (#483)
 - When a host function calls `Lua.eval!/2`, or evaluates a loaded chunk, on the state it
-  was given and returns the result, that work is charged to the running budget. It used to
-  refresh it. A top-level evaluation still starts with a fresh budget, and a callback that
-  returns the state it was handed instead still drops the nested count, as on 1.0.2.
+  was given and returns the result, that work is charged to the running budget instead of
+  refreshing it. A top-level evaluation still starts with a fresh budget, and a callback
+  that returns the state it was handed still drops the nested count, as on 1.0.2.
   (#466, #481)
 - `math.random` and `math.randomseed` use a generator kept in the VM state, so a script can
   no longer reseed or draw from the host process's `:rand` state. (#442)
-- Decoding walks a shared table once instead of once per path, so a few tables referencing
-  each other no longer expand exponentially after the script ends. (#445)
+- Decoding walks a shared table once, not once per path, so a few tables referencing each
+  other no longer expand exponentially after the script ends. (#445)
 - Patterns raise `"too many captures"` past 32 captures and `"pattern too complex"` past
   200 nested backtracks, as in PUC-Lua. (#447)
 - A `__call` chain through callable tables is hop-limited like `__index`. (#446)
@@ -482,27 +481,18 @@ The time these take used to grow with the square of their input or depth. It is 
 
 - Recursion that writes to a table at each level, or that passes through `__index`,
   `__newindex`, or an arithmetic, comparison, concatenation or length metamethod. (#492)
-- `Exception.message/1` on an error that left nested host callbacks
-  (`Lua.call_function!/3` inside a host function, again and again). It took about 5 seconds
-  at 50,000 levels. The message is unchanged. (#493)
+- `Exception.message/1` on an error that left deeply nested `Lua.call_function!/3`
+  callbacks. It took about 5 seconds at 50,000 levels. The message is unchanged. (#493)
 - Passing many values through a call (`table.unpack`, `...`). (#447)
-- Converting long numerals. `tonumber`, string arithmetic and `string.pack` did quadratic
-  bignum work before failing, and a long integer literal made `Lua.parse_chunk/1` raise
-  `ArithmeticError`. (#444)
+- Converting long numerals in `tonumber`, string arithmetic and `string.pack`. A long
+  integer literal also no longer makes `Lua.parse_chunk/1` raise `ArithmeticError`. (#444)
 
 #### Errors
 
 - `pcall` and `xpcall` keep the writes a function made before the error they trap, as in
   PUC-Lua. Writes were lost when the error came from inside the library, such as a
   malformed pattern or a float overflow, or from a host function. `Lua.call_function/3`
-  also keeps them when a host function raised.
-
-  Calls made from inside a host function are different. If the host function rescues an
-  error from `Lua.call_function!/3` or `Lua.eval!/3`, it still has the state from before the
-  call, without those writes. If it lets the error through to an enclosing `pcall`, the
-  nested call's writes are lost too, unless the call was `Lua.eval!/3` and the error is a
-  `Lua.RuntimeException` from a host function or from `load`. Letting the error through
-  works as it did in 1.0.2. (#483, #489)
+  also keeps them when a host function raised. (#483, #489)
 - Errors raised inside the VM or standard library reach `pcall` and `xpcall` with a Lua
   message instead of an Elixir one (#483):
   - A missing or malformed pattern gave "no function clause matching ...".
@@ -513,8 +503,7 @@ The time these take used to grow with the square of their input or depth. It is 
 - `os.date` raises a Lua error for an out-of-range time instead of an Elixir
   `ArgumentError`. (#443)
 - Line numbers in syntax errors match `luac`. A CR, an LF CR pair and a CR LF pair each count
-  as one line break everywhere: in code, after a `--` comment, after `\z` in a string and
-  inside long comments, which missed a lone CR. (#468)
+  as one line break everywhere, including after `\z` in a string and in comments. (#468)
 
 #### Strings, numbers and dates
 
@@ -523,8 +512,7 @@ The time these take used to grow with the square of their input or depth. It is 
   `string.char` and the numeric specifiers of `string.format`. `string.sub` also accepts a
   float with an integer value, such as `2.0`, as a position. (#483)
 - `string.pack` accepts any numeral string for an integer argument, such as `" 0x10 "` or
-  `"1e2"`. It raised `bad argument (number expected)` for anything but a decimal integer
-  string. (#444)
+  `"1e2"`. It took only decimal integer strings. (#444)
 - `tonumber` accepts a base written as a string, as Lua 5.3 does: `tonumber("10", "16")` is
   `16`. (#483)
 - `string.find` searches for a pattern with no special character as text, as Lua 5.3 does.
@@ -532,29 +520,24 @@ The time these take used to grow with the square of their input or depth. It is 
 - `math.type` and `math.tointeger` ignore extra arguments instead of failing. (#483)
 - `%` with a very large dividend or a very small divisor returns the remainder instead of
   failing: `1.7976931348623157e308 % 3` is `2.0` and `1.0 % 5e-324` is `0.0`. (#483)
-- Numerals past the double range no longer fail. The literal `1e400` was a compile error and
-  `tonumber("1e400")` was `nil`. Both are now `math.huge`, which is `1.0e308` in this VM.
-  (#444)
-- A decimal integer too large for 64 bits converts to the nearest float. Some past 2^64 were
-  one unit in the last place off. (#444)
-- `0x.` and `0x1p` are a "Malformed number" parse error instead of `0.0` and `1.0`, as are
-  other malformed hexadecimal numerals. Hexadecimal floats are now correctly rounded.
-  (#444)
+- Numerals past the double range are `math.huge`, which is `1.0e308` in this VM. The literal
+  `1e400` was a compile error and `tonumber("1e400")` was `nil`. (#444)
+- Malformed hexadecimal numerals such as `0x.` and `0x1p` are a "Malformed number" parse
+  error; those two were `0.0` and `1.0`. Hexadecimal floats are now correctly
+  rounded. (#444)
 - `os.time` normalises out-of-range fields the way C `mktime` does instead of raising a
   `MatchError`: `day = 0` is the last day of the previous month, `month = 13` is January of
   the next year. (#439)
-- `os.time` validates fields like PUC-Lua. One that does not convert to an integer raises
-  `field 'X' is not an integer`. One outside the C `int` range raises
-  `field 'X' is out-of-bound` instead of returning an integer beyond 64 bits. (#439)
+- `os.time` validates fields like PUC-Lua: `field 'X' is not an integer`, or
+  `field 'X' is out-of-bound` for one outside the C `int` range. (#439)
 
 #### Host API and `print`
 
 - `print` no longer crashes on a string that is not valid UTF-8, such as `string.char(255)`
   or the result of a `string.gsub` that splits a multi-byte character. (#467)
-  - A Unicode device (the usual stdout, `capture_io`) can't take an invalid byte, so each run
-    of them is written as the Latin-1 characters with those byte values: `string.char(255)`
-    prints `ÿ`, not byte `ff`. Valid UTF-8 in the same call is written unchanged, and a line
-    is still written in one request.
+  - A Unicode device (the usual stdout, `capture_io`) can't take an invalid byte, so each is
+    written as the Latin-1 character with that value: `string.char(255)` prints `ÿ`, not
+    byte `ff`. Valid UTF-8 in the same call is unchanged.
   - A byte (latin1) device gets the string's bytes exactly as Lua writes them. This also
     fixes `print("日本")` raising there, and `print("é")` writing `e9` instead of `c3 a9`.
 - Passing a decoded table (a list of `{key, value}` pairs) back to `Lua.set!/3` or
