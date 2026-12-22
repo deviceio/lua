@@ -1059,9 +1059,45 @@ defmodule Lua.VM.StringTest do
       state = Stdlib.install(State.new())
       assert {:ok, ["-a-b-c-d-"], _state} = VM.execute(proto, state)
     end
+
+    test "an exhausted iterator keeps returning nil and leaves nothing in the state" do
+      code = """
+      local seen = 0
+      for _ = 1, 100 do
+        local next_word = string.gmatch("one two", "%a+")
+        while next_word() do seen = seen + 1 end
+        assert(next_word() == nil)
+      end
+      return seen
+      """
+
+      assert {:ok, ast} = Parser.parse(code)
+      assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
+      state = Stdlib.install(State.new())
+      assert {:ok, [200], after_state} = VM.execute(proto, state)
+      assert map_size(after_state.private) == map_size(state.private)
+    end
   end
 
   describe "string.gsub" do
+    test "unmatched runs are kept around every kind of match" do
+      code = """
+      return (string.gsub("aaXbbXcc", "X", "-")),
+        (string.gsub("abc", "x*", "-")),
+        (string.gsub("abxxcd", "x*", "-")),
+        (string.gsub("aaXbbXcc", "X", "-", 1)),
+        (string.gsub("hello world", "o", {o = false})),
+        (string.gsub("abc", "", "-", 2))
+      """
+
+      assert {:ok, ast} = Parser.parse(code)
+      assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
+      state = Stdlib.install(State.new())
+
+      assert {:ok, ["aa-bb-cc", "-a-b-c-", "-a-b-c-d-", "aa-bbXcc", "hello world", "-a-bc"], _state} =
+               VM.execute(proto, state)
+    end
+
     test "string.gsub with string replacement" do
       code = ~s{return string.gsub("hello world", "world", "lua")}
       assert {:ok, ast} = Parser.parse(code)

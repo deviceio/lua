@@ -330,6 +330,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   does not convert to an integer raises `field 'X' is not an integer`, and one
   outside the C `int` range raises `field 'X' is out-of-bound` instead of
   returning an integer beyond 64 bits.
+- `string.gmatch` and `string.gsub` are faster. An exhausted `gmatch` iterator
+  no longer stays in the state, so a script that runs many `gmatch` loops in
+  one evaluation does not slow down as it goes, and `gsub` copies each
+  unmatched stretch of the subject once instead of byte by byte.
 
 ## [1.0.2] - 2026-07-28
 

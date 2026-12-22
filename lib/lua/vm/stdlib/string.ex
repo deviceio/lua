@@ -1253,13 +1253,7 @@ defmodule Lua.VM.Stdlib.String do
     iterator_key = make_ref()
     state = State.put_private(state, iterator_key, iterator)
 
-    iter_func =
-      {:native_func,
-       fn _args, call_state ->
-         iterator = State.get_private(call_state, iterator_key)
-         {result, iterator, call_state} = Pattern.gmatch_next(s, iterator, call_state)
-         {result || [nil], State.put_private(call_state, iterator_key, iterator)}
-       end}
+    iter_func = {:native_func, fn _args, call_state -> gmatch_advance(s, iterator_key, call_state) end}
 
     {[iter_func], state}
   end
@@ -1272,6 +1266,22 @@ defmodule Lua.VM.Stdlib.String do
   defp string_gmatch([_, other | _], _state), do: raise_string_expected(2, "gmatch", other)
 
   defp string_gmatch([], _state), do: raise_arg_expected(1, "gmatch")
+
+  # An exhausted iterator's state is dropped, so a loop over many `gmatch`
+  # calls does not grow the state with each one. A missing entry therefore
+  # means there is nothing left to match.
+  defp gmatch_advance(s, iterator_key, %State{private: private} = state) do
+    case private do
+      %{^iterator_key => iterator} ->
+        case Pattern.gmatch_next(s, iterator, state) do
+          {nil, _iterator, state} -> {[nil], State.delete_private(state, iterator_key)}
+          {result, iterator, state} -> {result, State.put_private(state, iterator_key, iterator)}
+        end
+
+      _ ->
+        {[nil], Pattern.gmatch_exhausted(state)}
+    end
+  end
 
   # string.gsub(s, pattern, repl [, n])
   defp string_gsub([s, pattern, repl | rest], state) when is_binary(s) and is_binary(pattern) do
