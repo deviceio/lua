@@ -704,6 +704,11 @@ defmodule Lua do
     ProtectedCall.keep_tally(Lua.RuntimeException.exception(exception), exception, state)
   end
 
+  # Raised by a host function or `load` inside a nested evaluation: the error is
+  # still inside the running script, and an enclosing `pcall` continues with the
+  # writes on its `:state`. The outermost call takes the state off.
+  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true}}), do: exception
+
   # An exception that is already host-facing keeps its type, but not the VM
   # state the executor put on it.
   defp pass_through(exception, %__MODULE__{state: state}) do
@@ -974,10 +979,10 @@ defmodule Lua do
   # it keeps charging the running evaluation's tally and depth, so a script
   # cannot reset its own budget through a callback.
   defp charge_and_call(function, args, %State{max_instructions: :infinity, max_call_depth: :infinity} = state) do
-    {results, new_state} = call_uncharged(function, args, state)
-    {:ok, results, new_state}
+    {results, new_state} = call_uncharged(function, args, %{state | running: true})
+    {:ok, results, %{new_state | running: state.running}}
   rescue
-    e -> {:error, e, recover_state(e, state)}
+    e -> {:error, e, %{recover_state(e, state) | running: state.running}}
   end
 
   defp charge_and_call(function, args, %State{running: running} = state) do

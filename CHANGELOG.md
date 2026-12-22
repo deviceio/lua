@@ -98,6 +98,9 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   value.** `s:sub(i, math.huge)` returned the rest of the string in 1.0.2; it
   now raises `number has no integer representation`, as Lua 5.3 does. Write
   `s:sub(i)` or `s:sub(i, -1)` for the rest of a string.
+- **Behavior change: `string.rep` now rejects a huge negative float count.**
+  `('x'):rep(-1e308)`, `-1e100` or `-math.huge` returned `""` in 1.0.2; it now
+  raises `number has no integer representation`, as Lua 5.3 does.
 - **The exceptions a host rescues for some errors changed.** Errors that used
   to be raw Elixir exceptions inside a `Lua.RuntimeException`, such as float
   overflow, `math.log(-1)` or a malformed pattern, are now VM errors: `:kind`
@@ -105,15 +108,11 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   filled when known, and `:original` is a `Lua.VM.RuntimeError`,
   `Lua.VM.ArgumentError` or `Lua.VM.TypeError` instead of an exception such as
   `ArithmeticError`. The `:state` field of a `Lua.RuntimeException`, and of the
-  exception in its `:original`, is now `nil`: the VM state no longer travels on
-  an exception that reaches the host.
-- **Behavior change: a nested `Lua.eval!/3` that raises no longer leaves its
-  writes behind.** When a host function calls `Lua.eval!/3` and lets through a
-  `Lua.RuntimeException` raised inside it, for example by another host
-  function's `runtime_exception!`, an enclosing `pcall` used to see what the
-  nested code had written. It now sees the state from before the host function
-  ran, as it already did for a Lua `error`. The writes travelled on the VM state
-  that the exception no longer carries.
+  exception in its `:original`, is now `nil` on an exception raised by a
+  top-level `Lua.eval!/3` or `Lua.call_function!/3`: the VM state no longer
+  travels to the host with it. Inside a running evaluation, and when evaluating
+  a `%Lua{}` kept from inside a callback, a `Lua.RuntimeException` carries the
+  state it carried in 1.0.2.
 - **Breaking: a decimal escape above `\255` and a raw carriage return in a
   short string are now syntax errors.** `"\256"` used to compile as the two
   characters `"\25" .. "6"`, and a bare CR inside a `'...'` or `"..."` string
@@ -140,7 +139,7 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `string.sub` position, and `__index` or `__newindex` set to something that
   is neither a table nor a function. Exceptions from your own host functions
   are still hidden from scripts.
-- `%` with a divisor near either end of the float range returns its remainder
+- `%` with a dividend near either end of the float range returns its remainder
   instead of failing: `1.7976931348623157e308 % 3` is `2.0`.
 - Numeric strings are accepted where Lua 5.3 takes a number: the positions of
   `string.sub`, `byte`, `find` and `match`, the count and separator of
@@ -161,9 +160,11 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   trap, as in PUC-Lua, whichever part of the VM or library raised it.
   `Lua.call_function/3` also keeps them when a host function raised. A host
   function that rescues an error from `Lua.call_function!/3` or `Lua.eval!/3`
-  still has the state it held before the call, without those writes. A nested
-  `Lua.eval!/3` that raises into an enclosing `pcall` is the exception; see
-  "Changed".
+  still has the state it held before the call, without those writes. When it
+  lets the error through to an enclosing `pcall`, the writes of the nested call
+  are lost too, as in 1.0.2, with one exception that also matches 1.0.2: a
+  nested `Lua.eval!/3` keeps them when the error is a `Lua.RuntimeException`
+  from a host function or from `load`.
 - `tonumber` accepts a base written as a string, as Lua 5.3 does:
   `tonumber("10", "16")` is `16`.
 - Compiling deeply nested loops and functions takes time in proportion to the
