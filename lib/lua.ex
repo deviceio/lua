@@ -895,7 +895,7 @@ defmodule Lua do
   # `load`) — carry it out unchanged rather than re-wrapping.
   defp finish_call(%__MODULE__{} = lua, {:error, %module{} = e, new_state})
        when module in [Lua.RuntimeException, Lua.CompilerException] do
-    {:error, ProtectedCall.strip_state(e), %{lua | state: ProtectedCall.unwind(new_state, e)}}
+    {:error, strip_for(e, lua.state), %{lua | state: ProtectedCall.unwind(new_state, e)}}
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do

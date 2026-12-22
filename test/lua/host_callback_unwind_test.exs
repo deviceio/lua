@@ -43,6 +43,22 @@ defmodule Lua.HostCallbackUnwindTest do
 
   defp unwind_reductions(depth), do: reductions(fn -> raised(depth) end)
 
+  # The same recursion through a callback that uses the non-raising call and
+  # wraps the error it gets back.
+  defp rewrap_reductions(depth) do
+    reductions(fn ->
+      lua =
+        Lua.set!(Lua.new(), [:host], fn [callback], state ->
+          case Lua.call_function(state, callback, []) do
+            {:ok, results, state} -> {results, state}
+            {:error, error, _state} -> raise Lua.RuntimeException, error
+          end
+        end)
+
+      assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, chunk(depth)) end
+    end)
+  end
+
   defp message_reductions(depth) do
     error = raised(depth)
     reductions(fn -> Exception.message(error) end)
@@ -59,6 +75,13 @@ defmodule Lua.HostCallbackUnwindTest do
     # Eight times the depth: about 8 times the work when linear, 64 when quadratic.
     # Reductions leave out native work such as comparing two terms, so this is
     # not a bound on the elapsed time of the whole evaluation.
+    assert deep < shallow * 20
+  end
+
+  test "unwinding through call_function/3 and a re-wrap takes work in proportion to the depth" do
+    shallow = rewrap_reductions(500)
+    deep = rewrap_reductions(4000)
+
     assert deep < shallow * 20
   end
 
@@ -132,9 +155,9 @@ defmodule Lua.HostCallbackUnwindTest do
     end
   end
 
-  test "call_function/3 inside a callback returns no VM state in a hand-built chain" do
-    test = self()
-
+  # The callee's error still holds what the host built into it: the callback
+  # already has that state. It comes off when the outermost call ends.
+  test "a hand-built chain from call_function/3 in a callback carries no VM state past the outermost call" do
     lua =
       lua()
       |> Lua.put_private(:secret, "host-only-secret")
@@ -146,15 +169,20 @@ defmodule Lua.HostCallbackUnwindTest do
           error in Lua.RuntimeException -> hand_built(:literal, error, state)
         end
       end)
-      |> Lua.set!([:probe], fn [function], state ->
+      |> Lua.set!([:rewrap], fn [function], state ->
         {:error, error, _state} = Lua.call_function(state, function, [])
-        send(test, {:error_seen, error})
-        {[], state}
+        raise Lua.RuntimeException, error
       end)
 
-    Lua.eval!(lua, "probe(function() wrap() end)")
+    script = "rewrap(function() wrap() end)"
+    {[function], with_function} = Lua.eval!(lua, "return function() #{script} end", decode: false)
 
-    assert_received {:error_seen, error}
-    refute :erlang.term_to_binary(error) =~ "host-only-secret"
+    from_eval = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, script) end
+    from_raising_call = assert_raise Lua.RuntimeException, fn -> Lua.call_function!(with_function, function, []) end
+    assert {:error, from_call, _lua} = Lua.call_function(with_function, function, [])
+
+    for error <- [from_eval, from_raising_call, from_call] do
+      refute :erlang.term_to_binary(error) =~ "host-only-secret"
+    end
   end
 end
