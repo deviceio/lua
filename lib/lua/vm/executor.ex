@@ -224,8 +224,11 @@ defmodule Lua.VM.Executor do
   end
 
   # No release on raise: the trapping pcall restores `call_depth` from its entry state.
-  defp charge_and_call(function, args, %State{max_instructions: :infinity, max_call_depth: :infinity} = state),
-    do: call_function_uncharged(function, args, state)
+  defp charge_and_call(
+         function,
+         args,
+         %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
+       ), do: call_function_uncharged(function, args, state)
 
   defp charge_and_call(function, args, %State{call_depth: depth} = state) do
     {results, new_state} = call_function_uncharged(function, args, State.charge_call!(state))
@@ -3057,13 +3060,18 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  # Under a finite budget the tick also stamps the tally into the struct, so
-  # work charged behind a bridge is folded back in (see `State.tick!/2`).
-  @compile {:inline, tick: 2, stamp_tally: 2}
-  defp tick(%State{max_instructions: :infinity} = state, instruction_count), do: {state, instruction_count}
+  # `Lua.VM.State.deadline_stride/0`, repeated to avoid a compile-time dependency.
+  @deadline_stride 256
 
-  defp tick(%State{max_instructions: max, instruction_count: recorded} = state, instruction_count)
-       when recorded <= instruction_count and instruction_count + 1 < max do
+  # Under a finite budget or a deadline the tick also stamps the tally into the
+  # struct, so work charged behind a bridge is folded back in (see `State.tick!/2`).
+  @compile {:inline, tick: 2, stamp_tally: 2}
+  defp tick(%State{max_instructions: :infinity, deadline: :infinity} = state, instruction_count),
+    do: {state, instruction_count}
+
+  defp tick(%State{max_instructions: max, deadline: deadline, instruction_count: recorded} = state, instruction_count)
+       when recorded <= instruction_count and instruction_count + 1 < max and
+              (deadline == :infinity or (is_integer(deadline) and rem(instruction_count + 1, @deadline_stride) != 0)) do
     instruction_count = instruction_count + 1
     {%{state | instruction_count: instruction_count}, instruction_count}
   end

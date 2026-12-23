@@ -64,6 +64,14 @@ defmodule Lua.VM.Limits do
   def charge!(state, units) when units < @work_per_instruction, do: state
 
   def charge!(%{max_instructions: max, instruction_count: tally} = state, units) do
+    # The charge moves the tally past multiples a tick would read the clock on.
+    # A `case`, so that a state with no deadline pays no call for it.
+    state =
+      case state do
+        %{deadline: :infinity} -> state
+        _ -> State.check_deadline!(state)
+      end
+
     case tally + div(units, @work_per_instruction) do
       charged when charged < max -> %{state | instruction_count: charged}
       _overdrawn -> State.tick!(state, max - 1)

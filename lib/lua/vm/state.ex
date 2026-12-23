@@ -7,6 +7,10 @@ defmodule Lua.VM.State do
   alias Lua.VM.RuntimeError
   alias Lua.VM.Table
 
+  # Instructions between clock reads while a deadline is set. `Lua.VM.Dispatcher`
+  # repeats the number to avoid a compile-time dependency on this module.
+  @deadline_stride 256
+
   # `call_stack`, `call_depth` and `open_upvalues` are control state, not
   # heap state. The interpreter keeps them here; the dispatcher threads
   # them as loop parameters (the same discipline as `instruction_count`
@@ -46,6 +50,10 @@ defmodule Lua.VM.State do
             # higher of the two is live (see `stamp_tally/2`). Never written
             # per opcode.
             instruction_count: 0,
+            # When Lua must stop: a `System.monotonic_time(:millisecond)`
+            # instant, `:infinity` (the default) for never, or `:passed` once
+            # that instant has been found in the past. See `check_deadline!/1`.
+            deadline: :infinity,
             max_table_elements: Limits.max_element_count(),
             # `true` while Lua code is running on this state (set by
             # `Lua.VM.execute/3` and by a top-level `Lua.call_function/3`).
@@ -101,6 +109,7 @@ defmodule Lua.VM.State do
           max_decode_nodes: pos_integer() | :infinity,
           max_instructions: pos_integer() | :infinity,
           instruction_count: non_neg_integer(),
+          deadline: integer() | :infinity | :passed,
           max_table_elements: pos_integer() | :infinity,
           running: boolean(),
           metatables: map(),
@@ -184,15 +193,32 @@ defmodule Lua.VM.State do
 
   When `state.instruction_count` is ahead of the threaded tally, the tick
   starts from it.
+
+  While a deadline is set the tally advances too, and the clock is read when
+  it reaches a multiple of `deadline_stride/0`. Anything else that advances the
+  tally, and so can step over a multiple, calls `check_deadline!/1` itself.
   """
   @spec tick!(t(), non_neg_integer()) :: non_neg_integer()
-  def tick!(%__MODULE__{max_instructions: :infinity}, instruction_count), do: instruction_count
+  def tick!(%__MODULE__{max_instructions: :infinity, deadline: :infinity}, instruction_count), do: instruction_count
 
   def tick!(%__MODULE__{instruction_count: recorded} = state, instruction_count) when recorded > instruction_count,
     do: tick!(state, recorded)
 
-  def tick!(%__MODULE__{max_instructions: max}, instruction_count) when instruction_count + 1 < max,
+  def tick!(%__MODULE__{max_instructions: max, deadline: :infinity}, instruction_count) when instruction_count + 1 < max,
     do: instruction_count + 1
+
+  def tick!(%__MODULE__{deadline: :passed} = state, instruction_count),
+    do: deadline_exceeded!(%{state | instruction_count: instruction_count + 1})
+
+  def tick!(%__MODULE__{max_instructions: max} = state, instruction_count) when instruction_count + 1 < max do
+    instruction_count = instruction_count + 1
+
+    if rem(instruction_count, @deadline_stride) == 0 do
+      check_deadline!(%{state | instruction_count: instruction_count})
+    end
+
+    instruction_count
+  end
 
   def tick!(%__MODULE__{call_stack: call_stack} = state, instruction_count) do
     instruction_count = instruction_count + 1
@@ -202,6 +228,29 @@ defmodule Lua.VM.State do
       call_stack: call_stack,
       state: %{state | instruction_count: instruction_count}
   end
+
+  @doc """
+  Raises a catchable `"deadline exceeded"` error if the deadline has passed,
+  and otherwise returns `state`.
+
+  The raise-time `state:` is marked `:passed`, so every later check raises
+  without reading the clock, and `unwind_to/2` keeps the mark across a
+  protected call.
+  """
+  @spec check_deadline!(t()) :: t()
+  def check_deadline!(%__MODULE__{deadline: :infinity} = state), do: state
+  def check_deadline!(%__MODULE__{deadline: :passed} = state), do: deadline_exceeded!(state)
+
+  def check_deadline!(%__MODULE__{deadline: deadline} = state) do
+    if System.monotonic_time(:millisecond) >= deadline, do: deadline_exceeded!(state), else: state
+  end
+
+  defp deadline_exceeded!(%__MODULE__{call_stack: call_stack} = state) do
+    raise RuntimeError, value: "deadline exceeded", call_stack: call_stack, state: %{state | deadline: :passed}
+  end
+
+  @doc false
+  def deadline_stride, do: @deadline_stride
 
   @doc """
   Stamps a loop-carried tally into the struct unless the struct's count is higher.
@@ -217,22 +266,33 @@ defmodule Lua.VM.State do
   level, without a `call_stack` frame. The caller restores `call_depth`.
   """
   @spec charge_call!(t()) :: t()
-  def charge_call!(%__MODULE__{max_instructions: :infinity, max_call_depth: max, call_depth: call_depth} = state)
+  def charge_call!(
+        %__MODULE__{max_instructions: :infinity, deadline: :infinity, max_call_depth: max, call_depth: call_depth} = state
+      )
       when call_depth < max, do: %{state | call_depth: call_depth + 1}
 
   def charge_call!(
-        %__MODULE__{max_instructions: limit, instruction_count: tally, max_call_depth: max, call_depth: call_depth} =
-          state
+        %__MODULE__{
+          max_instructions: limit,
+          deadline: :infinity,
+          instruction_count: tally,
+          max_call_depth: max,
+          call_depth: call_depth
+        } = state
       )
       when tally + 1 < limit and call_depth < max, do: %{state | instruction_count: tally + 1, call_depth: call_depth + 1}
 
-  def charge_call!(%__MODULE__{max_call_depth: :infinity, instruction_count: recorded} = state),
+  # Every call checks the deadline: these are the only checks a library
+  # function running callbacks passes through.
+  def charge_call!(%__MODULE__{} = state), do: state |> check_deadline!() |> count_call!()
+
+  defp count_call!(%__MODULE__{max_call_depth: :infinity, instruction_count: recorded} = state),
     do: %{state | instruction_count: tick!(state, recorded), call_depth: state.call_depth + 1}
 
-  def charge_call!(%__MODULE__{call_depth: call_depth, max_call_depth: max, instruction_count: recorded} = state)
-      when call_depth < max, do: %{state | instruction_count: tick!(state, recorded), call_depth: call_depth + 1}
+  defp count_call!(%__MODULE__{call_depth: call_depth, max_call_depth: max, instruction_count: recorded} = state)
+       when call_depth < max, do: %{state | instruction_count: tick!(state, recorded), call_depth: call_depth + 1}
 
-  def charge_call!(%__MODULE__{instruction_count: recorded} = state) do
+  defp count_call!(%__MODULE__{instruction_count: recorded} = state) do
     ticked_state = %{state | instruction_count: tick!(state, recorded)}
     check_call_depth!(ticked_state)
   end
@@ -271,6 +331,9 @@ defmodule Lua.VM.State do
   mutated values, while cells opened by the unwound frames become
   unreachable garbage.
 
+  `deadline` is restored from `entry`, except that a deadline found `:passed`
+  stays passed: trapping the error gives no more time.
+
   When no raise-time state was captured (`raised` is `nil`, e.g. the error
   came from outside Lua execution), falls back to `entry` unchanged.
   """
@@ -289,9 +352,13 @@ defmodule Lua.VM.State do
         private: raised.private,
         gc: raised.gc,
         rand_state: raised.rand_state,
-        instruction_count: max(entry.instruction_count, raised.instruction_count)
+        instruction_count: max(entry.instruction_count, raised.instruction_count),
+        deadline: kept_deadline(entry.deadline, raised.deadline)
     }
   end
+
+  defp kept_deadline(_entry, :passed), do: :passed
+  defp kept_deadline(entry, _raised), do: entry
 
   @doc """
   Returns the `_G` table reference.
