@@ -138,6 +138,13 @@ defmodule Lua.VM.SpecialFloatTest do
     end
   end
 
+  test "concatenation takes the three as numbers, not through the string `__concat`" do
+    assert eval("""
+           getmetatable("").__concat = function() return "override" end
+           return 1.5 .. "x", math.huge .. "x", "x" .. -math.huge, math.huge .. 1
+           """) === ["1.5x", "infx", "x-inf", "inf1"]
+  end
+
   describe "math library" do
     for {code, expected} <- [
           {"math.huge, -math.huge, math.huge > 1.7e308", [:inf, :neg_inf, true]},

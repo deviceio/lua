@@ -2039,7 +2039,7 @@ defmodule Lua.VM.Executor do
         regs = put_elem(regs, dest, concat_checked(left, right, state))
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
-      (is_binary(left) or is_number(left)) and (is_binary(right) or is_number(right)) ->
+      (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) ->
         src = proto.source
         result = concat_checked(concat_coerce(left, line, src, state), concat_coerce(right, line, src, state), state)
         regs = put_elem(regs, dest, result)
