@@ -36,10 +36,12 @@ defmodule Lua.VM.Stdlib.Math do
   @behaviour Lua.VM.Stdlib.Library
 
   import Bitwise
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
+  alias Lua.VM.Special
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Util
   alias Lua.VM.Value
@@ -76,7 +78,7 @@ defmodule Lua.VM.Stdlib.Math do
       "tointeger" => {:native_func, &math_tointeger/2},
       "type" => {:native_func, &math_type/2},
       "ult" => {:native_func, &math_ult/2},
-      "huge" => 1.0e308,
+      "huge" => :inf,
       "maxinteger" => 9_223_372_036_854_775_807,
       "mininteger" => -9_223_372_036_854_775_808
     }
@@ -96,6 +98,10 @@ defmodule Lua.VM.Stdlib.Math do
     {[abs(x)], state}
   end
 
+  defp math_abs([x], state) when is_special(x) do
+    {[if(x === :neg_inf, do: :inf, else: x)], state}
+  end
+
   defp math_abs([x | _], _state) do
     raise ArgumentError,
       function_name: "math.abs",
@@ -108,20 +114,9 @@ defmodule Lua.VM.Stdlib.Math do
     raise ArgumentError.value_expected("math.abs", 1)
   end
 
-  # The BEAM has no NaN or infinity, so a computation that would return one in
-  # C Lua raises `ArithmeticError` here.
-  defp float_result!(function_name, arg_num, fun) do
-    fun.()
-  rescue
-    ArithmeticError ->
-      reraise ArgumentError,
-              [function_name: function_name, arg_num: arg_num, details: "number out of range"],
-              __STACKTRACE__
-  end
-
   # math.acos(x)
-  defp math_acos([x], state) when is_number(x) do
-    {[float_result!("math.acos", 1, fn -> :math.acos(x / 1) end)], state}
+  defp math_acos([x], state) when is_lua_number(x) do
+    {[acos(x)], state}
   end
 
   defp math_acos([x | _], _state) do
@@ -137,8 +132,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.asin(x)
-  defp math_asin([x], state) when is_number(x) do
-    {[float_result!("math.asin", 1, fn -> :math.asin(x / 1) end)], state}
+  defp math_asin([x], state) when is_lua_number(x) do
+    {[asin(x)], state}
   end
 
   defp math_asin([x | _], _state) do
@@ -154,15 +149,15 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.atan(y [, x])
-  defp math_atan([y], state) when is_number(y) do
-    {[:math.atan(y / 1)], state}
+  defp math_atan([y], state) when is_lua_number(y) do
+    {[atan(y, 1)], state}
   end
 
-  defp math_atan([y, x], state) when is_number(y) and is_number(x) do
-    {[:math.atan2(y / 1, x / 1)], state}
+  defp math_atan([y, x], state) when is_lua_number(y) and is_lua_number(x) do
+    {[atan(y, x)], state}
   end
 
-  defp math_atan([y, x | _], _state) when is_number(y) do
+  defp math_atan([y, x | _], _state) when is_lua_number(y) do
     raise ArgumentError,
       function_name: "math.atan",
       arg_num: 2,
@@ -185,7 +180,7 @@ defmodule Lua.VM.Stdlib.Math do
   # math.ceil(x). An integer argument is already integral and is returned
   # unchanged; routing it through a float would lose precision near the 64-bit
   # limits (e.g. `maxint` rounds up to 2^63 as a float).
-  defp math_ceil([x], state) when is_integer(x) do
+  defp math_ceil([x], state) when is_integer(x) or is_special(x) do
     {[x], state}
   end
 
@@ -206,8 +201,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.cos(x)
-  defp math_cos([x], state) when is_number(x) do
-    {[:math.cos(x / 1)], state}
+  defp math_cos([x], state) when is_lua_number(x) do
+    {[trig(&:math.cos/1, x)], state}
   end
 
   defp math_cos([x | _], _state) do
@@ -223,8 +218,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.deg(x) — radians to degrees
-  defp math_deg([x], state) when is_number(x) do
-    {[float_result!("math.deg", 1, fn -> x / 1 * (180.0 / :math.pi()) end)], state}
+  defp math_deg([x], state) when is_lua_number(x) do
+    {[Special.mul(x, 180.0 / :math.pi())], state}
   end
 
   defp math_deg([x | _], _state) do
@@ -240,8 +235,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.rad(x) — degrees to radians
-  defp math_rad([x], state) when is_number(x) do
-    {[x / 1 * (:math.pi() / 180.0)], state}
+  defp math_rad([x], state) when is_lua_number(x) do
+    {[Special.mul(x, :math.pi() / 180.0)], state}
   end
 
   defp math_rad([x | _], _state) do
@@ -257,8 +252,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.exp(x)
-  defp math_exp([x], state) when is_number(x) do
-    {[float_result!("math.exp", 1, fn -> :math.exp(x / 1) end)], state}
+  defp math_exp([x], state) when is_lua_number(x) do
+    {[exp(x)], state}
   end
 
   defp math_exp([x | _], _state) do
@@ -276,7 +271,7 @@ defmodule Lua.VM.Stdlib.Math do
   # math.floor(x). An integer argument is already integral and is returned
   # unchanged; routing it through a float would lose precision near the 64-bit
   # limits (e.g. `maxint` rounds up to 2^63 as a float).
-  defp math_floor([x], state) when is_integer(x) do
+  defp math_floor([x], state) when is_integer(x) or is_special(x) do
     {[x], state}
   end
 
@@ -335,18 +330,11 @@ defmodule Lua.VM.Stdlib.Math do
     {[Kernel.rem(x, y)], state}
   end
 
-  defp math_fmod([x, y], _state) when is_number(x) and is_number(y) and y == 0 do
-    raise ArgumentError,
-      function_name: "math.fmod",
-      arg_num: 2,
-      details: "zero"
+  defp math_fmod([x, y], state) when is_lua_number(x) and is_lua_number(y) do
+    {[float_fmod(x, y)], state}
   end
 
-  defp math_fmod([x, y], state) when is_number(x) and is_number(y) do
-    {[:math.fmod(x / 1, y / 1)], state}
-  end
-
-  defp math_fmod([x, y | _], _state) when is_number(x) do
+  defp math_fmod([x, y | _], _state) when is_lua_number(x) do
     raise ArgumentError,
       function_name: "math.fmod",
       arg_num: 2,
@@ -354,7 +342,7 @@ defmodule Lua.VM.Stdlib.Math do
       got: Util.typeof(y)
   end
 
-  defp math_fmod([x], _state) when is_number(x) do
+  defp math_fmod([x], _state) when is_lua_number(x) do
     raise ArgumentError.value_expected("math.fmod", 2)
   end
 
@@ -371,18 +359,15 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.log(x [, base])
-  defp math_log([x], state) when is_number(x) do
-    {[float_result!("math.log", 1, fn -> :math.log(x / 1) end)], state}
+  defp math_log([x], state) when is_lua_number(x) do
+    {[ln(x)], state}
   end
 
-  defp math_log([x, base], state) when is_number(x) and is_number(base) do
-    log_x = float_result!("math.log", 1, fn -> :math.log(x / 1) end)
-    # A base of 1, or one that has no logarithm, is the second argument's fault.
-    result = float_result!("math.log", 2, fn -> log_x / :math.log(base / 1) end)
-    {[result], state}
+  defp math_log([x, base], state) when is_lua_number(x) and is_lua_number(base) do
+    {[Special.div(ln(x), ln(base))], state}
   end
 
-  defp math_log([x, base | _], _state) when is_number(x) do
+  defp math_log([x, base | _], _state) when is_lua_number(x) do
     raise ArgumentError,
       function_name: "math.log",
       arg_num: 2,
@@ -406,17 +391,22 @@ defmodule Lua.VM.Stdlib.Math do
   defp math_max([_ | _] = args, state) do
     state = Limits.charge_elements!(state, args)
 
-    if Enum.all?(args, &is_number/1) do
-      {[Enum.max(args)], state}
-    else
-      non_number = Enum.find(args, &(not is_number(&1)))
-      idx = Enum.find_index(args, &(&1 == non_number)) + 1
+    cond do
+      Enum.all?(args, &is_number/1) ->
+        {[Enum.max(args)], state}
 
-      raise ArgumentError,
-        function_name: "math.max",
-        arg_num: idx,
-        expected: "number",
-        got: Util.typeof(non_number)
+      Enum.all?(args, &is_lua_number/1) ->
+        {[Enum.reduce(args, fn x, best -> if Special.lt(best, x), do: x, else: best end)], state}
+
+      true ->
+        non_number = Enum.find(args, &(not is_lua_number(&1)))
+        idx = Enum.find_index(args, &(&1 == non_number)) + 1
+
+        raise ArgumentError,
+          function_name: "math.max",
+          arg_num: idx,
+          expected: "number",
+          got: Util.typeof(non_number)
     end
   end
 
@@ -428,17 +418,22 @@ defmodule Lua.VM.Stdlib.Math do
   defp math_min([_ | _] = args, state) do
     state = Limits.charge_elements!(state, args)
 
-    if Enum.all?(args, &is_number/1) do
-      {[Enum.min(args)], state}
-    else
-      non_number = Enum.find(args, &(not is_number(&1)))
-      idx = Enum.find_index(args, &(&1 == non_number)) + 1
+    cond do
+      Enum.all?(args, &is_number/1) ->
+        {[Enum.min(args)], state}
 
-      raise ArgumentError,
-        function_name: "math.min",
-        arg_num: idx,
-        expected: "number",
-        got: Util.typeof(non_number)
+      Enum.all?(args, &is_lua_number/1) ->
+        {[Enum.reduce(args, fn x, best -> if Special.lt(x, best), do: x, else: best end)], state}
+
+      true ->
+        non_number = Enum.find(args, &(not is_lua_number(&1)))
+        idx = Enum.find_index(args, &(&1 == non_number)) + 1
+
+        raise ArgumentError,
+          function_name: "math.min",
+          arg_num: idx,
+          expected: "number",
+          got: Util.typeof(non_number)
     end
   end
 
@@ -478,6 +473,9 @@ defmodule Lua.VM.Stdlib.Math do
       details: "interval is empty"
   end
 
+  defp math_random([m, n | _], _state) when is_integer(m) and is_special(n),
+    do: no_integer_representation!("math.random", 2)
+
   defp math_random([m, n | _], _state) when is_integer(m) do
     raise ArgumentError,
       function_name: "math.random",
@@ -485,6 +483,8 @@ defmodule Lua.VM.Stdlib.Math do
       expected: "number",
       got: Util.typeof(n)
   end
+
+  defp math_random([m | _], _state) when is_special(m), do: no_integer_representation!("math.random", 1)
 
   defp math_random([m | _], _state) do
     raise ArgumentError,
@@ -503,6 +503,9 @@ defmodule Lua.VM.Stdlib.Math do
     {[], seed_generator(state, {x, y, 0})}
   end
 
+  defp math_randomseed([x, y | _], _state) when is_integer(x) and is_special(y),
+    do: no_integer_representation!("math.randomseed", 2)
+
   defp math_randomseed([x, y | _], _state) when is_integer(x) do
     raise ArgumentError,
       function_name: "math.randomseed",
@@ -510,6 +513,8 @@ defmodule Lua.VM.Stdlib.Math do
       expected: "number",
       got: Util.typeof(y)
   end
+
+  defp math_randomseed([x | _], _state) when is_special(x), do: no_integer_representation!("math.randomseed", 1)
 
   defp math_randomseed([x | _], _state) do
     raise ArgumentError,
@@ -534,8 +539,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.sin(x)
-  defp math_sin([x], state) when is_number(x) do
-    {[:math.sin(x / 1)], state}
+  defp math_sin([x], state) when is_lua_number(x) do
+    {[trig(&:math.sin/1, x)], state}
   end
 
   defp math_sin([x | _], _state) do
@@ -551,8 +556,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.sqrt(x)
-  defp math_sqrt([x], state) when is_number(x) do
-    {[float_result!("math.sqrt", 1, fn -> :math.sqrt(x / 1) end)], state}
+  defp math_sqrt([x], state) when is_lua_number(x) do
+    {[sqrt(x)], state}
   end
 
   defp math_sqrt([x | _], _state) do
@@ -568,8 +573,8 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.tan(x)
-  defp math_tan([x], state) when is_number(x) do
-    {[:math.tan(x / 1)], state}
+  defp math_tan([x], state) when is_lua_number(x) do
+    {[trig(&:math.tan/1, x)], state}
   end
 
   defp math_tan([x | _], _state) do
@@ -631,7 +636,7 @@ defmodule Lua.VM.Stdlib.Math do
     {["float"], state}
   end
 
-  defp math_type([:nan | _], state) do
+  defp math_type([x | _], state) when is_special(x) do
     {["float"], state}
   end
 
@@ -648,6 +653,7 @@ defmodule Lua.VM.Stdlib.Math do
   # float input returns floor/ceil-toward-zero as a float plus the
   # fractional remainder.
   defp math_modf([:nan | _], state), do: {[:nan, :nan], state}
+  defp math_modf([x | _], state) when is_special(x), do: {[x, 0.0], state}
 
   defp math_modf([x | _], state) when is_integer(x) do
     {[x, 0.0], state}
@@ -688,6 +694,10 @@ defmodule Lua.VM.Stdlib.Math do
     {[ua < ub], state}
   end
 
+  defp math_ult([a, _ | _], _state) when is_special(a), do: no_integer_representation!("math.ult", 1)
+
+  defp math_ult([a, b | _], _state) when is_integer(a) and is_special(b), do: no_integer_representation!("math.ult", 2)
+
   defp math_ult([a, _ | _], _state) when not is_integer(a) do
     raise ArgumentError,
       function_name: "math.ult",
@@ -706,5 +716,64 @@ defmodule Lua.VM.Stdlib.Math do
 
   defp math_ult(_args, _state) do
     raise ArgumentError.value_expected("math.ult", 1)
+  end
+
+  # ── Functions defined on every float, infinities and NaN included ──────────
+
+  # Out of the domain, C's `acos` and `asin` give NaN.
+  defp acos(x) when is_number(x) and x >= -1 and x <= 1, do: :math.acos(x / 1)
+  defp acos(_), do: :nan
+
+  defp asin(x) when is_number(x) and x >= -1 and x <= 1, do: :math.asin(x / 1)
+  defp asin(_), do: :nan
+
+  defp trig(fun, x) when is_number(x), do: fun.(x / 1)
+  defp trig(_fun, _x), do: :nan
+
+  # `atan2`, where an infinity counts as a unit step along its axis.
+  defp atan(y, x) when is_number(y) and is_number(x), do: :math.atan2(y / 1, x / 1)
+  defp atan(y, x) when y === :nan or x === :nan, do: :nan
+
+  defp atan(y, x) when is_special(y) and is_special(x), do: :math.atan2(unit(y), unit(x))
+  defp atan(y, x) when is_special(y), do: :math.atan2(unit(y), 0.0 * x)
+
+  defp atan(y, x) do
+    zero = if Special.negative?(y), do: -0.0, else: 0.0
+    :math.atan2(zero, unit(x))
+  end
+
+  defp unit(:inf), do: 1.0
+  defp unit(:neg_inf), do: -1.0
+
+  defp exp(:neg_inf), do: 0.0
+  defp exp(x) when is_special(x), do: x
+
+  defp exp(x) do
+    :math.exp(x / 1)
+  rescue
+    ArithmeticError -> :inf
+  end
+
+  defp sqrt(:inf), do: :inf
+  defp sqrt(x) when is_number(x) and x >= 0, do: :math.sqrt(x / 1)
+  defp sqrt(_), do: :nan
+
+  defp ln(:inf), do: :inf
+  defp ln(x) when is_special(x), do: :nan
+  defp ln(x) when x == 0, do: :neg_inf
+  defp ln(x) when x < 0, do: :nan
+  defp ln(x), do: :math.log(x / 1)
+
+  # C `fmod`: the remainder keeps the sign of the dividend.
+  defp float_fmod(x, y) when x === :nan or y === :nan or x === :inf or x === :neg_inf, do: :nan
+  defp float_fmod(x, y) when is_special(y), do: x * 1.0
+  defp float_fmod(_x, y) when y == 0, do: :nan
+  defp float_fmod(x, y), do: :math.fmod(x / 1, y / 1)
+
+  defp no_integer_representation!(function_name, arg_num) do
+    raise ArgumentError,
+      function_name: function_name,
+      arg_num: arg_num,
+      details: "number has no integer representation"
   end
 end

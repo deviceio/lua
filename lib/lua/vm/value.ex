@@ -7,6 +7,8 @@ defmodule Lua.VM.Value do
   the executor and stdlib.
   """
 
+  import Lua.VM.Special, only: [is_special: 1]
+
   alias Lua.Numeral
   alias Lua.VM.Limits
   alias Lua.VM.State
@@ -20,7 +22,7 @@ defmodule Lua.VM.Value do
   def type_name(v) when is_boolean(v), do: "boolean"
   def type_name(v) when is_integer(v), do: "number"
   def type_name(v) when is_float(v), do: "number"
-  def type_name(:nan), do: "number"
+  def type_name(v) when is_special(v), do: "number"
   def type_name(v) when is_binary(v), do: "string"
   def type_name({:tref, _}), do: "table"
   def type_name({:lua_closure, _, _}), do: "function"
@@ -57,6 +59,8 @@ defmodule Lua.VM.Value do
     end
   end
 
+  def to_string(:inf), do: "inf"
+  def to_string(:neg_inf), do: "-inf"
   def to_string(:nan), do: "nan"
   def to_string(v) when is_binary(v), do: v
 
@@ -77,7 +81,7 @@ defmodule Lua.VM.Value do
   Converts a string to a number the way Lua 5.3 coerces strings, ignoring
   surrounding whitespace. Returns `nil` if the string is not a numeral.
   """
-  @spec parse_number(String.t()) :: number() | nil
+  @spec parse_number(String.t()) :: number() | :inf | :neg_inf | nil
   def parse_number(str) do
     case Numeral.parse(String.trim(str)) do
       {:ok, number} -> number
@@ -111,7 +115,7 @@ defmodule Lua.VM.Value do
   def encode(nil, state, _fun_wrapper), do: {nil, state}
   def encode(value, state, _fun_wrapper) when is_boolean(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_number(value), do: {value, state}
-  def encode(:nan, state, _fun_wrapper), do: {:nan, state}
+  def encode(v, state, _fun_wrapper) when is_special(v), do: {v, state}
   def encode(value, state, _fun_wrapper) when is_binary(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_atom(value), do: {Atom.to_string(value), state}
 

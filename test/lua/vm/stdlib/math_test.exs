@@ -228,17 +228,13 @@ defmodule Lua.VM.Stdlib.MathTest do
       end
     end
 
-    test "math.fmod with float divisor of zero raises bad argument" do
-      # Lua 5.3 returns NaN here for floats, but BEAM has no NaN value, so we
-      # raise — consistent with other zero-divisor paths in this VM.
+    test "math.fmod with float divisor of zero is NaN" do
       code = "return math.fmod(5.0, 0.0)"
       assert {:ok, ast} = Parser.parse(code)
       assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
       state = Stdlib.install(State.new())
 
-      assert_raise LuaArgumentError, ~r/bad argument #2 to 'math\.fmod' \(zero\)/, fn ->
-        VM.execute(proto, state)
-      end
+      assert {:ok, [:nan], _state} = VM.execute(proto, state)
     end
 
     test "math.fmod rejects non-number arguments" do

@@ -25,6 +25,7 @@ defmodule Lua.VM.Dispatcher do
   alias Lua.VM.InternalError
   alias Lua.VM.Numeric
   alias Lua.VM.RuntimeError
+  alias Lua.VM.Special
   alias Lua.VM.State
   alias Lua.VM.Table
 
@@ -457,9 +458,7 @@ defmodule Lua.VM.Dispatcher do
               try do
                 va + vb
               rescue
-                ArithmeticError ->
-                  synced = sync(state, cs, cd, instruction_count)
-                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+                ArithmeticError -> Special.add(va, vb)
               end
 
             regs = :erlang.setelement(dest + 1, regs, result)
@@ -489,9 +488,7 @@ defmodule Lua.VM.Dispatcher do
               try do
                 va - vb
               rescue
-                ArithmeticError ->
-                  synced = sync(state, cs, cd, instruction_count)
-                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+                ArithmeticError -> Special.sub(va, vb)
               end
 
             regs = :erlang.setelement(dest + 1, regs, result)
@@ -521,9 +518,7 @@ defmodule Lua.VM.Dispatcher do
               try do
                 va * vb
               rescue
-                ArithmeticError ->
-                  synced = sync(state, cs, cd, instruction_count)
-                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+                ArithmeticError -> Special.mul(va, vb)
               end
 
             regs = :erlang.setelement(dest + 1, regs, result)
@@ -559,9 +554,7 @@ defmodule Lua.VM.Dispatcher do
               try do
                 va + k
               rescue
-                ArithmeticError ->
-                  synced = sync(state, cs, cd, instruction_count)
-                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+                ArithmeticError -> Special.add(va, k)
               end
 
             regs = :erlang.setelement(dest + 1, regs, result)
@@ -590,9 +583,7 @@ defmodule Lua.VM.Dispatcher do
               try do
                 va - k
               rescue
-                ArithmeticError ->
-                  synced = sync(state, cs, cd, instruction_count)
-                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+                ArithmeticError -> Special.sub(va, k)
               end
 
             regs = :erlang.setelement(dest + 1, regs, result)
@@ -621,9 +612,7 @@ defmodule Lua.VM.Dispatcher do
               try do
                 va * k
               rescue
-                ArithmeticError ->
-                  synced = sync(state, cs, cd, instruction_count)
-                  Executor.arith_result!(:overflow, nil, proto.source, synced)
+                ArithmeticError -> Special.mul(va, k)
               end
 
             regs = :erlang.setelement(dest + 1, regs, result)
@@ -1738,7 +1727,11 @@ defmodule Lua.VM.Dispatcher do
         regs = :erlang.setelement(base + 3, regs, step)
 
         should_continue =
-          if step > 0, do: counter <= limit, else: counter >= limit
+          cond do
+            not (is_number(counter) and is_number(limit) and is_number(step)) -> Special.for_start?(counter, limit, step)
+            step > 0 -> counter <= limit
+            true -> counter >= limit
+          end
 
         if should_continue do
           regs = :erlang.setelement(loop_var + 1, regs, counter)
@@ -2186,19 +2179,28 @@ defmodule Lua.VM.Dispatcher do
        ) do
     counter = :erlang.element(base + 1, regs)
     step = :erlang.element(base + 3, regs)
-    # A float counter that steps past the float range has passed any limit.
+    # A float counter that steps past the float range becomes an infinity.
     new_counter =
       try do
         counter + step
       rescue
-        ArithmeticError -> :overflow
+        ArithmeticError -> Special.add(counter, step)
       end
 
     regs = :erlang.setelement(base + 1, regs, new_counter)
     limit = :erlang.element(base + 2, regs)
 
     should_continue =
-      new_counter != :overflow and if(step > 0, do: new_counter <= limit, else: new_counter >= limit)
+      cond do
+        not (is_number(new_counter) and is_number(limit) and is_number(step)) ->
+          Special.for_continue?(new_counter, limit, step)
+
+        step > 0 ->
+          new_counter <= limit
+
+        true ->
+          new_counter >= limit
+      end
 
     if should_continue do
       instruction_count = tick(state, instruction_count, cs, cd)

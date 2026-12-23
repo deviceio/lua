@@ -1,0 +1,203 @@
+defmodule Lua.VM.SpecialFloatTest do
+  use ExUnit.Case, async: true
+
+  @prelude "local P, M, N = 1/0, -1/0, 0/0\n"
+
+  # Each chunk runs at the top level and inside a function, which the VM
+  # executes on different paths.
+  defp eval(code) do
+    {top, _} = Lua.eval!(@prelude <> "return " <> code)
+    {nested, _} = Lua.eval!(@prelude <> "local function f() return " <> code <> " end return f()")
+    assert top === nested, "#{code}: #{inspect(top)} at top level, #{inspect(nested)} in a function"
+    top
+  end
+
+  defp run(code) do
+    {result, _} = Lua.eval!(@prelude <> code)
+    result
+  end
+
+  describe "arithmetic" do
+    for {code, expected} <- [
+          {"P, M, N", [:inf, :neg_inf, :nan]},
+          {"1/-0.0, -1/-0.0, 0/-0.0", [:neg_inf, :inf, :nan]},
+          {"P - P, P + M, M - M, P * 0, 0 * M, P / P", [:nan, :nan, :nan, :nan, :nan, :nan]},
+          {"P + 1, 1 + M, 1 - P, P - M, M - 1", [:inf, :neg_inf, :neg_inf, :inf, :neg_inf]},
+          {"P * -2, M * M, P * -0.5, P / -2, P / -0.0", [:neg_inf, :inf, :neg_inf, :neg_inf, :neg_inf]},
+          {"1 / P, -1 / P, 1 / M, -(0.0) / P", [0.0, -0.0, -0.0, -0.0]},
+          {"-P, -M, -N", [:neg_inf, :inf, :nan]},
+          {"N + 1, N * 0, 1 - N, N / N, N // 1, N % 1, N ^ 2", List.duplicate(:nan, 7)},
+          {"1e308 * 10, -1e308 * 10, 1e308 + 1e308, -1e308 - 1e308", [:inf, :neg_inf, :inf, :neg_inf]},
+          {"1e308 / 0.1, -1e308 / 0.1, 1e308 // 0.1", [:inf, :neg_inf, :inf]},
+          {"2.0 ^ 1100, (-2.0) ^ 1101, 0 ^ -1, (-0.0) ^ -1, (-0.0) ^ -2", [:inf, :neg_inf, :inf, :neg_inf, :inf]},
+          {"(-8) ^ (1/3), 1 ^ N, N ^ 0, (-1) ^ P", [:nan, 1.0, 1.0, 1.0]},
+          {"2 ^ P, 2 ^ M, 0.5 ^ P, P ^ -1, M ^ 3, M ^ -3, M ^ 2", [:inf, 0.0, 0.0, 0.0, :neg_inf, -0.0, :inf]},
+          {"1 // 0.0, -1 // 0.0, P // 2, -1 // P, 1.0 // 1", [:inf, :neg_inf, :inf, -0.0, 1.0]},
+          {"P % 2, 2 % P, -2 % P, 2 % M, -2 % M, 1.0 % 0", [:nan, 2.0, :inf, :neg_inf, -2.0, :nan]},
+          {"'1e999' + 0, '-1e999' * 1, -1e999, 0x1p99999", [:inf, :neg_inf, :neg_inf, :inf]},
+          {"P .. '', M .. N", ["inf", "-infnan"]},
+          {"type(P), type(M), type(N)", ["number", "number", "number"]}
+        ] do
+      test code do
+        assert eval(unquote(code)) === unquote(Macro.escape(expected))
+      end
+    end
+
+    test "integer division and modulo by zero still raise" do
+      assert_raise Lua.RuntimeException, ~r/divide by zero/, fn -> eval("1 // 0") end
+      assert_raise Lua.RuntimeException, ~r/n%0/, fn -> eval("1 % 0") end
+    end
+
+    test "bitwise operations on the three raise" do
+      for code <- ["P | 0", "M & 1", "N << 1", "~P", "'1e999' | 0"] do
+        assert_raise Lua.RuntimeException, ~r/number has no integer representation/, fn -> eval(code) end
+      end
+    end
+
+    test "constant operands" do
+      assert run("local x = P return x + 1, x - 1, x * 2, x * 0") === [:inf, :inf, :inf, :nan]
+      assert run("local x = 1e308 return x + 1e308, x * 10, -x - 1e308") === [:inf, :inf, :neg_inf]
+    end
+  end
+
+  describe "comparison" do
+    for {code, expected} <- [
+          {"N == N, N ~= N, N < 1, N > 1, N <= N, N >= N, 1 < N", [false, true, false, false, false, false, false]},
+          {"P == P, M == M, P == M, P > 1.7e308, M < -1.7e308", [true, true, false, true, true]},
+          {"P > math.maxinteger, M < math.mininteger, P > P, P >= P, M <= M", [true, true, false, true, true]},
+          {"M < P, P < M, P < N, M < N, N < M", [true, false, false, false, false]},
+          {"1 < P, 1 > P, 1 > M, 1 <= M", [true, false, true, false]}
+        ] do
+      test code do
+        assert eval(unquote(code)) === unquote(expected)
+      end
+    end
+
+    test "a string against an infinity is a type error" do
+      assert_raise Lua.RuntimeException, ~r/compare number with string/, fn -> eval("P < 'a'") end
+    end
+  end
+
+  describe "numeric for" do
+    defp loop(controls) do
+      run("""
+      local t = {}
+      local function f()
+        for i = #{controls} do
+          t[#t + 1] = tostring(i)
+          if #t >= 3 then break end
+        end
+      end
+      f()
+      local top = {}
+      for i = #{controls} do
+        top[#top + 1] = tostring(i)
+        if #top >= 3 then break end
+      end
+      return table.concat(t, ","), table.concat(top, ",")
+      """)
+    end
+
+    # The same loops under PUC-Lua 5.4 and 5.5.
+    for {controls, expected} <- [
+          {"1, P, 1", "1,2,3"},
+          {"1, M, 1", ""},
+          {"1, N, 1", ""},
+          {"1, N, -1", "1,0,-1"},
+          {"1, M, -1", "1,0,-1"},
+          {"1, P, -1", ""},
+          {"1.0, P, 1", "1.0,2.0,3.0"},
+          {"1.0, N, 1", "1.0"},
+          {"1.0, N, -1", "1.0"},
+          {"N, 5, 1", "nan"},
+          {"N, 5, -1", "nan"},
+          {"1.0, 5, N", ""},
+          {"9.0, 5, N", "9.0"},
+          {"1, 5, P", "1.0"},
+          {"1, 5, M", ""},
+          {"5, 1, M", "5.0"},
+          {"P, P, 1", "inf,inf,inf"},
+          {"M, 0, 1", "-inf,-inf,-inf"},
+          {"P, 0, M", "inf"},
+          {"1, 5, N", ""},
+          {"1e308, P, 1e308", "1.0e308,inf,inf"},
+          {"1e308, 1.7e308, 1e308", "1.0e308"}
+        ] do
+      test controls do
+        assert loop(unquote(controls)) == [unquote(expected), unquote(expected)]
+      end
+    end
+  end
+
+  describe "math library" do
+    for {code, expected} <- [
+          {"math.huge, -math.huge, math.huge > 1.7e308", [:inf, :neg_inf, true]},
+          {"math.abs(M), math.abs(N), math.floor(P), math.ceil(M), math.floor(N)", [:inf, :nan, :inf, :neg_inf, :nan]},
+          {"math.floor(1e300), math.type(P), math.type(N), math.tointeger(P), math.tointeger(N)",
+           [1.0e300, "float", "float", nil, nil]},
+          {"math.sin(P), math.cos(M), math.tan(N), math.acos(2), math.asin(P)", List.duplicate(:nan, 5)},
+          {"math.sqrt(P), math.sqrt(-1), math.sqrt(M)", [:inf, :nan, :nan]},
+          {"math.log(0), math.log(-1), math.log(P), math.log(8, 0), math.log(0, 2)",
+           [:neg_inf, :nan, :inf, -0.0, :neg_inf]},
+          {"math.exp(1000), math.exp(M), math.exp(P), math.deg(1e308), math.rad(M)", [:inf, 0.0, :inf, :inf, :neg_inf]},
+          {"math.atan(P) == math.pi / 2, math.atan(P, P) == math.pi / 4, math.atan(1, M) == math.pi, math.atan(N)",
+           [true, true, true, :nan]},
+          {"math.fmod(P, 2), math.fmod(2, P), math.fmod(1, 0.0), math.fmod(N, 1)", [:nan, 2.0, :nan, :nan]},
+          {"math.modf(P)", [:inf, 0.0]},
+          {"math.max(N, 1), math.max(1, N), math.min(N, 1), math.min(1, N)", [:nan, 1, :nan, 1]},
+          {"math.max(1, P, M), math.min(1, P, M), math.max(M, 5), math.min(P, 5)", [:inf, :neg_inf, 5, 5]}
+        ] do
+      test code do
+        assert eval(unquote(code)) === unquote(Macro.escape(expected))
+      end
+    end
+
+    test "functions that need an integer refuse the three" do
+      for code <- ["math.ult(P, 1)", "math.random(1, P)", "math.random(N)", "math.randomseed(P)"] do
+        assert_raise Lua.RuntimeException, ~r/number has no integer representation/, fn -> eval(code) end
+      end
+    end
+  end
+
+  describe "string library" do
+    for {code, expected} <- [
+          {"string.format('%f %.2f %e %G %a %+g % f', P, M, N, P, M, P, P)", ["inf -inf nan INF -inf +inf  inf"]},
+          {"string.format('%05.1f|%-6g|%5s', P, M, N)", ["  inf|-inf  |  nan"]},
+          {"string.format('%q %q %q', P, M, N)", ["1e9999 -1e9999 (0/0)"]},
+          {"string.format('%g', '1e999'), tostring(P), P .. M", ["inf", "inf", "inf-inf"]},
+          {"string.gsub('abc', 'b', P)", ["ainfc", 1]},
+          {"string.gsub('abc', 'b', function() return M end)", ["a-infc", 1]},
+          {"string.rep('x', 2, M)", ["x-infx"]},
+          {"string.unpack('d', string.pack('d', P))", [:inf, 9]},
+          {"string.unpack('n', string.pack('n', M))", [:neg_inf, 9]},
+          {"string.unpack('f', string.pack('f', -1e300))", [:neg_inf, 5]},
+          {"(string.unpack('d', string.pack('d', N)))", [:nan]},
+          {"string.unpack('z', string.pack('z', P))", ["inf", 5]}
+        ] do
+      test code do
+        assert eval(unquote(code)) === unquote(Macro.escape(expected))
+      end
+    end
+
+    test "a count or an index of infinity or NaN has no integer representation" do
+      for code <- [
+            "string.format('%d', 1/0)",
+            "string.format('%x', 0/0)",
+            "string.format('%c', 1/0)",
+            "string.format('%d', '1e999')",
+            "string.rep('x', 1/0)",
+            "string.rep('x', '1e999')",
+            "string.sub('abc', 1/0)",
+            "string.byte('abc', 0/0)",
+            "string.char(1/0)",
+            "string.find('abc', 'b', 1/0)",
+            "string.match('abc', 'b', -1/0)",
+            "string.gsub('abc', 'b', 'x', 1/0)",
+            "string.pack('i4', 1/0)",
+            "string.unpack('d', '12345678', 1/0)"
+          ] do
+        assert_raise Lua.RuntimeException, ~r/number has no integer representation/, fn -> eval(code) end
+      end
+    end
+  end
+end

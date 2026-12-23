@@ -111,23 +111,22 @@ defmodule Lua.VM.ArithmeticTest do
   end
 
   describe "division by zero" do
-    test "float division by zero yields +math.huge (Lua 5.3 §3.4.1)" do
+    test "float division by zero yields infinity (Lua 5.3 §3.4.1)" do
       # Lua 5.3 §3.4.1: `/` is always float division and never raises. The
-      # BEAM has no IEEE +inf, so we use the same finite stand-in as
-      # `math.huge = 1.0e308`.
+      # BEAM has no IEEE infinity, so it is the atom `:inf`.
       code = "return 5 / 0"
       assert {:ok, ast} = Parser.parse(code)
       assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
       state = State.new()
-      assert {:ok, [1.0e308], _state} = VM.execute(proto, state)
+      assert {:ok, [:inf], _state} = VM.execute(proto, state)
     end
 
-    test "float division of negative by zero yields -math.huge" do
+    test "float division of negative by zero yields negative infinity" do
       code = "return -5 / 0"
       assert {:ok, ast} = Parser.parse(code)
       assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
       state = State.new()
-      assert {:ok, [-1.0e308], _state} = VM.execute(proto, state)
+      assert {:ok, [:neg_inf], _state} = VM.execute(proto, state)
     end
 
     test "floor division by zero raises error" do
