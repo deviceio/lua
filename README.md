@@ -113,6 +113,31 @@ lua = Lua.new() |> Lua.load_api(MyAPI)
 {[10], _lua} = Lua.eval!(lua, "return double(5)")
 ```
 
+A function may return maps, lists and other Elixir data, which are encoded for
+Lua. A returned list is the function's results, so wrap a list to return it as
+one table. Structs choose what a script may see with `Lua.Encoder`:
+
+```elixir
+defmodule User do
+  @derive {Lua.Encoder, only: [:name]}
+  defstruct [:name, :password_hash]
+end
+
+defmodule UserAPI do
+  use Lua.API
+
+  deflua current_user, do: %User{name: "Ada", password_hash: "..."}
+end
+
+lua = Lua.new() |> Lua.load_api(UserAPI)
+
+{["Ada", nil], _lua} =
+  Lua.eval!(lua, "local u = current_user() return u.name, u.password_hash")
+```
+
+Arguments are not decoded for you: a table arrives as a reference, which
+`Lua.decode!/2` turns into Elixir data.
+
 ### Infinity and NaN
 
 The BEAM has no infinite or NaN floats, so Lua's are the atoms `:inf`,

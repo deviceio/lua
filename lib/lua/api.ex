@@ -86,6 +86,44 @@ defmodule Lua.API do
   Keep in mind that if you want to work with values passed to `deflua` functions,
   they still need to be decoded first.
 
+  ## Return values
+
+  A function may return any value `Lua.encode!/2` accepts, and it is encoded
+  for you, so maps, lists, functions and structs which implement `Lua.Encoder`
+  can be returned as they are:
+
+      deflua config, do: %{name: "Ada", tags: ["admin"]}
+
+  A list which you return is the list of the function's results, one Lua value
+  each, the way `return a, b` is in Lua. Wrap a list to return it as one table:
+
+      # two values: local a, b = pair()
+      deflua pair, do: [%{id: 1}, %{id: 2}]
+
+      # one table: local users = users()
+      deflua users, do: [[%{id: 1}, %{id: 2}]]
+
+  A function which takes the state returns `{values, lua}`, or only `values`
+  when it changed nothing:
+
+      deflua current_user(), state do
+        {%{name: "Ada"}, Lua.set!(state, [:seen], true)}
+      end
+
+  Each call builds a new table from what you return. To hand a script the same
+  table twice, encode it once with `Lua.encode!/2` and return the reference.
+
+  A returned keyword list raises: encode it with `Lua.encode!/2` to say that it
+  is a table. So does a value which cannot be encoded, such as a tuple or a
+  struct without a `Lua.Encoder` implementation.
+
+  Arguments are not converted. A table passed to your function arrives as a
+  reference, which `Lua.decode!/2` turns into Elixir data:
+
+      deflua total(items), state do
+        state |> Lua.decode!(items) |> Enum.map(fn {_, n} -> n end) |> Enum.sum()
+      end
+
   ## Errors
 
   Call `runtime_exception!/1` or return `{:error, reason}` to give `pcall` a
@@ -226,6 +264,12 @@ defmodule Lua.API do
       end
 
   Specifying the `when` clause and guards last will result in a confusing error message.
+
+  ## Return values
+
+  What a `deflua` returns is encoded for Lua, as described in
+  [Return values](#module-return-values). Arguments are not decoded: use
+  `Lua.decode!/2` on the ones you need as Elixir data.
 
   ## Variadic functions
 

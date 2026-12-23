@@ -492,8 +492,8 @@ defmodule Lua.RuntimeExceptionTest do
 
       lua =
         Lua.set!(lua, [:test_func], fn _args ->
-          # Return non-encoded atom (not a valid Lua value)
-          [:invalid_atom]
+          # A tuple is not a Lua value and has no encoding
+          [{:not, :encodable}]
         end)
 
       assert_raise RuntimeException, fn ->
@@ -659,7 +659,7 @@ defmodule Lua.RuntimeExceptionTest do
       # executor.ex:692 ("native function returned invalid result").
       lua =
         Lua.set!(Lua.new(), [:bad_native], fn _args, _state ->
-          :not_a_valid_return
+          {:not_a_valid_return}
         end)
 
       stack =

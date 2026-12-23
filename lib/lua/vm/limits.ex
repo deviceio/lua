@@ -55,6 +55,9 @@ defmodule Lua.VM.Limits do
   @spec max_element_count() :: pos_integer()
   def max_element_count, do: @max_element_count
 
+  @doc "Structs `Lua.Encoder` may expand inside one another in one value."
+  def max_encoder_depth, do: 10_000
+
   @doc "The default ceiling on what a function captures twice over (`:max_shared_function_words`)."
   @spec max_shared_function_words() :: pos_integer()
   def max_shared_function_words, do: @max_shared_function_words

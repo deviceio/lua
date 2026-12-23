@@ -681,17 +681,8 @@ defmodule LuaTest do
                      Lua.eval!(lua, "return tables.keyword_table_with_state()")
                    end
 
-      assert_raise Lua.RuntimeException,
-                   ~r/maps must be explicitly encoded/,
-                   fn ->
-                     Lua.eval!(lua, "return tables.map_table()")
-                   end
-
-      assert_raise Lua.RuntimeException,
-                   ~r/maps must be explicitly encoded/,
-                   fn ->
-                     Lua.eval!(lua, "return tables.map_table_with_state()")
-                   end
+      assert {[1], _} = Lua.eval!(lua, "return tables.map_table().a")
+      assert {[2], _} = Lua.eval!(lua, "return tables.map_table_with_state().b")
     end
   end
 
@@ -759,30 +750,21 @@ defmodule LuaTest do
       end
     end
 
-    test "it raises a helpful error for a bare struct" do
-      assert_raise Lua.RuntimeException, ~r/cannot encode Date struct/, fn ->
-        Lua.encode!(Lua.new(), ~D[2024-01-01])
+    test "it raises a helpful error for a bare struct without an encoder" do
+      assert_raise Lua.RuntimeException, ~r/cannot encode URI struct.*Lua\.Encoder/, fn ->
+        Lua.encode!(Lua.new(), %URI{})
       end
-
-      # The message points at the explicit conversion and the planned protocol.
-      err =
-        assert_raise Lua.RuntimeException, fn ->
-          Lua.encode!(Lua.new(), ~D[2024-01-01])
-        end
-
-      assert Exception.message(err) =~ "Map.from_struct/1"
-      assert Exception.message(err) =~ "#341"
     end
 
     test "a struct nested inside a map also raises" do
-      assert_raise Lua.RuntimeException, ~r/cannot encode Date struct/, fn ->
-        Lua.encode!(Lua.new(), %{when: ~D[2024-01-01]})
+      assert_raise Lua.RuntimeException, ~r/cannot encode URI struct/, fn ->
+        Lua.encode!(Lua.new(), %{when: %URI{}})
       end
     end
 
     test "Lua.set!/3 with a bare struct raises the same helpful error" do
-      assert_raise Lua.RuntimeException, ~r/cannot encode Date struct/, fn ->
-        Lua.set!(Lua.new(), [:d], ~D[2024-01-01])
+      assert_raise Lua.RuntimeException, ~r/cannot encode URI struct/, fn ->
+        Lua.set!(Lua.new(), [:d], %URI{})
       end
     end
 
@@ -1154,18 +1136,8 @@ defmodule LuaTest do
       assert {^return, _} = Lua.eval!(lua, "return example.multiple_returns()", decode: false)
     end
 
-    test "it cannot return atom values", %{lua: lua} do
-      # Original implementation (exact Luerl error message):
-      # error_message =
-      #   "Lua runtime error: atom() failed, deflua functions must return encoded data, got [:atom]"
-      #
-      # assert_raise Lua.RuntimeException, error_message, fn ->
-      #   Lua.eval!(lua, "return example.atom()", decode: true)
-      # end
-
-      assert_raise Lua.RuntimeException, ~r/deflua functions must return encoded data/, fn ->
-        Lua.eval!(lua, "return example.atom()", decode: true)
-      end
+    test "it returns atoms as strings", %{lua: lua} do
+      assert {["atom"], _} = Lua.eval!(lua, "return example.atom()")
     end
 
     test "it can return lists", %{lua: lua} do

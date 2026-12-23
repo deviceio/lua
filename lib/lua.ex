@@ -1464,6 +1464,9 @@ defmodule Lua do
   @doc """
   Encodes a Lua value into its internal form
 
+  A struct is encoded as its `Lua.Encoder` implementation says, at any depth,
+  and raises without one.
+
   The atoms `:inf`, `:neg_inf` and `:nan` encode to Lua's infinity, negative
   infinity and NaN, and decode back to the same atoms. They are numbers in Lua,
   not the strings `"inf"` or `"nan"`, also as table keys. NaN may not be a table
@@ -2005,7 +2008,7 @@ defmodule Lua do
 
   # Tags of the two-element tuples that are already encoded values, so a list
   # starting with one is a list of return values and not a list of pairs.
-  @encoded_pair_tags [:tref, :udref, :native_func]
+  @encoded_pair_tags [:tref, :udref, :native_func, :userdata]
 
   defp execute_function(module, function_name, args, lua) do
     case apply(module, function_name, args) do
@@ -2013,9 +2016,12 @@ defmodule Lua do
       [{tag, _} | _rest] when tag not in @encoded_pair_tags ->
         raise_unencoded_table!("keyword lists", function_name, module.scope())
 
-      # Map
-      map when is_map(map) ->
-        raise_unencoded_table!("maps", function_name, module.scope())
+      %Lua{} ->
+        raise Lua.RuntimeException,
+              ArgumentError.exception(
+                "#{callback_label(module.scope(), function_name)} failed, " <>
+                  "it returned the Lua state alone, return {values, lua}"
+              )
 
       {:error, reason} ->
         raise RuntimeError, value: reason
@@ -2023,14 +2029,11 @@ defmodule Lua do
       {:error, reason, %Lua{} = returned_lua} ->
         raise RuntimeError, value: reason, state: returned_lua.state
 
+      # `wrap_callback/5` encodes what is returned here.
       {data, %Lua{} = returned_lua} ->
-        data = List.wrap(data)
-        validate_encoded!(data, function_name, module.scope())
         {data, returned_lua}
 
       data ->
-        data = List.wrap(data)
-        validate_encoded!(data, function_name, module.scope())
         {data, lua}
     end
   catch
@@ -2053,7 +2056,7 @@ defmodule Lua do
   # Both arities speak the documented `t:Lua.t/0` convention at the VM
   # boundary: the raw `Lua.VM.State` handed in by the executor is wrapped as a
   # `%Lua{}` for the callback, the returned `%Lua{}` is unwrapped back to its
-  # raw `.state`, and returns are validated as encoded. Sharing one builder
+  # raw `.state`, and returns which are not Lua values are encoded. Sharing one builder
   # keeps `Lua.set!/3` at a path, functions nested inside a `set!` value, and
   # `Lua.encode!/2` on the same convention. `function_name`/`scope` feed only
   # the error message.
@@ -2074,8 +2077,10 @@ defmodule Lua do
       {:native_func,
        fn args, state when args !== mark and args !== size ->
          return = List.wrap(func.(args))
-         validate_encoded!(return, function_name, scope)
-         {return, state}
+
+         if Util.list_encoded?(return),
+           do: {return, state},
+           else: encode_returns(return, state, FunctionSize.hint(func, size), function_name, scope)
        end}
 
     {wrapped, state}
@@ -2100,13 +2105,20 @@ defmodule Lua do
 
              {value, %__MODULE__{} = lua} ->
                value = List.wrap(value)
-               validate_encoded!(value, function_name, scope)
-               {value, %{lua.state | callback_mark: state.callback_mark}}
+
+               {value, returned} =
+                 if Util.list_encoded?(value),
+                   do: {value, lua.state},
+                   else: encode_returns(value, lua.state, lua.measured, function_name, scope)
+
+               {value, %{returned | callback_mark: state.callback_mark}}
 
              value ->
                value = List.wrap(value)
-               validate_encoded!(value, function_name, scope)
-               {value, state}
+
+               if Util.list_encoded?(value),
+                 do: {value, state},
+                 else: encode_returns(value, state, FunctionSize.hint(func, size), function_name, scope)
            end
          rescue
            e -> reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
@@ -2176,18 +2188,46 @@ defmodule Lua do
     raise Map.put(exception, :__lua_tally__, state.instruction_count)
   end
 
-  # Raised as a host exception: the message quotes host data.
-  defp validate_encoded!(value, function_name, scope) do
-    if not Util.list_encoded?(value) do
-      unencoded_return =
-        ArgumentError.exception(
-          "#{callback_label(scope, function_name)} failed, " <>
-            "deflua functions must return encoded data, got #{inspect(value)}"
-        )
+  # Encodes a callback's return values which are not all Lua values already, the
+  # way `encode!/2` does. A function among them is measured here, once.
+  defp encode_returns(values, state, hint, function_name, scope) do
+    fun_wrapper = &wrap_callback(&1, &2, hint, function_name, scope)
 
-      raise Lua.RuntimeException, unencoded_return
-    end
+    Enum.map_reduce(values, state, fn value, state ->
+      unwrapped = Display.unwrap(value)
+
+      if Util.encoded?(unwrapped),
+        do: {unwrapped, state},
+        else: Value.encode_return(unwrapped, state, fun_wrapper)
+    end)
+  rescue
+    _e in [ArgumentError, FunctionClauseError] ->
+      reraise_unencodable!(unencodable_reason(values), function_name, scope, __STACKTRACE__)
+
+    e in [Lua.RuntimeException] ->
+      # A function refused by `measure_callback!/5` is labeled already, and
+      # carries the instructions it cost.
+      if is_map_key(e, :__lua_tally__), do: reraise(e, __STACKTRACE__)
+      reraise_unencodable!(encode_reason(e), function_name, scope, __STACKTRACE__)
   end
+
+  # Raised as a host exception: the message quotes host data.
+  defp reraise_unencodable!(reason, function_name, scope, stacktrace) do
+    reraise Lua.RuntimeException,
+            ArgumentError.exception("#{callback_label(scope, function_name)} failed, #{reason}"),
+            stacktrace
+  end
+
+  # A table-shaped value is the one most likely to carry host data into a log,
+  # so the message only quotes values which are not.
+  defp unencodable_reason(values) do
+    if Enum.any?(values, &(is_map(&1) or is_list(&1))),
+      do: "deflua functions must return encoded data, got a table holding a value that cannot be encoded",
+      else: "deflua functions must return encoded data, got #{inspect(values)}"
+  end
+
+  defp encode_reason(%Lua.RuntimeException{original: reason}) when is_binary(reason), do: reason
+  defp encode_reason(%Lua.RuntimeException{original: original}), do: Exception.message(original)
 
   # A host exception like the one above, so `pcall` does not see the advice. The
   # message leaves the returned value out: a table-shaped value is the one most
