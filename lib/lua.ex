@@ -1468,7 +1468,7 @@ defmodule Lua do
             wrap_function(module, name, arities, with_state?)
           end
 
-        set!(lua, List.wrap(scope) ++ [name], func)
+        set!(lua, List.wrap(scope) ++ [to_string(name)], func)
       end)
 
     Lua.API.install(lua, module, scope, opts[:data])
@@ -1951,6 +1951,9 @@ defmodule Lua do
   defp callback_label([], function_name), do: "#{function_name}()"
   defp callback_label(scope, function_name), do: "#{Enum.join(scope, ".")}.#{function_name}()"
 
+  # As in encode!/2, :inf and :neg_inf are numbers and NaN is no key at all.
+  defp to_lua_key(key) when key in [:inf, :neg_inf], do: key
+  defp to_lua_key(:nan), do: raise(Lua.RuntimeException, "table index is NaN")
   defp to_lua_key(key) when is_atom(key), do: Atom.to_string(key)
   defp to_lua_key(key) when is_binary(key), do: key
   defp to_lua_key(key), do: key

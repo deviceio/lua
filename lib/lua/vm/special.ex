@@ -169,7 +169,12 @@ defmodule Lua.VM.Special do
   defp integral?(n) when is_integer(n), do: true
   defp integral?(n), do: Float.floor(n) == n
 
-  defp odd_integer?(n), do: integral?(n) and rem(trunc(n), 2) != 0
+  # The exponent is a float in Lua, so an integer past 2^53 rounds before its
+  # parity is read.
+  defp odd_integer?(n) do
+    f = n * 1.0
+    integral?(f) and rem(trunc(f), 2) != 0
+  end
 
   # ── Ordering ───────────────────────────────────────────────────────────────
 

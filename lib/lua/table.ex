@@ -146,7 +146,7 @@ defmodule Lua.Table do
   end
 
   defp format_key(number) when is_lua_number(number) do
-    ["[", to_string(number), "]"]
+    ["[", format_number(number), "]"]
   end
 
   defp format_key(key) do
@@ -159,6 +159,12 @@ defmodule Lua.Table do
     end
   end
 
+  # Lua has no names for these, so write expressions that evaluate to them.
+  defp format_number(:inf), do: "1e9999"
+  defp format_number(:neg_inf), do: "-1e9999"
+  defp format_number(:nan), do: "(0/0)"
+  defp format_number(number), do: to_string(number)
+
   defp format_value(key, value, formatter) do
     case formatter.(key, value) do
       list when is_list(list) -> "{#{print_table(list, formatter)}}"
@@ -167,7 +173,7 @@ defmodule Lua.Table do
       true -> "true"
       false -> "false"
       nil -> nil
-      number when is_lua_number(number) -> to_string(number)
+      number when is_lua_number(number) -> format_number(number)
       other -> inspect(other)
     end
   end

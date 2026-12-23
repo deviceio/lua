@@ -300,6 +300,36 @@ defmodule Lua.VM.SpecialFloatTest do
     end
   end
 
+  describe "host paths and printing" do
+    test "set! and get! paths take infinite keys as numbers" do
+      lua = Lua.set!(Lua.new(), [:t], %{inf: 42})
+      assert Lua.get!(lua, [:t, :inf]) == 42
+
+      lua = Lua.set!(lua, [:t, :neg_inf], 7)
+      assert {[42, 7], _} = Lua.eval!(lua, "return t[1/0], t[-1/0]")
+    end
+
+    test "a NaN path element raises" do
+      assert_raise Lua.RuntimeException, ~r/table index is NaN/, fn -> Lua.set!(Lua.new(), [:t, :nan], 1) end
+      assert_raise Lua.RuntimeException, ~r/table index is NaN/, fn -> Lua.get!(Lua.new(), [:nan]) end
+    end
+
+    test "as_string writes expressions that evaluate back to the numbers" do
+      source = Lua.Table.as_string([{1, :inf}, {2, :neg_inf}, {3, :nan}])
+      assert {[:inf, :neg_inf, :nan], _} = Lua.eval!("local t = #{source} return t[1], t[2], t[3]")
+
+      source = Lua.Table.as_string([{:inf, 1}, {:neg_inf, 2}])
+      assert {[1, 2], _} = Lua.eval!("local t = #{source} return t[1/0], t[-1/0]")
+    end
+  end
+
+  describe "power" do
+    test "the exponent is rounded to a float before its parity is read" do
+      assert {[:inf, :inf, :inf], _} =
+               Lua.eval!("local n = 9007199254740993 return (-math.huge)^n, (-2)^n, (-0.0)^-n")
+    end
+  end
+
   describe "garbage collection" do
     test "atoms survive collections" do
       lua = Lua.new(gc: :auto, gc_minor_after: 1)
