@@ -39,13 +39,10 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     {leading, trailing}
   end
 
-  defp normalize(%Expr.Number{value: value, meta: meta} = number)
-       when (is_integer(value) and value < 0 and value != @min_integer) or (is_float(value) and value < 0) or
-              value === -0.0 do
-    case meta do
-      %Meta{start: %{}} -> normalize_struct(number)
-      _built -> normalize(%Expr.UnOp{op: :neg, operand: %{number | value: -value}})
-    end
+  defp normalize(%Expr.Number{value: value, meta: meta} = number) do
+    if built_negation?(value, meta),
+      do: normalize(%Expr.UnOp{op: :neg, operand: %{number | value: -value}}),
+      else: normalize_struct(number)
   end
 
   defp normalize(%_{} = struct), do: normalize_struct(struct)
@@ -59,6 +56,11 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     fields = struct |> Map.from_struct() |> Map.new(fn {k, v} -> {k, normalize_field(k, v)} end)
     {module, fields}
   end
+
+  defp built_negation?(_value, %Meta{start: %{}}), do: false
+  defp built_negation?(@min_integer, _meta), do: false
+  # The printed sign tells -0.0 from 0.0, which `===` does not before OTP 27.
+  defp built_negation?(value, _meta), do: value |> to_string() |> String.starts_with?("-")
 
   defp normalize_field(:meta, nil), do: {[], nil}
   defp normalize_field(_key, value), do: normalize(value)
@@ -185,7 +187,8 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
           "do return --[[ a ]] ; f() end",
           "return -- a\n;",
           "--[=x\nreturn 1",
-          "do f() --[[ a ]] end"
+          "do f() --[[ a ]] end",
+          "do return ; --[[ a ]] f() end"
         ] do
       test "round-trips #{inspect(source)}" do
         assert_source_round_trip(unquote(source))
@@ -232,6 +235,21 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
   end
 
   describe "what the parser must keep or refuse" do
+    for source <- [
+          "do return; -- why\nend",
+          "do return ; --[[ why ]] end",
+          "do return -- why\n; end",
+          "do return --[[ before ]] ; -- why\nend",
+          "do return; -- why\nf() end"
+        ] do
+      test "keeps the comment on a bare return in #{inspect(source)}" do
+        {:ok, %Chunk{block: %Block{stmts: [%Statement.Do{body: %Block{stmts: [return | _]}}]}}} =
+          Parser.parse(unquote(source))
+
+        assert return.meta.metadata.trailing_comment.text =~ "why"
+      end
+    end
+
     test "a comment between a bare return and \";\" stays with the return" do
       {:ok, %Chunk{block: %Block{stmts: [statement]}}} = Parser.parse("return -- why\n;")
       assert %{type: :single, text: " why"} = statement.meta.metadata.trailing_comment
