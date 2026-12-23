@@ -240,7 +240,8 @@ defmodule Lua.Parser.Error do
   """
   @spec format(t(), String.t()) :: String.t()
   def format(error, source_code) do
-    lines = String.split(source_code, "\n")
+    # Source may contain malformed bytes; scrub so the report stays valid UTF-8.
+    lines = source_code |> String.replace_invalid() |> String.split("\n")
 
     header = [
       color("Parse Error", IO.ANSI.red() <> IO.ANSI.bright()),

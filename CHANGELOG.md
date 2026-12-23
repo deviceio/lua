@@ -69,6 +69,13 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 - `string.gsub` reports an out-of-range capture in the replacement string as
   `invalid capture index %2`, as Lua 5.3 does, without the trailing
   `in replacement string`.
+- The "decimal escape too large" syntax error is now always valid UTF-8, so
+  printing or logging it no longer raises. Invalid bytes in the quoted source
+  appear as `\ddd` escapes. (#499)
+- `Lua.AST.PrettyPrinter` output parses again when a string, table or other
+  literal is called, indexed or used as a method receiver: it now prints
+  `("abc"):upper()`, and keeps a statement that starts with `(` separate from
+  the one before it. (#499)
 - On Elixir 1.16, `os.time` raised `cannot build date` for years before -9999 or
   after 9999. It now returns the same result as on newer Elixir versions.
 
