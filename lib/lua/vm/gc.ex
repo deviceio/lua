@@ -69,6 +69,9 @@ defmodule Lua.VM.GC do
   alias Lua.VM.State
   alias Lua.VM.Table
 
+  # How many elements of a captured term tell one function from another.
+  @outline_width 8
+
   @type mode :: :auto | :minor | :major
   @type trigger :: :automatic | :explicit
 
@@ -372,14 +375,51 @@ defmodule Lua.VM.GC do
 
   # Where to look for a function already entered. A function cannot be a map key
   # itself: hashing one walks everything it captured, by every path, and cannot
-  # be interrupted. So the key is its code and the references it captured, which
-  # is enough to tell wrapped callbacks and `gmatch` iterators apart, and the
-  # functions under one key are then compared by identity.
-  defp fun_key(fun, env) do
+  # be interrupted. So the key is its code and an outline of what it captured,
+  # cut off at a fixed depth and width, and the functions under one key are then
+  # compared by identity. The outline is there to keep those lists short; two
+  # functions that differ only below the cut share one.
+  defp fun_key(fun, env), do: {fun_name(fun), Enum.map(env, &outline(&1, 2))}
+
+  defp fun_name(fun) do
     {:module, module} = Function.info(fun, :module)
     {:name, name} = Function.info(fun, :name)
-    {module, name, Enum.filter(env, &is_reference/1)}
+    {module, name}
   end
+
+  defp outline(term, _depth) when is_reference(term) or is_number(term) or is_atom(term) or is_pid(term), do: term
+  defp outline(term, _depth) when is_binary(term) and byte_size(term) <= 64, do: term
+  defp outline(term, _depth) when is_bitstring(term), do: {:bits, bit_size(term)}
+
+  defp outline(fun, depth) when is_function(fun) and depth > 0 do
+    {:env, env} = Function.info(fun, :env)
+    {fun_name(fun), outline_first(env, depth - 1, @outline_width)}
+  end
+
+  defp outline(tuple, depth) when is_tuple(tuple) and depth > 0 do
+    first = for i <- 1..min(tuple_size(tuple), @outline_width)//1, do: outline(elem(tuple, i - 1), depth - 1)
+    {tuple_size(tuple), first}
+  end
+
+  defp outline([_ | _] = list, depth) when depth > 0, do: outline_first(list, depth - 1, @outline_width)
+
+  defp outline(map, depth) when is_map(map) and depth > 0 do
+    {map_size(map), outline_entries(:maps.next(:maps.iterator(map)), depth - 1, @outline_width)}
+  end
+
+  defp outline(_term, _depth), do: :more
+
+  defp outline_first([head | tail], depth, left) when left > 0 do
+    [outline(head, depth) | outline_first(tail, depth, left - 1)]
+  end
+
+  defp outline_first(_rest, _depth, _left), do: []
+
+  defp outline_entries({key, value, iterator}, depth, left) when left > 0 do
+    [{outline(key, depth), outline(value, depth)} | outline_entries(:maps.next(iterator), depth, left - 1)]
+  end
+
+  defp outline_entries(_rest, _depth, _left), do: []
 
   defp table_children(%Table{arr: :undefined} = table, rest), do: [table.metatable, table.data | rest]
 

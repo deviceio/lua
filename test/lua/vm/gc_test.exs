@@ -339,6 +339,25 @@ defmodule Lua.VM.GCTest do
       end)
     end
 
+    # Comparing each new function with every earlier one from the same code
+    # would take billions of comparisons here.
+    for {what, capture} <- [
+          {"different numbers", quote(do: fn i -> i end)},
+          {"different tuples", quote(do: fn i -> {:item, i} end)},
+          {"different functions", quote(do: fn i -> fn -> i end end)}
+        ] do
+      test "many functions from the same code that capture #{what} are collected quickly" do
+        within_deadline(fn ->
+          capture = unquote(capture)
+
+          hold = fn value -> fn -> value end end
+          funs = Enum.map(1..100_000, &hold.(capture.(&1)))
+          Lua.gc(Lua.put_private(Lua.new(), :funs, funs), mode: :major)
+          :ok
+        end)
+      end
+    end
+
     test "functions from the same code that capture different tables are all traced" do
       {[a, b], lua} = Lua.eval!(Lua.new(), "return {v = 1}, {v = 2}", decode: false)
       hold = fn ref -> fn -> ref end end
