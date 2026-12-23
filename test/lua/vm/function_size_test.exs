@@ -354,6 +354,85 @@ defmodule Lua.VM.FunctionSizeTest do
     end
   end
 
+  describe "a paginator whose next page reads the lua it was called with" do
+    defp next_page(lua, number, keep) do
+      held = keep.(lua)
+
+      Lua.encode!(lua, fn _, l ->
+        size = Lua.get!(if(is_struct(held, Lua), do: held, else: held.lua), [:page_size])
+        {next, l} = next_page(l, number + 1, keep)
+        {[number * size, next], l}
+      end)
+    end
+
+    # The lua each page holds, as it is or inside a term large enough to be
+    # recorded on its own.
+    for {shape, keep} <- [
+          {"the lua itself", quote(do: fn lua -> lua end)},
+          {"a map holding the lua", quote(do: fn lua -> Map.put(Map.new(1..100, &{&1, &1}), :lua, lua) end)}
+        ],
+        {kind, declare} <- [global: "", local: "local "] do
+      test "is made for every page, #{shape} held, next_page a #{kind}" do
+        keep = unquote(keep)
+
+        lua =
+          Lua.new()
+          |> Lua.set!([:page_size], 5)
+          |> Lua.set!([:open], fn _, l ->
+            {first, l} = next_page(l, 1, keep)
+            {[first], l}
+          end)
+
+        script = """
+        #{unquote(declare)}next_page = open()
+        local number
+        for i = 1, 200 do number, next_page = next_page() end
+        return number > 0
+        """
+
+        {result, used} = reductions(fn -> eval!(lua, script) end)
+
+        assert result == [true]
+        assert used < 10 * @max_reductions
+      end
+    end
+  end
+
+  test "a combinator that wraps into another %Lua{} is refused" do
+    other = Lua.new()
+
+    compose = fn [f, g], lua ->
+      {fun, _other} = Lua.encode!(other, fn _ -> [f, g] end)
+      {[fun], lua}
+    end
+
+    lua = Lua.set!(Lua.new(max_instructions: 10_000), [:compose], compose)
+
+    {error, used} =
+      reductions(fn -> assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, nested("f", 40)) end end)
+
+    assert Exception.message(error) =~ "captures other functions too many times over"
+    assert used < 10 * @max_reductions
+  end
+
+  test "the walk stops where the instruction budget does" do
+    make = fn _args, lua ->
+      # Twenty million terms by every path, in few words.
+      data = List.duplicate(Enum.to_list(1..1_000), 20_000)
+      {fun, lua} = Lua.encode!(lua, fn _ -> [length(data)] end)
+      {[fun], lua}
+    end
+
+    lua = [max_function_terms: :infinity, max_instructions: 10_000] |> Lua.new() |> Lua.set!([:make], make)
+
+    {_, used} =
+      reductions(fn ->
+        assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn -> Lua.eval!(lua, "return make()") end
+      end)
+
+    assert used < @max_reductions
+  end
+
   test "what is recorded does not depend on where the data was seen before" do
     data = Map.new(1..1_000, &{&1, &1})
     nested = [data, {data, "beside"}]

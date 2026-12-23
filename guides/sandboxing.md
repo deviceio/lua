@@ -267,7 +267,7 @@ While Lua is running, each function a callback wraps (`Lua.set!/3`,
 `Lua.encode!/2`) is measured:
 
   * The script pays for the measurement out of `:max_instructions`, including
-    when the function is refused.
+    when the function is refused. The measurement stops where the budget does.
   * A function that holds more than `:max_shared_function_words` (default
     1,000,000) words on account of capturing wrapped functions more than once
     raises `Lua.RuntimeException`.
@@ -275,16 +275,40 @@ While Lua is running, each function a callback wraps (`Lua.set!/3`,
     4,000,000) terms raises too. To serve a data set larger than that, keep it
     outside the closure.
 
-Nothing is refused while no Lua is running, so a host can set up whatever it
-needs. Both options take a positive integer or `:infinity`:
+While no Lua is running, nothing is charged and `:max_function_terms` refuses
+nothing, so a host can set up a callback over as much data as it needs.
+`:max_shared_function_words` still applies: a callback can wrap a script's
+functions into a `%Lua{}` other than the one it was handed, one that nothing is
+running on. So a host that itself stacks layers between evaluations, each
+`Lua.set!/3` capturing the function before it twice, is refused too.
+
+Both options take a positive integer or `:infinity`:
 
 ```elixir
 lua = Lua.new(max_shared_function_words: 5_000_000, max_function_terms: :infinity)
 ```
 
 Measuring reads what a callback captures, so wrapping takes time linear in it. A
-callback that returns a closure over data it captured itself does not read that
-data again on each call.
+callback that returns a closure capturing the very term it captured itself does
+not read that term again, as long as the term holds no function and no `%Lua{}`.
+A part taken out of it is another term, read on every call:
+
+```elixir
+# `cfg` is read when `:open` is set, not on each call.
+lua =
+  Lua.set!(lua, [:open], fn _args, lua ->
+    {get, lua} = Lua.encode!(lua, fn [key] -> [cfg.rows[key]] end)
+    {[get], lua}
+  end)
+
+# `rows` is read on every call to `open`.
+lua =
+  Lua.set!(lua, [:open], fn _args, lua ->
+    rows = cfg.rows
+    {get, lua} = Lua.encode!(lua, fn [key] -> [rows[key]] end)
+    {[get], lua}
+  end)
+```
 
 ### What this does not bound
 
@@ -302,7 +326,8 @@ twice. They are not a limit on how long hashing or comparing a function takes.
     were not measured, that differ only deep inside what they captured can print
     the same address while `==` still tells them apart.
   * A callback that wraps into a `%Lua{}` other than the one it was handed, such
-    as one it kept from set-up or a new one, is not measured as running code.
+    as one it kept from set-up or a new one, is held to
+    `:max_shared_function_words` only. It is not charged.
   * The charge travels with the state. A callback that wraps a function and
     returns the `%Lua{}` it was given, dropping the new one, drops the charge.
   * A `{:native_func, fun}` tuple a host builds by hand is not measured.

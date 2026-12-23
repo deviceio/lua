@@ -254,8 +254,8 @@ defmodule Lua do
         ** (Lua.RuntimeException) Lua runtime error: decoded value exceeds :max_decode_nodes (100)
 
   * `:max_shared_function_words` - (default 1,000,000) for host callbacks that wrap functions a
-    script hands them: the most words a function made while Lua runs may hold on account of
-    capturing wrapped functions more than once. Accepts a positive integer or `:infinity`. See
+    script hands them: the most words a wrapped function may hold on account of capturing
+    wrapped functions more than once. Accepts a positive integer or `:infinity`. See
     the "Functions a script combines" section of the sandboxing guide.
 
   * `:max_function_terms` - (default 4,000,000) the most terms a function made while Lua runs may
@@ -1999,8 +1999,9 @@ defmodule Lua do
   end
 
   # While Lua is running the script decides how often this happens, so the walk
-  # is charged, and a function past a limit is refused. A function the host makes
-  # while nothing runs is neither.
+  # is charged and stops with the budget, and a function too large to measure is
+  # refused. While nothing runs it is the host's own to make, unless it shares too
+  # much: a callback may be wrapping into another `%Lua{}` for a script.
   defp measure_callback!(
          _func,
          %State{max_shared_function_words: :infinity, max_function_terms: :infinity} = state,
@@ -2012,15 +2013,15 @@ defmodule Lua do
   end
 
   defp measure_callback!(func, %State{running: running} = state, hint, function_name, scope) do
-    {result, walked} = FunctionSize.measure(func, state.max_function_terms, hint)
+    {result, walked} = FunctionSize.measure(func, state.max_function_terms, hint, max_walk(state))
     state = if running, do: Limits.charge!(state, walked), else: state
 
     cond do
       result != :too_large and FunctionSize.excess(result) <= state.max_shared_function_words ->
         {result, state}
 
-      not running ->
-        {FunctionSize.over_limit(result), state}
+      result == :too_large and not running ->
+        {FunctionSize.unmeasured(), state}
 
       result == :too_large ->
         refuse_callback!(state, function_name, scope, too_large_message(state))
@@ -2029,6 +2030,12 @@ defmodule Lua do
         refuse_callback!(state, function_name, scope, too_shared_message(state))
     end
   end
+
+  # The terms the rest of the budget pays for: walking more raises in `charge!/2`.
+  defp max_walk(%State{running: true, max_instructions: max, instruction_count: count}) when is_integer(max),
+    do: max(max - count, 0) * Limits.work_per_instruction()
+
+  defp max_walk(_state), do: :infinity
 
   defp too_shared_message(%State{max_shared_function_words: limit}) do
     "the function captures other functions too many times over: " <>
