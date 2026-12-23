@@ -49,6 +49,11 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Elixir 1.16, `os.time` raised `cannot build date` for years before -9999 or
+  after 9999. It now returns the same result as on newer Elixir versions.
+
 ## [1.1.0] - 2026-12-22
 
 This release makes the VM safer for scripts you don't trust. Size caps are on
