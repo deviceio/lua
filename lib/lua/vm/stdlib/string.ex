@@ -1315,14 +1315,9 @@ defmodule Lua.VM.Stdlib.String do
           repl
 
         match?({:tref, _}, repl) ->
-          # Table replacement: look up match in table. Reads only — table
-          # reads don't mutate state, so we pass it through unchanged.
-          {:lookup,
-           fn [match], st ->
-             table = State.get_table(st, repl)
-             value = Lua.VM.Table.get(table, match) || match
-             {value, st}
-           end}
+          # Table replacement: the key is the first capture, and the lookup
+          # follows `__index`, which may run Lua and change the state.
+          {:lookup, fn [key], st -> Executor.table_index(repl, key, st) end}
 
         match?({:lua_closure, _, _}, repl) or match?({:compiled_closure, _, _}, repl) or match?({:native_func, _}, repl) ->
           fn args, st ->
