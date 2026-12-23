@@ -456,7 +456,6 @@ defmodule Lua.VM.GC do
   # Each global that holds something, and the `keep` values, with how many of
   # the objects not hidden each one reaches.
   defp snapshot_roots(state, keep, hide_below, shown) do
-    hidden = for {id, _} <- state.tables, id < hide_below, into: %{}, do: {id, true}
     {:tref, g_id} = state.g_ref
 
     globals =
@@ -471,11 +470,13 @@ defmodule Lua.VM.GC do
 
     roots =
       Enum.map(traced, fn {name, value} ->
-        {tables, cells, userdata} = reached(state, value, hidden)
+        # Hidden tables are walked, since a script can hang objects on them. The
+        # globals table is not: every root would then reach everything.
+        {tables, cells, userdata} = reached(state, value, %{g_id => true})
 
         %{
           name: name,
-          objects: map_size(tables) - map_size(hidden) + map_size(cells) + map_size(userdata),
+          objects: Enum.count(Map.keys(tables), &(&1 >= hide_below)) + map_size(cells) + map_size(userdata),
           refs: state |> direct(value) |> Enum.filter(&is_map_key(shown, &1))
         }
       end)

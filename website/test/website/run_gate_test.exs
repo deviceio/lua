@@ -71,6 +71,30 @@ defmodule Website.RunGateTest do
     assert acquired(hold(gate, :a)) == {:error, :busy}
   end
 
+  test "a waiting run does not start while the VM is short of memory" do
+    memory = :atomics.new(1, [])
+
+    gate =
+      gate(
+        slots: 1,
+        wait_ms: 200,
+        admit_bytes: 100,
+        kill_bytes: 1_000,
+        check_ms: 5,
+        memory: fn -> :atomics.get(memory, 1) end
+      )
+
+    first = hold(gate, :a)
+    assert acquired(first) == :ok
+    second = hold(gate, :b)
+    refute_receive {:acquired, ^second, _}, 20
+
+    :atomics.put(memory, 1, 101)
+    send(first, :release)
+    assert_receive {:released, ^first, _}
+    assert acquired(second) == {:error, :busy}
+  end
+
   test "the largest run is killed when the VM grows past the threshold" do
     memory = :atomics.new(1, [])
 

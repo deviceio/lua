@@ -111,15 +111,17 @@ defmodule Website.RunGate do
         do: kill_largest(state),
         else: state
 
-    {:noreply, watch(state)}
+    {:noreply, grant(state)}
   end
 
   # Waiters are served in order, passing over any whose key already holds a slot.
+  defp grant(%{waiting: []} = state), do: watch(state)
+
   defp grant(state) do
     held = MapSet.new(state.holders, fn {_, holder} -> holder.key end)
 
     next =
-      if map_size(state.holders) < state.slots,
+      if map_size(state.holders) < state.slots and state.memory.() <= state.admit_bytes,
         do: Enum.find(state.waiting, &(not MapSet.member?(held, &1.key)))
 
     case next do

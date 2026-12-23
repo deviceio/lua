@@ -103,4 +103,12 @@ defmodule Lua.VM.GCSnapshotTest do
     assert %{edges: [%{from: {:table, from}, to: {:table, to}}]} = snap(lua, base)
     assert from != to
   end
+
+  test "a root's count includes what it reaches through a hidden table" do
+    lua = Lua.new()
+    base = lua.state.table_next_id
+    {_, lua} = Lua.eval!(lua, "a = {lib = math} math.saved = {}")
+
+    assert [%{name: {:global, "a"}, objects: 2}] = snap(lua, base).roots
+  end
 end
