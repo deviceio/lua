@@ -190,8 +190,9 @@ enforced inside the VM, it needs no extra process and it bounds CPU work
 even for code that never yields to the scheduler.
 
 Pattern matching and stdlib work are charged to the same budget: a pattern
-step, a byte scanned or built, or an element visited or returned costs one
-unit, and 16 units count as one instruction. A backtracking pattern such as
+step, a byte scanned or built, an element visited or returned, or a table
+followed in an `__index` or `__newindex` chain costs one unit, and 16 units
+count as one instruction. A backtracking pattern such as
 `string.find(("a"):rep(30), ("a*"):rep(10) .. "b")` therefore raises
 `"instruction budget exceeded"` instead of running for minutes.
 

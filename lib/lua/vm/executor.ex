@@ -19,6 +19,7 @@ defmodule Lua.VM.Executor do
 
   alias Lua.VM.Dispatcher
   alias Lua.VM.InternalError
+  alias Lua.VM.Limits
   alias Lua.VM.Numeric
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
@@ -27,6 +28,7 @@ defmodule Lua.VM.Executor do
   alias Lua.VM.Value
 
   @metamethod_chain_limit 200
+  @hops_per_charge Limits.work_per_instruction()
 
   # ── Source position bridge for native callbacks ───────────────────────────
   #
@@ -3524,6 +3526,8 @@ defmodule Lua.VM.Executor do
   end
 
   defp table_index({:tref, id}, key, state, depth) do
+    state = charge_hops(state, depth)
+
     if depth >= @metamethod_chain_limit do
       raise RuntimeError, value: "'__index' chain too long; possible loop", state: state
     end
@@ -3560,6 +3564,14 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  # Following `__index` and `__newindex` tables is native work of one unit per
+  # hop, charged in whole instructions so that a short chain costs nothing.
+  @compile {:inline, charge_hops: 2}
+  defp charge_hops(state, depth) when depth > 0 and rem(depth, @hops_per_charge) == 0,
+    do: Limits.charge!(state, @hops_per_charge)
+
+  defp charge_hops(state, _depth), do: state
+
   @doc false
   # Lua 5.3 §2.1: any value except nil and NaN may be a key; both are refused
   # at the point of the raw store ("table index is nil" / "table index is NaN").
@@ -3589,6 +3601,8 @@ defmodule Lua.VM.Executor do
   end
 
   defp table_newindex({:tref, id}, key, value, state, depth) do
+    state = charge_hops(state, depth)
+
     if depth >= @metamethod_chain_limit do
       raise RuntimeError, value: "'__newindex' chain too long; possible loop", state: state
     end

@@ -83,4 +83,56 @@ defmodule Lua.BudgetHostCallsTest do
       assert_raise Lua.RuntimeException, ~r/#{@budget_message}/, fn -> run(lua, @script) end
     end
   end
+
+  describe "__index and __newindex chains" do
+    @chain """
+    local function chain(metamethod, depth)
+      local t = {}
+      for i = 1, depth do t = setmetatable({}, { [metamethod] = t }) end
+      return t
+    end
+    """
+
+    # Chain construction costs about 200 instructions; 100 accesses through 190
+    # hops cost over 1,000 more when hops are charged.
+    for {label, body} <- [
+          {"an index", "local t = chain('__index', 190) for i = 1, 100 do local v = t.x end"},
+          {"an integer index", "local t = chain('__index', 190) for i = 1, 100 do local v = t[1] end"},
+          {"a method lookup", "local t = chain('__index', 190) for i = 1, 100 do pcall(function() t:x() end) end"},
+          {"an assignment", "local t = chain('__newindex', 190) for i = 1, 100 do t.x = 1 end"},
+          {"gsub with a table replacement", "local t = chain('__index', 190) string.gsub(string.rep('a', 100), 'a', t)"},
+          {"table.unpack", "local t = chain('__index', 190) for i = 1, 50 do table.unpack(t, 1, 2) end"}
+        ] do
+      test "#{label} is charged per hop" do
+        lua = Lua.new(max_instructions: 1_000)
+
+        assert [false, message] = run(lua, @chain <> "return pcall(function() #{unquote(body)} end)")
+        assert message =~ @budget_message
+      end
+    end
+
+    test "a short chain costs nothing extra" do
+      lua = Lua.new(max_instructions: 300)
+
+      assert [true] =
+               run(
+                 lua,
+                 @chain <>
+                   "local t = chain('__index', 5) return pcall(function() for i = 1, 100 do local v = t.x end end)"
+               )
+    end
+
+    test "a chain that never ends is charged for the hops it walked" do
+      lua = Lua.new(max_instructions: 200)
+
+      code = """
+      local t = {}
+      setmetatable(t, { __index = t })
+      for i = 1, 100 do pcall(function() return t.x end) end
+      return 'finished'
+      """
+
+      assert_raise Lua.RuntimeException, ~r/#{@budget_message}/, fn -> run(lua, code) end
+    end
+  end
 end
