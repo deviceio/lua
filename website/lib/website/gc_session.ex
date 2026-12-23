@@ -245,7 +245,7 @@ defmodule Website.GcSession do
 
   defp retained_bytes do
     [memory: memory, binary: binaries] = Process.info(self(), [:memory, :binary])
-    memory + (binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.sum_by(&elem(&1, 1)))
+    memory + (binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.reduce(0, &(elem(&1, 1) + &2)))
   end
 
   defp finish(state, reason) do
@@ -306,7 +306,10 @@ defmodule Website.GcSession do
   defp run_once(state, source, remaining_ms) do
     lua = Lua.set_deadline(state.lua, remaining_ms)
     {values, lua} = Lua.eval!(lua, source, decode: false)
-    {events, state} = take_events(%{state | lua: lua, held: values, runs: state.runs + 1})
+    # The references alone: a display wrapper keeps a preview, which would keep
+    # alive what the value no longer reaches.
+    held = Enum.map(values, &Lua.unwrap/1)
+    {events, state} = take_events(%{state | lua: lua, held: held, runs: state.runs + 1})
 
     on_heap = object_count(state)
 
@@ -451,7 +454,6 @@ defmodule Website.GcSession do
   # A script can return any number of values, so only the first tables are listed.
   defp held(state) do
     state.held
-    |> Stream.map(&Lua.unwrap/1)
     |> Stream.filter(&match?({:tref, _}, &1))
     |> Stream.uniq()
     |> Stream.take(@max_held)

@@ -334,7 +334,9 @@ defmodule Lua.VM.GC do
   @spec snapshot(State.t(), keyword()) :: map()
   def snapshot(%State{} = state, opts \\ []) do
     hide_below = Keyword.get(opts, :hide_below, 0)
-    keep = Keyword.get(opts, :keep, [])
+    # Without the display wrappers. A wrapper's preview may name objects its value
+    # no longer reaches, and it uses up how deep `direct/2` looks.
+    keep = opts |> Keyword.get(:keep, []) |> Enum.map(&Display.unwrap/1)
     max_nodes = Keyword.get(opts, :max_nodes, 300)
     max_edges = Keyword.get(opts, :max_edges, 600)
     live = reached(state, roots(state, keep), %{})
@@ -466,8 +468,7 @@ defmodule Lua.VM.GC do
           not match?({:tref, id} when id < hide_below, value),
           do: {{:global, name}, value}
 
-    # Without the display wrappers, which would use up how deep `direct/2` looks.
-    held = if keep == [], do: [], else: [{:keep, Enum.map(keep, &Display.unwrap/1)}]
+    held = if keep == [], do: [], else: [{:keep, keep}]
     {traced, rest} = Enum.split(held ++ globals, @snapshot_roots)
 
     roots =

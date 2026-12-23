@@ -125,4 +125,15 @@ defmodule Lua.VM.GCSnapshotTest do
 
     assert %{objects: 1} = Enum.find(roots, &(&1.name == {:global, "a"}))
   end
+
+  test "a kept value's preview does not keep what the value no longer reaches" do
+    lua = Lua.new() |> Lua.eval!("c = {}") |> elem(1) |> Lua.gc(mode: :major)
+    {[wrapped], lua} = Lua.eval!(lua, "local old = c c = nil return { old }", decode: false)
+    lua = Lua.gc(lua, mode: :minor)
+    base = Lua.new().state.table_next_id
+
+    snapshot = GC.snapshot(lua.state, hide_below: base, keep: [wrapped])
+
+    refute Enum.any?(snapshot.nodes, & &1.reachable?)
+  end
 end

@@ -163,7 +163,7 @@ defmodule Website.RunGate do
   defp size(pid) do
     case Process.info(pid, [:memory, :binary]) do
       [memory: memory, binary: binaries] ->
-        memory + (binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.sum_by(&elem(&1, 1)))
+        memory + (binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.reduce(0, &(elem(&1, 1) + &2)))
 
       nil ->
         0
