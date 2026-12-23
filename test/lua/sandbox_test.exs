@@ -622,4 +622,69 @@ defmodule Lua.SandboxTest do
     assert "os.getenv" |> Sandbox.allow() |> Sandbox.block("string.rep") |> inspect() ==
              ~s|#Lua.Sandbox<default, allow: ["os.getenv"], block: ["string.rep"]>|
   end
+
+  describe "the limits on functions a callback wraps" do
+    @tight [max_function_terms: 1, max_shared_function_words: 1]
+
+    test "never refuse what a sandbox installs" do
+      sandboxes = [
+        Sandbox.default(),
+        Sandbox.none(),
+        Sandbox.block("string.rep"),
+        Sandbox.block(Sandbox.trusted(), "os.exit"),
+        Sandbox.only([:string]),
+        Sandbox.require_from("priv/lua")
+      ]
+
+      for sandbox <- sandboxes do
+        lua = Lua.new([sandbox: sandbox] ++ @tight)
+        assert lua.state.instruction_count == 0
+        assert Sandbox.of(lua) == sandbox
+
+        blocked = Lua.sandbox(lua, [:my_function])
+        assert_raise Lua.RuntimeException, ~r/my_function\(\) is sandboxed/, fn -> Lua.eval!(blocked, "my_function()") end
+      end
+    end
+
+    test "charge a wrapping callback the same in every sandbox" do
+      spent = fn opts ->
+        lua =
+          [max_instructions: 100_000]
+          |> Keyword.merge(opts)
+          |> Lua.new()
+          |> Lua.set!([:wrap], fn [f], lua ->
+            {wrapped, lua} = Lua.encode!(lua, fn _args -> [f] end)
+            {[wrapped], lua}
+          end)
+
+        {_, lua} = Lua.eval!(lua, "local f = wrap for i = 1, 50 do f = wrap(f) end", decode: false)
+        lua.state.instruction_count
+      end
+
+      expected = spent.([])
+      assert expected > 0
+
+      for sandbox <- [Sandbox.default(), Sandbox.trusted(), Sandbox.block("string.rep"), Sandbox.only([:base])] do
+        assert spent.(sandbox: sandbox) == expected
+      end
+    end
+
+    test "Sandbox.of/1 in a callback is not refused and spends nothing" do
+      test = self()
+
+      lua =
+        [sandbox: Sandbox.block("string.rep"), max_instructions: 1_000]
+        |> Keyword.merge(@tight)
+        |> Lua.new()
+        |> Lua.set!([:look], fn [], lua ->
+          before = lua.state.instruction_count
+          send(test, {Sandbox.of(lua), lua.state.instruction_count - before})
+          {[], lua}
+        end)
+
+      Lua.eval!(lua, "look()")
+      expected = Sandbox.block("string.rep")
+      assert_received {^expected, 0}
+    end
+  end
 end

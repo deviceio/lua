@@ -34,12 +34,16 @@ defmodule Lua do
   # `gc_auto?` repeats `state.gc.auto?`, so that the host entry points of a state
   # which does not collect can tell from this small struct and skip the look into
   # the VM state on every call. Whatever puts a state in a new `%Lua{}` sets it.
-  defstruct [:state, debug: false, gc_auto?: false]
+  # `measured` is set on the `%Lua{}` a callback is handed: what was found when
+  # the callback itself was measured, for measuring what it wraps.
+  defstruct [:state, debug: false, gc_auto?: false, measured: nil]
 
   # Read once here, not on every `new/1`.
   @default_max_string_bytes Limits.max_string_bytes()
   @default_max_element_count Limits.max_element_count()
   @default_max_decode_nodes Limits.max_decode_nodes()
+  @default_max_shared_function_words Limits.max_shared_function_words()
+  @default_max_function_terms Limits.max_function_terms()
 
   @default_sandbox [
     [:io, :stdin],
@@ -257,6 +261,14 @@ defmodule Lua do
         iex> Lua.eval!(lua, "local t = {} for i = 1, 20 do t = {t, t} end return t")
         ** (Lua.RuntimeException) Lua runtime error: decoded value exceeds :max_decode_nodes (100)
 
+  * `:max_shared_function_words` - (default 1,000,000) for host callbacks that wrap functions a
+    script hands them: the most words a wrapped function may hold on account of capturing
+    wrapped functions more than once. Accepts a positive integer or `:infinity`. See
+    the "Functions a script combines" section of the sandboxing guide.
+
+  * `:max_function_terms` - (default 4,000,000) the most terms a function made while Lua runs may
+    capture. Accepts a positive integer or `:infinity`.
+
   ## Random numbers
 
   The generator behind `math.random` is part of the state, like everything
@@ -373,6 +385,8 @@ defmodule Lua do
         max_instructions: :infinity,
         max_table_elements: @default_max_element_count,
         max_decode_nodes: @default_max_decode_nodes,
+        max_shared_function_words: @default_max_shared_function_words,
+        max_function_terms: @default_max_function_terms,
         gc: :manual,
         gc_minor_after: 1_000,
         gc_major_pause: 200
@@ -386,6 +400,11 @@ defmodule Lua do
     max_instructions = validate_max_instructions!(Keyword.fetch!(opts, :max_instructions))
     max_table_elements = validate_max_table_elements!(Keyword.fetch!(opts, :max_table_elements))
     max_decode_nodes = validate_max_decode_nodes!(Keyword.fetch!(opts, :max_decode_nodes))
+
+    max_shared_function_words =
+      validate_limit!(:max_shared_function_words, Keyword.fetch!(opts, :max_shared_function_words))
+
+    max_function_terms = validate_limit!(:max_function_terms, Keyword.fetch!(opts, :max_function_terms))
     gc_auto? = validate_gc!(Keyword.fetch!(opts, :gc))
     gc_minor_after = validate_gc_minor_after!(Keyword.fetch!(opts, :gc_minor_after))
     gc_major_pause = validate_gc_major_pause!(Keyword.fetch!(opts, :gc_major_pause))
@@ -403,6 +422,8 @@ defmodule Lua do
         max_instructions: max_instructions,
         max_table_elements: max_table_elements,
         max_decode_nodes: max_decode_nodes,
+        max_shared_function_words: max_shared_function_words,
+        max_function_terms: max_function_terms,
         gc: %{lua.state.gc | auto?: gc_auto?, minor_after: gc_minor_after, major_pause: gc_major_pause}
     }
 
@@ -524,6 +545,13 @@ defmodule Lua do
   defp validate_max_table_elements!(other) do
     raise ArgumentError,
           ":max_table_elements must be a positive integer or :infinity, got: #{inspect(other)}"
+  end
+
+  defp validate_limit!(_option, :infinity), do: :infinity
+  defp validate_limit!(_option, limit) when is_integer(limit) and limit > 0, do: limit
+
+  defp validate_limit!(option, other) do
+    raise ArgumentError, "#{inspect(option)} must be a positive integer or :infinity, got: #{inspect(other)}"
   end
 
   defp validate_max_decode_nodes!(:infinity), do: :infinity
@@ -701,9 +729,9 @@ defmodule Lua do
     keys = keys |> List.wrap() |> Enum.map(&to_lua_key/1)
     {function_name, scope} = List.pop_at(keys, -1)
 
-    wrapped = wrap_callback(func, function_name, scope)
+    {wrapped, state} = wrap_callback(func, lua.state, lua.measured, function_name, scope)
 
-    state = do_set_nested(lua.state, keys, wrapped)
+    state = do_set_nested(state, keys, wrapped)
     %{lua | state: state}
   rescue
     e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
@@ -718,7 +746,7 @@ defmodule Lua do
       if Util.encoded?(value) do
         {value, lua.state}
       else
-        encode_value!(value, lua.state, &wrap_callback(&1, function_name, scope))
+        encode_value!(value, lua.state, &wrap_callback(&1, &2, lua.measured, function_name, scope))
       end
 
     state = do_set_nested(state, keys, encoded)
@@ -1459,7 +1487,7 @@ defmodule Lua do
     if Util.encoded?(value) do
       {value, lua}
     else
-      {encoded, state} = encode_value!(value, state, &wrap_callback(&1, :anonymous, []))
+      {encoded, state} = encode_value!(value, state, &wrap_callback(&1, &2, lua.measured, :anonymous, []))
       {encoded, %{lua | state: state}}
     end
   end
@@ -2016,73 +2044,120 @@ defmodule Lua do
   #
   # Lua compares the result and uses it as a table key, so wrapping the same
   # function again must give an equal value. The closure captures two things
-  # that depend only on `func`: `mark`, for the collector (see
+  # that depend only on `func`: `mark`, for the collector and `tostring` (see
   # `Lua.VM.GC.function_mark/1`), and `size`, which `Lua.VM.FunctionSize` reads
   # back when another function captures this one. The guard always passes: it is
   # there so that the closure keeps them.
-  defp wrap_callback(func, function_name, scope) when is_function(func, 1) do
+  #
+  # Returns the state too: measuring is charged to its instruction budget.
+  defp wrap_callback(func, state, hint, function_name, scope) when is_function(func, 1) do
     mark = GC.function_mark(func)
-    size = measure_callback!(func, function_name, scope)
+    {size, state} = measure_callback!(func, state, hint, function_name, scope)
 
-    {:native_func,
-     fn args, state when args !== mark and args !== size ->
-       return = List.wrap(func.(args))
-       validate_encoded!(return, function_name, scope)
-       {return, state}
-     end}
+    wrapped =
+      {:native_func,
+       fn args, state when args !== mark and args !== size ->
+         return = List.wrap(func.(args))
+         validate_encoded!(return, function_name, scope)
+         {return, state}
+       end}
+
+    {wrapped, state}
   end
 
-  defp wrap_callback(func, function_name, scope) when is_function(func, 2) do
+  defp wrap_callback(func, state, hint, function_name, scope) when is_function(func, 2) do
     mark = GC.function_mark(func)
-    size = measure_callback!(func, function_name, scope)
+    {size, state} = measure_callback!(func, state, hint, function_name, scope)
 
-    {:native_func,
-     fn args, state when args !== mark and args !== size ->
-       # Marks the state this call hands out, and so every state made from it,
-       # for `ProtectedCall.leave_callback/3`.
-       callback_mark = make_ref()
+    wrapped =
+      {:native_func,
+       fn args, state when args !== mark and args !== size ->
+         # Marks the state this call hands out, and so every state made from it,
+         # for `ProtectedCall.leave_callback/3`.
+         callback_mark = make_ref()
+         lua = %{wrap(%{state | callback_mark: callback_mark}) | measured: FunctionSize.hint(func, size)}
 
-       try do
-         case func.(args, wrap(%{state | callback_mark: callback_mark})) do
-           {:error, reason, %__MODULE__{} = returned_lua} ->
-             raise RuntimeError, value: reason, state: returned_lua.state
+         try do
+           case func.(args, lua) do
+             {:error, reason, %__MODULE__{} = returned_lua} ->
+               raise RuntimeError, value: reason, state: returned_lua.state
 
-           {value, %__MODULE__{} = lua} ->
-             value = List.wrap(value)
-             validate_encoded!(value, function_name, scope)
-             {value, %{lua.state | callback_mark: state.callback_mark}}
+             {value, %__MODULE__{} = lua} ->
+               value = List.wrap(value)
+               validate_encoded!(value, function_name, scope)
+               {value, %{lua.state | callback_mark: state.callback_mark}}
 
-           value ->
-             value = List.wrap(value)
-             validate_encoded!(value, function_name, scope)
-             {value, state}
+             value ->
+               value = List.wrap(value)
+               validate_encoded!(value, function_name, scope)
+               {value, state}
+           end
+         rescue
+           e -> reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
          end
-       rescue
-         e -> reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
-       end
-     end}
+       end}
+
+    {wrapped, state}
   end
 
-  defp measure_callback!(func, function_name, scope) do
-    case FunctionSize.measure(func) do
-      {:ok, size} -> size
-      :too_shared -> refuse_callback!(function_name, scope, too_shared_message())
-      :too_large -> refuse_callback!(function_name, scope, too_large_message())
+  # While Lua is running the script decides how often this happens, so the walk
+  # is charged and stops with the budget, and a function too large to measure is
+  # refused. While nothing runs it is the host's own to make, unless it shares too
+  # much: a callback may be wrapping into another `%Lua{}` for a script. A walk
+  # that gives up cannot tell how much it shares, and is let through.
+  defp measure_callback!(
+         _func,
+         %State{max_shared_function_words: :infinity, max_function_terms: :infinity} = state,
+         _hint,
+         _function_name,
+         _scope
+       ) do
+    {FunctionSize.unmeasured(), state}
+  end
+
+  defp measure_callback!(func, %State{running: running} = state, hint, function_name, scope) do
+    {result, walked} = FunctionSize.measure(func, state.max_function_terms, hint, max_walk(state))
+    state = if running, do: Limits.charge!(state, walked), else: state
+
+    cond do
+      result != :too_large and FunctionSize.excess(result) <= state.max_shared_function_words ->
+        {result, state}
+
+      result == :too_large and not running ->
+        {FunctionSize.unmeasured(), state}
+
+      result == :too_large ->
+        refuse_callback!(state, function_name, scope, too_large_message(state))
+
+      true ->
+        refuse_callback!(state, function_name, scope, too_shared_message(state))
     end
   end
 
-  defp too_shared_message do
+  # The terms the rest of the budget pays for: walking more raises in `charge!/2`.
+  defp max_walk(%State{running: true, max_instructions: max, instruction_count: count}) when is_integer(max),
+    do: max(max - count, 0) * Limits.work_per_instruction()
+
+  defp max_walk(_state), do: :infinity
+
+  defp too_shared_message(%State{max_shared_function_words: limit}) do
     "the function captures other functions too many times over: " <>
-      "what it captures more than once would pass #{FunctionSize.limit()} words"
+      "what it captures more than once would pass :max_shared_function_words (#{limit})"
   end
 
-  defp too_large_message do
-    "the function captures more than #{FunctionSize.max_visits()} terms"
+  defp too_large_message(%State{max_function_terms: limit}) do
+    "the function captures more than :max_function_terms (#{limit}) terms"
   end
 
-  defp refuse_callback!(function_name, scope, message) do
-    raise Lua.RuntimeException,
-          ArgumentError.exception("#{callback_label(scope, function_name)} failed, #{message}")
+  # The count of instructions goes with the exception, so that a script which
+  # catches the refusal has still paid for the measurement.
+  defp refuse_callback!(state, function_name, scope, message) do
+    exception =
+      Lua.RuntimeException.exception(
+        ArgumentError.exception("#{callback_label(scope, function_name)} failed, #{message}")
+      )
+
+    raise Map.put(exception, :__lua_tally__, state.instruction_count)
   end
 
   # Raised as a host exception: the message quotes host data.

@@ -222,6 +222,9 @@ defmodule DemoWeb.BytecodeComponents do
                 <% end %>
               </tbody>
             </table>
+            <p :if={block.omitted > 0} class="px-3 py-2 text-base-content/50">
+              {block.omitted} more instructions are not shown.
+            </p>
           </div>
         <% end %>
       <% end %>

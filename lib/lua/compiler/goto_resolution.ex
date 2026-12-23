@@ -42,6 +42,7 @@ defmodule Lua.Compiler.GotoResolution do
   independently against its own instruction tree.
   """
 
+  alias Lua.Compiler.LabelIndex
   alias Lua.Compiler.Prototype
 
   # `cont` entries pushed when the interpreter enters a nested block.
@@ -57,7 +58,11 @@ defmodule Lua.Compiler.GotoResolution do
     proto = %{proto | prototypes: Enum.map(proto.prototypes, &resolve/1)}
 
     {tree, _next, id_to_name} = assign_ids(proto.instructions, 0, %{})
-    targets = collect_targets(tree, [], %{}, id_to_name)
+
+    targets =
+      if map_size(id_to_name) == 0,
+        do: %{},
+        else: collect_targets(tree, [], %{}, id_to_name)
 
     %{proto | instructions: tree, goto_targets: targets}
   end
@@ -110,22 +115,32 @@ defmodule Lua.Compiler.GotoResolution do
 
   # ── Pass 2: resolve each goto to {depth, target_tail} ───────────────────
   #
-  # `ancestors` is a stack of `{parent_block, child_index, weight}` from the
+  # `ancestors` is a stack of `{parent_labels, child_index, weight}` from the
   # innermost enclosing block outward, where `weight` is the number of `cont`
-  # entries crossing from the inner block into `parent_block` costs.
+  # entries crossing from the inner block into the parent costs.
 
   defp collect_targets(block, ancestors, targets, names) do
+    labels = index_labels(block, 0, [])
+
     block
     |> Enum.with_index()
     |> Enum.reduce(targets, fn {instr, idx}, targets ->
-      resolve_instr(instr, idx, block, ancestors, targets, names)
+      resolve_instr(instr, idx, labels, ancestors, targets, names)
     end)
   end
 
-  defp resolve_instr({:goto, id}, idx, block, ancestors, targets, names) do
+  # Each label carries its codegen-recorded scope `level` and the instructions
+  # that follow it, which are the tail a goto to it resumes at.
+  defp index_labels([{:label, name, level, block_path} | rest], position, found),
+    do: index_labels(rest, position + 1, [{name, block_path, position, {level, rest}} | found])
+
+  defp index_labels([_instr | rest], position, found), do: index_labels(rest, position + 1, found)
+  defp index_labels([], _position, found), do: found |> Enum.reverse() |> LabelIndex.new()
+
+  defp resolve_instr({:goto, id}, idx, labels, ancestors, targets, names) do
     {name, block_path} = Map.fetch!(names, id)
 
-    case resolve_target(name, block_path, block, idx, ancestors) do
+    case resolve_target(name, block_path, labels, idx, ancestors) do
       {:ok, depth, level, tail, direction} ->
         Map.put(targets, id, {depth, level, tail, direction})
 
@@ -138,86 +153,53 @@ defmodule Lua.Compiler.GotoResolution do
     end
   end
 
-  defp resolve_instr({:test, _reg, then_body, else_body}, idx, block, ancestors, targets, names) do
-    ancestors = [{block, idx, @test_weight} | ancestors]
+  defp resolve_instr({:test, _reg, then_body, else_body}, idx, labels, ancestors, targets, names) do
+    ancestors = [{labels, idx, @test_weight} | ancestors]
 
     targets = collect_targets(then_body, ancestors, targets, names)
     collect_targets(else_body, ancestors, targets, names)
   end
 
-  defp resolve_instr({:numeric_for, _base, _loop_var, body}, idx, block, ancestors, targets, names) do
-    collect_targets(body, [{block, idx, @loop_weight} | ancestors], targets, names)
+  defp resolve_instr({:numeric_for, _base, _loop_var, body}, idx, labels, ancestors, targets, names) do
+    collect_targets(body, [{labels, idx, @loop_weight} | ancestors], targets, names)
   end
 
-  defp resolve_instr({:while_loop, _cond_body, _test_reg, body}, idx, block, ancestors, targets, names) do
-    collect_targets(body, [{block, idx, @loop_weight} | ancestors], targets, names)
+  defp resolve_instr({:while_loop, _cond_body, _test_reg, body}, idx, labels, ancestors, targets, names) do
+    collect_targets(body, [{labels, idx, @loop_weight} | ancestors], targets, names)
   end
 
-  defp resolve_instr({:repeat_loop, body, _cond_body, _test_reg}, idx, block, ancestors, targets, names) do
-    collect_targets(body, [{block, idx, @loop_weight} | ancestors], targets, names)
+  defp resolve_instr({:repeat_loop, body, _cond_body, _test_reg}, idx, labels, ancestors, targets, names) do
+    collect_targets(body, [{labels, idx, @loop_weight} | ancestors], targets, names)
   end
 
-  defp resolve_instr({:generic_for, _base, _var_regs, body}, idx, block, ancestors, targets, names) do
-    collect_targets(body, [{block, idx, @loop_weight} | ancestors], targets, names)
+  defp resolve_instr({:generic_for, _base, _var_regs, body}, idx, labels, ancestors, targets, names) do
+    collect_targets(body, [{labels, idx, @loop_weight} | ancestors], targets, names)
   end
 
-  defp resolve_instr(_other, _idx, _block, _ancestors, targets, _names), do: targets
+  defp resolve_instr(_other, _idx, _labels, _ancestors, targets, _names), do: targets
 
   # Search the current block, then each enclosing block, summing `cont`
   # weights along the way. Returns `{:ok, depth, level, target_tail,
   # direction}` where `level` is the target label's scope register level (the
-  # goto's close threshold). `goto_path` is the goto's lexical block path; only
-  # labels in the goto's own block or an enclosing one are visible.
-  defp resolve_target(name, goto_path, block, idx, ancestors) do
-    case find_label_pos(block, name, goto_path, idx) do
-      {:ok, pos, level} -> {:ok, 0, level, Enum.drop(block, pos + 1), direction(pos, idx)}
+  # goto's close threshold). `goto_path` is the goto's lexical block path.
+  defp resolve_target(name, goto_path, labels, idx, ancestors) do
+    case LabelIndex.nearest(labels, name, goto_path, idx) do
+      {:ok, pos, {level, tail}} -> {:ok, 0, level, tail, direction(pos, idx)}
       :error -> resolve_in_ancestors(name, goto_path, ancestors, 0)
     end
   end
 
   defp resolve_in_ancestors(_name, _goto_path, [], _depth), do: :error
 
-  defp resolve_in_ancestors(name, goto_path, [{parent_block, child_idx, weight} | rest], depth) do
+  defp resolve_in_ancestors(name, goto_path, [{labels, child_idx, weight} | rest], depth) do
     depth = depth + weight
 
-    case find_label_pos(parent_block, name, goto_path, child_idx) do
-      {:ok, pos, level} -> {:ok, depth, level, Enum.drop(parent_block, pos + 1), direction(pos, child_idx)}
+    case LabelIndex.nearest(labels, name, goto_path, child_idx) do
+      {:ok, pos, {level, tail}} -> {:ok, depth, level, tail, direction(pos, child_idx)}
       :error -> resolve_in_ancestors(name, goto_path, rest, depth)
     end
   end
 
   defp direction(label_pos, from) when label_pos < from, do: :backward
   defp direction(_label_pos, _from), do: :forward
-
-  # The visible label nearest after `from`, else the nearest before it. A
-  # label is visible when its block path is a prefix of the goto's path (the
-  # label is in the goto's block or one enclosing it) — this excludes nested
-  # and sibling `do` blocks flattened into the same list (Lua 5.3 §3.3.4).
-  # Returns the chosen position and its codegen-recorded scope `level`.
-  defp find_label_pos(block, name, goto_path, from) do
-    labels =
-      block
-      |> Enum.with_index()
-      |> Enum.flat_map(fn
-        {{:label, ^name, level, label_path}, i} ->
-          if visible?(label_path, goto_path), do: [{i, level}], else: []
-
-        _ ->
-          []
-      end)
-
-    after_label = labels |> Enum.filter(fn {i, _} -> i > from end) |> Enum.min_by(&elem(&1, 0), fn -> nil end)
-    before_label = labels |> Enum.filter(fn {i, _} -> i < from end) |> Enum.max_by(&elem(&1, 0), fn -> nil end)
-
-    case after_label || before_label do
-      {pos, level} -> {:ok, pos, level}
-      nil -> :error
-    end
-  end
-
-  # A label is visible to a goto when the label's block path is a prefix of
-  # the goto's — i.e. the label's block encloses (or equals) the goto's.
-  defp visible?([], _goto_path), do: true
-  defp visible?([h | label_rest], [h | goto_rest]), do: visible?(label_rest, goto_rest)
-  defp visible?(_label_path, _goto_path), do: false
 end

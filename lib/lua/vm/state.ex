@@ -37,6 +37,10 @@ defmodule Lua.VM.State do
             max_string_bytes: Limits.max_string_bytes(),
             # Read only when decoding results to Elixir, never by the executor.
             max_decode_nodes: Limits.max_decode_nodes(),
+            # The limits on the Elixir functions a script has made. See
+            # `Lua.VM.FunctionSize`.
+            max_shared_function_words: Limits.max_shared_function_words(),
+            max_function_terms: Limits.max_function_terms(),
             # `max_instructions` is the configured instruction ceiling; `:infinity`
             # (the default) means no limit. The running tally is NOT stored
             # here on the per-opcode hot path — it is threaded as a parameter
@@ -123,6 +127,8 @@ defmodule Lua.VM.State do
           max_call_depth: pos_integer() | :infinity,
           max_string_bytes: pos_integer() | :infinity,
           max_decode_nodes: pos_integer() | :infinity,
+          max_shared_function_words: pos_integer() | :infinity,
+          max_function_terms: pos_integer() | :infinity,
           max_instructions: pos_integer() | :infinity,
           instruction_count: non_neg_integer(),
           deadline: integer() | :infinity | :passed,
