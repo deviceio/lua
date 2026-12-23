@@ -7,6 +7,8 @@ defmodule Lua.VM.GCTest do
 
   use ExUnit.Case, async: true
 
+  alias Lua.VM.State
+
   @soak """
   local counter = 0
   function step()
@@ -406,42 +408,132 @@ defmodule Lua.VM.GCTest do
   end
 
   describe "refuses to run while Lua frames are active" do
+    # A script sees only the generic text of a host exception, and a collection that
+    # wrongly runs can make the script fail for another reason. So the callback reports
+    # what it was told.
     setup do
-      [lua: Lua.set!(Lua.new(), [:collect], fn _args, lua -> {[], Lua.gc(lua, mode: :major)} end)]
+      test_pid = self()
+
+      collect = fn _args, lua ->
+        try do
+          {[], Lua.gc(lua, mode: :major)}
+        rescue
+          error in ArgumentError ->
+            send(test_pid, {:refused, Exception.message(error)})
+            reraise error, __STACKTRACE__
+        end
+      end
+
+      {_, lua} =
+        Lua.new()
+        |> Lua.set!([:collect], collect)
+        |> Lua.eval!("function f() local t = {v = 42} collect() return t.v end")
+
+      [lua: lua]
+    end
+
+    defp assert_refused do
+      assert_received {:refused, message}
+      assert message =~ "must not be called while Lua code is running"
     end
 
     test "from a callback in the main chunk", %{lua: lua} do
       assert_raise Lua.RuntimeException, ~r/must not be called while Lua code is running/, fn ->
         Lua.eval!(lua, "local t = {v = 42} collect() return t.v")
       end
+
+      assert_refused()
     end
 
     test "from a callback inside a pcall'd function", %{lua: lua} do
-      test_pid = self()
-
-      lua =
-        Lua.set!(lua, [:collect], fn _args, lua ->
-          try do
-            {[], Lua.gc(lua, mode: :major)}
-          rescue
-            error in ArgumentError ->
-              send(test_pid, {:refused, Exception.message(error)})
-              reraise error, __STACKTRACE__
-          end
-        end)
-
-      # The script sees only the generic text of a host exception.
       assert {[false, "error in host function"], _} =
                Lua.eval!(lua, "local t = {v = 42} return pcall(function() collect() end)")
 
-      assert_received {:refused, message}
-      assert message =~ "must not be called while Lua code is running"
+      assert_refused()
     end
 
     test "from a callback reached through call_function", %{lua: lua} do
-      {_, lua} = Lua.eval!(lua, "function f() local t = {v = 42} collect() return t.v end")
       assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:f], [])
+      assert_refused()
+    end
+
+    test "from a callback that call_function calls directly", %{lua: lua} do
       assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:collect], [])
+      assert_refused()
+    end
+
+    # Every function compiled from source runs in the dispatcher, so the interpreted
+    # kind has to be made from a compiled one.
+    test "from a callback reached through an interpreted function", %{lua: lua} do
+      {:compiled_closure, proto, upvalues} = State.get_global(lua.state, "f")
+      assert proto.instructions != []
+      lua = %{lua | state: State.set_global(lua.state, "f", {:lua_closure, proto, upvalues})}
+
+      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:f], [])
+      assert_refused()
+    end
+  end
+
+  describe "what only one thing holds on to" do
+    test "a table in private storage" do
+      {[t], lua} = Lua.eval!(Lua.new(), "return {v = 1}", decode: false)
+      lua = Lua.put_private(lua, :kept, t)
+      lua = Lua.gc(lua, mode: :major)
+
+      assert Lua.decode!(lua, Lua.get_private!(lua, :kept)) == [{"v", 1}]
+    end
+
+    test "the metatable of a table with an array part" do
+      {_, lua} = Lua.eval!(Lua.new(), "t = setmetatable({1, 2, 3}, {__index = {v = 1}})")
+      lua = Lua.gc(lua, mode: :major)
+
+      assert {[3, 1], _} = Lua.eval!(lua, "return #t, t.v")
+    end
+
+    test "a table used as a key" do
+      {_, lua} = Lua.eval!(Lua.new(), "t = {} t[{v = 1}] = true")
+      lua = Lua.gc(lua, mode: :major)
+
+      assert {[1], _} = Lua.eval!(lua, "return (next(t)).v")
+    end
+
+    test "a closure variable, through two minor collections" do
+      {_, lua} = Lua.eval!(Lua.new(), "holder = {}")
+      lua = Lua.gc(lua, mode: :major)
+      {_, lua} = Lua.eval!(lua, "local n = 1 holder.f = function() return n end")
+      lua = lua |> Lua.gc(mode: :minor) |> Lua.gc(mode: :minor)
+
+      assert {[1], _} = Lua.eval!(lua, "return holder.f()")
+    end
+
+    defp serving do
+      {_, lua} =
+        Lua.new()
+        |> Lua.set!([:serve], fn _args, lua ->
+          Lua.gc_reentrant(lua, fn lua ->
+            {:ok, results, lua} = Lua.call_function(lua, [:make], [])
+            {results, lua}
+          end)
+        end)
+        |> Lua.eval!("function make() return {v = 7} end")
+
+      lua
+    end
+
+    test "the result of gc_reentrant/2" do
+      assert {[7], _} = Lua.eval!(serving(), "return serve().v")
+    end
+
+    test "userdata held by a Lua function waiting for gc_reentrant/2" do
+      lua =
+        serving()
+        |> Lua.set!([:wrap], fn _args, lua ->
+          {userdata, lua} = Lua.encode!(lua, {:userdata, :payload})
+          {[userdata], lua}
+        end)
+        |> Lua.set!([:unwrap], fn [{:udref, id}], lua -> {[Atom.to_string(lua.state.userdata[id])], lua} end)
+
+      assert {["payload"], _} = Lua.eval!(lua, "local u = wrap() serve() return unwrap(u)")
     end
   end
 
