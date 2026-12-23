@@ -51,9 +51,9 @@ defmodule Website.LuaSandbox do
   @max_listed_instructions 500
 
   # What one run may hand back as text: its printed output, and separately
-  # its returned values.
+  # its returned values. The page keeps both for as long as it is open.
   @max_output_lines 5_000
-  @max_output_bytes 1_000_000
+  @max_output_bytes 100_000
 
   @doc """
   Returns the version of the `:lua` package this site is built against,

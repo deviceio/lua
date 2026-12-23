@@ -73,7 +73,7 @@ defmodule Website.LuaSandboxTest do
 
       assert result.status == :ok
       assert List.last(result.returns) == "… output truncated"
-      assert Enum.sum(Enum.map(result.returns, &byte_size/1)) <= 1_000_100
+      assert Enum.sum(Enum.map(result.returns, &byte_size/1)) <= 100_100
     end
 
     test "a large error value is cut" do
@@ -119,5 +119,18 @@ defmodule Website.LuaSandboxTest do
       assert block.omitted == 0
       assert length(block.instructions) == length(chunk.prototype.instructions)
     end
+  end
+
+  test "a run hands back no more than 100 KB of output and of returned values" do
+    result =
+      LuaSandbox.run(~S"""
+      for i = 1, 100 do print(string.rep("x", 9999)) end
+      local r = {}
+      for i = 1, 100 do r[i] = string.rep("y", 5000) .. i end
+      return table.unpack(r)
+      """)
+
+    assert byte_size(result.output) <= 100_100
+    assert Enum.sum(Enum.map(result.returns, &byte_size/1)) <= 100_100
   end
 end
