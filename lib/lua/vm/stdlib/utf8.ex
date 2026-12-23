@@ -251,6 +251,11 @@ defmodule Lua.VM.Stdlib.Utf8 do
   # that it wanted more.
   defp offset_within_budget(s, n, pos, len, %State{max_instructions: :infinity}), do: do_offset(s, n, pos, len)
 
+  # Already spent, as after a budget error a `pcall` caught: `charge!/2` lets a
+  # few units through, so it cannot be what refuses the call.
+  defp offset_within_budget(_s, _n, _pos, _len, %State{max_instructions: max, instruction_count: tally} = state)
+       when tally >= max, do: State.tick!(state, tally)
+
   defp offset_within_budget(s, n, pos, len, %State{max_instructions: max, instruction_count: tally} = state) do
     affordable = (max - tally) * Limits.work_per_instruction() - 1
 

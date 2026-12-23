@@ -392,8 +392,9 @@ defmodule Lua.VM.Stdlib.Pattern do
   # to the default ceiling.
   defp check_result_size!(size, %State{max_string_bytes: max}, _fuel) when size <= max, do: :ok
 
+  # A callback may have spent the budget, which is then the error to report.
   defp check_result_size!(size, %State{max_string_bytes: max} = state, fuel) do
-    Limits.check_string_size!(size, max, store_fuel(state, fuel))
+    Limits.check_string_size!(size, max, settle!(fuel, state))
   end
 
   defp check_result_size!(size, nil, _fuel), do: Limits.check_string_size!(size)

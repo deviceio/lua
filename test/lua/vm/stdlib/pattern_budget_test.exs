@@ -61,6 +61,58 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
     end
   end
 
+  describe "a callback that spent the budget" do
+    test "and returned too much reports the budget, not the size" do
+      lua = [max_instructions: 1_000, max_string_bytes: 100] |> Lua.new() |> Lua.set!([:big], String.duplicate("b", 200))
+
+      code = ~S"""
+      return pcall(string.gsub, "a", "a", function()
+        pcall(function() while true do end end)
+        return big
+      end)
+      """
+
+      assert {:ok, [false, message]} = eval(lua, code)
+      assert message =~ "instruction budget exceeded"
+    end
+  end
+
+  describe "a budget already spent" do
+    @spent_calls [
+      ~S|utf8.offset("abc", 1)|,
+      ~S|utf8.offset("abc", 2)|,
+      ~S|utf8.offset("abc", 0)|,
+      ~S|utf8.offset("abc", -1)|,
+      ~S|utf8.offset("abc", 99)|,
+      ~S|utf8.offset("", 1)|,
+      ~S|utf8.offset("", -1)|,
+      ~S|utf8.offset("é", 0, 2)|,
+      ~S|string.find("abc", "b+")|,
+      ~S|string.match("abc", "")|,
+      ~S|string.gmatch("abc", "b")|,
+      ~S|g()|,
+      ~S|string.gsub("abc", "b", "x")|,
+      ~S|string.gsub("abc", "b", "%0")|,
+      ~S|string.gsub("abc", "", "")|,
+      ~S|string.gsub("abc", "b", {})|,
+      ~S|string.gsub("abc", "b", function() end)|,
+      ~S|string.gsub("abc", "b", "x", 0)|
+    ]
+
+    for call <- @spent_calls do
+      test "#{call} reports the budget" do
+        code = """
+        local g = string.gmatch("abc", "b")
+        pcall(function() while true do end end)
+        return #{unquote(call)}
+        """
+
+        assert {:raised, message} = eval(Lua.new(max_instructions: 1_000), code)
+        assert message =~ "instruction budget exceeded"
+      end
+    end
+  end
+
   describe "instruction budget" do
     test "string.find bombs raise a catchable budget error" do
       for bomb <- [@lazy_bomb, @greedy_bomb] do
