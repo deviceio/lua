@@ -1423,6 +1423,10 @@ defmodule Lua do
   `result` are kept, as are globals, private values and anything reachable
   from them.
 
+  A host that discards the call, say after an error, may return the `lua` it
+  was given in place of the one the call produced. Nothing is freed then: what
+  the call allocated went with the state that was thrown away.
+
       iex> lua = Lua.set!(Lua.new(), [:serve], fn _args, lua ->
       ...>   Lua.gc_reentrant(lua, fn lua ->
       ...>     {:ok, results, lua} = Lua.call_function(lua, [:handle], [])

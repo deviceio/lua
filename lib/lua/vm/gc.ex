@@ -102,7 +102,12 @@ defmodule Lua.VM.GC do
       state
       | gc_young_from: state.table_next_id,
         gc_remembered: %{},
-        gc: %{gc | old_cells: cell_set(state.upvalue_cells), userdata_from: state.userdata_next_id}
+        gc: %{
+          gc
+          | old_cells: cell_set(state.upvalue_cells),
+            userdata_from: state.userdata_next_id,
+            fences: gc.fences + 1
+        }
     }
   end
 
@@ -112,8 +117,19 @@ defmodule Lua.VM.GC do
   `state` must be back at `fenced`'s entry depth: every frame the call
   started has returned, and the frames suspended at the fence held only
   objects that existed before it.
+
+  A `state` from before the fence, say one a host kept to roll the call back,
+  has not marked those objects as old, so collecting it would free them. It
+  has seen fewer fences than `fenced`, and is returned as it is.
   """
   @spec reentrant(State.t(), State.t(), [term()]) :: State.t()
+  def reentrant(
+        %State{entry_depth: depth, gc: %{fences: returned}} = state,
+        %State{entry_depth: depth, gc: %{fences: fenced}},
+        _keep
+      )
+      when returned < fenced, do: state
+
   def reentrant(%State{entry_depth: depth} = state, %State{entry_depth: depth}, keep), do: minor(state, keep)
 
   def reentrant(%State{}, %State{}, _keep) do
@@ -184,9 +200,10 @@ defmodule Lua.VM.GC do
         gc_young_from: state.table_next_id,
         gc_remembered: %{},
         gc: %{
-          old_cells: cell_set(cells),
-          userdata_from: state.userdata_next_id,
-          major_at: max(2 * live, live + @minor_after)
+          state.gc
+          | old_cells: cell_set(cells),
+            userdata_from: state.userdata_next_id,
+            major_at: max(2 * live, live + @minor_after)
         }
     }
   end

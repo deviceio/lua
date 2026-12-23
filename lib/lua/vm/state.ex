@@ -73,7 +73,7 @@ defmodule Lua.VM.State do
             # The write barrier reads `gc_young_from` and `gc_remembered`; only a collection reads `gc`.
             gc_young_from: 0,
             gc_remembered: %{},
-            gc: %{old_cells: %{}, userdata_from: 0, major_at: 0},
+            gc: %{old_cells: %{}, userdata_from: 0, major_at: 0, fences: 0},
             # Memoizes parsed `string.format` templates (format string ->
             # compiled segment list) so a format string reused across calls —
             # the common `for ... string.format(FMT, ...)` loop shape — is
@@ -109,6 +109,7 @@ defmodule Lua.VM.State do
           gc_remembered: %{optional(non_neg_integer()) => true},
           gc: %{
             old_cells: %{optional(reference()) => true},
+            fences: non_neg_integer(),
             userdata_from: non_neg_integer(),
             major_at: non_neg_integer()
           },

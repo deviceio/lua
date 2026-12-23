@@ -62,7 +62,9 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   callback, and frees what that call allocated once it returns. A caught error
   after the call (`pcall`, `xpcall`, or the error path of `Lua.call_function/3`)
   keeps the collector's bookkeeping, so a later minor collection does not free
-  a table or closure cell that is still in use.
+  a table or closure cell that is still in use. A host that returns
+  the state from before the call, to roll it back, is returned that state
+  uncollected.
 
 ### Changed
 - Writes to an existing table now go through `Lua.VM.State.put_table/3`, which

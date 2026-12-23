@@ -532,6 +532,77 @@ defmodule Lua.VM.GCTest do
     end
   end
 
+  describe "gc_reentrant/2 given back an earlier state" do
+    # A host that discards the reentrant call, say on an error, hands back a state from before
+    # the fence. Collecting it would free what the suspended Lua frames hold.
+    @handlers """
+    function handle() local t = {} return 1 end
+    function bad() error('request failed') end
+    function mk(v) return function() return v end end
+    """
+
+    defp served(serve) do
+      {_, lua} = Lua.eval!(Lua.new(), @handlers)
+      lua = Lua.gc(lua, mode: :major)
+
+      Lua.set!(lua, [:serve], fn _args, outer ->
+        Lua.gc_reentrant(outer, fn inner -> serve.(outer, inner) end)
+      end)
+    end
+
+    defp rollback(outer, _inner), do: {[1], outer}
+
+    test "keeps a local table" do
+      lua = served(&rollback/2)
+      assert {[1, 7], _} = Lua.eval!(lua, "local mine = {value = 7} local s = serve() return s, mine.value")
+    end
+
+    test "keeps a local closure and what it closed over" do
+      lua = served(&rollback/2)
+      assert {[500], _} = Lua.eval!(lua, "local f = mk(500) serve() return f()")
+    end
+
+    test "keeps a table held by a pcall'd function" do
+      lua = served(&rollback/2)
+      assert {[true, 7], _} = Lua.eval!(lua, "return pcall(function() local m = {v = 7} serve() return m.v end)")
+    end
+
+    test "keeps a value being built up over several calls" do
+      lua = served(&rollback/2)
+
+      assert {[3, 1], _} =
+               Lua.eval!(lua, "local parts = {} for i = 1, 3 do parts[i] = {i} serve() end return #parts, parts[1][1]")
+    end
+
+    test "the same when the host rescues call_function!/3 and returns the outer state" do
+      lua =
+        served(fn outer, inner ->
+          try do
+            Lua.call_function!(inner, [:bad], [])
+          rescue
+            Lua.RuntimeException -> {["failed"], outer}
+          end
+        end)
+
+      assert {["failed", 100], _} = Lua.eval!(lua, "local f = mk(100) local s = serve() return s, f()")
+    end
+
+    test "a later call that returns its own state is still collected" do
+      lua =
+        served(fn outer, inner ->
+          {:ok, _, inner} = Lua.call_function(inner, [:handle], [])
+          if Process.put(:served_once, true), do: {[1], inner}, else: {[1], outer}
+        end)
+
+      {[tables], _} =
+        lua
+        |> Lua.set!([:count], fn _args, lua -> {[map_size(lua.state.tables)], lua} end)
+        |> Lua.eval!("serve() local n = count() for i = 1, 20 do serve() end return count() - n")
+
+      assert tables == 0
+    end
+  end
+
   describe "gc_reentrant/2 followed by a caught error" do
     # The protected call's entry state predates the fence. Recovering from the
     # error must keep the collector's bookkeeping from the raise site, or a
