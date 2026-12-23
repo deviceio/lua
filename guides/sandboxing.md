@@ -241,6 +241,11 @@ can still accumulate memory in ways the per-operation guards don't catch
 (for example, growing a table in a loop). These limits have to be enforced
 by the BEAM, around the call.
 
+A state you keep and run many scripts on also holds on to everything they
+allocated. `Lua.new(gc: :auto)` frees what is no longer reachable between calls
+(see `Lua.new/1` for the rule about references your Elixir code holds). It does
+not limit memory inside a single evaluation, so it replaces none of the above.
+
 Run untrusted scripts in a **separate, monitored process** with both a
 timeout and a heap ceiling. The key is to keep the wall-clock timeout and
 the memory kill on **separate `receive` arms** so the two failure modes

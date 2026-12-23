@@ -22,6 +22,7 @@ defmodule GCMutants do
     unit: ~w(test/lua/vm/gc_test.exs),
     heap_writes: ~w(test/lua/vm/gc_write_sites_test.exs),
     property: ~w(test/lua/vm/gc_property_test.exs),
+    automatic: ~w(test/lua/vm/gc_auto_test.exs test/lua/vm/gc_telemetry_test.exs),
     suite: ~w(--only gc_suite test/lua/vm/gc_suite_stress_test.exs)
   ]
 
@@ -102,7 +103,26 @@ defmodule GCMutants do
     {"memory: a minor collection keeps old closure values", @gc, "Map.merge(gc.old_cells, cell_set(cells))",
      "Map.merge(gc.old_cells, cells)", 0},
     {"memory: a major collection keeps old closure values", @gc, "| old_cells: cell_set(cells),", "| old_cells: cells,",
-     0}
+     0},
+    {"auto: runs with the option off", @lua, "gc: %{auto?: true}} = state, keep)", "gc: %{}} = state, keep)", 0},
+    {"auto: runs inside a callback", @lua, "%State{entry_depth: 0, gc: %{auto?: true}}", "%State{gc: %{auto?: true}}",
+     0},
+    {"auto: eval of a string does not root its results", @lua, "collect_after_call(new_state, results)",
+     "collect_after_call(new_state, [])", 0},
+    {"auto: eval of a chunk does not root its results", @lua, "collect_after_call(new_state, results)",
+     "collect_after_call(new_state, [])", 1},
+    {"auto: call_function does not root its results", @lua, "[name, args, results])", "[name, args])", 0},
+    {"auto: call_function does not root its arguments", @lua, "[name, args, results])", "[name, results])", 0},
+    {"auto: call_function does not root the error", @lua, "[name, args, exception])", "[name, args])", 0},
+    {"auto: call_function! does not root its results", @lua, "[func, args, ret])", "[func, args])", 0},
+    {"auto: gc_major_pause ignored", @gc, "live * gc.major_pause", "live * 200", 0},
+    {"auto: a new state is not paced", @lua, "do: GC.start_pacing(state), else: state)", "do: state, else: state)", 0},
+    {"auto: gc_minor_after ignored", @gc, "if young_count(state) < minor_after do",
+     "_ = minor_after\n\n    if young_count(state) < 1_000 do", 0},
+    {"telemetry: freed cells miscounted", @gc, "map_size(state.upvalue_cells) - map_size(swept.upvalue_cells)", "0", 0},
+    {"telemetry: exception reason carries the heap", @gc, "reason: redact_reason(kind, reason, stacktrace),",
+     "reason: reason,", 0},
+    {"telemetry: exception stacktrace carries arguments", @gc, "Enum.map(stacktrace, &redact_frame/1)", "stacktrace", 0}
   ]
 
   def run(args) do

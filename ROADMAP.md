@@ -243,8 +243,8 @@ Other deferrals in this milestone:
 
 - **Coroutines** (`coroutine.lua`) — full continuation/process model, weeks of work.
 - **Weak tables, `__gc` finalizers and in-script `collectgarbage`** (`gc.lua`). A
-  generational collector runs between host calls (`Lua.gc/2`); it treats weak
-  tables as strong and never runs finalizers.
+  generational collector runs between host calls (`Lua.new(gc: :auto)` or
+  `Lua.gc/2`); it treats weak tables as strong and never runs finalizers.
 - **Full debug library** (`db.lua`).
 - **C-stack tests** (`cstack.lua`).
 - **Backward `goto` and goto-out-of-conditional** (3 skipped unit tests in

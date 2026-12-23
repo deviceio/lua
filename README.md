@@ -197,8 +197,9 @@ deliberate non-goal rather than a missing feature:
   resolves modules on disk, and `Lua.load_file!/2` loads a Lua file from the
   host.
 - **Coroutines**, **weak tables** and **`__gc` finalizers**, and the **full
-  `debug` library**. Garbage collection exists only between host calls: see
-  `Lua.gc/2`. `collectgarbage()` inside a script is still a no-op.
+  `debug` library**. Garbage collection is opt-in (`Lua.new(gc: :auto)`, or
+  `Lua.gc/2` by hand) and runs only between host calls.
+  `collectgarbage()` inside a script is still a no-op.
 
 For the live Lua 5.3 official test-suite pass count and the rationale behind
 each deferral, see the
