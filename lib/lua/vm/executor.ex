@@ -212,6 +212,8 @@ defmodule Lua.VM.Executor do
   # every bad-argument check threading state into its raise. Innermost
   # annotation wins — see `annotate_frame_state/2`.
   def call_function_uncharged({:native_func, fun}, args, state) do
+    state = check_deadline(state)
+
     case fun.(args, state) do
       {results, %State{} = new_state} when is_list(results) ->
         {results, new_state}
@@ -1542,7 +1544,7 @@ defmodule Lua.VM.Executor do
         # Carry the tally into the native callback so a callback that
         # re-enters Lua (pcall, a sort comparator, a gsub function) keeps
         # accumulating against the same budget instead of restarting it.
-        state = stamp_tally(state, instruction_count)
+        state = state |> stamp_tally(instruction_count) |> check_deadline()
 
         {results, state} =
           try do
@@ -3060,6 +3062,12 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  # Run before every native function, so none starts once the deadline has
+  # passed. Inlined so a state with no deadline pays no call for it.
+  @compile {:inline, check_deadline: 1}
+  defp check_deadline(%State{deadline: :infinity} = state), do: state
+  defp check_deadline(state), do: State.check_deadline!(state)
+
   # `Lua.VM.State.deadline_stride/0`, repeated to avoid a compile-time dependency.
   @deadline_stride 256
 
@@ -3309,6 +3317,7 @@ defmodule Lua.VM.Executor do
   defp call_value({:native_func, fun}, args, proto, state, line, _hops) do
     # Same source-position bridge as the `:call` opcode's native dispatch.
     # Used by `for` loop iteration when the iterator is native.
+    state = check_deadline(state)
     prev_pos = Process.get(@position_key, @unset)
     set_position(line, proto.source)
 

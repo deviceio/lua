@@ -195,8 +195,9 @@ defmodule Lua.VM.State do
   starts from it.
 
   While a deadline is set the tally advances too, and the clock is read when
-  it reaches a multiple of `deadline_stride/0`. Anything else that advances the
-  tally, and so can step over a multiple, calls `check_deadline!/1` itself.
+  it reaches a multiple of `deadline_stride/0`. Work charged to the budget can
+  step over a multiple, but it is only done by native functions, and the
+  executor reads the clock before each of those.
   """
   @spec tick!(t(), non_neg_integer()) :: non_neg_integer()
   def tick!(%__MODULE__{max_instructions: :infinity, deadline: :infinity}, instruction_count), do: instruction_count
@@ -282,8 +283,8 @@ defmodule Lua.VM.State do
       )
       when tally + 1 < limit and call_depth < max, do: %{state | instruction_count: tally + 1, call_depth: call_depth + 1}
 
-  # Every call checks the deadline: these are the only checks a library
-  # function running callbacks passes through.
+  # Every call checks the deadline: a library function running callbacks may
+  # pass no other check.
   def charge_call!(%__MODULE__{} = state), do: state |> check_deadline!() |> count_call!()
 
   defp count_call!(%__MODULE__{max_call_depth: :infinity, instruction_count: recorded} = state),

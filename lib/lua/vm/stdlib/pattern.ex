@@ -1046,11 +1046,6 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp fuel_after_callback(_state, lent_fuel), do: lent_fuel
 
   # Charges what is left, or raises with `state` so `pcall` keeps heap effects.
-  # Also a deadline check: the charge moves the tally past multiples a tick would
-  # read the clock on. The non-stateful `gsub/4` entry has no state.
-  defp settle!(fuel, %State{deadline: deadline} = state) when is_fuel_left(fuel) and deadline != :infinity,
-    do: state |> State.check_deadline!() |> store_fuel(fuel)
-
   defp settle!(fuel, state) when is_fuel_left(fuel), do: store_fuel(state, fuel)
 
   # Ticking past the last allowed instruction raises the budget error.

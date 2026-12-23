@@ -1432,23 +1432,25 @@ defmodule Lua do
   When the time is up, running Lua raises a catchable `"deadline exceeded"`
   error. A `0` timeout is already up:
 
-      iex> lua = Lua.new() |> Lua.set_deadline(0)
-      iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
-      iex> message =~ "deadline exceeded"
+      iex> script = "return function() while true do end end"
+      iex> {[spin], lua} = Lua.eval!(Lua.new(), script, decode: false)
+      iex> {:error, error, _lua} = lua |> Lua.set_deadline(0) |> Lua.call_function(spin, [])
+      iex> Exception.message(error) =~ "deadline exceeded"
       true
 
-  The limit is soft. Lua checks the clock at loop iterations and function
-  calls, so it can run a little past the time. That includes the calls a
-  library function makes, such as to a `string.gsub` replacement or a
-  `table.sort` comparator. Nothing interrupts work between two checks: an
-  Elixir function that Lua calls, or a long `string.rep`, pattern match or
-  table operation. To stop untrusted code for certain, run it in a process you
-  can kill.
+  The limit is soft. Lua checks the clock at loop iterations, at calls between
+  Lua functions, and before every call to an Elixir or standard library
+  function, so it can run a little past the time. No such function starts once
+  the time is up. Nothing interrupts work between two checks: an Elixir function
+  that is already running, or a long `string.rep`, pattern match or table
+  operation. To stop untrusted code for certain, run it in a process you can
+  kill.
 
-  Once the time is up, it stays up on the state that `eval!/2` returns. Every
-  later evaluation on that state raises again at its first loop or call, until
-  you call `set_deadline/2` again. A `pcall` can catch the error, but any
-  loop or call after it raises again.
+  Once the time is up, it stays up on the state returned from the run. Every
+  later evaluation on that state raises again at its first check, until you call
+  `set_deadline/2` again. A `pcall` that was running when the time ran out
+  catches the error, but any loop or call after it raises again, `pcall`
+  included.
   """
   @spec set_deadline(t(), timeout()) :: t()
   def set_deadline(%__MODULE__{state: state} = lua, :infinity), do: %{lua | state: %{state | deadline: :infinity}}

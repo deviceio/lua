@@ -68,7 +68,8 @@ defmodule Lua.VM.DeadlineTest do
   end
 
   test "a passed deadline stays on the returned state" do
-    {[false, _message], lua} = Lua.eval!(passed(Lua.new()), "return pcall(function() while true do end end)")
+    lua = Lua.set_deadline(Lua.new(), 20)
+    {[false, _message], lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
     assert Lua.deadline(lua) == 0
   end
 
@@ -115,18 +116,16 @@ defmodule Lua.VM.DeadlineTest do
              Lua.eval!(lua, "local s = 0 for i = 1, 1000000 do s = s + i end return s")
   end
 
-  test "pcall traps the error, which comes back on the next ticks" do
-    {[false, message], _lua} =
-      Lua.eval!(passed(Lua.new()), "return pcall(function() while true do end end)")
+  test "pcall traps the error, which comes back at the next check" do
+    lua = Lua.set_deadline(Lua.new(), 20)
+    {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
 
     assert message =~ "deadline exceeded"
 
-    assert_raise RuntimeException, ~r/deadline exceeded/, fn ->
-      Lua.eval!(passed(Lua.new()), """
-      local spin = function() while true do end end
-      while true do pcall(spin) end
-      """)
-    end
+    assert_deadline(Lua.set_deadline(Lua.new(), 20), """
+    local spin = function() while true do end end
+    while true do pcall(spin) end
+    """)
   end
 
   test "heap effects before the error are kept" do
@@ -173,33 +172,57 @@ defmodule Lua.VM.DeadlineTest do
     assert total == 5_000_050_000
   end
 
-  test "a host restores the outer deadline after a pcall trapped it" do
-    lua =
-      Lua.set!(Lua.new(), [:host_call], fn [callback], lua ->
-        outer = Lua.deadline(lua)
-        nested = Lua.set_deadline(lua, :infinity)
-        {:ok, _values, nested} = Lua.call_function(nested, callback, [])
-        {[outer == 0], Lua.set_deadline(nested, outer)}
-      end)
+  describe "a function written in Elixir" do
+    setup do
+      test = self()
 
-    assert_raise RuntimeException, ~r/deadline exceeded/, fn ->
-      Lua.eval!(passed(lua), """
-      pcall(function() while true do end end)
-      local passed = host_call(function() return 1 end)
-      local function f() return passed end
-      return f()
-      """)
+      lua =
+        Lua.set!(Lua.new(), [:effect], fn _args ->
+          send(test, :ran)
+          []
+        end)
+
+      %{lua: lua}
+    end
+
+    for {name, script} <- [
+          {"a call", "effect()"},
+          {"a call from a compiled function", "local function f() effect() end f()"},
+          {"a generic for iterator", "for _ in effect do end"},
+          {"a metamethod", "local t = setmetatable({}, {__index = effect}) return t.x"},
+          {"pcall", "pcall(effect)"}
+        ] do
+      test "does not start once the deadline has passed: #{name}", %{lua: lua} do
+        assert_deadline(passed(lua), unquote(script))
+        refute_received :ran
+      end
+    end
+
+    test "does not start after a pcall trapped the deadline", %{lua: lua} do
+      assert_deadline(Lua.set_deadline(lua, 20), "pcall(function() while true do end end) effect()")
+      refute_received :ran
     end
   end
 
   describe "calls a library function makes" do
     for {name, script} <- [
-          {"a string.gsub replacement", ~s[return string.gsub("aaa", "a", function() end)]},
-          {"a table.sort comparator", "local t = {3, 2, 1} table.sort(t, function(a, b) return a < b end)"}
+          {"a string.gsub replacement", ~s[return string.gsub("aaa", "a", slow)]},
+          {"a table.sort comparator", "local t = {3, 2, 1} table.sort(t, slow)"}
         ] do
       test "#{name} checks the deadline" do
+        test = self()
+
         for lua <- [Lua.new(), Lua.new(max_instructions: 1_000_000)] do
-          assert_deadline(expired(lua), unquote(script))
+          lua =
+            Lua.set!(lua, [:slow], fn _args ->
+              send(test, :ran)
+              Process.sleep(150)
+              []
+            end)
+
+          assert_deadline(Lua.set_deadline(lua, 100), unquote(script))
+          assert_received :ran
+          refute_received :ran
         end
       end
     end
@@ -214,40 +237,27 @@ defmodule Lua.VM.DeadlineTest do
   end
 
   # Under `:max_instructions`, library work advances the same tally the deadline
-  # counts on, so it can step over every instruction that would read the clock.
-  describe "library work charged to the instruction budget" do
-    test "reads the clock when it is charged" do
-      lua = expired(Lua.new(max_instructions: 1_000_000))
+  # counts on, so it can step over every tick that would read the clock.
+  test "library work charged to the instruction budget cannot keep a loop running" do
+    for bytes <- [16, 128, 16 * 127, 16 * 255, 16 * 256] do
+      lua = [max_instructions: 100_000_000] |> Lua.new() |> Lua.set_deadline(20)
 
-      assert_deadline(lua, ~s[return string.upper(string.rep("x", 64))])
-    end
-
-    test "reads the clock after a pattern match" do
-      assert_deadline(expired(Lua.new(max_instructions: 1_000_000)), ~s[return string.match("abc", "b+")])
-    end
-
-    test "cannot keep a loop running whatever each iteration costs" do
-      for bytes <- [16, 128, 16 * 127, 16 * 255, 16 * 256] do
-        lua = [max_instructions: 100_000_000] |> Lua.new() |> Lua.set_deadline(20)
-
-        assert_deadline(lua, """
-        local s = string.rep("x", #{bytes})
-        while true do local _ = s:upper() end
-        """)
-      end
+      assert_deadline(lua, """
+      local s = string.rep("x", #{bytes})
+      while true do local _ = s:upper() end
+      """)
     end
   end
 
   describe "with gc: :auto" do
+    # `arm` ends the deadline once `kept` is built, so where the script stops
+    # does not depend on how fast the machine is.
     @script """
     function churn()
       kept = {}
-      local i = 0
-      while true do
-        i = i + 1
-        local garbage = {i}
-        if i % 10 == 0 and #kept < 100 then kept[#kept + 1] = garbage end
-      end
+      for i = 1, 100 do kept[i] = {i * 10} end
+      arm()
+      while true do local garbage = {} end
     end
     """
 
@@ -259,8 +269,13 @@ defmodule Lua.VM.DeadlineTest do
     """
 
     defp churning do
-      {[], lua} = [gc: :auto, gc_minor_after: 10] |> Lua.new() |> Lua.eval!(@script)
-      {Lua.set_deadline(lua, 20), map_size(lua.state.tables)}
+      lua =
+        [gc: :auto, gc_minor_after: 10]
+        |> Lua.new()
+        |> Lua.set!([:arm], fn _args, lua -> {[], Lua.set_deadline(lua, 0)} end)
+
+      {[], lua} = Lua.eval!(lua, @script)
+      {lua, map_size(lua.state.tables)}
     end
 
     defp assert_usable(lua, baseline) do
