@@ -245,4 +245,64 @@ defmodule Lua.VM.SpecialFloatTest do
       assert eval("os.difftime(P, 1), os.difftime(1, P), os.difftime(M)") == [:inf, :neg_inf, :neg_inf]
     end
   end
+
+  describe "host boundary" do
+    defmodule Host do
+      @moduledoc false
+      use Lua.API, scope: "host"
+
+      deflua(echo(a, b, c), do: [a, b, c])
+    end
+
+    test "eval!, encode! and decode! speak the atoms" do
+      assert {[:inf, :neg_inf, :nan], _} = Lua.eval!("return 1/0, -1/0, 0/0")
+
+      for special <- [:inf, :neg_inf, :nan] do
+        assert {^special, lua} = Lua.encode!(Lua.new(), special)
+        assert Lua.decode!(lua, special) == special
+        lua = Lua.set!(lua, [:x], special)
+        assert {["float"], _} = Lua.eval!(lua, "return math.type(x)")
+      end
+
+      {ref, lua} = Lua.encode!(Lua.new(), %{inf: :neg_inf, neg_inf: [:inf, :nan]})
+      lua = Lua.set!(lua, [:t], ref)
+      assert {[:neg_inf, :inf], _} = Lua.eval!(lua, "return t[1/0], t[-1/0][1]")
+    end
+
+    test "a NaN key cannot be encoded" do
+      assert_raise Lua.RuntimeException, ~r/table index is NaN/, fn -> Lua.encode!(Lua.new(), %{nan: 1}) end
+    end
+
+    test "a table keyed by infinity decodes to the atom" do
+      assert {[[{:inf, :nan}]], _} = Lua.eval!("return {[1/0] = 0/0}")
+    end
+
+    test "as_list sorts infinite keys as numbers" do
+      pairs = [{:inf, "c"}, {1, "b"}, {:neg_inf, "a"}]
+      assert Lua.Table.as_list(pairs, sort: true) == ["a", "b", "c"]
+    end
+
+    test "deflua functions receive and return the atoms" do
+      lua = Lua.load_api(Lua.new(), Host)
+
+      assert {[:inf, :neg_inf, :nan, "float"], _} =
+               Lua.eval!(lua, "local a, b, c = host.echo(1/0, -1/0, 0/0) return a, b, c, math.type(a)")
+    end
+  end
+
+  describe "garbage collection" do
+    test "atoms survive collections" do
+      lua = Lua.new(gc: :auto, gc_minor_after: 1)
+
+      assert {[:inf, :neg_inf, :nan, :inf], _} =
+               Lua.eval!(lua, """
+               local t = {[1/0] = {1/0, -1/0, 0/0}}
+               local v = 1/0
+               local f = function() return v end
+               for i = 1, 200 do local _ = {i} end
+               local u = t[1/0]
+               return u[1], u[2], u[3], f()
+               """)
+    end
+  end
 end

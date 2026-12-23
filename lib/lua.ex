@@ -6,6 +6,8 @@ defmodule Lua do
              |> String.split("<!-- MDOC !-->")
              |> Enum.fetch!(1)
 
+  import Lua.VM.Special, only: [is_special: 1]
+
   alias Lua.Util
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
@@ -21,6 +23,13 @@ defmodule Lua do
   alias Lua.VM.Table
   alias Lua.VM.TypeError
   alias Lua.VM.Value
+
+  @typedoc """
+  A Lua number as the host sees it: an integer, a float, or one of the atoms
+  standing for infinity and NaN, which the BEAM cannot hold in a float. See
+  [Infinity and NaN](#module-infinity-and-nan).
+  """
+  @type lua_number :: number() | :inf | :neg_inf | :nan
 
   @external_resource external_resource
   @type t :: %__MODULE__{}
@@ -1258,8 +1267,15 @@ defmodule Lua do
   @doc """
   Encodes a Lua value into its internal form
 
-  The atom `:nan` encodes to Lua's NaN number (and decodes back to `:nan`), so
-  it is a number in Lua, not the string `"nan"`.
+  The atoms `:inf`, `:neg_inf` and `:nan` encode to Lua's infinity, negative
+  infinity and NaN, and decode back to the same atoms. They are numbers in Lua,
+  not the strings `"inf"` or `"nan"`, also as table keys. NaN may not be a table
+  key, so a map with a `:nan` key cannot be encoded. See
+  [Infinity and NaN](#module-infinity-and-nan).
+
+      iex> {[math_type], _lua} = Lua.call_function!(Lua.new(), [:math, :type], [:inf])
+      iex> math_type
+      "float"
 
       <!-- Old Luerl implementation returned specific tref IDs: {encoded, _} = Lua.encode!(Lua.new(), %{a: 1}); encoded => {:tref, 14} -->
 
@@ -1276,8 +1292,8 @@ defmodule Lua do
     {nil, lua}
   end
 
-  def encode!(%__MODULE__{} = lua, :nan) do
-    {:nan, lua}
+  def encode!(%__MODULE__{} = lua, special) when is_special(special) do
+    {special, lua}
   end
 
   def encode!(%__MODULE__{} = lua, value) when is_atom(value) and not is_boolean(value) do

@@ -7,7 +7,7 @@ defmodule Lua.VM.Value do
   the executor and stdlib.
   """
 
-  import Lua.VM.Special, only: [is_special: 1]
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.Numeral
   alias Lua.VM.Limits
@@ -225,9 +225,11 @@ defmodule Lua.VM.Value do
     {Enum.reverse(reversed), state}
   end
 
-  # Atom keys become Lua strings, except `true`/`false`: those are Lua
-  # booleans, and a boolean key must stay a boolean key.
-  defp table_key(key) when is_boolean(key), do: key
+  # Atom keys become Lua strings, except `true`/`false`, which stay booleans,
+  # and the atoms standing for numbers below.
+  # `:inf` and `:neg_inf` are numbers, not names, and NaN may not be a key.
+  defp table_key(key) when is_boolean(key) or key in [:inf, :neg_inf], do: key
+  defp table_key(:nan), do: raise(Lua.RuntimeException, "cannot encode a table with a NaN key: table index is NaN")
   defp table_key(key) when is_atom(key), do: Atom.to_string(key)
   defp table_key(key), do: key
 
@@ -239,7 +241,7 @@ defmodule Lua.VM.Value do
   # or number key: the common shape `decode/2` returns for a Lua table (boolean
   # and table keys decode to other shapes and are not matched). The empty
   # list is already handled by `keyword_list?/1`, so this never matches `[]`.
-  defp decoded_pair_list?([{k, _v} | rest]) when is_binary(k) or is_number(k), do: decoded_pair_list?(rest)
+  defp decoded_pair_list?([{k, _v} | rest]) when is_binary(k) or is_lua_number(k), do: decoded_pair_list?(rest)
 
   defp decoded_pair_list?([]), do: true
   defp decoded_pair_list?(_), do: false

@@ -40,7 +40,7 @@ defmodule Lua.Table do
 
     sorter =
       if Keyword.fetch!(opts, :sort) do
-        &List.keysort(&1, 0)
+        &Enum.sort_by(&1, fn {key, _} -> sort_rank(key) end)
       else
         &Function.identity/1
       end
@@ -49,6 +49,12 @@ defmodule Lua.Table do
     |> sorter.()
     |> Enum.map(fn {_, v} -> v end)
   end
+
+  # Term order puts the atoms standing for infinity above every number.
+  defp sort_rank(:neg_inf), do: {0, 0}
+  defp sort_rank(number) when is_number(number), do: {1, number}
+  defp sort_rank(:inf), do: {2, 0}
+  defp sort_rank(key), do: {3, key}
 
   @doc """
   Converts a Lua table into a map
