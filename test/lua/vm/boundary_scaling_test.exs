@@ -9,9 +9,12 @@ defmodule Lua.VM.BoundaryScalingTest do
   # test compares time, against plain Lua recursion run to the same budget in the
   # same test. Linear work through a boundary costs a small multiple of that;
   # quadratic work costs hundreds of times as much. Each timing is the fastest of
-  # several, which discards pauses from a busy machine.
+  # several. The plain recursion is timed over many runs in a row, so that it lasts
+  # about as long as the other and a busy machine slows both alike: a single short
+  # run often fits between two preemptions, which a long one cannot.
   @budget 64_000
   @allowed_ratio 100
+  @plain_runs 20
   @plain_recursion "local function f() local x = f() return x end f()"
 
   for {shape, source} <- [
@@ -27,16 +30,16 @@ defmodule Lua.VM.BoundaryScalingTest do
          "local t = {} local function f(n) t[1] = n local x = math.abs(n) local r = f(n + 1) return r end f(1)"}
       ] do
     test "recursion through #{shape} reaches the budget in linear time" do
-      plain = fastest(@plain_recursion)
-      crossing = fastest(unquote(source))
+      plain = fastest(fn -> Enum.sum(for _ <- 1..@plain_runs, do: microseconds(@plain_recursion)) end)
+      crossing = fastest(fn -> microseconds(unquote(source)) end)
 
-      assert crossing < plain * @allowed_ratio,
-             "plain recursion took #{plain}us, this recursion took #{crossing}us"
+      assert crossing * @plain_runs < plain * @allowed_ratio,
+             "#{@plain_runs} plain recursions took #{plain}us, one of this recursion took #{crossing}us"
     end
   end
 
-  defp fastest(source) do
-    1..3 |> Enum.map(fn _ -> microseconds(source) end) |> Enum.min()
+  defp fastest(timing) do
+    1..3 |> Enum.map(fn _ -> timing.() end) |> Enum.min()
   end
 
   defp microseconds(source) do

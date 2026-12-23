@@ -4,7 +4,9 @@ defmodule Lua.VM.MultiValueScalingTest do
 
   import Lua.Test.Bounded, only: [eval: 3]
 
-  defp eval(code), do: eval(Lua.new(), code, timeout_ms: 5_000)
+  # Linear placement takes well under a second here and a copy of the registers per
+  # value takes minutes, so the limit leaves room for a busy machine on both sides.
+  defp eval(code), do: eval(Lua.new(), code, timeout_ms: 30_000)
 
   test "at the top level of a chunk" do
     code = ~S"""
