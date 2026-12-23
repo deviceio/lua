@@ -187,12 +187,22 @@ defmodule Lua do
         iex> message =~ "instruction budget exceeded"
         true
 
-    A nested call that fails has no state to return, so its instructions travel on the
-    error. They stay charged when the host function lets the error through, or raises an
-    exception that keeps the rescued one: `reraise/2`, `raise Lua.RuntimeException, e`, or
-    any exception with the rescued one in an `:original` field. An exception built from
-    nothing but a message carries no count, and the instructions the failed call ran are
-    dropped. So are they when the host function rescues the error and returns.
+    A nested call that fails has no state to return, so its instructions and the changes it
+    made travel on the error. They are kept when the host function lets the error through,
+    or raises an exception that keeps the rescued one: `reraise/2`,
+    `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
+    field. A table the failed code raised as its error value is then there for the script's
+    `pcall` or for the host to decode. An exception built from nothing but a message carries
+    neither, and the instructions and changes of the failed call are dropped. So are they
+    when the host function rescues the error and returns.
+
+    To rescue the error and hand its value on yourself, use `call_function/3`, which
+    returns the state the value belongs to. A table, function or userdata in an error value
+    from `call_function!/3` belongs to no state the host function holds, on its own or
+    inside another value such as `{[nil, e.value], lua}`. Handing it back with that state
+    is not reliably rejected: the next one made, by the script or by the host, can take the
+    same id, and the script then sees that unrelated value as the error. The host function
+    does not have to create anything for this to happen.
 
     The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
     later, use the state an evaluation returned. A state kept from inside a callback and
@@ -870,7 +880,7 @@ defmodule Lua do
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
-    ProtectedCall.keep_tally(wrapper, exception, state)
+    ProtectedCall.carry_over(wrapper, exception, state)
   end
 
   # Takes the VM state off an exception on its way out of a call on `state`. A
@@ -881,13 +891,16 @@ defmodule Lua do
 
   # Raised by a host function or `load` inside a nested evaluation: the error is
   # still inside the running script, and an enclosing `pcall` continues with the
-  # writes on its `:state`. The outermost call takes the state off.
-  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true}}), do: exception
+  # writes of this one. The host can keep the exception and raise it anywhere,
+  # so the state goes where only `ProtectedCall.leave_callback/3` adopts it.
+  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true} = state}) do
+    ProtectedCall.carry_over(ProtectedCall.strip_outer_state(exception), exception, state)
+  end
 
   # An exception that is already host-facing keeps its type, but not the VM
   # state the executor put on it.
   defp pass_through(exception, %__MODULE__{state: state}) do
-    ProtectedCall.keep_tally(ProtectedCall.strip_state(exception), exception, state)
+    ProtectedCall.carry_over(ProtectedCall.strip_state(exception), exception, state)
   end
 
   # Internal-namespace prefixes whose frames are noise to a Lua program
@@ -1070,14 +1083,14 @@ defmodule Lua do
   defp finish_call(%__MODULE__{} = lua, {:error, %module{} = e, new_state})
        when module in [Lua.RuntimeException, Lua.CompilerException] do
     # A host function that raises this again must not lose the instruction tally.
-    error = ProtectedCall.keep_tally(strip_for(e, lua.state), e, lua.state)
-    {:error, error, %{lua | state: ProtectedCall.unwind(new_state, e)}}
+    error = ProtectedCall.carry_over(strip_for(e, lua.state), e, lua.state)
+    finish_error(lua, error, ProtectedCall.unwind(new_state, e))
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
     # A host exception carries no `:state`, so the callee's writes and tally
     # are recovered here.
-    {:error, wrap_error(e, lua), %{lua | state: ProtectedCall.unwind(new_state, e)}}
+    finish_error(lua, wrap_error(e, lua), ProtectedCall.unwind(new_state, e))
   end
 
   # Defensive: every `resolve_and_call/3` error path yields an exception today.
@@ -1087,6 +1100,12 @@ defmodule Lua do
     exception = Lua.RuntimeException.exception(RuntimeError.exception(value: reason))
     {:error, exception, %{lua | state: new_state}}
   end
+
+  defp finish_error(%__MODULE__{} = lua, %{value: value} = error, state) do
+    {:error, %{error | value: ProtectedCall.resolvable(value, state)}, %{lua | state: state}}
+  end
+
+  defp finish_error(%__MODULE__{} = lua, error, state), do: {:error, error, %{lua | state: state}}
 
   # Resolves `name`/`func` to a callable and invokes it under protection.
   # Returns the raw `{:ok, results, new_state} | {:error, exception | reason,
@@ -1919,19 +1938,27 @@ defmodule Lua do
 
     {:native_func,
      fn args, state when args !== mark and args !== size ->
-       case func.(args, wrap(state)) do
-         {:error, reason, %__MODULE__{} = returned_lua} ->
-           raise RuntimeError, value: reason, state: returned_lua.state
+       # Marks the state this call hands out, and so every state made from it,
+       # for `ProtectedCall.leave_callback/3`.
+       callback_mark = make_ref()
 
-         {value, %__MODULE__{} = lua} ->
-           value = List.wrap(value)
-           validate_encoded!(value, function_name, scope)
-           {value, lua.state}
+       try do
+         case func.(args, wrap(%{state | callback_mark: callback_mark})) do
+           {:error, reason, %__MODULE__{} = returned_lua} ->
+             raise RuntimeError, value: reason, state: returned_lua.state
 
-         value ->
-           value = List.wrap(value)
-           validate_encoded!(value, function_name, scope)
-           {value, state}
+           {value, %__MODULE__{} = lua} ->
+             value = List.wrap(value)
+             validate_encoded!(value, function_name, scope)
+             {value, %{lua.state | callback_mark: state.callback_mark}}
+
+           value ->
+             value = List.wrap(value)
+             validate_encoded!(value, function_name, scope)
+             {value, state}
+         end
+       rescue
+         e -> reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
        end
      end}
   end
