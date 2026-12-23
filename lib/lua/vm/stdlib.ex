@@ -773,16 +773,14 @@ defmodule Lua.VM.Stdlib do
 
     # Check if already loaded
     case Map.get(loaded_table.data, modname) do
-      nil ->
-        # Not loaded. First consult package.preload, then fall back to path.
-        case lookup_preload(modname, package, state) do
-          {:ok, loader} ->
-            load_from_preload(modname, loader, state)
+      nil when is_map_key(state.loading, modname) ->
+        # A module that requires itself, directly or through others, gets
+        # `true` instead of running again without end (e.g. a test file named
+        # `utf8.lua` calling `require'utf8'`).
+        {[true], state}
 
-          :not_found ->
-            search_path = Map.get(package.data, "path", "?.lua")
-            load_module(modname, search_path, state)
-        end
+      nil ->
+        load_unloaded(modname, package, state)
 
       result ->
         # Already loaded, return cached result
@@ -800,6 +798,26 @@ defmodule Lua.VM.Stdlib do
 
   defp lua_require([], _state) do
     raise ArgumentError.value_expected("require", 1)
+  end
+
+  # Loads a module with its name in `state.loading`. A load that raises needs no
+  # cleanup: a protected call restores that field with the rest of the control
+  # state, and nothing has gone into `package.loaded`, so `require` tries again.
+  defp load_unloaded(modname, package, state) do
+    state = %{state | loading: Map.put(state.loading, modname, true)}
+
+    # First consult package.preload, then fall back to path.
+    {results, state} =
+      case lookup_preload(modname, package, state) do
+        {:ok, loader} ->
+          load_from_preload(modname, loader, state)
+
+        :not_found ->
+          search_path = Map.get(package.data, "path", "?.lua")
+          load_module(modname, search_path, state)
+      end
+
+    {results, %{state | loading: Map.delete(state.loading, modname)}}
   end
 
   # Look up `package.preload[modname]`. Returns `{:ok, loader}` if a callable
@@ -824,7 +842,6 @@ defmodule Lua.VM.Stdlib do
   # Call a preload loader (closure or native_func) with the module name
   # and cache its result, mirroring `parse_and_execute_module`.
   defp load_from_preload(modname, loader, state) do
-    state = cache_module_result(state, modname, true)
     {results, state} = Executor.call_function(loader, [modname], state)
 
     result =
@@ -852,20 +869,7 @@ defmodule Lua.VM.Stdlib do
   end
 
   # Parse, compile, and execute a module file.
-  #
-  # Caches `true` as a sentinel in `package.loaded` *before* executing the
-  # module body so that any recursive `require(modname)` call from within
-  # the body resolves to the sentinel instead of triggering another
-  # filesystem search and re-execution. This mirrors reference Lua's
-  # behavior and prevents infinite recursion when a module file's name
-  # collides with a package on the search path (e.g. a test file named
-  # `utf8.lua` calling `require'utf8'`).
-  #
-  # The sentinel is overwritten with the module's actual return value (or
-  # `true` if the module returned nothing) once execution completes.
   defp parse_and_execute_module(modname, file_path, content, state) do
-    state = cache_module_result(state, modname, true)
-
     with {:ok, ast} <- Lua.Parser.parse(content),
          {:ok, proto} <- Lua.Compiler.compile(ast),
          # `require` runs mid-evaluation: inherit the caller's instruction
@@ -879,7 +883,6 @@ defmodule Lua.VM.Stdlib do
           [] -> true
         end
 
-      # Overwrite the sentinel with the actual result
       state = cache_module_result(state, modname, result)
       {[result], state}
     else
