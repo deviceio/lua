@@ -44,7 +44,10 @@ into a commit subject scope or a PR title, stop and re-read section 7.
    - ✅ `@moduledoc "Pins Lua 5.3 §6.1 dead-key iteration semantics."`
    - ❌ `@moduledoc "Regressions for plan A7a (follow-up to A7)."`
 4. **No Co-Authored-By for AI agents.** Plain authorship.
-5. **Do not merge.** PR creation is the stopping point.
+5. **Do not edit `CHANGELOG.md`.** Changelog notes go in the `## Changelog`
+   section of the PR description, even if the plan file names `CHANGELOG.md`.
+   See `CLAUDE.md`, "Changelog notes go in the PR description".
+6. **Do not merge.** PR creation is the stopping point.
 
 If any rule above is violated, fix it before pushing. If you've already
 pushed, rewrite history with `git rebase -i` + `git push --force-with-lease`
@@ -277,6 +280,9 @@ mix test --only lua53
 
 ### Out of scope (intentional)
 {Copy from plan}
+
+## Changelog
+{User-visible changes under ### Added / ### Changed / ### Fixed etc., or "None"}
 ```
 
 Use `gh pr create --title "..." --body "$(cat <<'EOF' ... EOF)"` so the PR
