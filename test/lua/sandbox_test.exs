@@ -3,6 +3,7 @@ defmodule Lua.SandboxTest do
 
   alias Lua.Sandbox
   alias Lua.VM.State
+  alias Lua.VM.Table
 
   doctest Sandbox
 
@@ -65,6 +66,8 @@ defmodule Lua.SandboxTest do
 
   # A state without the record of what its sandbox is.
   defp heap(lua), do: %{lua.state | sandbox: nil}
+
+  defp package?(lua), do: match?({:tref, _}, State.get_global(lua.state, "package"))
 
   defp all_names, do: Map.keys(Sandbox.default().functions)
 
@@ -524,6 +527,66 @@ defmodule Lua.SandboxTest do
     assert Lua.new() |> Lua.sandbox([:string]) |> Sandbox.of() == Sandbox.default()
     assert "require" |> Sandbox.allow() |> new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.allow("require")
     assert Lua.new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.block(:os)
+  end
+
+  test "of/1 agrees with what a script can call, whatever Lua.sandbox/2 blocked" do
+    installed = installed()
+
+    # Tries each function through every name and table a script can start from.
+    reach = """
+    local tables = {_G, package and package.loaded, {string = getmetatable("").__index}}
+    local found = {}
+    for _, t in pairs(tables) do
+      if type(t) == "table" then
+        for _, name in ipairs({"os", "table", "string", "_G"}) do
+          if type(t[name]) == "table" then found[#found + 1] = t[name] end
+        end
+      end
+    end
+    return found
+    """
+
+    for started <- [Sandbox.default(), Sandbox.allow("require")],
+        paths <- [
+          [[:os]],
+          [[:os], [:require]],
+          [[:os], [:package]],
+          [[:os], [:require], [:package]],
+          [[:table]],
+          [[:table], [:package], [:unpack]],
+          [[:unpack]],
+          [[:table, :unpack]],
+          [[:unpack], [:table, :unpack]],
+          [[:string], [:package]],
+          [["string", "rep"], [:string]]
+        ] do
+      lua = Enum.reduce(paths, new(started), &Lua.sandbox(&2, &1))
+      script = if package?(lua), do: reach, else: String.replace(reach, "package.loaded", "nil")
+      {[found], after_eval} = Lua.eval!(lua, script, decode: false)
+      tables = after_eval.state |> State.get_table(found.ref) |> Table.to_map() |> Map.values()
+      assert [_ | _] = tables
+
+      reachable =
+        for {:tref, _} = table <- [State.get_global(lua.state, "_G") | tables],
+            {_key, value} <- State.get_table(lua.state, table).data,
+            into: MapSet.new(),
+            do: value
+
+      for name <- Sandbox.allowed(started), name =~ ~r/^(os|table|string)\./ do
+        assert Sandbox.allowed?(Sandbox.of(lua), name) == MapSet.member?(reachable, installed[name]),
+               "#{name} after blocking #{inspect(paths)}"
+      end
+    end
+  end
+
+  test "of/1 reports the patterns require uses now" do
+    lua = new(Sandbox.require_from("initial"))
+    assert Sandbox.of(lua).require_paths == ["initial/?.lua"]
+    assert Sandbox.of(Lua.set_lua_paths(lua, ["a/?.lua", "b/?.lua"])).require_paths == ["a/?.lua", "b/?.lua"]
+    assert Sandbox.of(Lua.sandbox(lua, [:require])).require_paths == []
+
+    old = Lua.set_lua_paths(Lua.new(exclude: [[:require], [:package]]), "c/?.lua")
+    assert Sandbox.of(old).require_paths == ["c/?.lua"]
   end
 
   test "a host API may use a blocked name" do

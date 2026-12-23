@@ -143,7 +143,6 @@ defmodule Lua.Sandbox do
   # In no set: each reaches past the script itself, so a host names it.
   @single ~w(dofile file load loadfile loadstring print require)
 
-  @library_names @libraries |> Map.delete(:base) |> Map.keys() |> Enum.map(&Atom.to_string/1)
   @names @libraries |> Map.values() |> List.flatten() |> Enum.concat(@single) |> Enum.sort()
 
   # Real Lua has these and this library does not. The default blocks them, which
@@ -316,15 +315,22 @@ defmodule Lua.Sandbox do
   It is what the host set up. What a script or `Lua.set!/3` has since put under
   a name is not part of it. Where `Lua.sandbox/2` leaves a second way to a
   function, as `[:string]` does for `("x"):rep(3)`, the function counts as allowed.
+  `require_paths` are the patterns `require` uses now, also those set with
+  `Lua.set_lua_paths/2`.
   """
   @spec of(Lua.t()) :: t()
-  def of(%Lua{state: %State{sandbox: {started_as, paths}}}) do
+  def of(%Lua{state: %State{sandbox: {started_as, paths}, module_paths: module_paths}}) do
     sandbox = if started_as == :trusted, do: trusted(), else: started_as
+    paths = MapSet.new(paths, &path_name/1)
 
-    # Whole libraries last: whether that closes one depends on `require`.
-    {libraries, functions} = paths |> Enum.map(&path_name/1) |> Enum.split_with(&(&1 in @library_names))
-    sandbox = Enum.reduce(functions, sandbox, &block_path(&2, &1))
-    Enum.reduce(libraries, sandbox, &block_library(&2, &1))
+    # `Lua.sandbox/2` with a library replaces the global and leaves the table,
+    # which `require` and `package.loaded` still lead to.
+    tables_reachable? = sandbox.functions["require"] == :allow and "package" not in paths
+
+    blocked = Enum.filter(@names, &blocked_by?(&1, paths, tables_reachable?))
+    sandbox = put(sandbox, blocked, :block)
+    allowed? = sandbox.functions["require"] == :allow
+    %{sandbox | require_paths: if(allowed?, do: String.split(module_paths, ";", trim: true), else: [])}
   end
 
   def of(other), do: raise(ArgumentError, "expected a Lua state, such as Lua.new() returns, got: #{inspect(other)}")
@@ -359,23 +365,21 @@ defmodule Lua.Sandbox do
 
   defp path_name(path), do: path |> List.wrap() |> Enum.join(".")
 
-  # A path blocked through `Lua.sandbox/2`, which blocks exactly that path
-  # and takes ones that are no part of the standard library.
-  # `table.unpack` is still callable under its other name.
-  defp block_path(sandbox, name) when name in ["table.unpack", "unpack"], do: sandbox
+  # Whether the paths given to `Lua.sandbox/2` leave a script no way to the
+  # function. `require` works only while `package` is there too; anything else is
+  # blocked once each of its names is.
+  defp blocked_by?("require", paths, _tables_reachable?), do: "require" in paths or "package" in paths
 
-  defp block_path(sandbox, name) when is_map_key(@default_functions, name) or is_map_key(@alias_names, name),
-    do: put(sandbox, resolve!(name), :block)
+  defp blocked_by?(name, paths, tables_reachable?) do
+    Enum.all?([name | Map.get(@aliases, name, [])], fn spelling ->
+      spelling in paths or library_blocked?(String.split(spelling, "."), paths, tables_reachable?)
+    end)
+  end
 
-  defp block_path(sandbox, _name), do: sandbox
-
-  # That replaces the global and leaves the table, which a script still reaches
-  # through a string value, or as `require("os")`.
-  defp block_library(sandbox, "string"), do: sandbox
-  defp block_library(%{functions: %{"require" => :allow}} = sandbox, _library), do: sandbox
-
-  defp block_library(sandbox, library),
-    do: put(sandbox, Enum.filter(@names, &String.starts_with?(&1, library <> ".")), :block)
+  # Every string value leads to the `string` table.
+  defp library_blocked?(["string", _name], _paths, _tables_reachable?), do: false
+  defp library_blocked?([library, _name], paths, tables_reachable?), do: library in paths and not tables_reachable?
+  defp library_blocked?([_name], _paths, _tables_reachable?), do: false
 
   defp put(sandbox, names, status) do
     functions = Enum.reduce(names, sandbox!(sandbox).functions, &Map.replace!(&2, &1, status))
