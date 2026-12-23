@@ -7,7 +7,7 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
   @lazy_bomb ~S|string.rep("a", 5000), ".-.-.-.-.-.-.-.-b"|
   @greedy_bomb ~S|string.rep("a", 60), "a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"|
 
-  defp budgeted, do: Lua.new(max_instructions: 10_000, max_string_bytes: 1024 * 1024)
+  defp budgeted(opts \\ []), do: Lua.new(Keyword.merge([max_instructions: 10_000, max_string_bytes: 1024 * 1024], opts))
 
   defp eval(lua, code), do: eval(lua, code, timeout_ms: 5_000)
 
@@ -110,6 +110,31 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
         assert {:raised, message} = eval(Lua.new(max_instructions: 1_000), code)
         assert message =~ "instruction budget exceeded"
       end
+    end
+  end
+
+  describe "a replacement expansion the budget cannot pay for" do
+    # 200 MB from one match; the heap cap is well under it.
+    test "is refused without being built" do
+      lua =
+        [max_string_bytes: 256 * 1024 * 1024]
+        |> budgeted()
+        |> Lua.set!([:s], String.duplicate("a", 20_000))
+        |> Lua.set!([:repl], String.duplicate("%0", 10_000))
+
+      code = ~S|return pcall(string.gsub, s, "a+", repl)|
+
+      assert {:ok, [false, message]} = eval(lua, code, heap_bytes: 64 * 1024 * 1024, timeout_ms: 5_000)
+      assert message =~ "instruction budget exceeded"
+    end
+
+    test "is charged once when it can be paid for" do
+      lua = Lua.set!(Lua.new(max_instructions: 100_000), [:s], String.duplicate("a", 4_000))
+
+      {[4_000], lua} = Lua.eval!(lua, ~S|return #string.gsub(s, "a+", "%0")|)
+
+      # 4,000 bytes matched and 4,000 written, at 16 to the instruction.
+      assert lua.state.instruction_count in 500..520
     end
   end
 

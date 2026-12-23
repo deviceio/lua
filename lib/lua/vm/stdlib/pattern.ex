@@ -416,7 +416,11 @@ defmodule Lua.VM.Stdlib.Pattern do
         {literal, state, fuel}
 
       expansion ->
-        check_result_size!(size + IO.iodata_length(expansion), state, fuel)
+        result_size = size + IO.iodata_length(expansion)
+        check_result_size!(result_size, state, fuel)
+        # The result is charged when it is finished. One the fuel left cannot
+        # pay for is refused here, before the expansion is built.
+        if result_size > fuel, do: settle!(fuel - result_size, state)
         {IO.iodata_to_binary(expansion), state, fuel}
     end
   end
