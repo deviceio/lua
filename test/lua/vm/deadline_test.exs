@@ -48,8 +48,8 @@ defmodule Lua.VM.DeadlineTest do
     assert Lua.deadline(Lua.set_deadline(lua, :infinity)) == :infinity
   end
 
-  test ":timer durations are accepted" do
-    lua = Lua.set_deadline(Lua.new(), to_timeout(minute: 1))
+  test "a duration far in the future is accepted" do
+    lua = Lua.set_deadline(Lua.new(), 60_000)
     assert Lua.deadline(lua) in 59_000..60_000
   end
 

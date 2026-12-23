@@ -2634,8 +2634,8 @@ defmodule Lua.VM.Dispatcher do
        )
        when recorded <= instruction_count and instruction_count + 1 < max and
               (deadline == :infinity or
-                 (is_integer(deadline) and is_integer(instruction_count) and
-                    rem(instruction_count + 1, @deadline_stride) != 0)), do: instruction_count + 1
+                 (is_integer(deadline) and rem(instruction_count, @deadline_stride) != @deadline_stride - 1)),
+       do: instruction_count + 1
 
   defp tick(state, instruction_count, call_stack, call_depth) do
     State.tick!(sync(state, call_stack, call_depth), instruction_count)
