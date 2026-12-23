@@ -67,4 +67,26 @@ defmodule Lua.BudgetThresholdTest do
       end
     end
   end
+
+  # The top-level chunk runs on the interpreter. A callee without bytecode runs
+  # there too, which covers the interpreter's other call site.
+  for {callee, keep_bytecode?} <- [compiled: true, interpreted: false] do
+    test "a top-level call to a #{callee} function records its tick" do
+      {:ok, ast} = Lua.Parser.parse("local function f() end f() f()")
+      {:ok, proto} = Lua.Compiler.compile(ast)
+
+      proto =
+        if unquote(keep_bytecode?),
+          do: proto,
+          else: %{proto | prototypes: Enum.map(proto.prototypes, &%{&1 | bytecode: nil})}
+
+      state = %{Lua.VM.State.new() | max_instructions: 100}
+
+      assert {:ok, _, %{instruction_count: 2}} = Lua.VM.execute(proto, state)
+
+      # The call that overflows is charged too.
+      error = assert_raise Lua.VM.RuntimeError, fn -> Lua.VM.execute(proto, %{state | max_call_depth: 0}) end
+      assert error.state.instruction_count == 1
+    end
+  end
 end
