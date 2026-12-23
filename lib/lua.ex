@@ -18,6 +18,7 @@ defmodule Lua do
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Debug
   alias Lua.VM.Table
   alias Lua.VM.TypeError
   alias Lua.VM.Value
@@ -64,6 +65,16 @@ defmodule Lua do
     [:loadstring]
   ]
 
+  # All of `debug` but these is sandboxed, so that a function added to the
+  # library is closed to scripts unless it is listed here.
+  @allowed_debug ["getinfo", "traceback"]
+
+  @sandboxed_debug for name <- Enum.sort(Debug.function_names()),
+                       name not in @allowed_debug,
+                       do: [:debug, String.to_atom(name)]
+
+  @default_sandbox @default_sandbox ++ @sandboxed_debug
+
   defimpl Inspect do
     def inspect(_lua, _opts) do
       "#Lua<>"
@@ -88,6 +99,17 @@ defmodule Lua do
 
       iex> Lua.new(sandboxed: [[:os, :exit]])
 
+  Of the `debug` library only `debug.traceback` and `debug.getinfo` are left
+  callable. The others can read and replace what a host's functions captured,
+  and get past a `__metatable` lock. To allow one, name it in `:exclude`:
+
+      iex> lua = Lua.new(exclude: [[:debug, :getupvalue]])
+      iex> {[name], _lua} = Lua.eval!(lua, "local x = 1 local function f() return x end return (debug.getupvalue(f, 1))")
+      iex> name
+      "x"
+
+  `:exclude` removes entries of the sandbox list, path for path, so
+  `exclude: [[:debug]]` allows nothing: name each function.
 
   ## Options
   * `:sandboxed` - list of paths to be sandboxed, e.g. `sandboxed: [[:require], [:os, :exit]]`
