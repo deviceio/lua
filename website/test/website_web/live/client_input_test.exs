@@ -58,6 +58,37 @@ defmodule DemoWeb.ClientInputTest do
     assert byte_size(assigns(view).flash["error"]) < 100
   end
 
+  @many_statements Enum.map_join(1..1_800, " ", &"x#{rem(&1, 150)}=#{&1}")
+
+  test "a shared link to a long script keeps only part of its listing", %{conn: conn} do
+    encoded = Base.url_encode64(:zlib.gzip(@many_statements), padding: false)
+
+    {:ok, view, html} = live(conn, "/playground?source=" <> encoded, on_error: :warn)
+
+    assert Enum.sum(Enum.map(assigns(view).blocks, &length(&1.instructions))) == 500
+    assert html =~ "more instructions are not shown."
+  end
+
+  test "a page does not sit on the garbage its rendering left", %{conn: conn} do
+    encoded = Base.url_encode64(:zlib.gzip(@many_statements), padding: false)
+
+    {:ok, view, _html} = live(conn, "/playground?source=" <> encoded, on_error: :warn)
+    Process.sleep(300)
+
+    assert {:memory, bytes} = Process.info(view.pid, :memory)
+    assert bytes < 2_000_000
+  end
+
+  test "a page at rest is left alone", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/playground/hello", on_error: :warn)
+    Process.sleep(300)
+
+    :erlang.trace(view.pid, true, [:receive])
+    Process.sleep(300)
+
+    refute_received {:trace, _, :receive, DemoWeb.CollectGarbage}
+  end
+
   test "the opcode filter keeps only a short query", %{conn: conn} do
     {:ok, view, _html} = live(conn, "/reference/opcodes", on_error: :warn)
 

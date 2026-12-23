@@ -94,4 +94,30 @@ defmodule Website.LuaSandboxTest do
       assert LuaSandbox.run(~S|error("boom")|).error =~ "boom"
     end
   end
+
+  describe "the bytecode listing" do
+    defp listed(blocks), do: Enum.sum(Enum.map(blocks, &length(&1.instructions)))
+
+    test "stops after 500 instructions and says how many it left out" do
+      source = Enum.map_join(1..1_800, " ", &"x#{rem(&1, 150)}=#{&1}")
+
+      assert {:ok, chunk, blocks} = LuaSandbox.compile(source)
+      assert listed(blocks) == 500
+      assert [%{omitted: omitted}] = blocks
+      assert omitted == length(chunk.prototype.instructions) - 500
+      assert listed(LuaSandbox.run(source).bytecode) == 500
+    end
+
+    test "holds no more than 50 functions" do
+      assert {:ok, _, blocks} = LuaSandbox.compile(String.duplicate("f=function() end ", 500))
+      assert length(blocks) == 50
+      assert listed(blocks) <= 500
+    end
+
+    test "is whole for a short script" do
+      assert {:ok, chunk, [block]} = LuaSandbox.compile("return 1 + 2")
+      assert block.omitted == 0
+      assert length(block.instructions) == length(chunk.prototype.instructions)
+    end
+  end
 end
