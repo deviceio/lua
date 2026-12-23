@@ -268,47 +268,77 @@ defmodule Lua.VM.Value do
   `max_decode_nodes` budget across them.
   """
   @spec decode_list([term()], State.t()) :: [term()]
-  def decode_list(values, %State{} = state) do
-    {decoded, _walk} = Enum.map_reduce(values, {%{}, 0}, &decode_result(&1, state, &2))
-    decoded
-  end
+  def decode_list(values, %State{} = state), do: decode_results(values, state, %{}, 0)
 
-  defp decode_result(value, state, walk) do
-    decode_value(value, state, reserve_nodes!(walk, 1, state))
+  # The walk threads two values: `memo`, every table already decoded as
+  # `id => {decoded, subtree_nodes}`, and `used`, the nodes charged so far.
+  # `open` holds the tables on the current path, so it only goes down.
+  defp decode_results([], _state, _memo, _used), do: []
+
+  defp decode_results([value | rest], state, memo, used) do
+    {decoded, memo, used} = decode_value(value, state, %{}, memo, reserve_nodes!(used, 1, state))
+    [decoded | decode_results(rest, state, memo, used)]
   end
 
   # A reused table is charged its `subtree_nodes` again, so the budget counts
   # the expanded size without re-walking it.
-  defp decode_value({:tref, id} = ref, state, {memo, _nodes_used} = walk) do
+  defp decode_value({:tref, id} = ref, state, open, memo, used) do
     case memo do
-      %{^id => {decoded, subtree_nodes}} -> {decoded, reserve_nodes!(walk, subtree_nodes, state)}
-      %{^id => :in_progress} -> {ref, walk}
-      %{} -> decode_table(ref, state, walk)
+      %{^id => {decoded, subtree_nodes}} -> {decoded, memo, reserve_nodes!(used, subtree_nodes, state)}
+      %{} when is_map_key(open, id) -> {ref, memo, used}
+      %{} -> decode_table(ref, state, open, memo, used)
     end
   end
 
-  defp decode_value({:udref, _} = ref, state, walk), do: {{:userdata, State.get_userdata(state, ref)}, walk}
-  defp decode_value(value, _state, walk), do: {value, walk}
+  defp decode_value({:udref, _} = ref, state, _open, memo, used),
+    do: {{:userdata, State.get_userdata(state, ref)}, memo, used}
 
-  defp decode_table({:tref, id}, state, {memo, nodes_used}) do
+  defp decode_value(value, _state, _open, memo, used), do: {value, memo, used}
+
+  defp decode_table({:tref, id}, state, open, memo, used_before) do
     table = State.fetch_table!(state, id)
-    walk = reserve_nodes!({Map.put(memo, id, :in_progress), nodes_used}, Table.entry_count(table), state)
-    {decoded, {memo, nodes_used_after}} = Enum.map_reduce(Table.to_map(table), walk, &decode_entry(&1, state, &2))
-    {decoded, {Map.put(memo, id, {decoded, nodes_used_after - nodes_used}), nodes_used_after}}
+    used = reserve_nodes!(used_before, Table.entry_count(table), state)
+
+    case entries(Table.to_map(table)) do
+      # Nothing to share or reuse, so an empty table stays out of the memo.
+      [] ->
+        {[], memo, used}
+
+      entries ->
+        # Entries with no table or userdata value are already decoded.
+        {decoded, memo, used} =
+          if references?(entries),
+            do: decode_entries(entries, state, Map.put(open, id, true), memo, used, []),
+            else: {entries, memo, used}
+
+        {decoded, Map.put(memo, id, {decoded, used - used_before}), used}
+    end
+  end
+
+  # A decoded list is in the order `Enum` walks the map. `:maps.to_list/1` gives
+  # the same order, more cheaply, up to 32 keys, and a different one past that.
+  defp entries(map) when map_size(map) <= 32, do: :maps.to_list(map)
+  defp entries(map), do: Enum.map(map, & &1)
+
+  defp references?([{_key, {tag, _}} | _rest]) when tag in [:tref, :udref], do: true
+  defp references?([_entry | rest]), do: references?(rest)
+  defp references?([]), do: false
+
+  defp decode_entries([{key, {tag, _} = ref} | rest], state, open, memo, used, acc) when tag in [:tref, :udref] do
+    {decoded, memo, used} = decode_value(ref, state, open, memo, used)
+    decode_entries(rest, state, open, memo, used, [{key, decoded} | acc])
   end
 
   # Reuse the entry tuple when its value decodes to itself.
-  defp decode_entry({key, {tag, _} = ref}, state, walk) when tag in [:tref, :udref] do
-    {decoded, walk} = decode_value(ref, state, walk)
-    {{key, decoded}, walk}
-  end
+  defp decode_entries([entry | rest], state, open, memo, used, acc),
+    do: decode_entries(rest, state, open, memo, used, [entry | acc])
 
-  defp decode_entry(entry, _state, walk), do: {entry, walk}
+  defp decode_entries([], _state, _open, memo, used, acc), do: {:lists.reverse(acc), memo, used}
 
-  defp reserve_nodes!({memo, nodes_used}, nodes, %State{max_decode_nodes: max_decode_nodes}) do
-    case Limits.reserve_decode_nodes(nodes_used, nodes, max_decode_nodes) do
-      {:ok, nodes_used} ->
-        {memo, nodes_used}
+  defp reserve_nodes!(used, nodes, %State{max_decode_nodes: max_decode_nodes}) do
+    case Limits.reserve_decode_nodes(used, nodes, max_decode_nodes) do
+      {:ok, used} ->
+        used
 
       :exhausted ->
         raise Lua.RuntimeException,
