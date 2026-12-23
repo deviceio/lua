@@ -183,6 +183,36 @@ defmodule Lua.VM.BootstrapTest do
       assert Bootstrap.fetch(key, fn -> :again end) == :rebuilt
     end
 
+    test "reloading a module a stored closure points into rebuilds the term", %{key: key} do
+      module = Module.concat(__MODULE__, "Reloaded#{System.unique_integer([:positive])}")
+
+      define = fn version ->
+        :code.purge(module)
+        :code.delete(module)
+
+        Code.compile_quoted(
+          quote do
+            defmodule unquote(module) do
+              def closure, do: fn -> unquote(version) end
+            end
+          end
+        )
+      end
+
+      on_exit(fn ->
+        :code.purge(module)
+        :code.delete(module)
+      end)
+
+      build = fn -> %{native: module.closure()} end
+
+      define.(1)
+      assert Bootstrap.fetch(key, build).native.() == 1
+
+      define.(2)
+      assert Bootstrap.fetch(key, build).native.() == 2
+    end
+
     test "a fingerprinted module that no longer exists rebuilds instead of raising", %{key: key} do
       :persistent_term.put(key, {[{Lua.VM.NoSuchModule, <<"md5 of deleted code">>}], :stale})
 
