@@ -230,26 +230,6 @@
       issue: nil
     }
   ],
-  "pm.lua" => [
-    %{
-      lines: 277..277,
-      category: :unimplemented,
-      reason: "gsub table replacement keyed on a multi-char capture not yet implemented",
-      issue: 257
-    },
-    %{
-      lines: 280..280,
-      category: :unimplemented,
-      reason: "gsub position-capture index into a replacement table not yet implemented",
-      issue: 257
-    },
-    %{
-      lines: 283..283,
-      category: :unimplemented,
-      reason: "gsub replacement via a table __index metamethod not yet implemented",
-      issue: 257
-    }
-  ],
   "sort.lua" => [
     %{
       lines: 201..209,

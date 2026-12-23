@@ -7,9 +7,163 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
   @lazy_bomb ~S|string.rep("a", 5000), ".-.-.-.-.-.-.-.-b"|
   @greedy_bomb ~S|string.rep("a", 60), "a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"|
 
-  defp budgeted, do: Lua.new(max_instructions: 10_000, max_string_bytes: 1024 * 1024)
+  defp budgeted(opts \\ []), do: Lua.new(Keyword.merge([max_instructions: 10_000, max_string_bytes: 1024 * 1024], opts))
 
   defp eval(lua, code), do: eval(lua, code, timeout_ms: 5_000)
+
+  describe "work done before an error is charged" do
+    # Each failing call does the same scan as the call it is compared with.
+    @faults [
+      {"a malformed pattern, find", ~S|string.find(s, "a*%f")|, ~S|string.find(s, "a*")|},
+      {"a malformed pattern, match", ~S|string.match(s, "a*[")|, ~S|string.match(s, "a*")|},
+      {"a malformed pattern, gmatch", ~S|string.gmatch(s, "a*%")()|, ~S|string.gmatch(s, "a*")()|},
+      {"a malformed pattern, gsub", ~S|string.gsub(s, "a*%b", "x")|, ~S|string.gsub(s, "a*", "x")|},
+      {"an invalid capture index", ~S|string.find(s, "a*%2")|, ~S|string.find(s, "a*")|},
+      {"an invalid pattern capture", ~S|string.find(s, "a*)")|, ~S|string.find(s, "a*")|},
+      {"too many captures", ~S|string.find(s, "a*" .. string.rep("()", 33))|, ~S|string.find(s, "a*")|},
+      {"too many captures opened", ~S|string.find(s, "a*" .. string.rep("(", 33))|, ~S|string.find(s, "a*")|},
+      {"a pattern too complex", ~S|string.find(deep, "x*" .. string.rep("a?", 250))|, ~S|string.find(deep, "x*a*")|},
+      {"an unfinished capture, find", ~S|string.find(s, "a*(")|, ~S|string.find(s, "a*")|},
+      {"an unfinished capture, gmatch", ~S|string.gmatch(s, "a*(")()|, ~S|string.gmatch(s, "a*")()|},
+      {"an unfinished capture, gsub function", ~S|string.gsub(s, "a+(", function() end)|, ~S|string.gsub(s, "a+", "x")|},
+      {"an invalid capture index in a replacement", ~S|string.gsub(s, "a+", "%2")|, ~S|string.gsub(s, "a+", "x")|},
+      {"an invalid '%' in a replacement", ~S|string.gsub(s, "a+", "%x")|, ~S|string.gsub(s, "a+", "x")|},
+      {"a raising gsub callback", ~S|string.gsub(s, "a+", function() error("boom") end)|, ~S|string.gsub(s, "a+", "x")|},
+      {"an invalid replacement value", ~S|string.gsub(s, "a+", function() return {} end)|, ~S|string.gsub(s, "a+", "x")|},
+      {"a raising __index", ~S|string.gsub(s, "a+", setmetatable({}, {__index = function() error("boom") end}))|,
+       ~S|string.gsub(s, "a+", "x")|}
+    ]
+
+    defp scanning do
+      [max_instructions: 10_000]
+      |> Lua.new()
+      |> Lua.set!([:s], String.duplicate("a", 4_000))
+      |> Lua.set!([:deep], String.duplicate("x", 4_000) <> String.duplicate("a", 300))
+    end
+
+    defp charged(call) do
+      {[ok | _], lua} = Lua.eval!(scanning(), "return pcall(function() return #{call} end)")
+      {ok, lua.state.instruction_count}
+    end
+
+    for {name, failing, succeeding} <- @faults do
+      test "#{name} costs about what the same scan without it does" do
+        assert {false, failed} = charged(unquote(failing))
+        assert {true, succeeded} = charged(unquote(succeeding))
+        assert failed >= succeeded * 0.9, "failing: #{failed}, succeeding: #{succeeded}"
+      end
+
+      test "a loop over #{name} is stopped by the budget" do
+        code = "for _ = 1, 1000 do pcall(function() return #{unquote(failing)} end) end"
+
+        assert {:raised, message} = eval(scanning(), code)
+        assert message =~ "instruction budget exceeded"
+      end
+    end
+  end
+
+  describe "a result too large is charged the matching before it" do
+    # Each call passes the string ceiling at a different check.
+    @oversized [
+      {"the unmatched remainder", ~S|string.gsub(s, "b", "x")|},
+      {"a literal replacement", ~S|string.gsub(s, "a+", big)|},
+      {"an expanded replacement", ~S|string.gsub(s, "a+", "%0")|},
+      {"a callback's result", ~S|string.gsub(s, "a+", function() return big end)|},
+      {"a match kept by a table", ~S|string.gsub(s, "a+", {})|}
+    ]
+
+    for {name, call} <- @oversized do
+      test "#{name}" do
+        lua =
+          [max_instructions: 10_000, max_string_bytes: 100]
+          |> Lua.new()
+          |> Lua.set!([:s], String.duplicate("a", 4_000))
+          |> Lua.set!([:big], String.duplicate("b", 200))
+
+        {[false, message], refused} = Lua.eval!(lua, "return pcall(function() return #{unquote(call)} end)")
+        {[true], matched} = Lua.eval!(lua, ~S|return pcall(function() string.find(s, "a+") end)|)
+
+        assert message =~ "resulting string too large"
+        assert refused.state.instruction_count >= matched.state.instruction_count * 0.9
+      end
+    end
+
+    test "a callback that spent the budget reports the budget, not the size" do
+      lua = [max_instructions: 1_000, max_string_bytes: 100] |> Lua.new() |> Lua.set!([:big], String.duplicate("b", 200))
+
+      code = ~S"""
+      return pcall(string.gsub, "a", "a", function()
+        pcall(function() while true do end end)
+        return big
+      end)
+      """
+
+      assert {:ok, [false, message]} = eval(lua, code)
+      assert message =~ "instruction budget exceeded"
+    end
+  end
+
+  describe "a budget already spent" do
+    @spent_calls [
+      ~S|utf8.offset("abc", 1)|,
+      ~S|utf8.offset("abc", 2)|,
+      ~S|utf8.offset("abc", 0)|,
+      ~S|utf8.offset("abc", -1)|,
+      ~S|utf8.offset("abc", 99)|,
+      ~S|utf8.offset("", 1)|,
+      ~S|utf8.offset("", -1)|,
+      ~S|utf8.offset("é", 0, 2)|,
+      ~S|string.find("abc", "b+")|,
+      ~S|string.match("abc", "")|,
+      ~S|string.gmatch("abc", "b")|,
+      ~S|g()|,
+      ~S|string.gsub("abc", "b", "x")|,
+      ~S|string.gsub("abc", "b", "%0")|,
+      ~S|string.gsub("abc", "", "")|,
+      ~S|string.gsub("abc", "b", 5)|,
+      ~S|string.gsub("abc", "b", {})|,
+      ~S|string.gsub("abc", "b", function() end)|,
+      ~S|string.gsub("abc", "b", "x", 0)|
+    ]
+
+    for call <- @spent_calls do
+      test "#{call} reports the budget" do
+        code = """
+        local g = string.gmatch("abc", "b")
+        pcall(function() while true do end end)
+        return #{unquote(call)}
+        """
+
+        assert {:raised, message} = eval(Lua.new(max_instructions: 1_000), code)
+        assert message =~ "instruction budget exceeded"
+      end
+    end
+  end
+
+  describe "a replacement expansion the budget cannot pay for" do
+    # 200 MB from one match; the heap cap is well under it.
+    test "is refused without being built" do
+      lua =
+        [max_string_bytes: 256 * 1024 * 1024]
+        |> budgeted()
+        |> Lua.set!([:s], String.duplicate("a", 20_000))
+        |> Lua.set!([:repl], String.duplicate("%0", 10_000))
+
+      code = ~S|return pcall(string.gsub, s, "a+", repl)|
+
+      assert {:ok, [false, message]} = eval(lua, code, heap_bytes: 64 * 1024 * 1024, timeout_ms: 5_000)
+      assert message =~ "instruction budget exceeded"
+    end
+
+    test "is charged once when it can be paid for" do
+      lua = Lua.set!(Lua.new(max_instructions: 100_000), [:s], String.duplicate("a", 4_000))
+
+      {[4_000], lua} = Lua.eval!(lua, ~S|return #string.gsub(s, "a+", "%0")|)
+
+      # 4,000 bytes matched and 4,000 written, at 16 to the instruction.
+      assert lua.state.instruction_count in 500..520
+    end
+  end
 
   describe "instruction budget" do
     test "string.find bombs raise a catchable budget error" do
