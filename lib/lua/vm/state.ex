@@ -67,6 +67,10 @@ defmodule Lua.VM.State do
             # `Lua.VM.GC` refuses to collect while it is `true`. `call_stack`
             # cannot serve instead: some native callbacks see it empty.
             running: false,
+            # A reference set on the state a host callback is handed, so that an
+            # error raised from a state made from it can be told apart from one
+            # raised elsewhere. See `Lua.VM.ProtectedCall.leave_callback/3`.
+            callback_mark: nil,
             metatables: %{},
             upvalue_cells: %{},
             open_upvalues: %{},
@@ -104,6 +108,10 @@ defmodule Lua.VM.State do
             # Seeded on first draw: a seed set here would be shared by every
             # VM built from the memoized bootstrap template.
             rand_state: nil,
+            # The patterns `require` searches, `;` between them. Set by the host
+            # with `Lua.set_lua_paths/2` and out of a script's reach; empty, the
+            # default, searches no files.
+            module_paths: "",
             # Names of the modules `require` is loading. Control state: a
             # protected call that traps a failed load restores it.
             loading: %{}
@@ -121,6 +129,7 @@ defmodule Lua.VM.State do
           deadline: integer() | :infinity | :passed,
           max_table_elements: pos_integer() | :infinity,
           running: boolean(),
+          callback_mark: reference() | nil,
           metatables: map(),
           upvalue_cells: map(),
           tables: %{optional(non_neg_integer()) => Table.t()},
@@ -142,6 +151,7 @@ defmodule Lua.VM.State do
           },
           format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil,
+          module_paths: String.t(),
           loading: %{optional(binary()) => true}
         }
 
@@ -325,7 +335,7 @@ defmodule Lua.VM.State do
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           | `loading`                       |
-  | `gc`                                   |                                 |
+  | `gc`                                   | `callback_mark`                 |
 
   The collector's bookkeeping in `gc` (`young_from`, `remembered` and
   `old_cells`) describes the heap, so it travels with the heap fields.

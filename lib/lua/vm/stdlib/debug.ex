@@ -6,6 +6,9 @@ defmodule Lua.VM.Stdlib.Debug do
   that return plausible values since full debug support is not needed for
   most embedded use cases.
 
+  `Lua.new/1` sandboxes every one of these but `getinfo` and `traceback` by
+  default.
+
   ## Functions
 
   - `debug.getinfo(f [, what])` - Returns info about a function
@@ -23,6 +26,7 @@ defmodule Lua.VM.Stdlib.Debug do
 
   @behaviour Lua.VM.Stdlib.Library
 
+  alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
   alias Lua.VM.Limits
   alias Lua.VM.State
@@ -33,7 +37,18 @@ defmodule Lua.VM.Stdlib.Debug do
 
   @impl true
   def install(state) do
-    debug_table = %{
+    {tref, state} = State.alloc_table(state, functions())
+    State.set_global(state, "debug", tref)
+  end
+
+  # Every name `install/1` puts in `debug`. `Lua.new/1` builds its default
+  # sandbox from this.
+  @doc false
+  @spec function_names() :: [String.t()]
+  def function_names, do: Map.keys(functions())
+
+  defp functions do
+    %{
       "getinfo" => {:native_func, &debug_getinfo/2},
       "traceback" => {:native_func, &debug_traceback/2},
       "getmetatable" => {:native_func, &debug_getmetatable/2},
@@ -46,13 +61,54 @@ defmodule Lua.VM.Stdlib.Debug do
       "setupvalue" => {:native_func, &debug_setupvalue/2},
       "upvalueid" => {:native_func, &debug_upvalueid/2}
     }
-
-    {tref, state} = State.alloc_table(state, debug_table)
-    State.set_global(state, "debug", tref)
   end
 
-  # debug.getinfo(f [, what]) — returns table with function info
-  defp debug_getinfo([func | rest], state) do
+  # debug.getinfo(f [, what]) — returns table with function info, or nil for a
+  # level outside the stack. A level is an integer, or a float equal to one.
+  defp debug_getinfo([level | rest], state) when is_float(level) or level == :nan do
+    # The first float past the integer range is 2^63.
+    if is_float(level) and level >= -9_223_372_036_854_775_808.0 and level < 9_223_372_036_854_775_808.0 and
+         trunc(level) == level do
+      debug_getinfo([trunc(level) | rest], state)
+    else
+      raise ArgumentError,
+        function_name: "debug.getinfo",
+        arg_num: 1,
+        details: "number has no integer representation"
+    end
+  end
+
+  # The levels are the running function, its callers, the main chunk and then
+  # the host that started it. Level 0 is `getinfo` itself. A function run by
+  # `pcall` or as a callback has no frame of its own to count.
+  defp debug_getinfo([level | _], state) when is_integer(level) and level < 0, do: {[nil], state}
+
+  # Levels 1 and 2 exist on any stack. Above that, walk only as far as the
+  # level asks: measuring the whole stack costs its depth on every call.
+  defp debug_getinfo([level | rest], state) when is_integer(level) and level > 2 do
+    case Enum.drop(state.call_stack, level - 3) do
+      [] -> {[nil], state}
+      _frames -> frame_info([level | rest], state)
+    end
+  end
+
+  defp debug_getinfo([0 | rest], state), do: debug_getinfo([{:native_func, &debug_getinfo/2} | rest], state)
+
+  defp debug_getinfo([_ | _] = args, state), do: frame_info(args, state)
+
+  defp debug_getinfo([], state) do
+    {info_tref, state} =
+      State.alloc_table(state, %{
+        "source" => "=?",
+        "currentline" => -1,
+        "what" => "main",
+        "name" => nil
+      })
+
+    {[info_tref], state}
+  end
+
+  defp frame_info([func | rest], state) do
     _what = List.first(rest) || "flnStu"
 
     info =
@@ -90,18 +146,6 @@ defmodule Lua.VM.Stdlib.Debug do
       end
 
     {info_tref, state} = State.alloc_table(state, info)
-    {[info_tref], state}
-  end
-
-  defp debug_getinfo([], state) do
-    {info_tref, state} =
-      State.alloc_table(state, %{
-        "source" => "=?",
-        "currentline" => -1,
-        "what" => "main",
-        "name" => nil
-      })
-
     {[info_tref], state}
   end
 
@@ -217,24 +261,28 @@ defmodule Lua.VM.Stdlib.Debug do
   defp debug_getmetatable([], state), do: {[nil], state}
 
   # debug.setmetatable(obj, mt) — sets metatable bypassing __metatable protection
-  defp debug_setmetatable([{:tref, _} = tref, mt | _], state) do
-    mt_ref =
-      case mt do
-        nil -> nil
-        {:tref, _} = ref -> ref
-        _ -> nil
+  # The metatable is checked first and for any object, as PUC-Lua does. Only
+  # tables take one here.
+  defp debug_setmetatable([obj, mt | _], state) when is_nil(mt) or (is_tuple(mt) and elem(mt, 0) == :tref) do
+    state =
+      case obj do
+        {:tref, _} -> State.update_table(state, obj, fn table -> %{table | metatable: mt} end)
+        _ -> state
       end
 
-    state =
-      State.update_table(state, tref, fn table ->
-        %{table | metatable: mt_ref}
-      end)
-
-    {[tref], state}
+    {[obj], state}
   end
 
-  defp debug_setmetatable([obj | _], state), do: {[obj], state}
-  defp debug_setmetatable([], state), do: {[nil], state}
+  defp debug_setmetatable(args, _state) do
+    raise ArgumentError,
+      function_name: "debug.setmetatable",
+      arg_num: 2,
+      expected: "nil or table",
+      got: got_type(args)
+  end
+
+  defp got_type([_, value | _]), do: Value.type_name(value)
+  defp got_type(_), do: "no value"
 
   # debug.getupvalue(f, up) — returns the name and value of the up-th upvalue of
   # function `f`, or nil when `up` is out of range or `f` is not a Lua closure.

@@ -18,6 +18,7 @@ defmodule Lua do
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Debug
   alias Lua.VM.Table
   alias Lua.VM.TypeError
   alias Lua.VM.Value
@@ -66,6 +67,16 @@ defmodule Lua do
     [:loadstring]
   ]
 
+  # All of `debug` but these is sandboxed, so that a function added to the
+  # library is closed to scripts unless it is listed here.
+  @allowed_debug ["getinfo", "traceback"]
+
+  @sandboxed_debug for name <- Enum.sort(Debug.function_names()),
+                       name not in @allowed_debug,
+                       do: [:debug, String.to_atom(name)]
+
+  @default_sandbox @default_sandbox ++ @sandboxed_debug
+
   defimpl Inspect do
     def inspect(_lua, _opts) do
       "#Lua<>"
@@ -81,6 +92,9 @@ defmodule Lua do
 
   #{Enum.map_join(@default_sandbox, "\n", fn func -> "* `#{inspect(func)}`" end)}
 
+  Allowing `require` gives a script no access to files until the host names them
+  with `set_lua_paths/2`, and then only to modules under those patterns.
+
   To disable, use the `sandboxed` option, passing an empty list
 
       iex> Lua.new(sandboxed: [])
@@ -90,6 +104,17 @@ defmodule Lua do
 
       iex> Lua.new(sandboxed: [[:os, :exit]])
 
+  Of the `debug` library only `debug.traceback` and `debug.getinfo` are left
+  callable. The others can read and replace what a host's functions captured,
+  and get past a `__metatable` lock. To allow one, name it in `:exclude`:
+
+      iex> lua = Lua.new(exclude: [[:debug, :getupvalue]])
+      iex> {[name], _lua} = Lua.eval!(lua, "local x = 1 local function f() return x end return (debug.getupvalue(f, 1))")
+      iex> name
+      "x"
+
+  `:exclude` removes entries of the sandbox list, path for path, so
+  `exclude: [[:debug]]` allows nothing: name each function.
 
   ## Options
   * `:sandboxed` - list of paths to be sandboxed, e.g. `sandboxed: [[:require], [:os, :exit]]`
@@ -164,12 +189,22 @@ defmodule Lua do
         iex> message =~ "instruction budget exceeded"
         true
 
-    A nested call that fails has no state to return, so its instructions travel on the
-    error. They stay charged when the host function lets the error through, or raises an
-    exception that keeps the rescued one: `reraise/2`, `raise Lua.RuntimeException, e`, or
-    any exception with the rescued one in an `:original` field. An exception built from
-    nothing but a message carries no count, and the instructions the failed call ran are
-    dropped. So are they when the host function rescues the error and returns.
+    A nested call that fails has no state to return, so its instructions and the changes it
+    made travel on the error. They are kept when the host function lets the error through,
+    or raises an exception that keeps the rescued one: `reraise/2`,
+    `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
+    field. A table the failed code raised as its error value is then there for the script's
+    `pcall` or for the host to decode. An exception built from nothing but a message carries
+    neither, and the instructions and changes of the failed call are dropped. So are they
+    when the host function rescues the error and returns.
+
+    To rescue the error and hand its value on yourself, use `call_function/3`, which
+    returns the state the value belongs to. A table, function or userdata in an error value
+    from `call_function!/3` belongs to no state the host function holds, on its own or
+    inside another value such as `{[nil, e.value], lua}`. Handing it back with that state
+    is not reliably rejected: the next one made, by the script or by the host, can take the
+    same id, and the script then sees that unrelated value as the error. The host function
+    does not have to create anything for this to happen.
 
     The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
     later, use the state an evaluation returned. A state kept from inside a callback and
@@ -504,11 +539,33 @@ defmodule Lua do
   Sets the path patterns that the VM will look in when requiring Lua scripts. For example,
   if you store Lua files in your application's priv directory:
 
-      #iex> lua = Lua.new(exclude: [[:package], [:require]])
-      #iex> Lua.set_lua_paths(lua, ["myapp/priv/lua/?.lua", "myapp/lua/?/init.lua"])
+      iex> lua = Lua.new(exclude: [[:package], [:require]])
+      iex> lua = Lua.set_lua_paths(lua, ["myapp/priv/lua/?.lua", "myapp/lua/?/init.lua"])
+      iex> {[path], _lua} = Lua.eval!(lua, "return package.path")
+      iex> path
+      "myapp/priv/lua/?.lua;myapp/lua/?/init.lua"
 
   Now you can use the [Lua require](https://www.lua.org/pil/8.1.html) function to import
   these scripts
+
+  ## What a script can reach
+
+  These patterns are the only places `require` looks for files. Without a call
+  to this function it finds no file at all, and only the standard libraries and
+  `package.preload` can be required. A script cannot widen the search: it reads
+  its copy of the patterns in `package.path`, and assigning that, `package.cpath`
+  or the whole `package` table changes nothing about where `require` looks.
+
+  A module name is turned into a file path by replacing each `.` with `/` and
+  putting the result where the pattern has `?`. A name with a `/`, a `\\` or a
+  NUL byte, or with an empty part (a leading, trailing or doubled `.`), matches
+  no file, so no name leads out of the directory a pattern names. Symlinks
+  inside those directories are followed, wherever they point.
+
+  Choose the patterns with that in mind: every file they can match is one a
+  script can run, and a file that fails to parse is quoted in the error the
+  script receives. `"?.lua"` offers every `.lua` file under the current
+  directory.
 
   > #### Warning {: .warning}
   > In order to use `Lua.set_lua_paths/2`, the following functions cannot be sandboxed:
@@ -523,7 +580,10 @@ defmodule Lua do
   end
 
   def set_lua_paths(%__MODULE__{} = lua, paths) when is_binary(paths) do
-    set!(lua, ["package", "path"], paths)
+    # The copy scripts read. It raises when `package` is sandboxed.
+    lua = set!(lua, ["package", "path"], paths)
+
+    %{lua | state: %{lua.state | module_paths: paths}}
   end
 
   @doc """
@@ -846,7 +906,7 @@ defmodule Lua do
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
-    ProtectedCall.keep_tally(wrapper, exception, state)
+    ProtectedCall.carry_over(wrapper, exception, state)
   end
 
   # Takes the VM state off an exception on its way out of a call on `state`. A
@@ -857,13 +917,16 @@ defmodule Lua do
 
   # Raised by a host function or `load` inside a nested evaluation: the error is
   # still inside the running script, and an enclosing `pcall` continues with the
-  # writes on its `:state`. The outermost call takes the state off.
-  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true}}), do: exception
+  # writes of this one. The host can keep the exception and raise it anywhere,
+  # so the state goes where only `ProtectedCall.leave_callback/3` adopts it.
+  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true} = state}) do
+    ProtectedCall.carry_over(ProtectedCall.strip_outer_state(exception), exception, state)
+  end
 
   # An exception that is already host-facing keeps its type, but not the VM
   # state the executor put on it.
   defp pass_through(exception, %__MODULE__{state: state}) do
-    ProtectedCall.keep_tally(ProtectedCall.strip_state(exception), exception, state)
+    ProtectedCall.carry_over(ProtectedCall.strip_state(exception), exception, state)
   end
 
   # Internal-namespace prefixes whose frames are noise to a Lua program
@@ -1046,14 +1109,14 @@ defmodule Lua do
   defp finish_call(%__MODULE__{} = lua, {:error, %module{} = e, new_state})
        when module in [Lua.RuntimeException, Lua.CompilerException] do
     # A host function that raises this again must not lose the instruction tally.
-    error = ProtectedCall.keep_tally(strip_for(e, lua.state), e, lua.state)
-    {:error, error, %{lua | state: ProtectedCall.unwind(new_state, e)}}
+    error = ProtectedCall.carry_over(strip_for(e, lua.state), e, lua.state)
+    finish_error(lua, error, ProtectedCall.unwind(new_state, e))
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
     # A host exception carries no `:state`, so the callee's writes and tally
     # are recovered here.
-    {:error, wrap_error(e, lua), %{lua | state: ProtectedCall.unwind(new_state, e)}}
+    finish_error(lua, wrap_error(e, lua), ProtectedCall.unwind(new_state, e))
   end
 
   # Defensive: every `resolve_and_call/3` error path yields an exception today.
@@ -1063,6 +1126,12 @@ defmodule Lua do
     exception = Lua.RuntimeException.exception(RuntimeError.exception(value: reason))
     {:error, exception, %{lua | state: new_state}}
   end
+
+  defp finish_error(%__MODULE__{} = lua, %{value: value} = error, state) do
+    {:error, %{error | value: ProtectedCall.resolvable(value, state)}, %{lua | state: state}}
+  end
+
+  defp finish_error(%__MODULE__{} = lua, error, state), do: {:error, error, %{lua | state: state}}
 
   # Resolves `name`/`func` to a callable and invokes it under protection.
   # Returns the raw `{:ok, results, new_state} | {:error, exception | reason,
@@ -1901,21 +1970,28 @@ defmodule Lua do
     wrapped =
       {:native_func,
        fn args, state when args !== mark and args !== size ->
-         lua = %{wrap(state) | measured: FunctionSize.hint(func, size)}
+         # Marks the state this call hands out, and so every state made from it,
+         # for `ProtectedCall.leave_callback/3`.
+         callback_mark = make_ref()
+         lua = %{wrap(%{state | callback_mark: callback_mark}) | measured: FunctionSize.hint(func, size)}
 
-         case func.(args, lua) do
-           {:error, reason, %__MODULE__{} = returned_lua} ->
-             raise RuntimeError, value: reason, state: returned_lua.state
+         try do
+           case func.(args, lua) do
+             {:error, reason, %__MODULE__{} = returned_lua} ->
+               raise RuntimeError, value: reason, state: returned_lua.state
 
-           {value, %__MODULE__{} = lua} ->
-             value = List.wrap(value)
-             validate_encoded!(value, function_name, scope)
-             {value, lua.state}
+             {value, %__MODULE__{} = lua} ->
+               value = List.wrap(value)
+               validate_encoded!(value, function_name, scope)
+               {value, %{lua.state | callback_mark: state.callback_mark}}
 
-           value ->
-             value = List.wrap(value)
-             validate_encoded!(value, function_name, scope)
-             {value, state}
+             value ->
+               value = List.wrap(value)
+               validate_encoded!(value, function_name, scope)
+               {value, state}
+           end
+         rescue
+           e -> reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
          end
        end}
 
