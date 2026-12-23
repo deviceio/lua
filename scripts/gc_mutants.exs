@@ -84,7 +84,7 @@ defmodule GCMutants do
      "%{state | tables: Map.put(state.tables, id, updated)}", 1},
     {"barrier bypassed: table_newindex, no __newindex", @executor, "State.put_table(state, id, updated)",
      "%{state | tables: Map.put(state.tables, id, updated)}", 2},
-    {"barrier bypassed: update_table", @state, "    put_table(state, id, fun.(Map.fetch!(state.tables, id)))",
+    {"barrier bypassed: update_table", @state, "    put_table(state, id, fun.(fetch_table!(state, id)))",
      "    %{state | tables: Map.update!(state.tables, id, fun)}", 0},
     {"barrier bypassed: table.sort", @table, "{[], State.put_table(state, id, updated)}",
      "{[], %{state | tables: Map.put(state.tables, id, updated)}}", 0},

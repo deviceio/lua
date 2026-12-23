@@ -4,6 +4,12 @@ defmodule Lua.VM.GCWriteSitesTest do
   an old object point at a young one. `Lua.VM.State.put_table/3` is that write
   barrier. This test reads the source of `lib/` and fails when code replaces one of
   the fields the barrier protects anywhere else.
+
+  It reads syntax and knows nothing about values, so it sees a write only where
+  the field name is written out next to it. It does not see a write made through
+  `apply/3`, through an alias or import of `Map`, with a key held in a variable (or
+  a map or keyword list built elsewhere and then merged, or unquoted), through
+  `Access.key/1`, or by building a whole struct.
   """
   use ExUnit.Case, async: true
 
@@ -30,8 +36,8 @@ defmodule Lua.VM.GCWriteSitesTest do
 
   @collector "lua/vm/gc.ex"
 
-  # Calls whose second argument names the field they replace.
-  @map_writers [:put, :replace, :replace!, :update, :update!, :merge]
+  # `Map` calls whose second argument names the field they replace.
+  @map_writers [:put, :replace, :replace!, :replace_lazy, :update, :update!, :get_and_update, :get_and_update!]
 
   test "every write to the heap goes through the write barrier" do
     violations =
@@ -79,6 +85,10 @@ defmodule Lua.VM.GCWriteSitesTest do
       def piped(state), do: state |> Map.replace!(:gc_young_from, 0)
       def nested(state), do: put_in(state.gc.major_at, 0)
       defp access(state) when is_map(state), do: update_in(state.tables, & &1)
+      def erlang(state), do: :maps.put(:userdata, %{}, state)
+      def merged(state), do: Map.merge(state, %{gc_young_from: 0})
+      def banged(state), do: struct!(state, gc_remembered: %{})
+      def lenient(state), do: state |> struct(%{gc: nil})
       def harmless(state), do: %{state | call_depth: state.tables}
     end
     """
@@ -90,7 +100,11 @@ defmodule Lua.VM.GCWriteSitesTest do
                gc_remembered: :put,
                gc_young_from: :piped,
                gc: :nested,
-               tables: :access
+               tables: :access,
+               userdata: :erlang,
+               gc_young_from: :merged,
+               gc_remembered: :banged,
+               gc: :lenient
              )
   end
 
@@ -123,13 +137,28 @@ defmodule Lua.VM.GCWriteSitesTest do
       {{:., meta, [{:__aliases__, _, [:Map]}, call]}, _, [_, field | _]} when call in @map_writers and is_atom(field) ->
         [{field, meta[:line]}]
 
-      {macro, meta, [path | _]} when macro in [:put_in, :update_in] ->
+      # `:maps` takes the key first.
+      {{:., meta, [:maps, call]}, _, [field | _]} when call in [:put, :update] and is_atom(field) ->
+        [{field, meta[:line]}]
+
+      {{:., meta, [{:__aliases__, _, [:Map]}, :merge]}, _, [_, changes | _]} ->
+        named(changes, meta)
+
+      {struct, meta, [_, changes]} when struct in [:struct, :struct!] ->
+        named(changes, meta)
+
+      {macro, meta, [path | _]} when macro in [:put_in, :update_in, :get_and_update_in] ->
         for field <- path_fields(path), do: {field, meta[:line]}
 
       _ ->
         []
     end)
   end
+
+  # The fields of a map or keyword list written out at the call.
+  defp named({:%{}, _, pairs}, meta), do: named(pairs, meta)
+  defp named(pairs, meta) when is_list(pairs), do: for({field, _} <- pairs, is_atom(field), do: {field, meta[:line]})
+  defp named(_, _), do: []
 
   defp unpipe(ast) do
     Macro.prewalk(ast, fn
