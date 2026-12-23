@@ -1070,8 +1070,8 @@ defmodule Lua do
   # it keeps charging the running evaluation's tally and depth, so a script
   # cannot reset its own budget through a callback.
   defp charge_and_call(function, args, %State{max_instructions: :infinity, max_call_depth: :infinity} = state) do
-    {results, new_state} = call_uncharged(function, args, State.enter_host(%{state | running: true}))
-    {:ok, results, State.exit_host(%{new_state | running: state.running}, state)}
+    {results, new_state} = call_uncharged(function, args, %{state | running: true})
+    {:ok, results, %{new_state | running: state.running}}
   rescue
     e -> {:error, e, %{recover_state(e, state) | running: state.running}}
   end
@@ -1080,8 +1080,8 @@ defmodule Lua do
     entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
 
     try do
-      {results, new_state} = call_uncharged(function, args, entry |> State.charge_call!() |> State.enter_host())
-      {:ok, results, State.exit_host(%{new_state | call_depth: entry.call_depth, running: running}, entry)}
+      {results, new_state} = call_uncharged(function, args, State.charge_call!(entry))
+      {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
     end
@@ -1142,10 +1142,10 @@ defmodule Lua do
 
   # Automatic collection, for a state made with `gc: :auto`. Only the host entry
   # points call this, as they hand the state back: `Lua.VM.execute/2` is not one,
-  # because `require` re-enters it. While Lua is running `entry_depth` is above
-  # zero and nothing happens. `keep` is what the host is left holding from this
+  # because `require` re-enters it. While Lua is running `running` is true and
+  # nothing happens. `keep` is what the host is left holding from this
   # call.
-  defp collect_after_call(%State{entry_depth: 0, gc: %{auto?: true}} = state, keep),
+  defp collect_after_call(%State{running: false, gc: %{auto?: true}} = state, keep),
     do: GC.collect(state, keep, :auto, :automatic)
 
   defp collect_after_call(%State{} = state, _keep), do: state

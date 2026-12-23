@@ -586,7 +586,7 @@ defmodule Lua.VM.GCTest do
 
       lua = Lua.gc(lua, mode: :major)
       {:error, _, lua} = Lua.call_function(lua, [:f], [])
-      assert lua.state.entry_depth == 0
+      assert lua.state.running == false
 
       assert_minor_keeps_live(lua)
       lua = Lua.gc(lua, mode: :minor)
@@ -632,7 +632,7 @@ defmodule Lua.VM.GCTest do
     {_, lua} = Lua.eval!(Lua.new(), "function boom() error('x') end")
     {[false, _], lua} = Lua.eval!(lua, "return pcall(boom)")
     {:error, _, lua} = Lua.call_function(lua, [:boom], [])
-    assert lua.state.entry_depth == 0
+    assert lua.state.running == false
     assert %Lua{} = Lua.gc(lua, mode: :major)
   end
 

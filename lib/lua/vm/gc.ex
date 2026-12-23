@@ -49,7 +49,7 @@ defmodule Lua.VM.GC do
   Live registers are threaded through the executor and dispatcher as loop
   parameters, not stored in `%State{}`. A sweep while Lua frames are active
   would not see them and would free live tables. `collect/3` therefore only
-  runs when no host entry point is in progress (`entry_depth` is zero) —
+  runs when no host entry point is in progress (`running` is false) —
   i.e. between top-level evaluations — and raises otherwise, including from
   an Elixir callback that Lua is running. This is also why in-Lua
   `collectgarbage("collect")` stays a no-op.
@@ -92,7 +92,7 @@ defmodule Lua.VM.GC do
   @spec collect(State.t(), [term()], mode(), trigger()) :: State.t()
   def collect(state, keep, mode, trigger \\ :explicit)
 
-  def collect(%State{entry_depth: depth}, _keep, _mode, _trigger) when depth > 0 do
+  def collect(%State{running: true}, _keep, _mode, _trigger) do
     raise ArgumentError, "Lua.gc/2 must not be called while Lua code is running"
   end
 

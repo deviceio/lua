@@ -24,9 +24,6 @@ defmodule Lua.VM.State do
             # default) means no limit. See `check_call_depth!/1`.
             call_depth: 0,
             max_call_depth: :infinity,
-            # `Lua.VM.GC` refuses to collect while host entry points are active.
-            # `call_stack` cannot replace this count: some native callbacks see it empty.
-            entry_depth: 0,
             # Ceiling for any single string the VM will build (`..` and the
             # string-building stdlib functions). Defaults to the practical
             # bound in `Lua.VM.Limits`. Embedders running the VM under a
@@ -55,6 +52,8 @@ defmodule Lua.VM.State do
             # A host callback re-entering Lua sees it and keeps charging the
             # running evaluation's budget; a call made with it `false` is a
             # new top-level evaluation and starts from a fresh budget.
+            # `Lua.VM.GC` refuses to collect while it is `true`. `call_stack`
+            # cannot serve instead: some native callbacks see it empty.
             running: false,
             metatables: %{},
             upvalue_cells: %{},
@@ -96,7 +95,6 @@ defmodule Lua.VM.State do
           call_stack: list(),
           call_depth: non_neg_integer(),
           max_call_depth: pos_integer() | :infinity,
-          entry_depth: non_neg_integer(),
           max_string_bytes: pos_integer() | :infinity,
           max_decode_nodes: pos_integer() | :infinity,
           max_instructions: pos_integer() | :infinity,
@@ -250,7 +248,7 @@ defmodule Lua.VM.State do
 
   | kept from `raised` (heap)              | restored from `entry` (control) |
   |----------------------------------------|---------------------------------|
-  | `tables`, `table_next_id`              | `call_stack`, `call_depth`, `entry_depth` |
+  | `tables`, `table_next_id`              | `call_stack`, `call_depth`        |
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           |                                 |
@@ -401,22 +399,6 @@ defmodule Lua.VM.State do
   def update_table(state, {:tref, id}, fun) do
     put_table(state, id, fun.(fetch_table!(state, id)))
   end
-
-  @doc """
-  Marks `state` as running Lua code for a host entry point.
-
-  `Lua.VM.GC` refuses to collect while any entry is in progress. Pair each
-  call with `exit_host/2` on the success path. The error path needs no
-  pair: `unwind_to/2` restores `entry_depth` from the pre-call state.
-  """
-  @spec enter_host(t()) :: t()
-  def enter_host(%__MODULE__{entry_depth: depth} = state), do: %{state | entry_depth: depth + 1}
-
-  @doc """
-  Restores the `entry_depth` of `entry` onto `state` after a host entry point returns.
-  """
-  @spec exit_host(t(), t()) :: t()
-  def exit_host(%__MODULE__{} = state, %__MODULE__{entry_depth: depth}), do: %{state | entry_depth: depth}
 
   @doc """
   Stores `table` under `id`, recording the write for `Lua.VM.GC`.

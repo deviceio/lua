@@ -271,7 +271,7 @@ defmodule Lua.VM.GCAutoTest do
       assert {:error, exception, lua} = Lua.call_function(lua, :fail, [])
       assert Lua.decode!(lua, exception.value) == [{"code", 7}]
       assert tables(lua) <= before + 3
-      assert lua.state.entry_depth == 0
+      assert lua.state.running == false
       assert {[1], _} = Lua.eval!(lua, "return 1")
     end
 
@@ -287,7 +287,7 @@ defmodule Lua.VM.GCAutoTest do
       for name <- [:spin, :deep] do
         assert {:error, _, lua} = Lua.call_function(lua, name, [])
         assert lua.state.call_depth == 0
-        assert lua.state.entry_depth == 0
+        assert lua.state.running == false
         assert {[2], _} = Lua.eval!(lua, "local t = {1, 2} return #t")
       end
     end
@@ -337,7 +337,7 @@ defmodule Lua.VM.GCAutoTest do
       {_, lua} = Lua.eval!(lua, "local t = {} shared[2] = {2} rollback() extra = {3}")
 
       assert {[1, 3], lua} = Lua.eval!(major(lua), "return shared[1][1], extra[1]")
-      assert lua.state.entry_depth == 0
+      assert lua.state.running == false
     end
   end
 

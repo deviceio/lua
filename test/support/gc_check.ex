@@ -275,6 +275,6 @@ defmodule Lua.GCCheck do
     }
   end
 
-  defp minor_inside(%State{entry_depth: depth} = s, keep),
-    do: %{GC.collect(%{s | entry_depth: 0}, [keep], :minor) | entry_depth: depth}
+  defp minor_inside(%State{running: running} = s, keep),
+    do: %{GC.collect(%{s | running: false}, [keep], :minor) | running: running}
 end
