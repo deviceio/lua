@@ -44,4 +44,54 @@ defmodule Website.LuaSandboxTest do
 
     refute_receive {:EXIT, _pid, _reason}, 100
   end
+
+  describe "what a run hands back as text" do
+    # Each of these holds one large string many times over: cheap for the
+    # script, but larger than the worker's memory if converted all at once.
+    test "printing many references to a large string truncates the output" do
+      result =
+        LuaSandbox.run("""
+        local s = string.rep("x", 1000000)
+        local t = {}
+        for i = 1, 100 do t[i] = s end
+        print("before")
+        print(table.unpack(t))
+        """)
+
+      assert result.status == :ok
+      assert result.output == "before\n… output truncated"
+    end
+
+    test "returned values share one limit" do
+      result =
+        LuaSandbox.run("""
+        local s = string.rep("x", 5000)
+        local t = {}
+        for i = 1, 2000 do t[i] = s end
+        return table.unpack(t)
+        """)
+
+      assert result.status == :ok
+      assert List.last(result.returns) == "… output truncated"
+      assert Enum.sum(Enum.map(result.returns, &byte_size/1)) <= 1_000_100
+    end
+
+    test "a large error value is cut" do
+      result = LuaSandbox.run(~S|error(string.rep("é", 500000))|)
+
+      assert result.status == :error
+      assert byte_size(result.error) < 11_000
+      assert String.valid?(result.error)
+      assert String.ends_with?(result.error, "… error truncated")
+    end
+
+    test "short output, returns and errors are unchanged" do
+      result = LuaSandbox.run(~S|print(1, "two", nil, 3.0) return 4, "five"|)
+
+      assert result.output == "1\ttwo\tnil\t3.0"
+      assert result.returns == ["4", ~S|"five"|]
+
+      assert LuaSandbox.run(~S|error("boom")|).error =~ "boom"
+    end
+  end
 end
