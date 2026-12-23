@@ -27,7 +27,7 @@ the dominant testing framework in the Lua ecosystem. It exercises:
 The shape of `luassert/assertions.lua` — `local assert = require('luassert.assert')`,
 followed by many `local function` definitions, followed by
 `assert:register(...)` — is what surfaced the bug fixed in
-[#244](https://github.com/tv-labs/lua/issues/244).
+[#244](https://github.com/deviceio/lua/issues/244).
 
 ## Layout
 

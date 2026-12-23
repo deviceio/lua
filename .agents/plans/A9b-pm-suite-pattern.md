@@ -170,7 +170,7 @@ end
 
 ## What changed
 
-PR: [#190](https://github.com/tv-labs/lua/pull/190)
+PR: [#190](https://github.com/deviceio/lua/pull/190)
 
 Files touched:
 - `lib/lua/vm/stdlib/pattern.ex` — six pattern-engine fixes (state-

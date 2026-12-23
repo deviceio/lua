@@ -200,4 +200,4 @@ Suite delta: 5/24 ready → 6/24 ready. New ready file: `tpack.lua`.
 
 Test count delta: 1585 → 1626 (+41 unit tests). All passing.
 
-PR: tv-labs/lua#217.
+PR: deviceio/lua#217.

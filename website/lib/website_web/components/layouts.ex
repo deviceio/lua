@@ -77,7 +77,7 @@ defmodule DemoWeb.Layouts do
         <div class="flex-1" />
 
         <a
-          href="https://github.com/tv-labs/lua"
+          href="https://github.com/deviceio/lua"
           target="_blank"
           class="btn btn-ghost btn-sm font-medium hidden sm:inline-flex"
         >
@@ -160,7 +160,7 @@ defmodule DemoWeb.Layouts do
               </.link>
             </li>
             <li><a href="https://hexdocs.pm/lua" target="_blank">Docs</a></li>
-            <li><a href="https://github.com/tv-labs/lua" target="_blank">GitHub</a></li>
+            <li><a href="https://github.com/deviceio/lua" target="_blank">GitHub</a></li>
             <li class="menu-title pt-3 pb-1 text-[10px] uppercase tracking-[0.12em]">
               Theme
             </li>
@@ -263,7 +263,7 @@ defmodule DemoWeb.Layouts do
             </li>
             <li>
               <a
-                href="https://github.com/tv-labs/lua/blob/main/CHANGELOG.md"
+                href="https://github.com/deviceio/lua/blob/main/CHANGELOG.md"
                 target="_blank"
                 class="text-base-content/70 hover:text-primary"
               >
@@ -272,7 +272,7 @@ defmodule DemoWeb.Layouts do
             </li>
             <li>
               <a
-                href="https://github.com/tv-labs/lua/blob/main/ROADMAP.md"
+                href="https://github.com/deviceio/lua/blob/main/ROADMAP.md"
                 target="_blank"
                 class="text-base-content/70 hover:text-primary"
               >
@@ -284,7 +284,7 @@ defmodule DemoWeb.Layouts do
           <.footer_section title="Community">
             <li>
               <a
-                href="https://github.com/tv-labs/lua"
+                href="https://github.com/deviceio/lua"
                 target="_blank"
                 class="text-base-content/70 hover:text-primary"
               >
@@ -293,7 +293,7 @@ defmodule DemoWeb.Layouts do
             </li>
             <li>
               <a
-                href="https://github.com/tv-labs/lua/issues"
+                href="https://github.com/deviceio/lua/issues"
                 target="_blank"
                 class="text-base-content/70 hover:text-primary"
               >

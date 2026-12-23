@@ -1197,17 +1197,17 @@ API is intended to be stable. Please report any regressions before final.
 - Upgrade to Luerl 1.4.1
 - Tables must now be explicitly decoded when receiving as arguments `deflua` and other Elixir callbacks
 
-[1.1.0]: https://github.com/tv-labs/lua/compare/v1.0.2...v1.1.0
-[1.0.2]: https://github.com/tv-labs/lua/compare/v1.0.1...v1.0.2
-[1.0.1]: https://github.com/tv-labs/lua/compare/v1.0.0...v1.0.1
-[1.0.0]: https://github.com/tv-labs/lua/compare/v0.4.0...v1.0.0
-[1.0.0-rc.3]: https://github.com/tv-labs/lua/compare/v1.0.0-rc.2...v1.0.0-rc.3
-[1.0.0-rc.2]: https://github.com/tv-labs/lua/compare/v1.0.0-rc.1...v1.0.0-rc.2
-[1.0.0-rc.1]: https://github.com/tv-labs/lua/compare/v1.0.0-rc.0...v1.0.0-rc.1
-[1.0.0-rc.0]: https://github.com/tv-labs/lua/compare/v0.4.0...v1.0.0-rc.0
-[0.4.0]: https://github.com/tv-labs/lua/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/tv-labs/lua/compare/v0.2.1...v0.3.0
-[0.2.1]: https://github.com/tv-labs/lua/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/tv-labs/lua/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/tv-labs/lua/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/tv-labs/lua/compare/v0.0.22...v0.1.0
+[1.1.0]: https://github.com/deviceio/lua/compare/v1.0.2...v1.1.0
+[1.0.2]: https://github.com/deviceio/lua/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/deviceio/lua/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/deviceio/lua/compare/v0.4.0...v1.0.0
+[1.0.0-rc.3]: https://github.com/deviceio/lua/compare/v1.0.0-rc.2...v1.0.0-rc.3
+[1.0.0-rc.2]: https://github.com/deviceio/lua/compare/v1.0.0-rc.1...v1.0.0-rc.2
+[1.0.0-rc.1]: https://github.com/deviceio/lua/compare/v1.0.0-rc.0...v1.0.0-rc.1
+[1.0.0-rc.0]: https://github.com/deviceio/lua/compare/v0.4.0...v1.0.0-rc.0
+[0.4.0]: https://github.com/deviceio/lua/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/deviceio/lua/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/deviceio/lua/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/deviceio/lua/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/deviceio/lua/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/deviceio/lua/compare/v0.0.22...v0.1.0

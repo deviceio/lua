@@ -57,7 +57,7 @@
 
   <!-- Bottom row: github URL on left, Device.io attribution on right -->
   <text x="72" y="592" font-family="Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="500" fill="#71717a">
-    github.com/tv-labs/lua
+    github.com/deviceio/lua
   </text>
 
   <image href="device-io-logo-dark.svg" x="1016" y="572" width="112" height="28" />

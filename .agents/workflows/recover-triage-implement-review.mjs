@@ -9,7 +9,7 @@ export const meta = {
 }
 
 const CONV = `
-REPO: tv-labs/lua — an embedded Lua 5.3 VM written in Elixir. Working dir is a
+REPO: deviceio/lua — an embedded Lua 5.3 VM written in Elixir. Working dir is a
 git worktree off 'main'. Use the gh CLI (authenticated as davydog187).
 
 WORKTREE ISOLATION (CRITICAL): you run in an ISOLATED git worktree under
@@ -178,7 +178,7 @@ const results = await pipeline(
 
 You are ${finishMode ? 'FINISHING an interrupted issue' : 'implementing a fix for ONE issue end-to-end'} and ${finishMode ? 'opening its PR' : 'opening a PR'}.
 
-Issue: #${issue.num}. Read it: \`gh issue view ${issue.num} --repo tv-labs/lua\`.
+Issue: #${issue.num}. Read it: \`gh issue view ${issue.num} --repo deviceio/lua\`.
 Plan id: ${issue.planId}. Branch: ${issue.branch}.
 
 Directive:
@@ -214,8 +214,8 @@ You are an independent reviewer running the equivalent of /review on an open PR.
 Be rigorous and skeptical.
 
 PR #${impl.prNumber} for issue #${issue.num} on branch ${impl.branch}.
-  gh pr view ${impl.prNumber} --repo tv-labs/lua
-  gh pr diff ${impl.prNumber} --repo tv-labs/lua
+  gh pr view ${impl.prNumber} --repo deviceio/lua
+  gh pr diff ${impl.prNumber} --repo deviceio/lua
 Read surrounding context from the repo at /Users/dave/code/tvlabs/lua as needed.
 Also read any existing review comments to avoid duplicating them.
 
@@ -227,7 +227,7 @@ plan-id in source/tests/comments; no Co-Authored-By; body has 'Closes #${issue.n
 — convention violations are blockers; SIMPLIFICATION (dead code, duplication).
 ${impl.draft ? 'NOTE: this PR is a DRAFT (fix not landed green) — focus on whether the investigation/skip is sound and what is needed to finish.\n' : ''}
 Post a concise review summary to the PR:
-  gh pr comment ${impl.prNumber} --repo tv-labs/lua --body "<your review markdown>"
+  gh pr comment ${impl.prNumber} --repo deviceio/lua --body "<your review markdown>"
 
 Return structured findings (only real, actionable ones; empty array if clean).`,
       { label: `review:${issue.label}`, phase: 'Review', schema: REVIEW_SCHEMA },
@@ -270,7 +270,7 @@ Rules:
 - Re-validate: mix format, mix compile --warnings-as-errors, mix test, and
   mix test test/lua53_suite_test.exs --only lua53. Never push red tests to a ready PR.
 - Commit (subsystem scope, no plan id, no Co-Authored-By). Push to origin ${issue.branch}.
-- If the PR was a draft and is now fully green, you may 'gh pr ready ${review.prNumber} --repo tv-labs/lua'.
+- If the PR was a draft and is now fully green, you may 'gh pr ready ${review.prNumber} --repo deviceio/lua'.
 - DO NOT MERGE.
 
 Return the structured result.`,

@@ -209,7 +209,7 @@ delta in the PR body.
 
 ## What changed
 
-PR: [#274](https://github.com/tv-labs/lua/pull/274)
+PR: [#274](https://github.com/deviceio/lua/pull/274)
 
 Files touched:
 

@@ -110,7 +110,7 @@ Re-verified on main on 2026-05-07: the repro above still fails.
 
 ## What changed
 
-PR: https://github.com/tv-labs/lua/pull/212
+PR: https://github.com/deviceio/lua/pull/212
 
 Files touched:
 

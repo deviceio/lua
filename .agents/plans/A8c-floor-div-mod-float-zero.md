@@ -105,7 +105,7 @@ still raise.
 
 ## What changed
 
-PR: [#211](https://github.com/tv-labs/lua/pull/211)
+PR: [#211](https://github.com/deviceio/lua/pull/211)
 
 Files touched:
 

@@ -700,7 +700,7 @@ checking the change against the diff. Set the heading
 to `## [X.Y.Z] - YYYY-MM-DD` with the agreed version and today's date (ISO),
 keep an empty `## [Unreleased]` above it with no subsections or entries, and add
 the compare link at the bottom:
-`[X.Y.Z]: https://github.com/tv-labs/lua/compare/vPREV...vX.Y.Z`.
+`[X.Y.Z]: https://github.com/deviceio/lua/compare/vPREV...vX.Y.Z`.
 Run `mix docs --warnings-as-errors`; the changelog is part of the docs.
 
 ### 6c. The release PR
@@ -729,7 +729,7 @@ section so there is one source of truth, in this order:
    treat `MEMBER`, `OWNER` and `COLLABORATOR` as the team, and thank the rest
    (`CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `NONE`), marking first
    contributions. Do not guess a handle from a name.
-5. The **full changelog link**: `https://github.com/tv-labs/lua/compare/vPREV...vX.Y.Z`.
+5. The **full changelog link**: `https://github.com/deviceio/lua/compare/vPREV...vX.Y.Z`.
 
 The changelog's `#...` links do not work in a release body, so point them at
 the changelog page on hexdocs or drop them.

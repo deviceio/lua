@@ -26,7 +26,7 @@
 # ---------------------------------------------------------------------------
 # How to run
 # ---------------------------------------------------------------------------
-# Inside any project that has `lua` as a dependency -- including the tv-labs/lua
+# Inside any project that has `lua` as a dependency -- including the deviceio/lua
 # repo itself, where `mix run` benches your working tree directly:
 #
 #     mix run benchmarks/encode_decode.exs

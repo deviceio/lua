@@ -117,7 +117,7 @@ introduced by this change:
 
 ## What changed
 
-PR: [#215](https://github.com/tv-labs/lua/pull/215)
+PR: [#215](https://github.com/deviceio/lua/pull/215)
 
 Files touched:
 

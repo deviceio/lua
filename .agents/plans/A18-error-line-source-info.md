@@ -274,7 +274,7 @@ but a substantial improvement for anyone reading the failure output.
 
 ## What changed
 
-PR: [#214](https://github.com/tv-labs/lua/pull/214)
+PR: [#214](https://github.com/deviceio/lua/pull/214)
 
 Files touched:
 

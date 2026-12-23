@@ -43,7 +43,7 @@ compiled callee and the stack-trace section of any
 compiled-to-compiled call chain will silently truncate to the
 caller of `Dispatcher.execute/3-4`. The current B5a-v2 PR ships
 the missing frames as a known gap so the perf win can land first.
-See [PR #237 review summary](https://github.com/tv-labs/lua/pull/237).
+See [PR #237 review summary](https://github.com/deviceio/lua/pull/237).
 
 ## Out of scope
 

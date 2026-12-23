@@ -1,6 +1,6 @@
 export const meta = {
   name: 'ship-issue-batch',
-  description: 'Plan, implement, PR, and loop-review 7 tv-labs/lua issues following ship-a-plan',
+  description: 'Plan, implement, PR, and loop-review 7 deviceio/lua issues following ship-a-plan',
   phases: [
     { title: 'Preflight', detail: 'verify main is clean, compiles, tests green' },
     { title: 'Plan', detail: 'per issue: read/author a ship-a-plan-conformant plan' },
@@ -147,7 +147,7 @@ SHIP-A-PLAN CONTRACT (.agents/skills/ship-a-plan/SKILL.md) — follow exactly:
 `
 
 function planPrompt(item) {
-  return `You are preparing a ship-a-plan plan file for issue #${item.issue} in the tv-labs/lua repo (an Elixir implementation of Lua 5.3).
+  return `You are preparing a ship-a-plan plan file for issue #${item.issue} in the deviceio/lua repo (an Elixir implementation of Lua 5.3).
 
 Run \`gh issue view ${item.issue}\` for full context. Read ROADMAP.md and the ship-a-plan skill at .agents/skills/ship-a-plan/SKILL.md for conventions. Plan state: ${item.planState}. Target plan file: ${item.planFile}. Branch: ${item.branch}.
 
@@ -159,7 +159,7 @@ This is a READ/THINK step only — do NOT modify any files, branch, or push. Set
 }
 
 function implPrompt(item, plan) {
-  return `You are implementing plan ${item.id} for issue #${item.issue} in tv-labs/lua, end-to-end, in this isolated git worktree (a fresh checkout of main). You MUST follow the ship-a-plan contract precisely.
+  return `You are implementing plan ${item.id} for issue #${item.issue} in deviceio/lua, end-to-end, in this isolated git worktree (a fresh checkout of main). You MUST follow the ship-a-plan contract precisely.
 
 ${SHIP_RULES}
 
@@ -180,7 +180,7 @@ Work the contract: pre-flight (you are already on a clean main checkout), branch
 }
 
 function reviewPrompt(item, prNumber, round) {
-  return `You are a skeptical senior reviewer (round ${round}) of PR #${prNumber} (plan ${item.id}, issue #${item.issue}) in tv-labs/lua, an Elixir Lua 5.3 VM.
+  return `You are a skeptical senior reviewer (round ${round}) of PR #${prNumber} (plan ${item.id}, issue #${item.issue}) in deviceio/lua, an Elixir Lua 5.3 VM.
 
 Inspect it read-only: \`gh pr view ${prNumber}\`, \`gh pr diff ${prNumber}\`, and \`gh pr checks ${prNumber}\` if available. You may also \`git fetch origin ${item.branch}\` and \`git show origin/${item.branch}:<path>\` to read files at the branch HEAD — do NOT check out, edit, branch, or push anything.
 
@@ -194,7 +194,7 @@ Hunt for REAL problems, default to skepticism but mark real:false for anything y
 POST your review to the PR so it leaves a durable, visible trail (mark it clearly as an
 automated round-${round} review). GitHub blocks self-approval because the PR author is the
 gh user, so use the --comment event, NEVER --approve:
-  gh pr review ${prNumber} --repo tv-labs/lua --comment --body "<your review markdown>"
+  gh pr review ${prNumber} --repo deviceio/lua --comment --body "<your review markdown>"
 The posted body should lead with a one-line verdict (clean / clean-with-nits /
 changes-requested) and then the findings, each tagged [blocker]/[major]/[minor]/[nit] with
 file:line and a concrete rationale. If clean, say so and note what you verified. This is a
@@ -204,7 +204,7 @@ Classify each finding severity (blocker|major|minor|nit) and real (true/false). 
 }
 
 function fixPrompt(item, prNumber, review) {
-  return `You are addressing review feedback on PR #${prNumber} (plan ${item.id}, issue #${item.issue}) in tv-labs/lua, in this isolated worktree.
+  return `You are addressing review feedback on PR #${prNumber} (plan ${item.id}, issue #${item.issue}) in deviceio/lua, in this isolated worktree.
 
 Check out the PR branch here: \`git fetch origin ${item.branch} && git checkout ${item.branch}\`.
 
@@ -218,7 +218,7 @@ Make the minimal correct changes, stay within the plan's scope, run \`mix format
 
 phase('Preflight')
 const pre = await agent(
-  `In the tv-labs/lua repo working dir, verify the base is shippable before a batch of PRs is opened. Run: \`git status --porcelain\`, \`git rev-parse --abbrev-ref HEAD\` (should be main), \`mix compile --warnings-as-errors\`, and \`mix test\`. The tree is "clean enough" if the ONLY entries in git status are untracked files under .agents/workflows/ (the orchestration scripts themselves — these never enter a worktree checkout and are not part of any PR); ignore those. Report ok:true only if, ignoring .agents/workflows/ untracked files, the tree has no other changes, you are on main, it compiles with no warnings, and the full test suite passes. Include the test pass/fail counts in baseline.`,
+  `In the deviceio/lua repo working dir, verify the base is shippable before a batch of PRs is opened. Run: \`git status --porcelain\`, \`git rev-parse --abbrev-ref HEAD\` (should be main), \`mix compile --warnings-as-errors\`, and \`mix test\`. The tree is "clean enough" if the ONLY entries in git status are untracked files under .agents/workflows/ (the orchestration scripts themselves — these never enter a worktree checkout and are not part of any PR); ignore those. Report ok:true only if, ignoring .agents/workflows/ untracked files, the tree has no other changes, you are on main, it compiles with no warnings, and the full test suite passes. Include the test pass/fail counts in baseline.`,
   { phase: 'Preflight', schema: { type: 'object', required: ['ok', 'baseline'], properties: { ok: { type: 'boolean' }, baseline: { type: 'string' }, detail: { type: 'string' } } } },
 )
 if (!pre || !pre.ok) {
