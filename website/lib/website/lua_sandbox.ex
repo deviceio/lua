@@ -28,6 +28,7 @@ defmodule Website.LuaSandbox do
   import Lua, only: [sigil_LUA: 2]
 
   alias Lua.Compiler.Prototype
+  alias Website.BoundedText
 
   # Cap recursion so a runaway snippet (`local function f() return f() end`)
   # fails with a catchable "stack overflow" instead of growing the BEAM
@@ -41,6 +42,11 @@ defmodule Website.LuaSandbox do
   # keeps the worst case (~24 MB) comfortably inside the heap cap and the
   # refusal deterministic. See the moduledoc for why the order matters.
   @lua_max_string_bytes 16 * 1024 * 1024
+
+  # What one run may hand back as text: its printed output, and separately
+  # its returned values.
+  @max_output_lines 5_000
+  @max_output_bytes 1_000_000
 
   @doc """
   Returns the version of the `:lua` package this site is built against,
@@ -219,10 +225,9 @@ defmodule Website.LuaSandbox do
     lua =
       Lua.new(max_call_depth: @max_call_depth, max_string_bytes: @lua_max_string_bytes)
       |> Lua.set!([:print], fn args ->
-        line =
-          args
-          |> Enum.map(&to_lua_string/1)
-          |> Enum.join("\t")
+        # One byte over the cap is enough for the collector to see that the
+        # line does not fit.
+        line = BoundedText.join(args, "\t", @max_output_bytes + 1, &to_lua_string/1)
 
         send(output_pid, {:line, line})
         []
@@ -243,7 +248,7 @@ defmodule Website.LuaSandbox do
       %{
         status: :ok,
         output: collect_output(output_pid),
-        returns: Enum.map(results, &inspect_value/1),
+        returns: inspect_returns(results),
         error: nil,
         duration_us: System.monotonic_time(:microsecond) - started,
         bytecode: bytecode
@@ -254,7 +259,7 @@ defmodule Website.LuaSandbox do
           status: :error,
           output: collect_output(output_pid),
           returns: [],
-          error: e |> Exception.message() |> strip_ansi(),
+          error: error_text(e),
           duration_us: System.monotonic_time(:microsecond) - started,
           bytecode: []
         }
@@ -264,10 +269,25 @@ defmodule Website.LuaSandbox do
           status: :error,
           output: collect_output(output_pid),
           returns: [],
-          error: e |> Exception.message() |> strip_ansi(),
+          error: error_text(e),
           duration_us: System.monotonic_time(:microsecond) - started,
           bytecode: []
         }
+    end
+  end
+
+  # An error message carries whatever value the script raised, so it is cut
+  # before anything else reads it.
+  @max_error_bytes 10_000
+
+  defp error_text(exception) do
+    message = Exception.message(exception)
+
+    if byte_size(message) <= @max_error_bytes do
+      strip_ansi(message)
+    else
+      kept = message |> BoundedText.take(@max_error_bytes) |> String.replace_invalid()
+      strip_ansi(kept) <> "… error truncated"
     end
   end
 
@@ -279,8 +299,6 @@ defmodule Website.LuaSandbox do
   # collector's buffer (and mailbox) without bound. Cap both the retained
   # output and the collector's own memory so a print-flood degrades to
   # truncated output instead of exhausting the node.
-  @max_output_lines 5_000
-  @max_output_bytes 1_000_000
   # ~32 MB, in words — bounds the mailbox if prints arrive faster than we
   # drain them. include_shared_binaries so large printed binaries count.
   @collector_heap_words 4_000_000
@@ -348,6 +366,24 @@ defmodule Website.LuaSandbox do
 
   defp to_lua_string({:tref, id}), do: "table: 0x#{Integer.to_string(id, 16)}"
   defp to_lua_string(other), do: inspect(other)
+
+  # A script can return the same value many thousands of times over, so the
+  # returned values share one budget, like printed lines do.
+  defp inspect_returns(values) do
+    values
+    |> Enum.reduce_while({[], 0, 0}, fn value, {texts, count, bytes} ->
+      text = inspect_value(value)
+      bytes = bytes + byte_size(text)
+
+      if count == @max_output_lines or bytes > @max_output_bytes do
+        {:halt, {["… output truncated" | texts], count, bytes}}
+      else
+        {:cont, {[text | texts], count + 1, bytes}}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
 
   defp inspect_value(v), do: inspect(v, pretty: true, limit: 50)
 
