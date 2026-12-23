@@ -298,7 +298,7 @@ defmodule Lua.VM.GCTest do
     defp within_deadline(fun) do
       task = Task.async(fun)
 
-      case Task.yield(task, to_timeout(second: 20)) || Task.shutdown(task, :brutal_kill) do
+      case Task.yield(task, 20_000) || Task.shutdown(task, :brutal_kill) do
         {:ok, result} -> result
         nil -> flunk("the collection did not finish")
       end
