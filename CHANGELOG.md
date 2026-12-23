@@ -49,32 +49,33 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [Unreleased]
 
-### Added
-- `Lua.gc/2` frees tables, closure cells and userdata that Lua can no longer
-  reach, using a generational mark-and-sweep collector. Call it between
-  evaluations or `Lua.call_function/3` calls on a long-lived state; the default
-  `:auto` mode does nothing until enough objects have been allocated. Roots
-  are `_G`, metatables, private values and `:keep`; a table or function
-  reference held only by Elixir code may dangle after a collection unless it is
-  passed in `:keep`. Using a freed table or userdata, or calling a function
-  whose captured variables were freed, raises an error that names `:keep`. A value that a script drops from a closure variable is
-  released at that write; the collector keeps no copy of earlier values.
-
 ### Changed
-- Writes to an existing table now go through `Lua.VM.State.put_table/3`, which
-  records the write for the collector. This is on the dispatcher's field-write
-  path. A noisy benchmark against main (table_ops, oop, closures, fibonacci)
-  showed no consistent slowdown, but the noise was too high to rule out a
-  small one.
 
-### Known limitations
-- Tables with a `__mode` metatable field are traced as strong tables, so weak
-  keys and values are never cleared, and `__gc` finalizers never run.
-- Collection only runs between host calls. A single evaluation that allocates
-  without bound still grows, and `collectgarbage()` inside Lua stays a no-op.
-- No collection has a bound on its pause, and `:max_instructions` does not count
-  the time.
-- A `%Lua{}` that leaves a callback by `throw` can never be collected.
+- A `deflua` that returns a map, a struct or a list of pairs without encoding it now
+  behaves like any other unencoded return. `pcall` sees only `error in host function`,
+  and `:original` on the `Lua.RuntimeException` is an `%ArgumentError{}` instead of a
+  keyword list. `Exception.message/1` reads as before.
+
+  If you match on `:original` for this case, match `%ArgumentError{message: message}`
+  instead of `[function: _, scope: _, message: message]`. The message is now the whole
+  sentence, including the function name. If a script reads the text `pcall` returns
+  here, encode the value with `Lua.encode!/2` before returning it, or use
+  `runtime_exception!/1` to send the script a message of your own.
+
+### Fixed
+
+- A `deflua` can return a list that starts with a table, userdata or native function
+  reference, such as `[table]`. It was refused as a keyword list.
+- `string.gsub` reports an out-of-range capture in the replacement string as
+  `invalid capture index %2`, as Lua 5.3 does, without the trailing
+  `in replacement string`.
+- The "decimal escape too large" syntax error is now always valid UTF-8, so
+  printing or logging it no longer raises. Invalid bytes in the quoted source
+  appear as `\ddd` escapes. (#499)
+- `Lua.AST.PrettyPrinter` output parses again when a string, table or other
+  literal is called, indexed or used as a method receiver: it now prints
+  `("abc"):upper()`, and keeps a statement that starts with `(` separate from
+  the one before it. (#499)
 
 ## [1.1.0] - 2026-12-22
 

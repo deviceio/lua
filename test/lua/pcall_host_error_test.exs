@@ -42,6 +42,30 @@ defmodule Lua.PcallHostErrorTest do
     deflua call_back(callback), state do
       Lua.call_function!(state, callback, [])
     end
+
+    deflua unencoded_map() do
+      %{token: "hunter2"}
+    end
+
+    deflua unencoded_struct() do
+      ~D[2020-01-02]
+    end
+
+    deflua unencoded_pairs() do
+      [{:token, "hunter2"}]
+    end
+
+    deflua unencoded_map_with_state(), _state do
+      %{token: "hunter2"}
+    end
+
+    deflua only_table(table) do
+      [table]
+    end
+
+    deflua table_list(table) do
+      [table, "second"]
+    end
   end
 
   defp eval!(code), do: Lua.new() |> Lua.load_api(HostAPI) |> Lua.eval!(code) |> elem(0)
@@ -116,6 +140,40 @@ defmodule Lua.PcallHostErrorTest do
       assert_raise Lua.RuntimeException, ~r/Failed to encode .*hunter2/, fn ->
         Lua.encode!(Lua.new(), %{token: "hunter2", at: {1, 2}})
       end
+    end
+  end
+
+  describe "a deflua returning an unencoded map, struct or list of pairs" do
+    @unencoded [
+      {"unencoded_map", "maps must be explicitly encoded to tables using Lua.encode!/2"},
+      {"unencoded_struct", "maps must be explicitly encoded to tables using Lua.encode!/2"},
+      {"unencoded_pairs", "keyword lists must be explicitly encoded to tables using Lua.encode!/2"},
+      {"unencoded_map_with_state", "maps must be explicitly encoded to tables using Lua.encode!/2"}
+    ]
+
+    for {name, hint} <- @unencoded do
+      test "#{name} reaches pcall as the generic message" do
+        assert [false, @host_error_message] = eval!("return pcall(host.#{unquote(name)})")
+      end
+
+      test "#{name} tells the host what to do, without the returned value" do
+        lua = Lua.load_api(Lua.new(), HostAPI)
+
+        exception = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, "return host.#{unquote(name)}()") end
+
+        assert %ArgumentError{} = exception.original
+        assert Exception.message(exception) == "Lua runtime error: host.#{unquote(name)}() failed, #{unquote(hint)}"
+      end
+    end
+  end
+
+  describe "a deflua returning a list that starts with an encoded value" do
+    test "a list holding one table is returned" do
+      assert [1] = eval!("return host.only_table({a = 1}).a")
+    end
+
+    test "a table followed by another value is returned" do
+      assert [1, "second"] = eval!("local t, s = host.table_list({a = 1}) return t.a, s")
     end
   end
 

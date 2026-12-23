@@ -205,48 +205,109 @@ the changed function. A number in a bullet should match a benchmark you can
 point to. If you could not confirm a claim, rewrite it to what you can support
 or flag it in the verdict. Do not repeat a PR description as fact.
 
-### Rewrite for a human
+### Readability pass (required, before the verdict)
 
-You may edit `CHANGELOG.md` in your branch; do not touch it on `main`. Rules:
+Reconciling and verifying leaves a section that is accurate and hard to read.
+Every release then gets this pass, without the user asking for it, and the
+verdict (phase 5) waits until it is done. The reader is a developer who embeds
+Lua in an Elixir app and is deciding what an upgrade will cost. Edit
+`CHANGELOG.md` on your branch, never on `main`. Entries you add or change later
+get the same pass.
 
-- **Lead with what changed for the user**, in their words. The reader is a
-  developer embedding Lua scripts in an Elixir app and upgrading.
-- **Breaking and behavior-changing entries first** in their section, in bold
-  or under a "Breaking" subsection, each saying what used to happen, what
-  happens now, and what to do about it (the option to set, the call to
-  change). Show before and after code when it is shorter than the prose.
-- **Group related entries** (five bullets about one limit are one bullet with
-  a list), and put the most consequential group first.
-- **Keep PR links**, drop internal noise (CI, refactors, test-only changes,
-  tooling), and keep at most one line for a performance gain, with a figure.
-- Keep it factual. No "massively", no "finally", no promises about the future.
+**1. List the facts first.** Before changing a word, write a checklist in the
+scratch directory of every claim in the section: numbers, function names, error
+messages, conditions and exceptions, PR links. After rewriting, read old against
+new and mark each one carried, merged, or cut on purpose.
+
+**2. Give it a shape.**
+
+- Open with a few sentences on what the release is.
+- If anything is breaking or changes behavior, follow with an
+  `### Upgrading from X.Y.Z` list: one line per thing to check, each linking to
+  its section. Link to `###` headings; ExDoc gives deeper ones no anchor.
+- Breaking and behavior-changing entries come first, grouped by what they hit
+  (limits, source, host code, scripts), the most consequential group first.
+  Each is its own short `####` section: what happened, what happens now and
+  what to do, naming the calls that now raise and their messages, with a code
+  block or table. Put before and after as comments on one line where they fit.
+- Say a shared reason or remedy once, at the top of its group (why a limit is on
+  by default, how to raise or remove it), not in every entry.
+- Group Fixed under plain `####` subheadings, one to a few lines per entry.
+- Scale it down. A patch release with a handful of fixes needs a sentence and a
+  flat list; an upgrade list or subheadings over two bullets only add noise.
+
+**3. Write as a person would.**
+
+- Plain sentences you would say to a colleague, leading with what changed for
+  the user, in their words. Do not stack caveats in one sentence.
+- No implementation narration, no "massively" or "finally", no promises about
+  the future.
 - Past 1.0, say plainly when the project judges a change a fix even though
   scripts could notice it.
+- Keep PR links. Drop internal noise (CI, refactors, test-only changes,
+  tooling). A general speed gain is one line with a figure; an input that used
+  to be pathologically slow is a fix and gets its own.
+- Cut a detail no user would act on, and list the cuts for the maintainer
+  instead of keeping everything to be safe.
+- An entry that already reads this way stays as it is.
 
-Example from this repo's own history (`[1.0.2]`, "Changed"). Before:
+**4. Lose no fact and widen none.** Shorter wording tends to claim more than the
+code supports: "these functions" becomes "any function", "unless given
+`decode: false`" spreads to functions that take no options, an "only after X"
+drops out. Check the scope of every reworded claim against the code. Then have
+an independent reviewer (a second agent, or `codex exec`) read the old text
+against the new for claims that got broader and facts that went missing.
+
+**5. Run every example** on the candidate and on the last tag before it goes in
+(`behavior_probe.exs` for Lua, a short `mix run` script for Elixir), and show
+what each actually returns. Probe facts inherited from a PR description the same
+way, for each kind of input the sentence covers: a claim can hold for one kind
+of value and fail for another.
+
+**6. Show it rendered.** Run `mix docs --warnings-as-errors`, open
+`doc/changelog.html`, follow the upgrade links (a heading repeated from an older
+release can send a link to the wrong one) and look over the code blocks and
+tables. Show the user that page, and say plainly how long the section is, how
+long it was, and what you cut.
+
+Example, from `[1.1.0]`. Before:
 
 ```markdown
-- The compiler gained a peephole pass that emits fused and constant opcodes
-  (#403), and now does more work once at compile time: node ids are stamped a
-  single time (#416), scope resolution is keyed by node id with deduplicated
-  upvalue descriptors (#400), and the lexer slices tokens directly from the
-  source binary instead of building per-character position maps (#399).
+- **Multiple assignment evaluates every value before assigning any.** For
+  locals and parameters Lua 5.3 §3.3.3 requires it. A value that read a local
+  assigned earlier in the same statement saw the new value, so a swap
+  (`local a, b = 1, 2; a, b = b, a`) returned `2, 2` instead of `2, 1` (#456).
+- **Indexed targets are evaluated first.** Multiple assignment evaluates the
+  table and key of indexed targets before any assignment, as Lua 5.3 §3.3.3
+  requires. `i, a[i] = i+1, 20` now sets `a[3]` (with `i` being 3 before), not
+  `a[4]`, and `t, t.x = {}, 1` sets `x` on the old table, including when a
+  closure in a target's table or key captures a local that an earlier target
+  assigns. Assignments whose targets do not depend on each other compile to
+  the same code as before (#459).
 ```
 
-Why it is weak: every clause is how, none is what a user gets, and three
-unrelated PRs hide in one sentence. Better:
+After:
 
-```markdown
-- Compiling a script is faster (#399, #400, #403, #416). The measured effect
-  is in the benchmark report linked above; no change to what scripts do.
+````markdown
+#### Multiple assignment follows Lua's evaluation order
+
+Every value, and the table and key of every indexed target, is evaluated before
+anything is assigned, as Lua 5.3 §3.3.3 requires. The old order broke swaps of locals
+and parameters:
+
+```lua
+local a, b = 1, 2
+a, b = b, a           -- 1.0.2: 2, 2         1.1.0: 2, 1
+
+local i, list = 3, {}
+i, list[i] = i+1, 20  -- 1.0.2: sets list[4]  1.1.0: sets list[3]
 ```
 
-Another, from `[Unreleased]`, shows the opposite virtue worth keeping: the
-"Breaking default: the element cap is now 1,000,000, was a fixed 10,000,000"
-entry names the old value, the new value, the exact calls that now raise and
-their messages, and the two ways out (`max_table_elements: 10_000_000` and
-`:infinity`). That is the standard for a breaking entry. Where a bullet is
-already like that, leave it alone.
+Likewise `t, t.x = {}, 1` sets `x` on the old table. This includes a closure in a
+target's table or key that captures a local an earlier target assigns. Assignments
+whose targets don't depend on each other compile to the same code as before.
+(#456, #459)
+````
 
 ### Mechanics
 
@@ -256,9 +317,8 @@ already like that, leave it alone.
   link at the time of writing; add one only if the section heading is linked.
 - A change only in the website, benchmark tooling or CI does not belong in the
   changelog.
-- If you rewrite entries, keep your edits on a branch and list the substantive
-  ones for the user (something that was dropped, a claim you softened, a section
-  you moved). Cosmetic rewording does not need a list.
+- List your substantive edits for the user (something that was dropped, a claim
+  you softened, a section you moved). Cosmetic rewording does not need a list.
 
 ## Phase 3: Regression hunt
 
@@ -549,7 +609,10 @@ Write the report for the user. Short, in this order:
    what each costs.
 4. **What I changed**: edits made on the release-prep branch (changelog
    cleanup, docs fixes) with the branch name and a list of the substantive
-   edits, so the user can review the diff and not trust a summary.
+   edits, so the user can review the diff and not trust a summary. Report the
+   readability pass (phase 2): that it was done, the section's length before
+   and after, what you cut, who read old against new and what they found, and
+   where the rendered page is.
 5. **Benchmarks**: the table, with spreads, and any workload you could not
    measure.
 6. **What I did not verify**, by name: skipped checks, tools not installed,
@@ -621,6 +684,9 @@ section so there is one source of truth, in this order:
    (`CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`, `NONE`), marking first
    contributions. Do not guess a handle from a name.
 5. The **full changelog link**: `https://github.com/tv-labs/lua/compare/vPREV...vX.Y.Z`.
+
+The changelog's `#...` links do not work in a release body, so point them at
+the changelog page on hexdocs or drop them.
 
 Keep it plain text and short enough to read in a minute. No emoji, no
 marketing. Save it to a file in the scratch directory and show it to the user
