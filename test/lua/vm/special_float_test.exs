@@ -60,6 +60,15 @@ defmodule Lua.VM.SpecialFloatTest do
     end
   end
 
+  describe "constants" do
+    test "an infinite literal as an operand" do
+      assert eval("(function(x) return x + 1e999, x - 1e999, x * 1e999, x < 1e999, x > -1e999 end)(1)") ==
+               [:inf, :neg_inf, :inf, true, true]
+
+      assert eval("(function(x) return x + 1e999, x == 1e999, x < 1e999 end)(1.5)") == [:inf, false, true]
+    end
+  end
+
   describe "comparison" do
     for {code, expected} <- [
           {"N == N, N ~= N, N < 1, N > 1, N <= N, N >= N, 1 < N", [false, true, false, false, false, false, false]},
