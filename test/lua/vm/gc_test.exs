@@ -305,40 +305,27 @@ defmodule Lua.VM.GCTest do
       end
     end
 
-    for arity <- [1, 2] do
-      test "a callback that composes functions (arity #{arity}) leaves a heap that collects quickly" do
-        compose =
-          case unquote(arity) do
-            1 ->
-              fn [f, g] ->
-                {fun, _} = Lua.encode!(Lua.new(), fn _ -> [f, g] end)
-                [fun]
-              end
+    # Wrapping refuses a function built this way, so the host builds the value
+    # itself.
+    test "native functions a script composes leave a heap that collects quickly" do
+      compose = fn [f, g], lua -> {[{:native_func, fn _, l -> {[f, g], l} end}], lua} end
 
-            2 ->
-              fn [f, g], lua ->
-                {fun, lua} = Lua.encode!(lua, fn _, lua -> {[f, g], lua} end)
-                {[fun], lua}
-              end
+      lua = Lua.set!(Lua.new(), [:compose], compose)
+
+      within_deadline(fn ->
+        {_, lua} =
+          Lua.eval!(lua, """
+          do
+            local kept = {v = 1}
+            f = function() return kept end
           end
+          for i = 1, 40 do f = compose(f, f) end
+          """)
 
-        lua = Lua.set!(Lua.new(), [:compose], compose)
-
-        within_deadline(fn ->
-          {_, lua} =
-            Lua.eval!(lua, """
-            do
-              local kept = {v = 1}
-              f = function() return kept end
-            end
-            for i = 1, 40 do f = compose(f, f) end
-            """)
-
-          lua = Lua.gc(lua, mode: :major)
-          {_, _} = Lua.eval!(lua, "local g = f for i = 1, 40 do g = g() end assert(g().v == 1)")
-          :ok
-        end)
-      end
+        lua = Lua.gc(lua, mode: :major)
+        {_, _} = Lua.eval!(lua, "local g = f for i = 1, 40 do g = g() end assert(g().v == 1)")
+        :ok
+      end)
     end
 
     test "Elixir functions in private storage that share others are walked once" do

@@ -11,6 +11,7 @@ defmodule Lua do
   alias Lua.VM.Bootstrap
   alias Lua.VM.Display
   alias Lua.VM.Executor
+  alias Lua.VM.FunctionSize
   alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
@@ -1820,14 +1821,17 @@ defmodule Lua do
   # the error message.
   #
   # Lua compares the result and uses it as a table key, so wrapping the same
-  # function again must give an equal value. `mark` is for the collector (see
-  # `Lua.VM.GC.function_mark/1`). The guard always passes: it is there so that
-  # the closure keeps the number.
+  # function again must give an equal value. The closure captures two things
+  # that depend only on `func`: `mark`, for the collector (see
+  # `Lua.VM.GC.function_mark/1`), and `size`, which `Lua.VM.FunctionSize` reads
+  # back when another function captures this one. The guard always passes: it is
+  # there so that the closure keeps them.
   defp wrap_callback(func, function_name, scope) when is_function(func, 1) do
     mark = GC.function_mark(func)
+    size = measure_callback!(func, function_name, scope)
 
     {:native_func,
-     fn args, state when args !== mark ->
+     fn args, state when args !== mark and args !== size ->
        return = List.wrap(func.(args))
        validate_encoded!(return, function_name, scope)
        {return, state}
@@ -1836,9 +1840,10 @@ defmodule Lua do
 
   defp wrap_callback(func, function_name, scope) when is_function(func, 2) do
     mark = GC.function_mark(func)
+    size = measure_callback!(func, function_name, scope)
 
     {:native_func,
-     fn args, state when args !== mark ->
+     fn args, state when args !== mark and args !== size ->
        case func.(args, wrap(state)) do
          {:error, reason, %__MODULE__{} = returned_lua} ->
            raise RuntimeError, value: reason, state: returned_lua.state
@@ -1854,6 +1859,28 @@ defmodule Lua do
            {value, state}
        end
      end}
+  end
+
+  defp measure_callback!(func, function_name, scope) do
+    case FunctionSize.measure(func) do
+      {:ok, size} -> size
+      :too_shared -> refuse_callback!(function_name, scope, too_shared_message())
+      :too_large -> refuse_callback!(function_name, scope, too_large_message())
+    end
+  end
+
+  defp too_shared_message do
+    "the function captures other functions too many times over: " <>
+      "what it captures more than once would pass #{FunctionSize.limit()} words"
+  end
+
+  defp too_large_message do
+    "the function captures more than #{FunctionSize.max_visits()} terms"
+  end
+
+  defp refuse_callback!(function_name, scope, message) do
+    raise Lua.RuntimeException,
+          ArgumentError.exception("#{callback_label(scope, function_name)} failed, #{message}")
   end
 
   # Raised as a host exception: the message quotes host data.
