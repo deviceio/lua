@@ -242,8 +242,35 @@ defmodule Lua.VM.Stdlib.Utf8 do
 
     # Operate in 0-based byte index internally (`pos`); convert back at end.
     pos = posi - 1
-    result = do_offset(s, n, pos, len)
+    result = offset_within_budget(s, n, pos, len, state)
     {result, Limits.charge!(state, scanned_bytes(result, n, posi, len))}
+  end
+
+  # The bytes a scan crosses are known only once it is done, so under a budget it
+  # sees no more of the string than the budget pays for, plus one byte to tell
+  # that it wanted more.
+  defp offset_within_budget(s, n, pos, len, %State{max_instructions: :infinity}), do: do_offset(s, n, pos, len)
+
+  defp offset_within_budget(s, n, pos, len, %State{max_instructions: max, instruction_count: tally} = state) do
+    affordable = (max - tally) * Limits.work_per_instruction() - 1
+
+    # Every character is at least a byte, which refuses a large `n` unread.
+    if min(abs(n) - 1, if(n > 0, do: len - pos, else: pos)) > affordable,
+      do: Limits.charge!(state, affordable + 1)
+
+    from = if n > 0, do: 0, else: max(pos - affordable - 1, 0)
+    to = if n > 0, do: min(pos + affordable + 1, len), else: len
+
+    case do_offset(binary_part(s, from, to - from), n, pos - from, to - from) do
+      [found] when found != nil and abs(found - 1 + from - pos) <= affordable ->
+        [found + from]
+
+      [nil] when from == 0 and to == len ->
+        [nil]
+
+      _beyond_the_budget ->
+        Limits.charge!(state, affordable + 1)
+    end
   end
 
   # A scan that finds no character has run to the end it was moving toward.

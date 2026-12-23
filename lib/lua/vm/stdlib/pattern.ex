@@ -400,7 +400,12 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   # Produces the replacement for one match, refusing it when it would take
   # the result — `size` bytes so far — past the string ceiling.
+  # Expanding reads the whole of `repl`, so it is charged for each match, before
+  # it is read.
   defp apply_replacement(repl, whole_match, captures, size, state, fuel) when is_binary(repl) do
+    fuel = fuel - byte_size(repl)
+    if not is_fuel_left(fuel), do: settle!(fuel, state)
+
     # Replace %0 with whole match, %1-%9 with captures. A replacement with
     # no `%` comes back as the same binary; otherwise the expansion is
     # iodata, sized and checked before it is flattened.

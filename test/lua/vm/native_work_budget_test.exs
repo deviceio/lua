@@ -4,17 +4,23 @@ defmodule Lua.VM.NativeWorkBudgetTest do
 
   import Lua.Test.Bounded, only: [eval: 2]
 
+  # The inputs come from the host, so the call named is the one the budget meets.
   @single_call_bombs [
-    ~S|return select("#", string.byte(string.rep("x", 1000000), 1, -1))|,
-    ~S|local t = {string.byte(string.rep("x", 1000000), 1, -1)} return #t|,
-    ~S|return select("#", utf8.codepoint(string.rep("x", 1000000), 1, -1))|,
-    ~S|local s = string.rep("a", 1000000) local p = string.rep("a", 500000) .. "b" for i = 1, 200 do string.find(s, p, 1, true) end|,
-    ~S|return #string.format("%q", string.rep("\n", 900000))|,
-    ~S|return #os.date(string.rep("%Y", 300000))|,
-    ~S|return #string.pack(string.rep("x", 1000000))|,
-    ~S|local t = {string.byte(string.rep("1", 400000), 1, -1)} return #table.concat(t)|,
-    ~S|local t = {string.byte(string.rep("x", 1000000), 1, -1)} table.sort(t) return #t|,
-    ~S|local s = string.rep("a", 1000000) return #string.upper(s), #string.lower(s), #string.reverse(s)|
+    ~S|return select("#", string.byte(s, 1, -1))|,
+    ~S|local t = {string.byte(s, 1, -1)} return #t|,
+    ~S|return select("#", utf8.codepoint(s, 1, -1))|,
+    ~S|for i = 1, 200 do string.find(as, needle, 1, true) end|,
+    ~S|return #string.format("%q", newlines)|,
+    ~S|return #os.date(dates)|,
+    ~S|return #string.pack(padding)|,
+    ~S|return #table.concat(t)|,
+    ~S|table.sort(t) return #t|,
+    ~S|return #string.rep("x", 1000000)|,
+    ~S|return #string.upper(s)|,
+    ~S|return #string.lower(s)|,
+    ~S|return #string.reverse(s)|,
+    ~S|return utf8.offset(s, 1000000)|,
+    ~S|return string.gsub("x", "x", s)|
   ]
 
   # A refused call spends a few thousand reductions whatever the input size,
@@ -59,25 +65,31 @@ defmodule Lua.VM.NativeWorkBudgetTest do
     assert spent < @refused_reductions, "#{code}\n  => spent #{spent} reductions before the refusal"
   end
 
+  defp loaded do
+    budgeted()
+    |> Lua.set!([:s], String.duplicate("x", 1_000_000))
+    |> Lua.set!([:as], String.duplicate("a", 1_000_000))
+    |> Lua.set!([:needle], String.duplicate("a", 500_000) <> "b")
+    |> Lua.set!([:newlines], String.duplicate("\n", 900_000))
+    |> Lua.set!([:dates], String.duplicate("%Y", 200_000))
+    |> Lua.set!([:padding], String.duplicate("x", 1_000_000))
+    |> Lua.set!([:digits], String.duplicate("9", 300_000))
+    |> Lua.set!([:t], Enum.to_list(1..200_000))
+  end
+
   test "single-call bombs fail fast under a small budget" do
+    lua = loaded()
+
     for code <- @single_call_bombs do
-      result = eval(budgeted(), code)
+      result = eval(lua, code)
       assert budget_error?(result), "#{code}\n  => #{inspect(result, limit: 5)}"
-      assert_refused_cheaply(budgeted(), code)
+      assert_refused_cheaply(lua, code)
     end
   end
 
   describe "a call is charged for its input, before the work" do
     setup do
-      lua =
-        budgeted()
-        |> Lua.set!([:s], String.duplicate("x", 1_000_000))
-        |> Lua.set!([:dates], String.duplicate("%Y", 200_000))
-        |> Lua.set!([:padding], String.duplicate("x", 1_000_000))
-        |> Lua.set!([:digits], String.duplicate("9", 300_000))
-        |> Lua.set!([:t], Enum.to_list(1..200_000))
-
-      %{lua: lua}
+      %{lua: loaded()}
     end
 
     test "string and utf8 calls, per byte scanned or built", %{lua: lua} do
@@ -101,11 +113,13 @@ defmodule Lua.VM.NativeWorkBudgetTest do
       end
     end
 
-    # These two are charged only once the scan of their input is done, so only
-    # the refusal is pinned, not the work spent ahead of it.
     test "utf8.offset and a gsub replacement string, per byte scanned", %{lua: lua} do
-      for call <- [~S|utf8.offset(s, 1000000)|, ~S|string.gsub("x", "x", s)|] do
-        assert_charged(lua, call)
+      for call <- [
+            ~S|utf8.offset(s, 1000000)|,
+            ~S|utf8.offset(s, -999999)|,
+            ~S|string.gsub("x", "x", s)|
+          ] do
+        assert_charged_before_work(lua, call)
       end
     end
 
@@ -144,6 +158,36 @@ defmodule Lua.VM.NativeWorkBudgetTest do
     lua = Lua.set!(budgeted(), [:s], String.duplicate("x", 200_000))
 
     assert {:ok, [nil, nil]} = eval(lua, "return utf8.offset(s, -1, 1), utf8.offset(s, 3, -1)")
+  end
+
+  # One character followed by continuation bytes: the count of characters says
+  # nothing about how far the scan goes.
+  test "utf8.offset stops scanning where the budget ends" do
+    lua = Lua.set!(Lua.new(max_instructions: 100), [:s], "x" <> String.duplicate("\x80", 1_000_000))
+
+    for call <- [~S|utf8.offset(s, 2)|, ~S|utf8.offset(s, 0, #s)|, ~S|utf8.offset(s, -1)|] do
+      assert_charged_before_work(lua, call)
+    end
+  end
+
+  test "utf8.offset near the end of its budget answers right or not at all" do
+    lua = Lua.set!(Lua.new(max_instructions: 100), [:s], String.duplicate("é", 2_000))
+
+    for {call, expected} <- Enum.flat_map(770..820, &offset_cases/1) do
+      case eval(lua, "return #{call}") do
+        {:ok, [position]} -> assert position == expected, call
+        result -> assert budget_error?(result), "#{call}\n  => #{inspect(result)}"
+      end
+    end
+  end
+
+  # The n-th character from either end of 2000 two-byte characters.
+  defp offset_cases(n), do: [{"utf8.offset(s, #{n})", 2 * n - 1}, {"utf8.offset(s, -#{n})", 4_001 - 2 * n}]
+
+  test "a replacement string is charged for each match it is expanded for" do
+    lua = Lua.set!(budgeted(), [:repl], String.duplicate("%1", 50_000))
+
+    assert budget_error?(eval(lua, ~S|return string.gsub("yyyy", "(x-)", repl)|))
   end
 
   test "table.sort calls a comparator no more often than it charges for" do
