@@ -470,7 +470,7 @@ defmodule Lua.VM.Stdlib.Pattern do
           whole
 
         true ->
-          raise RuntimeError, value: "invalid capture index %#{idx} in replacement string"
+          raise RuntimeError, value: "invalid capture index %#{idx}"
       end
 
     [capture_to_binary(value), replace_captures(rest, whole, captures)]
