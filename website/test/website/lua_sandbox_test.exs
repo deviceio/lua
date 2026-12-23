@@ -85,6 +85,10 @@ defmodule Website.LuaSandboxTest do
       assert String.ends_with?(result.error, "… error truncated")
     end
 
+    test "print shows infinity and NaN as Lua writes them" do
+      assert LuaSandbox.run("print(1/0, -1/0, 0/0)").output == "inf\t-inf\tnan"
+    end
+
     test "short output, returns and errors are unchanged" do
       result = LuaSandbox.run(~S|print(1, "two", nil, 3.0) return 4, "five"|)
 

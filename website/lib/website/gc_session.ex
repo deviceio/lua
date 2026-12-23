@@ -485,6 +485,7 @@ defmodule Website.GcSession do
   defp text(value) when is_binary(value), do: printable(value)
   defp text(value) when is_integer(value), do: Integer.to_string(value)
   defp text(value) when is_float(value), do: Float.to_string(value)
+  defp text(value) when value in [:inf, :neg_inf, :nan], do: Lua.VM.Value.to_string(value)
   defp text({:tref, id}), do: "t#{id}"
   defp text({:udref, id}), do: "u#{id}"
   defp text(_value), do: "function"

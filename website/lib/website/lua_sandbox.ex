@@ -409,6 +409,8 @@ defmodule Website.LuaSandbox do
   defp to_lua_string(false), do: "false"
   defp to_lua_string(s) when is_binary(s), do: s
   defp to_lua_string(n) when is_integer(n), do: Integer.to_string(n)
+  # Infinity and NaN, which Elixir floats cannot hold.
+  defp to_lua_string(n) when n in [:inf, :neg_inf, :nan], do: Lua.VM.Value.to_string(n)
 
   defp to_lua_string(n) when is_float(n) do
     if n == trunc(n) and abs(n) < 1.0e15 do
