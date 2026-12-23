@@ -99,7 +99,10 @@ defmodule Lua.VM.State do
             format_cache: %{},
             # Seeded on first draw: a seed set here would be shared by every
             # VM built from the memoized bootstrap template.
-            rand_state: nil
+            rand_state: nil,
+            # Names of the modules `require` is loading. Control state: a
+            # protected call that traps a failed load restores it.
+            loading: %{}
 
   @type t :: %__MODULE__{
           call_stack: list(),
@@ -132,7 +135,8 @@ defmodule Lua.VM.State do
             major_at: non_neg_integer()
           },
           format_cache: %{optional(binary()) => list()},
-          rand_state: :rand.state() | nil
+          rand_state: :rand.state() | nil,
+          loading: %{optional(binary()) => true}
         }
 
   @doc """
@@ -314,7 +318,7 @@ defmodule Lua.VM.State do
   | `tables`, `table_next_id`              | `call_stack`, `call_depth`        |
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
-  | `rand_state`                           |                                 |
+  | `rand_state`                           | `loading`                       |
   | `gc`                                   |                                 |
 
   The collector's bookkeeping in `gc` (`young_from`, `remembered` and
