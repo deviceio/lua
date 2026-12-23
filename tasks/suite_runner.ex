@@ -26,9 +26,7 @@ defmodule Lua.SuiteRunner do
   """
   @spec prepare(Path.t()) :: Lua.t()
   def prepare(test_dir) do
-    debug = Enum.map(Lua.VM.Stdlib.Debug.function_names(), &[:debug, String.to_atom(&1)])
-
-    [exclude: [[:package], [:require]] ++ debug]
+    [sandbox: Lua.Sandbox.allow(["require", :debug])]
     |> Lua.new()
     |> add_test_paths(test_dir)
     |> install_helpers()

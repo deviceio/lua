@@ -9,26 +9,24 @@ is allowed to *consume*":
    script can call (filesystem, OS, module loading, …).
 2. **Resource limits** — bounds on a single script's allocations and
    recursion, enforced inside the VM.
-3. **Host-level isolation** — wall-clock time and total memory, which the
-   VM cannot enforce on its own and which are *your* responsibility.
+3. **Host-level isolation** — hard limits on wall-clock time and total
+   memory, which the VM cannot enforce on its own and which are *your*
+   responsibility.
 
 This guide covers all three.
 
 ## Capability sandboxing
 
-### The default deny-list
+### The default
 
-`Lua.new/1` installs a sandbox by default. A sandboxed path is replaced
-with a function that raises when called, so the script can still *refer*
-to it but cannot *use* it. The defaults block the dangerous corners of
-the standard library:
+`Lua.new/0` sandboxes the dangerous corners of the standard library. A
+sandboxed function raises when called, so the script can still *refer* to it
+but cannot *use* it:
 
-* **Filesystem / IO** — the whole `io` table (`io.open`, `io.read`,
-  `io.write`, `io.lines`, `io.popen`, …) and `file`
+* **Filesystem / IO** — the whole `io` library
 * **Operating system** — `os.execute`, `os.exit`, `os.getenv`,
   `os.remove`, `os.rename`, `os.tmpname`
-* **Code loading** — `package`, `require`, `load`, `loadfile`,
-  `loadstring`, `dofile`
+* **Code loading** — `require` and `package`, `load`, `dofile`
 * **Introspection** — every `debug` function except `debug.traceback` and
   `debug.getinfo`
 
@@ -44,48 +42,55 @@ message =~ "sandboxed"
 #=> true
 ```
 
-### Adding to the sandbox
+### Choosing what a script can call
 
-Pass `:sandboxed` to replace the default list with your own set of paths.
-This is an *allow-by-default* model: anything not listed stays callable.
-
-```elixir
-# Block string.rep specifically, on top of nothing else
-lua = Lua.new(sandboxed: [[:string, :rep]])
-```
-
-### Removing from the sandbox
-
-If you want the defaults *minus* a few entries, use `:exclude` to punch
-holes in the default deny-list rather than re-listing everything.
+`Lua.Sandbox` builds another selection. Name a function the way a script
+spells it, or a whole library as an atom:
 
 ```elixir
-# Keep all the defaults, but allow `require`
-lua = Lua.new(exclude: [[:require], [:package]])
+alias Lua.Sandbox
+
+# The default, and one function more
+Lua.new(sandbox: Sandbox.allow("os.getenv"))
+
+# The default, and one function less
+Lua.new(sandbox: Sandbox.block("string.rep"))
+
+# Dates and times, and nothing else of os
+Lua.new(sandbox: Sandbox.block(:os) |> Sandbox.allow(["os.time", "os.date", "os.clock"]))
+
+# These libraries only
+Lua.new(sandbox: Sandbox.only([:base, :string, :table, :math]))
+
+# Everything, for scripts you trust like your own code
+Lua.new(sandbox: Sandbox.trusted())
 ```
 
-`:exclude` matches the entries of the deny-list path for path. A library that
-is listed one function at a time, such as `debug` or `io`, is opened one
-function at a time: `exclude: [[:debug]]` allows nothing.
+| Verb | What a script finds |
+| :--- | :------------------ |
+| `allow` | the function works |
+| `block` | the function is there, and raises `"... is sandboxed"` when called |
+| `remove` | `nil`, as if Lua never had the function |
 
-To disable capability sandboxing entirely (for trusted code only), pass
-an empty list:
+`block` tells the author of a script why a call failed. `remove` is for scripts
+that test for a function before they use it.
 
-```elixir
-lua = Lua.new(sandboxed: [])
-```
+A name that does not exist raises `ArgumentError`, so a typo cannot leave a
+function open. `Lua.Sandbox.allowed?/2` answers what a sandbox allows, and
+`Lua.Sandbox.of/1` gives the sandbox of a state you already have.
 
 ### Which files `require` can read
 
 Allowing `require` does not give a script the filesystem. `require` reads files
-only from the patterns the host set with `Lua.set_lua_paths/2`, and with none
-set it reads no file at all:
+only from the directories the host names:
 
 ```elixir
-lua =
-  Lua.new(exclude: [[:require], [:package]])
-  |> Lua.set_lua_paths(["priv/lua/?.lua"])
+lua = Lua.new(sandbox: Lua.Sandbox.require_from("priv/lua"))
 ```
+
+`require("a.b")` reads `priv/lua/a/b.lua`. For another layout give a pattern,
+such as `"priv/lua/?/init.lua"`, or a list. `Lua.set_lua_paths/2` changes the
+patterns of a state that already exists. With none set, `require` reads no file.
 
 `package.path` shows a script those patterns. Assigning it, `package.cpath` or
 the whole `package` table is accepted and has no effect on where `require`
@@ -97,20 +102,19 @@ Every file a pattern can match is one a script can run, and a parse error in it
 quotes its lines back to the script. Point the patterns at directories that hold
 only the modules you mean to share, and that nothing untrusted can write to.
 
-The other loaders are governed by the sandbox list on their own: excluding
-`require` does not allow `load`, `loadfile`, `dofile` or any `io` or `os`
-function.
+`require_from` opens `require` and nothing else: `load`, `dofile` and the `io` and
+`os` functions keep their own setting.
 
 ### Sandboxing a single path
 
-`Lua.sandbox/2` sandboxes one path on an existing VM, which is handy when
-building a configuration up in stages:
+`Lua.sandbox/2` sandboxes one path of a state you already have. It also takes the
+path of a function you added yourself, which `Lua.Sandbox` does not know:
 
 ```elixir
 lua =
-  Lua.new(sandboxed: [])
-  |> Lua.sandbox([:os, :exit])
-  |> Lua.sandbox([:os, :execute])
+  Lua.new()
+  |> Lua.set!([:mail, :send], fn [to, body] -> [MyApp.Mail.send(to, body)] end)
+  |> Lua.sandbox([:mail, :send])
 ```
 
 ### The `debug` library
@@ -122,22 +126,54 @@ variables a function captured, including its `_ENV`, and with
 locked with `__metatable`. So the default sandbox leaves only
 `debug.traceback` and `debug.getinfo`.
 
-A host whose own scripts need one of the others names it:
+A host whose own scripts need one of the others names it, or opens them all
+with `Lua.Sandbox.allow(:debug)`:
 
 ```elixir
-lua = Lua.new(exclude: [[:debug, :getmetatable], [:debug, :setmetatable]])
+lua = Lua.new(sandbox: Lua.Sandbox.allow(["debug.getmetatable", "debug.setmetatable"]))
 ```
 
 Give these only to scripts you trust with everything in the state.
 
-A `:sandboxed` list of your own replaces the default, so it closes only the
-`debug` functions you write in it.
+### The older form, still supported in 1.x
+
+Before `Lua.Sandbox`, `Lua.new/1` took two lists of paths. Both options still
+work and behave as they always did. New code should use `:sandbox`, which cannot
+be combined with them.
+
+| Older form | With `Lua.Sandbox` |
+| :--------- | :----------------- |
+| `exclude: [[:os, :getenv]]` | `sandbox: Sandbox.allow("os.getenv")` |
+| `exclude: [[:require], [:package]]`, then `Lua.set_lua_paths/2` | `sandbox: Sandbox.require_from("priv/lua")` |
+| `sandboxed: []` | `sandbox: Sandbox.trusted()` |
+| `sandboxed: [[:os, :exit]]` | `sandbox: Sandbox.block(Sandbox.trusted(), "os.exit")` |
+| the default list and `[:string, :rep]` | `sandbox: Sandbox.block("string.rep")` |
+
+> #### `:sandboxed` replaces the default list {: .warning}
+> `sandboxed: [[:string, :rep]]` closes `string.rep` and opens everything else,
+> `load`, `require`, `os.getenv` and the `debug` library included. If you meant
+> the default and one function less, use `Sandbox.block("string.rep")`.
+
+`:exclude` removes entries of the default list, path for path. A library that is
+listed one function at a time, such as `debug`, is opened one function at a
+time: `exclude: [[:debug]]` allows nothing.
 
 ## What the sandbox does not protect
 
-The sandbox decides which functions a script can call. It does not wall off the
-Lua code you run in the same state from the script you run after it: the two
-share tables, and your functions run on the values the script passes them.
+`allow`, `block` and `remove` decide which standard-library functions a script
+can call. What they close stays closed: a script finds no other way to the
+function through `_G`, `package.loaded`, `require` or a metatable. They leave
+three things to you:
+
+* **Functions you add.** What you set with `Lua.set!/3` or `deflua` always works,
+  also under a name the sandbox blocks. Each one can do what your code in it does.
+* **Work and memory.** Even `Sandbox.only(:string)` can loop or build large
+  strings. The limits in the rest of this guide are for that.
+* **Lua code in the same state.** The sandbox does not wall off the Lua code you
+  run in a state from the script you run after it: the two share tables, and
+  your functions run on the values the script passes them.
+
+The last one is easy to get wrong in two ways.
 
 **A read-only proxy can be written over.** `rawset` puts a key on the proxy
 itself, where it is found before `__index` is asked:
@@ -450,22 +486,36 @@ Lua.eval!(kept_state, next_script)  # kept from a callback: no fresh budget
 
 ## Limiting wall-clock time and total memory
 
-Two limits still live outside the VM: real elapsed time and the host
-process's total memory. `:max_instructions` bounds work rather than
-seconds, and the VM does **not** cap the host process's memory — a script
-can still accumulate memory in ways the per-operation guards don't catch
-(for example, growing a table in a loop). These limits have to be enforced
-by the BEAM, around the call.
+For most scripts, `Lua.set_deadline/2` with an instruction budget is enough. Both
+stop a loop that never ends, in the calling process, with an ordinary Lua error:
+
+```elixir
+lua = Lua.new(max_instructions: 10_000_000) |> Lua.set_deadline(1_000)
+
+{:error, message} =
+  try do
+    Lua.eval!(lua, "while true do end")
+  rescue
+    error in Lua.RuntimeException -> {:error, Exception.message(error)}
+  end
+```
+
+The deadline is soft: Lua looks at the clock between steps, so one long pattern
+match or one slow Elixir function runs to its end first. Set it before each
+evaluation, since time that is up stays up.
+
+Neither limits the memory of the host process. A script can still accumulate
+memory in ways the per-operation guards don't catch (for example, growing a
+table in a loop). A hard limit on time, and any limit on total memory, have to be
+enforced by the BEAM, around the call.
 
 A state you keep and run many scripts on also holds on to everything they
 allocated. `Lua.new(gc: :auto)` frees what is no longer reachable between calls
 (see `Lua.new/1` for the rule about references your Elixir code holds). It does
 not limit memory inside a single evaluation, so it replaces none of the above.
 
-Run untrusted scripts in a **separate, monitored process** with both a
-timeout and a heap ceiling. The key is to keep the wall-clock timeout and
-the memory kill on **separate `receive` arms** so the two failure modes
-stay distinguishable:
+For those hard limits, run the script in a **separate, monitored process** with
+a timeout and a heap ceiling:
 
 ```elixir
 defmodule SafeLua do
@@ -474,15 +524,10 @@ defmodule SafeLua do
   @timeout_ms 1_000
 
   def run(lua, source) do
-    parent = self()
-
-    # Trap exits so the worker dying — whether it finishes, is killed by
-    # the memory ceiling, or we tear it down on timeout — arrives as a
-    # message instead of crashing the caller. Restore the flag afterwards.
-    prev_trap = Process.flag(:trap_exit, true)
-
-    worker =
-      spawn_link(fn ->
+    # Monitored, not linked: however the worker ends, the caller gets one
+    # message and is never killed with it.
+    {worker, ref} =
+      spawn_monitor(fn ->
         # CRITICAL: include_shared_binaries: true. Without it, max_heap_size
         # counts only the process heap, NOT off-heap reference-counted
         # binaries (>64 bytes) — so a binary bomb would slip past the limit.
@@ -494,47 +539,48 @@ defmodule SafeLua do
           include_shared_binaries: true
         })
 
-        send(parent, {:result, Lua.eval!(lua, source)})
+        # Without a link, the worker outlives a caller that is killed. This
+        # stops a loop that is then left on its own.
+        lua = Lua.set_deadline(lua, 2 * @timeout_ms)
+
+        {result, _lua} = Lua.eval!(lua, source)
+        exit({:ok, result})
       end)
 
-    try do
-      receive do
-        {:result, {result, _lua}} ->
-          {:ok, result}
+    receive do
+      {:DOWN, ^ref, :process, ^worker, {:ok, result}} ->
+        {:ok, result}
 
-        # Worker hit the memory ceiling: max_heap_size kills it with
-        # `:killed`, the only abnormal exit we attribute to the limit.
-        {:EXIT, ^worker, :killed} ->
-          {:error, :memory_limit}
+      # Worker hit the memory ceiling: max_heap_size kills it with
+      # `:killed`, the only exit we attribute to the limit.
+      {:DOWN, ^ref, :process, ^worker, :killed} ->
+        {:error, :memory_limit}
 
-        # Any other abnormal worker exit is an unrelated crash.
-        {:EXIT, ^worker, reason} ->
-          {:error, reason}
-      after
-        @timeout_ms ->
-          Process.exit(worker, :kill)
-          {:error, :timeout}
-      end
+      # Anything else is an error in the script, as `{exception, stacktrace}`.
+      {:DOWN, ^ref, :process, ^worker, reason} ->
+        {:error, reason}
     after
-      Process.flag(:trap_exit, prev_trap)
+      @timeout_ms ->
+        # Also drops a message that arrived in the meantime.
+        Process.demonitor(ref, [:flush])
+        Process.exit(worker, :kill)
+        {:error, :timeout}
     end
   end
 end
 ```
 
-Two details make this robust:
+Three details make this robust:
 
-* **Separate `receive` arms for timeout and `:killed`.** A wall-clock
-  timeout fires the `after` clause and reports `:timeout`; a memory kill
-  arrives as `{:EXIT, worker, :killed}` and reports `:memory_limit`. The
-  tempting `Task.yield(task, @timeout_ms) || Task.shutdown(task,
-  :brutal_kill)` shape collapses the two: `brutal_kill` on a timeout also
-  exits the worker with `:killed`, so a CPU-bound infinite loop would be
-  mislabeled a memory limit.
-* **`trap_exit` + `spawn_link`** turns the worker's exit into a message
-  the caller can match on, instead of letting the kill propagate and
-  crash the caller. Restoring the previous `trap_exit` flag in the
-  `after` block leaves the caller's state untouched.
+* **A timeout and a memory kill stay apart.** A timeout runs the `after`
+  clause and reports `:timeout`; a memory kill arrives as `:killed` and
+  reports `:memory_limit`. The tempting `Task.yield(task, @timeout_ms) ||
+  Task.shutdown(task, :brutal_kill)` shape collapses the two: `brutal_kill`
+  on a timeout also exits the worker with `:killed`, so a CPU-bound infinite
+  loop would be mislabeled a memory limit.
+* **`spawn_monitor`, not `spawn_link`.** With a link, killing the worker also
+  sends an exit signal to the caller. Trapping exits only helps for as long as
+  the trap is set, and the signal can arrive after it is removed.
 * **`include_shared_binaries: true`** is what makes the memory ceiling
   actually work for the binary-allocation attacks. Large Lua strings
   become off-heap BEAM binaries; without this flag they are not counted

@@ -112,6 +112,11 @@ defmodule Lua.VM.State do
             # with `Lua.set_lua_paths/2` and out of a script's reach; empty, the
             # default, searches no files.
             module_paths: "",
+            # What the host lets scripts call, for `Lua.Sandbox.of/1`: what the
+            # state started as (`:trusted` or a `Lua.Sandbox`) and the paths
+            # `Lua.sandbox/2` has blocked since. A record only; the functions in
+            # `tables` are what a script gets.
+            sandbox: {:trusted, []},
             # Names of the modules `require` is loading. Control state: a
             # protected call that traps a failed load restores it.
             loading: %{}
@@ -152,6 +157,7 @@ defmodule Lua.VM.State do
           format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil,
           module_paths: String.t(),
+          sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
           loading: %{optional(binary()) => true}
         }
 
@@ -335,7 +341,7 @@ defmodule Lua.VM.State do
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           | `loading`                       |
-  | `gc`                                   | `callback_mark`                 |
+  | `gc`, `sandbox`                        | `callback_mark`                 |
 
   The collector's bookkeeping in `gc` (`young_from`, `remembered` and
   `old_cells`) describes the heap, so it travels with the heap fields.
@@ -373,6 +379,7 @@ defmodule Lua.VM.State do
         private: raised.private,
         gc: raised.gc,
         rand_state: raised.rand_state,
+        sandbox: raised.sandbox,
         instruction_count: max(entry.instruction_count, raised.instruction_count),
         deadline: kept_deadline(entry.deadline, raised.deadline)
     }

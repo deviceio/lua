@@ -161,12 +161,25 @@ Lua.eval!(~S[os.execute("rm -rf /")])
 # ** (Lua.RuntimeException) Lua runtime error: os.execute(_) is sandboxed
 ```
 
-To allow a specific operation, exclude it from the sandbox explicitly:
+`Lua.Sandbox` changes what is allowed. Name a function the way a script spells
+it, or a whole library as an atom:
 
-    iex> lua = Lua.new(exclude: [[:os, :getenv]])
+    iex> lua = Lua.new(sandbox: Lua.Sandbox.allow("os.getenv"))
     iex> {[value], _lua} = Lua.eval!(lua, ~S[return os.getenv("HOME")])
     iex> is_binary(value)
     true
+
+A sandbox is a plain value, so steps chain, and one sandbox serves many states:
+
+```elixir
+alias Lua.Sandbox
+
+Sandbox.default() |> Sandbox.block("string.rep")  # raises when called
+Sandbox.default() |> Sandbox.remove(:os)          # os is nil
+Sandbox.require_from("priv/lua")                  # require, from this directory only
+Sandbox.only([:base, :string, :table, :math])     # nothing else
+Sandbox.trusted()                                 # everything
+```
 
 ### Resource limits
 
@@ -277,7 +290,7 @@ iex> message =~ "sandboxed"
 true
 ```
 
-Capability sandboxing (`:sandboxed`, `:exclude`, `Lua.sandbox/2`),
+Capability sandboxing (`Lua.Sandbox`, `Lua.sandbox/2`),
 recursion limits (`:max_call_depth`), the built-in allocation guards, and
 the host-level pattern for bounding CPU time and total memory are all
 covered in the [Security and sandboxing](guides/sandboxing.md) guide.
