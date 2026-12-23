@@ -182,7 +182,7 @@ defmodule Lua.VM.Stdlib.Debug do
     # and the walk refuses as soon as it passes the ceiling.
     Limits.check_string_size!(byte_size(prefix), state.max_string_bytes, state)
 
-    {lines, _size} =
+    {lines, size} =
       Enum.reduce(state.call_stack, {[prefix], byte_size(prefix)}, fn frame, {acc, size} ->
         source = Executor.frame_source(frame) || "?"
         line = Executor.frame_line(frame) || 0
@@ -192,6 +192,7 @@ defmodule Lua.VM.Stdlib.Debug do
         {[entry | acc], size}
       end)
 
+    state = Limits.charge!(state, size)
     {[lines |> Enum.reverse() |> IO.iodata_to_binary()], state}
   end
 

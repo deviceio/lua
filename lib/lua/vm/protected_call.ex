@@ -27,6 +27,11 @@ defmodule Lua.VM.ProtectedCall do
 
   @host_error_message "error in host function"
 
+  # How many `:original` links `tally/2` follows. The library records the count
+  # on each wrapper it builds, so it only has to see past wrappers a host built
+  # by hand, and a fixed bound keeps unwinding linear in the callback depth.
+  @tally_depth 4
+
   def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
 
   defp caught_value(%module{} = vm_error, true) when module in @vm_errors, do: error_value(vm_error)
@@ -65,6 +70,10 @@ defmodule Lua.VM.ProtectedCall do
   # host callbacks would take time with the square of the depth, so the
   # outermost call walks it once, with `strip_state/1`. A host can build a chain
   # that carries state anywhere, so that walk cannot stop early.
+  # An instruction tally already recorded by `keep_tally/3` stays, so a host
+  # function that raises a new exception around this one does not lose it.
+  def strip_outer_state(%{__lua_tally__: count} = exception), do: Map.put(strip(exception, :outer), :__lua_tally__, count)
+
   def strip_outer_state(term), do: strip(term, :outer)
 
   defp strip(%_{} = exception, depth) do
@@ -92,14 +101,24 @@ defmodule Lua.VM.ProtectedCall do
   defp raised_state(%{__lua_state__: %State{} = state}), do: state
   defp raised_state(_), do: nil
 
-  defp tally(exception) do
+  defp tally(exception, depth \\ @tally_depth) do
     exception
     |> Map.take([:state, :__lua_state__])
-    |> Enum.reduce(Map.get(exception, :__lua_tally__, 0), fn
+    |> Enum.reduce(carried_tally(exception, depth), fn
       {_key, %State{instruction_count: count}}, acc -> max(count, acc)
       _other, acc -> acc
     end)
   end
+
+  # A host function can rescue the error of a call and raise a new exception
+  # around it, so the count may sit further down the `:original` chain. A
+  # `:__lua_tally__` already covers everything below it, which ends the walk.
+  defp carried_tally(%{__lua_tally__: count}, _depth), do: count
+
+  defp carried_tally(%{original: original}, depth) when is_exception(original) and depth > 0,
+    do: tally(original, depth - 1)
+
+  defp carried_tally(_exception, _depth), do: 0
 
   def error_value(%{lua_value: lv}) when not is_nil(lv), do: lv
   def error_value(%{value: value}), do: value
