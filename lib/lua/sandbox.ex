@@ -143,6 +143,9 @@ defmodule Lua.Sandbox do
   # In no set: each reaches past the script itself, so a host names it.
   @single ~w(dofile file load loadfile loadstring print require)
 
+  # The entries `package.loaded` starts with.
+  @loaded ["package" | @libraries |> Map.delete(:base) |> Map.keys() |> Enum.map(&Atom.to_string/1)]
+
   @names @libraries |> Map.values() |> List.flatten() |> Enum.concat(@single) |> Enum.sort()
 
   # Real Lua has these and this library does not. The default blocks them, which
@@ -321,11 +324,11 @@ defmodule Lua.Sandbox do
   @spec of(Lua.t()) :: t()
   def of(%Lua{state: %State{sandbox: {started_as, paths}, module_paths: module_paths}}) do
     sandbox = if started_as == :trusted, do: trusted(), else: started_as
-    paths = MapSet.new(paths, &path_name/1)
+    paths = MapSet.new(paths, &resolve_path/1)
 
     # `Lua.sandbox/2` with a library replaces the global and leaves the table,
     # which `require` and `package.loaded` still lead to.
-    tables_reachable? = sandbox.functions["require"] == :allow and "package" not in paths
+    tables_reachable? = sandbox.functions["require"] == :allow and ["package"] not in paths
 
     blocked = Enum.filter(@names, &blocked_by?(&1, paths, tables_reachable?))
     sandbox = put(sandbox, blocked, :block)
@@ -363,22 +366,36 @@ defmodule Lua.Sandbox do
     functions ++ gone
   end
 
-  defp path_name(path), do: path |> List.wrap() |> Enum.join(".")
+  # The path as a list of Lua keys, from the globals. `_G` and `package.loaded`
+  # lead to the same tables, so a function blocked through them is the one a set
+  # names. A path that ends at `_G` or in `package.loaded` replaces only that entry.
+  defp resolve_path(path), do: path |> List.wrap() |> Enum.map(&key/1) |> from_globals()
+
+  defp from_globals(["_G", key | rest]), do: from_globals([key | rest])
+
+  defp from_globals(["package", "loaded", library, key | rest]) when library in @loaded,
+    do: from_globals([library, key | rest])
+
+  defp from_globals(path), do: path
+
+  defp key(key) when is_atom(key), do: Atom.to_string(key)
+  defp key(key), do: key
 
   # Whether the paths given to `Lua.sandbox/2` leave a script no way to the
   # function. `require` works only while `package` is there too; anything else is
   # blocked once each of its names is.
-  defp blocked_by?("require", paths, _tables_reachable?), do: "require" in paths or "package" in paths
+  defp blocked_by?("require", paths, _tables_reachable?), do: ["require"] in paths or ["package"] in paths
 
   defp blocked_by?(name, paths, tables_reachable?) do
     Enum.all?([name | Map.get(@aliases, name, [])], fn spelling ->
-      spelling in paths or library_blocked?(String.split(spelling, "."), paths, tables_reachable?)
+      path = String.split(spelling, ".")
+      path in paths or library_blocked?(path, paths, tables_reachable?)
     end)
   end
 
   # Every string value leads to the `string` table.
   defp library_blocked?(["string", _name], _paths, _tables_reachable?), do: false
-  defp library_blocked?([library, _name], paths, tables_reachable?), do: library in paths and not tables_reachable?
+  defp library_blocked?([library, _name], paths, tables_reachable?), do: [library] in paths and not tables_reachable?
   defp library_blocked?([_name], _paths, _tables_reachable?), do: false
 
   defp put(sandbox, names, status) do

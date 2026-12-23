@@ -558,8 +558,16 @@ defmodule Lua.SandboxTest do
           [[:table, :unpack]],
           [[:unpack], [:table, :unpack]],
           [[:string], [:package]],
-          [["string", "rep"], [:string]]
-        ] do
+          [["string", "rep"], [:string]],
+          [["_G", "os", "time"]],
+          [["_G", "_G", :os]],
+          [["package", "loaded", "os", "time"], ["package", "loaded", "package", "loaded", "os", "clock"]],
+          [["package", "loaded", "_G", "os", "time"]],
+          [["package", "loaded", "os"]],
+          [["os.time"], ["table.concat"]]
+        ],
+        # Without `require` there is no `package` table to block a path in.
+        Sandbox.allowed?(started, "require") or not match?([["package" | _] | _], paths) do
       lua = Enum.reduce(paths, new(started), &Lua.sandbox(&2, &1))
       script = if package?(lua), do: reach, else: String.replace(reach, "package.loaded", "nil")
       {[found], after_eval} = Lua.eval!(lua, script, decode: false)
