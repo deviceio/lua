@@ -205,6 +205,31 @@ defmodule Lua do
         iex> Lua.eval!(lua, "local t = {} for i = 1, 20 do t = {t, t} end return t")
         ** (Lua.RuntimeException) Lua runtime error: decoded value exceeds :max_decode_nodes (100)
 
+  ## Random numbers
+
+  The generator behind `math.random` is part of the state, like everything
+  else in a `%Lua{}`. A state that has not drawn or seeded yet takes an
+  unpredictable seed on its first draw. After that, evaluating from the same
+  `%Lua{}` again gives the same numbers, and the returned one carries on:
+
+      iex> {_, lua} = Lua.eval!(Lua.new(), "math.random()")
+      iex> {first, next_lua} = Lua.eval!(lua, "return math.random(1000000000)")
+      iex> {again, _lua} = Lua.eval!(lua, "return math.random(1000000000)")
+      iex> {second, _lua} = Lua.eval!(next_lua, "return math.random(1000000000)")
+      iex> {first == again, first == second}
+      {true, false}
+
+  A host that reuses one state for many evaluations and wants fresh numbers in
+  each can seed it each time. A script gets reproducible numbers by calling
+  `math.randomseed` itself.
+
+      iex> {_, lua} = Lua.eval!(Lua.new(), "math.random()")
+      iex> <<seed::signed-64>> = :crypto.strong_rand_bytes(8)
+      iex> {_, seeded} = Lua.call_function!(lua, [:math, :randomseed], [seed])
+      iex> {_numbers, _lua} = Lua.eval!(seeded, "return math.random()")
+
+  `:rand.seed/2` in the host has no effect on scripts.
+
   ## Garbage collection
 
   A state keeps every table, closure cell and userdata a script creates until

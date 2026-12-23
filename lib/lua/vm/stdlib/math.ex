@@ -20,7 +20,8 @@ defmodule Lua.VM.Stdlib.Math do
   - `math.max(x, ...)` - Returns the maximum value among arguments
   - `math.min(x, ...)` - Returns the minimum value among arguments
   - `math.pi` - The value of π
-  - `math.random([m [, n]])` - Returns a pseudo-random number
+  - `math.random([m [, n]])` - Returns a pseudo-random number. The generator is
+    part of the state, so the same state gives the same numbers (see `Lua.new/1`)
   - `math.randomseed(x)` - Sets the seed for the pseudo-random generator
   - `math.sin(x)` - Returns the sine of x (in radians)
   - `math.sqrt(x)` - Returns the square root of x
