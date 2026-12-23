@@ -534,7 +534,7 @@ defmodule Lua.SandboxTest do
 
     # Tries each function through every name and table a script can start from.
     reach = """
-    local tables = {_G, package and package.loaded, {string = getmetatable("").__index}}
+    local tables = {{os = os, table = table, string = string}, package and package.loaded, {string = getmetatable("").__index}}
     local found = {}
     for _, t in pairs(tables) do
       if type(t) == "table" then
@@ -561,13 +561,19 @@ defmodule Lua.SandboxTest do
           [["string", "rep"], [:string]],
           [["_G", "os", "time"]],
           [["_G", "_G", :os]],
+          [["_ENV", "os", "time"], [:_ENV, :table]],
+          [["_G", "string", "rep"], [:_G]],
+          [["package", "loaded", "os"], [:os]],
+          [[:os], ["package", "loaded", "os"]],
+          [["package", "loaded"], [:table]],
+          [["package", "loaded", "package"], [:package]],
           [["package", "loaded", "os", "time"], ["package", "loaded", "package", "loaded", "os", "clock"]],
           [["package", "loaded", "_G", "os", "time"]],
           [["package", "loaded", "os"]],
           [["os.time"], ["table.concat"]]
         ],
         # Without `require` there is no `package` table to block a path in.
-        Sandbox.allowed?(started, "require") or not match?([["package" | _] | _], paths) do
+        Sandbox.allowed?(started, "require") or not Enum.any?(paths, &match?(["package" | _], &1)) do
       lua = Enum.reduce(paths, new(started), &Lua.sandbox(&2, &1))
       script = if package?(lua), do: reach, else: String.replace(reach, "package.loaded", "nil")
       {[found], after_eval} = Lua.eval!(lua, script, decode: false)
@@ -575,7 +581,7 @@ defmodule Lua.SandboxTest do
       assert [_ | _] = tables
 
       reachable =
-        for {:tref, _} = table <- [State.get_global(lua.state, "_G") | tables],
+        for {:tref, _} = table <- [State.g_ref(lua.state) | tables],
             {_key, value} <- State.get_table(lua.state, table).data,
             into: MapSet.new(),
             do: value
@@ -584,7 +590,15 @@ defmodule Lua.SandboxTest do
         assert Sandbox.allowed?(Sandbox.of(lua), name) == MapSet.member?(reachable, installed[name]),
                "#{name} after blocking #{inspect(paths)}"
       end
+
+      {[works?], _lua} = Lua.eval!(lua, ~S|return (pcall(require, "math"))|)
+      assert Sandbox.allowed?(Sandbox.of(lua), "require") == works?, "require after blocking #{inspect(paths)}"
     end
+  end
+
+  test "of/1 passes over a path that led through a table of the host" do
+    lua = Lua.new() |> Lua.sandbox([:os]) |> Lua.set!([:os], []) |> Lua.sandbox([:os, :mine]) |> Lua.sandbox([:mine, :f])
+    assert Sandbox.of(lua) == Sandbox.block(:os)
   end
 
   test "of/1 reports the patterns require uses now" do

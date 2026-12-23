@@ -116,6 +116,7 @@ defmodule Lua.Sandbox do
   """
 
   alias Lua.VM.State
+  alias Lua.VM.Table
 
   @libraries %{
     base:
@@ -142,9 +143,6 @@ defmodule Lua.Sandbox do
 
   # In no set: each reaches past the script itself, so a host names it.
   @single ~w(dofile file load loadfile loadstring print require)
-
-  # The entries `package.loaded` starts with.
-  @loaded ["package" | @libraries |> Map.delete(:base) |> Map.keys() |> Enum.map(&Atom.to_string/1)]
 
   @names @libraries |> Map.values() |> List.flatten() |> Enum.concat(@single) |> Enum.sort()
 
@@ -324,16 +322,10 @@ defmodule Lua.Sandbox do
   @spec of(Lua.t()) :: t()
   def of(%Lua{state: %State{sandbox: {started_as, paths}, module_paths: module_paths}}) do
     sandbox = if started_as == :trusted, do: trusted(), else: started_as
-    paths = MapSet.new(paths, &resolve_path/1)
+    sandbox = if paths == [], do: sandbox, else: put(sandbox, closed_by(sandbox, paths), :block)
 
-    # `Lua.sandbox/2` with a library replaces the global and leaves the table,
-    # which `require` and `package.loaded` still lead to.
-    tables_reachable? = sandbox.functions["require"] == :allow and ["package"] not in paths
-
-    blocked = Enum.filter(@names, &blocked_by?(&1, paths, tables_reachable?))
-    sandbox = put(sandbox, blocked, :block)
-    allowed? = sandbox.functions["require"] == :allow
-    %{sandbox | require_paths: if(allowed?, do: String.split(module_paths, ";", trim: true), else: [])}
+    require_paths = if allowed?(sandbox, "require"), do: String.split(module_paths, ";", trim: true), else: []
+    %{sandbox | require_paths: require_paths}
   end
 
   def of(other), do: raise(ArgumentError, "expected a Lua state, such as Lua.new() returns, got: #{inspect(other)}")
@@ -366,37 +358,66 @@ defmodule Lua.Sandbox do
     functions ++ gone
   end
 
-  # The path as a list of Lua keys, from the globals. `_G` and `package.loaded`
-  # lead to the same tables, so a function blocked through them is the one a set
-  # names. A path that ends at `_G` or in `package.loaded` replaces only that entry.
-  defp resolve_path(path), do: path |> List.wrap() |> Enum.map(&key/1) |> from_globals()
+  # The functions that `Lua.sandbox/2` with `paths` (newest first) turned into
+  # blocked ones: those a script can no longer reach, and those it read as `nil`
+  # and now finds a raising function for. A function can have more than one route,
+  # such as `_G`, `package.loaded` or a string value, so this blocks the paths
+  # again in a new state and looks at what is left there.
+  defp closed_by(sandbox, paths) do
+    start = Lua.new(sandbox: sandbox)
+    lua = paths |> Enum.reverse() |> Enum.reduce(start, &block_again/2)
+    reachable = reachable(lua.state)
 
-  defp from_globals(["_G", key | rest]), do: from_globals([key | rest])
-
-  defp from_globals(["package", "loaded", library, key | rest]) when library in @loaded,
-    do: from_globals([library, key | rest])
-
-  defp from_globals(path), do: path
-
-  defp key(key) when is_atom(key), do: Atom.to_string(key)
-  defp key(key), do: key
-
-  # Whether the paths given to `Lua.sandbox/2` leave a script no way to the
-  # function. `require` works only while `package` is there too; anything else is
-  # blocked once each of its names is.
-  defp blocked_by?("require", paths, _tables_reachable?), do: ["require"] in paths or ["package"] in paths
-
-  defp blocked_by?(name, paths, tables_reachable?) do
-    Enum.all?([name | Map.get(@aliases, name, [])], fn spelling ->
-      path = String.split(spelling, ".")
-      path in paths or library_blocked?(path, paths, tables_reachable?)
+    Enum.filter(@names, fn name ->
+      case sandbox.functions[name] do
+        :allow -> not (MapSet.member?(reachable, installed(start.state, name)) and works?(name, lua.state))
+        :remove -> installed(lua.state, name) != nil
+        :block -> false
+      end
     end)
   end
 
-  # Every string value leads to the `string` table.
-  defp library_blocked?(["string", _name], _paths, _tables_reachable?), do: false
-  defp library_blocked?([library, _name], paths, tables_reachable?), do: [library] in paths and not tables_reachable?
-  defp library_blocked?([_name], _paths, _tables_reachable?), do: false
+  # A path that went through a table the host itself had set is not in the new
+  # state, and says nothing about the standard library.
+  defp block_again(path, lua) do
+    Lua.sandbox(lua, path)
+  rescue
+    Lua.RuntimeException -> lua
+  end
+
+  defp installed(state, name) do
+    case String.split(name, ".") do
+      [name] -> State.get_global(state, name)
+      [library, name] -> state |> State.get_global(library) |> field(state, name)
+    end
+  end
+
+  defp field({:tref, _} = table, state, name), do: State.get_table(state, table).data[name]
+  # In place of a blocked library is a function, so `os.time` raises.
+  defp field(other, _state, _name), do: other
+
+  # `require` reads `package.loaded` each time it is called.
+  defp works?("require", state), do: match?({:tref, _}, state |> State.get_global("package") |> field(state, "loaded"))
+  defp works?(_name, _state), do: true
+
+  # Every value a script can get to, from the globals and from a string.
+  defp reachable(state), do: walk([State.g_ref(state) | Map.values(state.metatables)], MapSet.new(), state)
+
+  defp walk([], seen, _state), do: seen
+
+  defp walk([value | rest], seen, state) do
+    cond do
+      MapSet.member?(seen, value) ->
+        walk(rest, seen, state)
+
+      match?({:tref, _}, value) ->
+        table = State.get_table(state, value)
+        walk([table.metatable | Map.values(Table.to_map(table))] ++ rest, MapSet.put(seen, value), state)
+
+      true ->
+        walk(rest, MapSet.put(seen, value), state)
+    end
+  end
 
   defp put(sandbox, names, status) do
     functions = Enum.reduce(names, sandbox!(sandbox).functions, &Map.replace!(&2, &1, status))
