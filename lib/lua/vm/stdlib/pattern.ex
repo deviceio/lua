@@ -88,7 +88,7 @@ defmodule Lua.VM.Stdlib.Pattern do
     case match_pattern(subject, pos, pattern, fuel) do
       {:match, end_pos, captures, fuel} ->
         if :unfinished in captures,
-          do: {:nomatch, "unfinished capture"},
+          do: {:nomatch, {:fault, "unfinished capture", fuel}},
           else: {{pos + 1, end_pos, captures}, fuel}
 
       fuel when is_fuel_left(fuel) ->
@@ -199,7 +199,7 @@ defmodule Lua.VM.Stdlib.Pattern do
           end
 
         if :unfinished in captures do
-          {:done, "unfinished capture"}
+          {:done, {:fault, "unfinished capture", fuel}}
         else
           # Advance at least 1 to prevent infinite loop on empty match
           next_pos = if end_pos == pos, do: pos + 1, else: end_pos
@@ -308,7 +308,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   # remainder, before the result is built.
   #
   # A stop value raises here with the latest `state`, keeping the heap
-  # effects of earlier replacement callbacks.
+  # effects of earlier replacement callbacks and the work charged so far.
 
   defp gsub_from(subject, pos, len, _pattern, _repl, max_n, count, acc, size, state, _skip_empty?, fuel, kept)
        when pos > len or (max_n != nil and count >= max_n) do
@@ -380,7 +380,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   # not count yet.
   defp finish_gsub(acc, tail, unscanned, size, count, state, fuel) do
     result_size = size + unscanned
-    check_result_size!(result_size, state)
+    check_result_size!(result_size, state, fuel)
 
     case fuel - result_size do
       fuel when is_fuel_left(fuel) -> {IO.iodata_to_binary([Enum.reverse(acc), tail]), count, state, fuel}
@@ -390,13 +390,13 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   # The non-stateful `gsub/4` entry calls with `state == nil` and falls back
   # to the default ceiling.
-  defp check_result_size!(size, %State{max_string_bytes: max}) when size <= max, do: :ok
+  defp check_result_size!(size, %State{max_string_bytes: max}, _fuel) when size <= max, do: :ok
 
-  defp check_result_size!(size, %State{max_string_bytes: max} = state) do
-    Limits.check_string_size!(size, max, state)
+  defp check_result_size!(size, %State{max_string_bytes: max} = state, fuel) do
+    Limits.check_string_size!(size, max, store_fuel(state, fuel))
   end
 
-  defp check_result_size!(size, nil), do: Limits.check_string_size!(size)
+  defp check_result_size!(size, nil, _fuel), do: Limits.check_string_size!(size)
 
   # Produces the replacement for one match, refusing it when it would take
   # the result — `size` bytes so far — past the string ceiling.
@@ -404,13 +404,13 @@ defmodule Lua.VM.Stdlib.Pattern do
     # Replace %0 with whole match, %1-%9 with captures. A replacement with
     # no `%` comes back as the same binary; otherwise the expansion is
     # iodata, sized and checked before it is flattened.
-    case replace_captures(repl, whole_match, captures) do
+    case expand(repl, whole_match, captures, state, fuel) do
       literal when is_binary(literal) ->
-        check_result_size!(size + byte_size(literal), state)
+        check_result_size!(size + byte_size(literal), state, fuel)
         {literal, state, fuel}
 
       expansion ->
-        check_result_size!(size + IO.iodata_length(expansion), state)
+        check_result_size!(size + IO.iodata_length(expansion), state, fuel)
         {IO.iodata_to_binary(expansion), state, fuel}
     end
   end
@@ -423,10 +423,11 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   # A callback runs Lua on the same tally: lend it the fuel, take back the rest.
   defp apply_replacement(repl, whole_match, captures, size, state, fuel) when is_function(repl, 2) do
-    if :unfinished in captures, do: raise(RuntimeError, value: "unfinished capture", state: state)
+    lent = store_fuel(state, fuel)
+    if :unfinished in captures, do: raise(RuntimeError, value: "unfinished capture", state: lent)
 
     args = if captures == [], do: [whole_match], else: captures
-    {result, state} = repl.(args, store_fuel(state, fuel))
+    {result, state} = repl.(args, lent)
 
     replacement =
       case result do
@@ -437,13 +438,21 @@ defmodule Lua.VM.Stdlib.Pattern do
         other -> raise_invalid_replacement(other, state)
       end
 
-    check_result_size!(size + byte_size(replacement), state)
-    {replacement, state, fuel_after_callback(state, fuel)}
+    fuel = fuel_after_callback(state, fuel)
+    check_result_size!(size + byte_size(replacement), state, fuel)
+    {replacement, state, fuel}
   end
 
   defp apply_replacement(_repl, whole_match, _captures, size, state, fuel) do
-    check_result_size!(size + byte_size(whole_match), state)
+    check_result_size!(size + byte_size(whole_match), state, fuel)
     {whole_match, state, fuel}
+  end
+
+  # As `replace_captures/3`, charging the matcher's work to a fault in `repl`.
+  defp expand(repl, whole_match, captures, state, fuel) do
+    replace_captures(repl, whole_match, captures)
+  rescue
+    e in RuntimeError -> reraise %{e | state: store_fuel(state, fuel)}, __STACKTRACE__
   end
 
   # The callback may have made heap mutations (global/table/upvalue/metatable
@@ -694,8 +703,9 @@ defmodule Lua.VM.Stdlib.Pattern do
   # Match a compiled pattern against subject starting at pos.
   #
   # Returns `{:match, end_pos, captures, fuel}`, or the fuel on failure: a
-  # non-negative fuel is no match; a negative one (budget spent) or a binary
-  # (an error message for the script) is a stop value callers return untouched.
+  # non-negative fuel is no match; a negative one (budget spent) or
+  # `{:fault, message, fuel}` (an error for the script, with the fuel left when
+  # it was reached) is a stop value callers return untouched.
   # Each call costs one step; backtracking calls also spend one level of `depth`.
   #
   # Capture model:
@@ -715,7 +725,7 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   defp match_elements(_subject, _pos, _pattern, _cstack, _captures, fuel, _depth) when fuel < 0, do: fuel
 
-  defp match_elements(_subject, _pos, _pattern, _cstack, _captures, _fuel, 0), do: "pattern too complex"
+  defp match_elements(_subject, _pos, _pattern, _cstack, _captures, fuel, 0), do: {:fault, "pattern too complex", fuel}
 
   # All pattern elements consumed — success
   defp match_elements(_subject, pos, [], _cstack, captures, fuel, _depth) do
@@ -731,11 +741,11 @@ defmodule Lua.VM.Stdlib.Pattern do
     end
   end
 
-  defp match_elements(_subject, _pos, [:capture_start | _rest], _cstack, captures, _fuel, _depth)
-       when length(captures) >= @max_captures, do: "too many captures"
+  defp match_elements(_subject, _pos, [:capture_start | _rest], _cstack, captures, fuel, _depth)
+       when length(captures) >= @max_captures, do: {:fault, "too many captures", fuel}
 
-  defp match_elements(_subject, _pos, [:position_capture | _rest], _cstack, captures, _fuel, _depth)
-       when length(captures) >= @max_captures, do: "too many captures"
+  defp match_elements(_subject, _pos, [:position_capture | _rest], _cstack, captures, fuel, _depth)
+       when length(captures) >= @max_captures, do: {:fault, "too many captures", fuel}
 
   # Capture start — append open marker, remember its index on the stack
   defp match_elements(subject, pos, [:capture_start | rest], cstack, captures, fuel, depth) do
@@ -757,7 +767,8 @@ defmodule Lua.VM.Stdlib.Pattern do
   end
 
   # A ')' with no capture open to close.
-  defp match_elements(_subject, _pos, [:capture_end | _rest], [], _captures, _fuel, _depth), do: "invalid pattern capture"
+  defp match_elements(_subject, _pos, [:capture_end | _rest], [], _captures, fuel, _depth),
+    do: {:fault, "invalid pattern capture", fuel}
 
   # Greedy star (0 or more, greedy). One step per byte scanned.
   defp match_elements(subject, pos, [{:greedy_star, elem} | rest], cstack, captures, fuel, depth) do
@@ -814,7 +825,7 @@ defmodule Lua.VM.Stdlib.Pattern do
         fuel
 
       _missing_or_open ->
-        "invalid capture index %#{n}"
+        {:fault, "invalid capture index %#{n}", fuel}
     end
   end
 
@@ -831,7 +842,8 @@ defmodule Lua.VM.Stdlib.Pattern do
     end
   end
 
-  defp match_elements(_subject, _pos, [{:error, message} | _rest], _cstack, _captures, _fuel, _depth), do: message
+  defp match_elements(_subject, _pos, [{:error, message} | _rest], _cstack, _captures, fuel, _depth),
+    do: {:fault, message, fuel}
 
   # Balanced match %bxy. One step per byte scanned.
   defp match_elements(subject, pos, [{:balanced, open, close} | rest], cstack, captures, fuel, depth) do
@@ -1027,7 +1039,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   # Ticking past the last allowed instruction raises the budget error.
   defp settle!(fuel, %State{max_instructions: max} = state) when is_integer(fuel), do: State.tick!(state, max - 1)
 
-  defp settle!(message, state) when is_binary(message) do
-    raise RuntimeError, value: message, state: state
+  defp settle!({:fault, message, fuel}, state) do
+    raise RuntimeError, value: message, state: store_fuel(state, fuel)
   end
 end
