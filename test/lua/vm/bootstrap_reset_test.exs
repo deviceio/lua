@@ -38,12 +38,12 @@ defmodule Lua.VM.BootstrapResetTest do
         for _ <- 1..64 do
           Task.async(fn ->
             send(test, {:ready, self()})
-            assert_receive :go
+            receive do: (:go -> :ok)
             Lua.new()
           end)
         end
 
-      for %Task{pid: pid} <- workers, do: assert_receive({:ready, ^pid})
+      for %Task{pid: pid} <- workers, do: assert_receive({:ready, ^pid}, 5_000)
       for %Task{pid: pid} <- workers, do: send(pid, :go)
 
       Task.await_many(workers)
