@@ -13,8 +13,8 @@ defmodule Website.GcSession do
   `lifetime_ms` however busy it is.
 
   A request waits for a slot from `Website.RunGate`. The owner is sent
-  `{:gc_session, pid, :started}` when it gets one, and `{:gc_session, pid,
-  :busy}` when it does not.
+  `{:gc_session, pid, :queued}` if it has to wait, `{:gc_session, pid,
+  :started}` when it gets one, and `{:gc_session, pid, :busy}` when it gives up.
 
   This is the only module of the website that reads inside the Lua state.
   """
@@ -254,7 +254,10 @@ defmodule Website.GcSession do
   end
 
   defp serve(state, fun) do
-    case RunGate.acquire(state.address, RunGate, :session) do
+    queued = {:gc_session, self(), :queued}
+    opts = [on_queued: {state.owner, queued}, owner: state.owner]
+
+    case RunGate.acquire(state.address, RunGate, :session, opts) do
       :ok ->
         send(state.owner, {:gc_session, self(), :started})
         reply = serve_now(state, fun)

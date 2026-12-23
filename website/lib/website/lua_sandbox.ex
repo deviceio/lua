@@ -86,7 +86,10 @@ defmodule Website.LuaSandbox do
   Executes a Lua snippet under a sandboxed VM, capturing `print` output,
   returned values, and any error. Returns a `t:result/0` map.
 
-  `visitor` says who is asking, for `Website.RunGate`.
+  `visitor` says who is asking, for `Website.RunGate`. The run may wait for a
+  slot before it starts. With `notify: {pid, tag}`, `pid` is sent
+  `{:lua_queued, tag}` if it has to wait, and `{:lua_started, tag}` once it has
+  its slot, from which point its time is counted.
   """
   @type result :: %{
           status: :ok | :error | :timeout,
@@ -97,25 +100,34 @@ defmodule Website.LuaSandbox do
           bytecode: [map()]
         }
 
-  @spec run(String.t(), term()) :: result()
-  def run(source, visitor \\ nil) when is_binary(source), do: do_run(source, visitor)
+  @spec run(String.t(), term(), keyword()) :: result()
+  def run(source, visitor \\ nil, opts \\ []) when is_binary(source),
+    do: do_run(source, visitor, opts[:notify])
 
   # ~64 MB per-run memory ceiling, in heap words (8 bytes/word on 64-bit).
   # include_shared_binaries makes off-heap binaries count — without it a
   # binary bomb would not trip the limit.
   @lua_heap_words 8_000_000
 
-  # Standalone safety timeout so `run/1` always returns even for a
-  # non-terminating snippet (`while true do end`). The LiveView sets a
-  # shorter UI timeout (1.5s) and cancels first; this is the backstop for
-  # any other caller.
+  # Standalone safety timeout, counted from when the run gets its slot, so
+  # `run/1` always returns even for a non-terminating snippet
+  # (`while true do end`). The LiveView sets a shorter UI timeout (1.5s) and
+  # cancels first; this is the backstop for any other caller.
   @run_timeout_ms 2_000
 
-  defp do_run(source, visitor) do
+  # Past the gate's own wait, so that the gate is the one to give up.
+  @gate_margin_ms 1_000
+
+  defp do_run(source, visitor, notify) do
     started = System.monotonic_time(:microsecond)
     parent = self()
     visitor = visitor || parent
-    timeout_ms = @run_timeout_ms + RunGate.limits().wait_ms
+
+    on_queued =
+      case notify do
+        {pid, tag} -> [on_queued: {pid, {:lua_queued, tag}}]
+        nil -> []
+      end
 
     # Trap exits so the worker dying — whether it finishes, is killed by the
     # memory ceiling, or is torn down when this task is cancelled — arrives
@@ -133,8 +145,11 @@ defmodule Website.LuaSandbox do
         })
 
         result =
-          case RunGate.acquire(visitor) do
+          case RunGate.acquire(visitor, RunGate, :script, on_queued) do
             :ok ->
+              send(parent, {:eval_started, self()})
+              with {pid, tag} <- notify, do: send(pid, {:lua_started, tag})
+
               # Collector is linked to the worker (not us), so its normal exit
               # never lands in our mailbox to be mistaken for a cancellation.
               output_pid = start_output_collector()
@@ -148,49 +163,56 @@ defmodule Website.LuaSandbox do
       end)
 
     try do
-      receive do
-        {:eval_result, result} ->
-          # The worker has delivered its result but its exit-time GC can
-          # still trip the heap kill (include_shared_binaries counts the
-          # big binaries it is about to drop). Unlink — and flush an exit
-          # signal that may already be queued — so a late `:killed` can't
-          # propagate to us once we stop trapping.
-          unlink_worker(worker)
-          result
-
-        # Worker hit the memory ceiling: max_heap_size kills it with
-        # `:killed`, which is the only abnormal exit we attribute to the
-        # memory limit.
-        {:EXIT, ^worker, :killed} ->
-          memory_result(started)
-
-        # Any other abnormal worker exit is an unrelated crash; surface it
-        # as a generic error rather than mislabeling it a memory limit.
-        {:EXIT, ^worker, reason} ->
-          error_result(started, reason)
-
-        # This task is being cancelled by the caller (the LiveView timeout).
-        # Stop the worker and let the cancellation proceed. As on the timeout
-        # path below, `Process.exit/2` only *sends* the kill — if `exit/1` is
-        # caught upstream, the worker's `:killed` would come back after
-        # `trap_exit` is restored, so cut the link before exiting.
-        {:EXIT, _other, reason} ->
-          Process.exit(worker, :kill)
-          unlink_worker(worker)
-          exit(reason)
-      after
-        timeout_ms ->
-          # `Process.exit/2` only *sends* the kill; the worker's exit signal
-          # comes back tens of microseconds later, which is long enough to
-          # land after the `after` clause below has restored `trap_exit`.
-          # An untrapped `:killed` would then take the caller down with it,
-          # so cut the link before returning rather than racing it.
-          Process.exit(worker, :kill)
-          unlink_worker(worker)
-          timeout_result(started)
-      end
+      await(worker, started, RunGate.limits().wait_ms + @gate_margin_ms)
     after
       Process.flag(:trap_exit, prev_trap)
+    end
+  end
+
+  defp await(worker, started, timeout_ms) do
+    receive do
+      {:eval_started, ^worker} ->
+        await(worker, started, @run_timeout_ms)
+
+      {:eval_result, result} ->
+        # The worker has delivered its result but its exit-time GC can
+        # still trip the heap kill (include_shared_binaries counts the
+        # big binaries it is about to drop). Unlink — and flush an exit
+        # signal that may already be queued — so a late `:killed` can't
+        # propagate to us once we stop trapping.
+        unlink_worker(worker)
+        result
+
+      # Worker hit the memory ceiling: max_heap_size kills it with
+      # `:killed`, which is the only abnormal exit we attribute to the
+      # memory limit.
+      {:EXIT, ^worker, :killed} ->
+        memory_result(started)
+
+      # Any other abnormal worker exit is an unrelated crash; surface it
+      # as a generic error rather than mislabeling it a memory limit.
+      {:EXIT, ^worker, reason} ->
+        error_result(started, reason)
+
+      # This task is being cancelled by the caller (the LiveView timeout).
+      # Stop the worker and let the cancellation proceed. As on the timeout
+      # path below, `Process.exit/2` only *sends* the kill — if `exit/1` is
+      # caught upstream, the worker's `:killed` would come back after
+      # `trap_exit` is restored, so cut the link before exiting.
+      {:EXIT, _other, reason} ->
+        Process.exit(worker, :kill)
+        unlink_worker(worker)
+        exit(reason)
+    after
+      timeout_ms ->
+        # `Process.exit/2` only *sends* the kill; the worker's exit signal
+        # comes back tens of microseconds later, which is long enough to
+        # land after the `after` clause below has restored `trap_exit`.
+        # An untrapped `:killed` would then take the caller down with it,
+        # so cut the link before returning rather than racing it.
+        Process.exit(worker, :kill)
+        unlink_worker(worker)
+        timeout_result(started)
     end
   end
 
@@ -224,7 +246,8 @@ defmodule Website.LuaSandbox do
       status: :error,
       output: "",
       returns: [],
-      error: "The site is busy running other scripts. Try again in a moment.",
+      error:
+        "The site is busy running other scripts, so this one was not run. Try again in a moment.",
       duration_us: System.monotonic_time(:microsecond) - started,
       bytecode: []
     }

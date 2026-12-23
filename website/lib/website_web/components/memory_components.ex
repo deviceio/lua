@@ -46,6 +46,7 @@ defmodule DemoWeb.MemoryComponents do
   attr :example, :map, required: true
   attr :source, :string, required: true
   attr :busy?, :boolean, required: true
+  attr :waiting?, :boolean, required: true
   attr :view, :map, default: nil
 
   def editor(assigns) do
@@ -105,6 +106,12 @@ defmodule DemoWeb.MemoryComponents do
           </button>
           <button type="button" phx-click="reset" class="btn btn-sm btn-ghost">Reset</button>
           <span :if={@busy?} class="loading loading-spinner loading-xs" aria-hidden="true"></span>
+          <span :if={@waiting?} class="text-xs text-base-content/70" data-waiting>
+            Waiting for a free slot: the site is busy. Given up after {div(
+              Website.RunGate.limits().wait_ms,
+              1000
+            )} seconds.
+          </span>
         </div>
       </form>
       <div

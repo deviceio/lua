@@ -136,13 +136,23 @@ defmodule DemoWeb.MemoryLive do
   @impl true
   def handle_info({:gc_session, pid, message}, %{assigns: %{session: {pid, _}}} = socket) do
     case message do
+      :queued ->
+        {:noreply, assign(socket, :waiting?, socket.assigns.busy?)}
+
       # The wait for a slot is not part of the request's time.
       :started ->
-        {:noreply, assign(socket, :requested_at, System.monotonic_time(:millisecond))}
+        {:noreply,
+         socket
+         |> assign(:waiting?, false)
+         |> assign(:requested_at, System.monotonic_time(:millisecond))}
 
       :busy ->
-        notice = {:warning, "The site is busy running other scripts. Try again in a moment."}
-        {:noreply, socket |> assign(:busy?, false) |> assign(:notice, notice)}
+        notice =
+          {:warning,
+           "The site is busy running other scripts, so this was not run. Try again in a moment."}
+
+        {:noreply,
+         socket |> assign(:busy?, false) |> assign(:waiting?, false) |> assign(:notice, notice)}
 
       {:result, view} ->
         {:noreply,
@@ -187,6 +197,7 @@ defmodule DemoWeb.MemoryLive do
     |> assign(:freed_nodes, [])
     |> assign(:last_event, nil)
     |> assign(:busy?, false)
+    |> assign(:waiting?, false)
     |> assign(:requested_at, 0)
     |> assign(:notice, nil)
   end
@@ -328,11 +339,17 @@ defmodule DemoWeb.MemoryLive do
 
         <.tiles view={@view} />
 
-        <p class="sr-only" role="status">{status(@view, @busy?)}</p>
+        <p class="sr-only" role="status">{status(@view, @busy?, @waiting?)}</p>
 
         <div class="mt-4 grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)] items-start">
           <div class="space-y-4 min-w-0">
-            <.editor example={@example} source={@source} busy?={@busy?} view={@view} />
+            <.editor
+              example={@example}
+              source={@source}
+              busy?={@busy?}
+              waiting?={@waiting?}
+              view={@view}
+            />
             <.collect_controls
               mode={@mode}
               minor_after={@minor_after}
@@ -368,10 +385,11 @@ defmodule DemoWeb.MemoryLive do
   defp notice_class({:info, _}), do: "alert-info alert-soft"
   defp notice_class({:warning, _}), do: "alert-warning alert-soft"
 
-  defp status(_view, true), do: "Running."
-  defp status(nil, _busy?), do: "No state yet."
+  defp status(_view, _busy?, true), do: "Waiting for a free slot."
+  defp status(_view, true, _waiting?), do: "Running."
+  defp status(nil, _busy?, _waiting?), do: "No state yet."
 
-  defp status(%{totals: totals, runs: runs}, _busy?) do
+  defp status(%{totals: totals, runs: runs}, _busy?, _waiting?) do
     "After run #{runs}: #{totals.young} young and #{totals.old} old objects are reachable, " <>
       "#{totals.dead_young + totals.dead_old} are unreachable."
   end

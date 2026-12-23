@@ -136,4 +136,147 @@ defmodule Website.RunGateTest do
     :atomics.put(memory, 1, 101)
     assert_receive {:DOWN, ^ref, :process, ^large, :killed}, 1_000
   end
+
+  # Waits until the gate has this many runs waiting.
+  defp waiting(gate, count, tries \\ 200) do
+    case :sys.get_state(gate).waiting do
+      list when length(list) == count -> Enum.map(list, & &1.key)
+      _ when tries > 0 -> waiting(gate, count, tries - 1, Process.sleep(5))
+    end
+  end
+
+  defp waiting(gate, count, tries, :ok), do: waiting(gate, count, tries)
+
+  defp queue(gate, key, count) do
+    pid = hold(gate, key)
+    waiting(gate, count)
+    pid
+  end
+
+  defp finish(holder) do
+    send(holder, :release)
+    assert_receive {:released, ^holder, _}
+  end
+
+  test "a freed slot goes to a visitor who has had none, then to the least recently served" do
+    gate = gate(slots: 1, wait_ms: 5_000)
+
+    for key <- [:a, :b] do
+      pid = hold(gate, key)
+      assert acquired(pid) == :ok
+      finish(pid)
+    end
+
+    running = hold(gate, :x)
+    assert acquired(running) == :ok
+
+    b = queue(gate, :b, 1)
+    a = queue(gate, :a, 2)
+    fresh = queue(gate, :fresh, 3)
+
+    # :fresh has had no turn, and :a's last one is older than :b's.
+    for {finished, next} <- [{running, fresh}, {fresh, a}, {a, b}] do
+      finish(finished)
+      assert acquired(next) == :ok
+    end
+  end
+
+  test "a visitor who keeps asking goes behind everyone each time" do
+    gate = gate(slots: 1, wait_ms: 5_000)
+    first = hold(gate, :flood)
+    assert acquired(first) == :ok
+
+    again = queue(gate, :flood, 1)
+    victim = queue(gate, :victim, 2)
+
+    finish(first)
+    assert acquired(victim) == :ok
+    refute_received {:acquired, ^again, _}
+  end
+
+  test "when the queue is full, a newcomer takes the place of one served more recently" do
+    gate = gate(slots: 1, max_waiting: 2, wait_ms: 5_000)
+
+    served = hold(gate, :served)
+    assert acquired(served) == :ok
+    finish(served)
+
+    running = hold(gate, :x)
+    assert acquired(running) == :ok
+    first = queue(gate, :a, 1)
+    second = queue(gate, :served, 2)
+
+    fresh = hold(gate, :fresh)
+    assert acquired(second) == {:error, :busy}
+    assert waiting(gate, 2) == [:a, :fresh]
+
+    # Nobody left in the queue is behind a newcomer.
+    assert acquired(hold(gate, :late)) == {:error, :busy}
+
+    finish(running)
+    assert acquired(first) == :ok
+    finish(first)
+    assert acquired(fresh) == :ok
+  end
+
+  test "several runs of one visitor take one place in the queue" do
+    gate = gate(slots: 1, max_waiting: 2, max_waiting_per_key: 2, wait_ms: 5_000)
+    assert acquired(hold(gate, :x)) == :ok
+    queue(gate, :flood, 1)
+    queue(gate, :flood, 2)
+    queue(gate, :victim, 3)
+  end
+
+  test "a run that has to wait is told so, and one that does not is not" do
+    gate = gate(slots: 1, wait_ms: 50)
+    opts = [on_queued: {self(), :queued}]
+
+    assert RunGate.acquire(:a, gate, :script, opts) == :ok
+    refute_received :queued
+
+    task = Task.async(fn -> RunGate.acquire(:b, gate, :script, opts) end)
+    assert_receive :queued
+    assert Task.await(task) == {:error, :busy}
+  end
+
+  test "a waiting run that is killed, or crashes, leaves the queue" do
+    gate = gate(slots: 1, wait_ms: 5_000)
+    first = hold(gate, :a)
+    assert acquired(first) == :ok
+
+    for {reason, key} <- [{:kill, :b}, {:crash, :c}] do
+      waiter = queue(gate, key, 1)
+      Process.exit(waiter, reason)
+      assert waiting(gate, 0) == []
+    end
+
+    Process.exit(first, :crash)
+    assert acquired(hold(gate, :d)) == :ok
+  end
+
+  test "a wait is given up when the process it is for ends" do
+    gate = gate(slots: 1, wait_ms: 5_000)
+    assert acquired(hold(gate, :a)) == :ok
+
+    owner = spawn(fn -> Process.sleep(:infinity) end)
+    task = Task.async(fn -> RunGate.acquire(:b, gate, :session, owner: owner) end)
+    waiting(gate, 1)
+
+    Process.exit(owner, :kill)
+    assert Task.await(task) == {:error, :busy}
+    assert waiting(gate, 0) == []
+  end
+
+  test "only so many visitors' turns are remembered" do
+    gate = gate(slots: 1, max_remembered: 4)
+
+    for key <- 1..20 do
+      assert RunGate.acquire(key, gate) == :ok
+      assert RunGate.release(gate) == :ok
+    end
+
+    served = :sys.get_state(gate).served
+    assert map_size(served) <= 4
+    assert Map.has_key?(served, 20)
+  end
 end
