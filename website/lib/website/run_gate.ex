@@ -8,6 +8,11 @@ defmodule Website.RunGate do
   most one of them. A run that finds no slot free waits `:wait_ms` and is then
   turned away.
 
+  So that one visitor cannot fill the queue, at most `:max_waiting_per_key` of
+  their runs wait at once. So that the memory page, whose requests run longest,
+  cannot fill every slot, at most `:session_slots` of them are held by its
+  sessions.
+
   While anything runs, the memory of the whole VM is checked every `:check_ms`.
   Above `:kill_bytes` the largest running process is killed, and above
   `:admit_bytes` nothing new starts.
@@ -20,7 +25,9 @@ defmodule Website.RunGate do
   @defaults [
     name: __MODULE__,
     slots: 3,
+    session_slots: 2,
     max_waiting: 30,
+    max_waiting_per_key: 2,
     wait_ms: 750,
     admit_bytes: 600_000_000,
     kill_bytes: 700_000_000,
@@ -34,9 +41,13 @@ defmodule Website.RunGate do
     GenServer.start_link(__MODULE__, opts, name: opts[:name])
   end
 
-  @doc "Takes a slot for the calling process. `key` says who is asking."
-  @spec acquire(term(), GenServer.server()) :: :ok | {:error, :busy}
-  def acquire(key, gate \\ __MODULE__), do: GenServer.call(gate, {:acquire, key}, :infinity)
+  @doc """
+  Takes a slot for the calling process. `key` says who is asking, and `kind`
+  is `:session` for a memory page session and `:script` for anything else.
+  """
+  @spec acquire(term(), GenServer.server(), :script | :session) :: :ok | {:error, :busy}
+  def acquire(key, gate \\ __MODULE__, kind \\ :script),
+    do: GenServer.call(gate, {:acquire, key, kind}, :infinity)
 
   @spec release(GenServer.server()) :: :ok
   def release(gate \\ __MODULE__), do: GenServer.call(gate, :release)
@@ -53,15 +64,15 @@ defmodule Website.RunGate do
   end
 
   @impl true
-  def handle_call({:acquire, key}, {pid, _} = from, state) do
+  def handle_call({:acquire, key, kind}, {pid, _} = from, state) do
     cond do
-      state.memory.() > state.admit_bytes or length(state.waiting) >= state.max_waiting ->
+      state.memory.() > state.admit_bytes or queue_full?(state, key) ->
         {:reply, {:error, :busy}, state}
 
       true ->
         ref = Process.monitor(pid)
         timer = Process.send_after(self(), {:give_up, ref}, state.wait_ms)
-        waiter = %{from: from, pid: pid, ref: ref, key: key, timer: timer}
+        waiter = %{from: from, pid: pid, ref: ref, key: key, kind: kind, timer: timer}
         {:noreply, grant(%{state | waiting: state.waiting ++ [waiter]})}
     end
   end
@@ -114,15 +125,26 @@ defmodule Website.RunGate do
     {:noreply, grant(state)}
   end
 
-  # Waiters are served in order, passing over any whose key already holds a slot.
+  defp queue_full?(state, key) do
+    length(state.waiting) >= state.max_waiting or
+      Enum.count(state.waiting, &(&1.key == key)) >= state.max_waiting_per_key
+  end
+
+  # Waiters are served in order, passing over any whose key already holds a slot,
+  # and sessions while they hold all the slots they may.
   defp grant(%{waiting: []} = state), do: watch(state)
 
   defp grant(state) do
     held = MapSet.new(state.holders, fn {_, holder} -> holder.key end)
+    sessions = Enum.count(state.holders, fn {_, holder} -> holder.kind == :session end)
 
     next =
-      if map_size(state.holders) < state.slots and state.memory.() <= state.admit_bytes,
-        do: Enum.find(state.waiting, &(not MapSet.member?(held, &1.key)))
+      if map_size(state.holders) < state.slots and state.memory.() <= state.admit_bytes do
+        Enum.find(state.waiting, fn waiter ->
+          not MapSet.member?(held, waiter.key) and
+            (waiter.kind != :session or sessions < state.session_slots)
+        end)
+      end
 
     case next do
       nil ->
@@ -131,7 +153,7 @@ defmodule Website.RunGate do
       waiter ->
         Process.cancel_timer(waiter.timer)
         GenServer.reply(waiter.from, :ok)
-        holder = %{ref: waiter.ref, key: waiter.key, killed?: false}
+        holder = %{ref: waiter.ref, key: waiter.key, kind: waiter.kind, killed?: false}
 
         grant(%{
           state

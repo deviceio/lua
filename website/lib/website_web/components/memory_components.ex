@@ -83,6 +83,7 @@ defmodule DemoWeb.MemoryComponents do
           <textarea
             name="source"
             id="memory-source"
+            phx-debounce="300"
             aria-label="Lua source run at each step"
             spellcheck="false"
             rows="11"

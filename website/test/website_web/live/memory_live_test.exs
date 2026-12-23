@@ -118,6 +118,19 @@ defmodule DemoWeb.MemoryLiveTest do
     assert_push_event(view, "lua-editor:set-source", %{example_id: "cycle"})
   end
 
+  test "a script over the limit is neither kept whole nor run", %{conn: conn} do
+    {:ok, view, _html} = live(conn, ~p"/memory")
+    long = "x = 1 " <> String.duplicate(" ", 25_000) <> "-- the end"
+
+    html = run(view, long)
+    assert html =~ "The source is over 20000 bytes."
+    assert html =~ "No state yet."
+    refute html =~ "-- the end"
+
+    html = render_change(view, "source-changed", %{"source" => long})
+    refute html =~ "-- the end"
+  end
+
   test "shows an error without losing the state", %{conn: conn} do
     {:ok, view, _} = live(conn, ~p"/memory")
     run(view, "a = {}")

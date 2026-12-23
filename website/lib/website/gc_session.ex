@@ -254,7 +254,7 @@ defmodule Website.GcSession do
   end
 
   defp serve(state, fun) do
-    case RunGate.acquire(state.address) do
+    case RunGate.acquire(state.address, RunGate, :session) do
       :ok ->
         send(state.owner, {:gc_session, self(), :started})
         reply = serve_now(state, fun)

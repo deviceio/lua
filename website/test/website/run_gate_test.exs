@@ -10,13 +10,13 @@ defmodule Website.RunGateTest do
   end
 
   # A process that takes a slot, says how that went, and holds it until told.
-  defp hold(gate, key, padding \\ 0) do
+  defp hold(gate, key, padding \\ 0, kind \\ :script) do
     test = self()
 
     pid =
       spawn(fn ->
         padding = List.duplicate(0, padding)
-        send(test, {:acquired, self(), RunGate.acquire(key, gate)})
+        send(test, {:acquired, self(), RunGate.acquire(key, gate, kind)})
 
         receive do
           :release ->
@@ -64,6 +64,27 @@ defmodule Website.RunGateTest do
     again = hold(gate, :a)
     assert acquired(hold(gate, :b)) == :ok
     assert acquired(again) == {:error, :busy}
+  end
+
+  test "one visitor has only so many runs waiting, and leaves room for others" do
+    gate = gate(slots: 2, max_waiting: 4, max_waiting_per_key: 2, wait_ms: 1_000)
+    first = hold(gate, :a)
+    assert acquired(first) == :ok
+
+    waiting = [hold(gate, :a), hold(gate, :a)]
+    Enum.each(waiting, fn pid -> refute_receive {:acquired, ^pid, _}, 20 end)
+    for _ <- 1..3, do: assert(acquired(hold(gate, :a)) == {:error, :busy})
+
+    assert acquired(hold(gate, :b)) == :ok
+  end
+
+  test "memory page sessions leave a slot for other runs" do
+    gate = gate(slots: 3, session_slots: 2)
+    first = hold(gate, :a, 0, :session)
+    assert acquired(first) == :ok
+    assert acquired(hold(gate, :b, 0, :session)) == :ok
+    assert acquired(hold(gate, :c, 0, :session)) == {:error, :busy}
+    assert acquired(hold(gate, :d)) == :ok
   end
 
   test "nothing new starts while the VM is short of memory" do

@@ -7,6 +7,7 @@ defmodule DemoWeb.MemoryLive do
 
   import DemoWeb.MemoryComponents
 
+  alias Website.ClientInput
   alias Website.GcExamples
   alias Website.GcSession
   alias Website.SharedSource
@@ -68,13 +69,19 @@ defmodule DemoWeb.MemoryLive do
 
   @impl true
   def handle_event("source-changed", %{"source" => source}, socket) do
-    {:noreply, assign(socket, :source, source)}
+    {:noreply, assign(socket, :source, ClientInput.source(source))}
   end
 
-  def handle_event("run", %{"source" => source} = params, socket) do
+  def handle_event("run", %{"source" => source} = params, socket) when is_binary(source) do
     times = if params["times"] == "10", do: 10, else: 1
-    socket = assign(socket, :source, source)
-    {:noreply, request(socket, &GcSession.run(&1, source, times, socket.assigns.keep?))}
+    socket = assign(socket, :source, ClientInput.source(source))
+
+    if ClientInput.source_too_long?(source) do
+      message = "The source is over #{ClientInput.max_source_bytes()} bytes."
+      {:noreply, assign(socket, :notice, {:warning, message})}
+    else
+      {:noreply, request(socket, &GcSession.run(&1, source, times, socket.assigns.keep?))}
+    end
   end
 
   def handle_event("collect", %{"mode" => mode}, socket) when mode in ["minor", "major"] do
@@ -347,7 +354,8 @@ defmodule DemoWeb.MemoryLive do
             1_000_000
           )} MB between runs, {limit(:deadline_ms) / 1000} s and an instruction budget per request,
           sessions end after {div(limit(:idle_ms), 60_000)} idle minutes. At most {limit(:sessions)} sessions
-          are open and {Website.RunGate.limits().slots} scripts run at once across the site, one per visitor. The collector runs between
+          are open and {Website.RunGate.limits().slots} scripts run at once across the site, one per visitor and
+          at most {Website.RunGate.limits().session_slots} of them from this page. The collector runs between
           evaluations only, so a long single evaluation is not collected. Counts are objects, not bytes.
         </p>
       </div>
