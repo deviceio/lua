@@ -510,9 +510,6 @@ defmodule Lua.VM.Executor do
           table = table_value(state, id)
           Table.length(table)
 
-        v when is_binary(v) ->
-          byte_size(v)
-
         v when is_list(v) ->
           length(v)
 
