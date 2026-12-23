@@ -8,6 +8,8 @@ defmodule Lua.VM.Value do
   """
 
   alias Lua.Numeral
+  alias Lua.VM.FunctionSize
+  alias Lua.VM.GC
   alias Lua.VM.Limits
   alias Lua.VM.State
   alias Lua.VM.Table
@@ -68,7 +70,15 @@ defmodule Lua.VM.Value do
   # deterministic pseudo-address from the term itself.
   def to_string({:lua_closure, _, _} = f), do: "function: 0x#{address(:erlang.phash2(f))}"
   def to_string({:compiled_closure, _, _} = f), do: "function: 0x#{address(:erlang.phash2(f))}"
-  def to_string({:native_func, _} = f), do: "function: builtin: 0x#{address(:erlang.phash2(f))}"
+  # An Elixir function can hold the same captured term along more paths than a
+  # hash could ever walk. One measured as small is hashed whole. Any other gets
+  # its address from a bounded outline, which two large functions that differ
+  # only deep inside can share.
+  def to_string({:native_func, fun} = f) do
+    id = if FunctionSize.quick_to_hash?(fun), do: :erlang.phash2(f), else: GC.function_mark(fun)
+    "function: builtin: 0x#{address(id)}"
+  end
+
   def to_string(other), do: inspect(other)
 
   defp address(id), do: String.pad_leading(Integer.to_string(id, 16), 14, "0")
@@ -106,8 +116,8 @@ defmodule Lua.VM.Value do
 
   Returns `{encoded_value, state}` since encoding maps and lists allocates tables.
   """
-  @spec encode(term(), State.t(), (fun() -> term())) :: {term(), State.t()}
-  def encode(value, state, fun_wrapper \\ &default_fun_wrapper/1)
+  @spec encode(term(), State.t(), (fun(), State.t() -> {term(), State.t()})) :: {term(), State.t()}
+  def encode(value, state, fun_wrapper \\ &default_fun_wrapper/2)
   def encode(nil, state, _fun_wrapper), do: {nil, state}
   def encode(value, state, _fun_wrapper) when is_boolean(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_number(value), do: {value, state}
@@ -115,7 +125,7 @@ defmodule Lua.VM.Value do
   def encode(value, state, _fun_wrapper) when is_binary(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_atom(value), do: {Atom.to_string(value), state}
 
-  def encode(fun, state, fun_wrapper) when is_function(fun, 1) or is_function(fun, 2), do: {fun_wrapper.(fun), state}
+  def encode(fun, state, fun_wrapper) when is_function(fun, 1) or is_function(fun, 2), do: fun_wrapper.(fun, state)
 
   def encode({:userdata, value}, state, _fun_wrapper) do
     State.alloc_userdata(state, value)
@@ -199,10 +209,10 @@ defmodule Lua.VM.Value do
   # Default function wrapper, preserving the raw-state calling convention for
   # low-level callers. `Lua.set!/3` and `Lua.encode!/2` inject their own
   # wrapper so callbacks receive the public `t:Lua.t/0` instead.
-  defp default_fun_wrapper(fun) when is_function(fun, 2), do: {:native_func, fun}
+  defp default_fun_wrapper(fun, state) when is_function(fun, 2), do: {{:native_func, fun}, state}
 
-  defp default_fun_wrapper(fun) when is_function(fun, 1) do
-    {:native_func, fn args, st -> {List.wrap(fun.(args)), st} end}
+  defp default_fun_wrapper(fun, state) when is_function(fun, 1) do
+    {{:native_func, fn args, st -> {List.wrap(fun.(args)), st} end}, state}
   end
 
   @doc """

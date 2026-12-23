@@ -256,20 +256,83 @@ lua = Lua.new(max_string_bytes: 16 * 1024 * 1024)
 
 ## Functions a script combines
 
-A host function that builds a new Lua function from others, such as a
-`compose` or `memoize` combinator, lets a script capture one function twice,
-then capture the result twice, and so on. The BEAM walks such a term by every
-path when it hashes or compares it, in one call that no budget can interrupt.
-So when a callback is wrapped (`Lua.set!/3`, `Lua.encode!/2`), what it captures
-more than once is measured, and past 100,000 words the wrap raises
-`Lua.RuntimeException`.
+A host function that wraps functions a script hands it, such as a `compose` or
+`memoize` combinator, lets a script capture one function twice, then capture the
+result twice, and so on. The BEAM walks such a term by every path when it hashes
+or compares it, in one call that no budget can interrupt. All of this needs a
+host callback that wraps script-supplied functions. A sandbox with no such
+callback is not exposed to it.
 
-Measuring reads everything the callback captures, so wrapping takes time linear
-in it, and a callback that captures more than 4,000,000 terms is refused. To
-serve a data set larger than that, keep it outside the closure.
+While Lua is running, each function a callback wraps (`Lua.set!/3`,
+`Lua.encode!/2`) is measured:
 
-This covers functions wrapped by this library. A `{:native_func, fun}` tuple a
-host builds by hand is not measured.
+  * The script pays for the measurement out of `:max_instructions`, including
+    when the function is refused. The measurement stops where the budget does.
+  * A function that holds more than `:max_shared_function_words` (default
+    1,000,000) words on account of capturing wrapped functions more than once
+    raises `Lua.RuntimeException`.
+  * A function that captures more than `:max_function_terms` (default
+    4,000,000) terms raises too. To serve a data set larger than that, keep it
+    outside the closure.
+
+While no Lua is running, nothing is charged and `:max_function_terms` refuses
+nothing, so a host can set up a callback over as much data as it needs.
+`:max_shared_function_words` still applies: a callback can wrap a script's
+functions into a `%Lua{}` other than the one it was handed, one that nothing is
+running on. So a host that itself stacks layers between evaluations, each
+`Lua.set!/3` capturing the function before it twice, is refused too. A function
+capturing more than `:max_function_terms` terms is not measured while nothing
+runs, so neither limit refuses it.
+
+Both options take a positive integer or `:infinity`:
+
+```elixir
+lua = Lua.new(max_shared_function_words: 5_000_000, max_function_terms: :infinity)
+```
+
+Measuring reads what a callback captures, so wrapping takes time linear in it. A
+callback that returns a closure capturing the very term it captured itself does
+not read that term again, as long as the term holds no function and no `%Lua{}`.
+A part taken out of it is another term, read on every call:
+
+```elixir
+# `cfg` is read when `:open` is set, not on each call.
+lua =
+  Lua.set!(lua, [:open], fn _args, lua ->
+    {get, lua} = Lua.encode!(lua, fn [key] -> [cfg.rows[key]] end)
+    {[get], lua}
+  end)
+
+# `rows` is read on every call to `open`.
+lua =
+  Lua.set!(lua, [:open], fn _args, lua ->
+    rows = cfg.rows
+    {get, lua} = Lua.encode!(lua, fn [key] -> [rows[key]] end)
+    {[get], lua}
+  end)
+```
+
+### What this does not bound
+
+The limits are on what one function holds because it captures wrapped functions
+twice. They are not a limit on how long hashing or comparing a function takes.
+
+  * Data captured again at every layer is not counted. A combinator that captures
+    one function and the same large value in each new layer makes functions
+    whose walk grows with the number of layers.
+  * Using such a function as a table key, or comparing two of them with `==`,
+    still walks all of it in one call.
+  * Sending a state to another process (a `Task`, a `GenServer` call) copies what
+    functions share once for every path to it. `tostring` and `print` of a
+    function are cheap however much it holds. Two large functions, or two that
+    were not measured, that differ only deep inside what they captured can print
+    the same address while `==` still tells them apart.
+  * A callback that wraps into a `%Lua{}` other than the one it was handed, such
+    as one it kept from set-up or a new one, is held to
+    `:max_shared_function_words` only. It is not charged.
+  * The charge travels with the state. A callback that wraps a function and
+    returns the `%Lua{}` it was given, dropping the new one, drops the charge.
+  * A `{:native_func, fun}` tuple a host builds by hand is not measured.
 
 ## Call depth
 
