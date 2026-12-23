@@ -104,6 +104,10 @@ defmodule Lua.VM.State do
             # Seeded on first draw: a seed set here would be shared by every
             # VM built from the memoized bootstrap template.
             rand_state: nil,
+            # The patterns `require` searches, `;` between them. Set by the host
+            # with `Lua.set_lua_paths/2` and out of a script's reach; empty, the
+            # default, searches no files.
+            module_paths: "",
             # Names of the modules `require` is loading. Control state: a
             # protected call that traps a failed load restores it.
             loading: %{}
@@ -141,6 +145,7 @@ defmodule Lua.VM.State do
           },
           format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil,
+          module_paths: String.t(),
           loading: %{optional(binary()) => true}
         }
 
