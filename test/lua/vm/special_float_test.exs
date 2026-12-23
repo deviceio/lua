@@ -153,6 +153,8 @@ defmodule Lua.VM.SpecialFloatTest do
            [:nan, :nan, :inf, :nan, :nan]},
           {"math.atan(P) == math.pi / 2, math.atan(P, P) == math.pi / 4, math.atan(1, M) == math.pi, math.atan(N)",
            [true, true, true, :nan]},
+          {"math.atan(-1, M) == -math.pi, tostring(math.atan(-1, P)), tostring(math.atan(1, P))", [true, "-0.0", "0.0"]},
+          {"tostring(1 / M), tostring(1 / P), tostring(-1 / M)", ["-0.0", "0.0", "0.0"]},
           {"math.fmod(P, 2), math.fmod(2, P), math.fmod(1, 0.0), math.fmod(N, 1)", [:nan, 2.0, :nan, :nan]},
           {"math.modf(P)", [:inf, 0.0]},
           {"math.max(N, 1), math.max(1, N), math.min(N, 1), math.min(1, N)", [:nan, 1, :nan, 1]},

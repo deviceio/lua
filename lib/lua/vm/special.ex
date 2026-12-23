@@ -30,8 +30,11 @@ defmodule Lua.VM.Special do
   def inf(true), do: :neg_inf
   def inf(false), do: :inf
 
-  defp zero(true), do: -0.0
-  defp zero(false), do: 0.0
+  @doc "The zero with the given sign."
+  # Computed rather than written as two literals: before OTP 27 the compiler
+  # takes `0.0` and `-0.0` for the same constant and keeps only one of them.
+  @spec zero(boolean()) :: float()
+  def zero(negative), do: 0.0 * if(negative, do: -1.0, else: 1.0)
 
   defp signs_differ?(a, b), do: negative?(a) != negative?(b)
 

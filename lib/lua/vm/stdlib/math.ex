@@ -737,10 +737,8 @@ defmodule Lua.VM.Stdlib.Math do
   defp atan(y, x) when is_special(y) and is_special(x), do: :math.atan2(unit(y), unit(x))
   defp atan(y, x) when is_special(y), do: :math.atan2(unit(y), 0.0 * x)
 
-  defp atan(y, x) do
-    zero = if Special.negative?(y), do: -0.0, else: 0.0
-    :math.atan2(zero, unit(x))
-  end
+  # A finite `y` against an infinity is a zero with the sign of `y`.
+  defp atan(y, x), do: :math.atan2(Special.zero(Special.negative?(y)), unit(x))
 
   defp unit(:inf), do: 1.0
   defp unit(:neg_inf), do: -1.0
