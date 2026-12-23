@@ -91,7 +91,9 @@ defmodule Lua.Compiler.Codegen do
   # Instructions collected a chunk at a time, newest first. Appending each
   # chunk to the ones before it instead copies them all again every time, so a
   # long block or table constructor would cost the square of its length.
-  defp concat_chunks(chunks), do: chunks |> Enum.reverse() |> Enum.concat()
+  # `:lists.append/1` shares the last chunk rather than copying it, which keeps
+  # a block that ends in a nested block from copying the whole body per level.
+  defp concat_chunks(chunks), do: chunks |> Enum.reverse() |> :lists.append()
 
   # Capture the current `ctx.next_reg` as a peak before a downward reset.
   # Each `gen_expr` site that lowers `next_reg` (typically after a callee
