@@ -61,25 +61,6 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   sentence, including the function name. If a script reads the text `pcall` returns
   here, encode the value with `Lua.encode!/2` before returning it, or use
   `runtime_exception!/1` to send the script a message of your own.
-- A malformed pattern passed to `string.find`, `string.match`, `string.gmatch` or
-  `string.gsub` now raises, as in Lua 5.3. Before, many of these calls returned a
-  result, usually no match. If a pattern comes from user input, call these
-  functions through `pcall`. The messages are:
-  - `malformed pattern (ends with '%')`, for example `"a%"`
-  - `malformed pattern (missing ']')`, for example `"[a"` or `"[a-%]"`
-  - `malformed pattern (missing arguments to '%b')`
-  - `missing '[' after '%f' in pattern`
-  - `unfinished capture`, for example `"(."` (in `string.gsub`, only when the
-    replacement reads the open capture: a function is passed every capture, a
-    table is looked up by the first, and a string reads those it names, such as
-    `%1`)
-  - `invalid capture index %N`, for `%0`, for a capture that does not exist, and
-    for a capture used inside itself
-- As in Lua 5.3, a fault is reported only when matching reaches it.
-  `string.find("a", "b%")` returns `nil`. So does `string.find("a", "b[")`,
-  which used to raise, because `b` does not match. For the same reason
-  `string.gmatch` now returns its iterator for a bad pattern, and the error comes
-  from the first call of that iterator.
 
 ### Fixed
 
@@ -88,14 +69,13 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 - `string.gsub` reports an out-of-range capture in the replacement string as
   `invalid capture index %2`, as Lua 5.3 does, without the trailing
   `in replacement string`.
-- The frontier pattern `%f[set]` now works. It was read as the letter `f`
-  followed by a set, so `string.find("hello world", "%f[%w]%a+", 2)` returned
-  `nil` instead of `7 11`.
-- A set containing a range that ends in `%`, such as `[a-%]]`, now closes where
-  Lua 5.3 closes it.
-- `*`, `+`, `-` or `?` after `%b` or a back-reference such as `%1` is now an
-  ordinary character, as in Lua 5.3. Before, the call raised
-  `error in host function`.
+- The "decimal escape too large" syntax error is now always valid UTF-8, so
+  printing or logging it no longer raises. Invalid bytes in the quoted source
+  appear as `\ddd` escapes. (#499)
+- `Lua.AST.PrettyPrinter` output parses again when a string, table or other
+  literal is called, indexed or used as a method receiver: it now prints
+  `("abc"):upper()`, and keeps a statement that starts with `(` separate from
+  the one before it. (#499)
 
 ## [1.1.0] - 2026-12-22
 
