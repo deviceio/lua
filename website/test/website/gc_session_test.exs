@@ -164,9 +164,12 @@ defmodule Website.GcSessionTest do
 
       assert_receive pid when is_pid(pid)
       ref = Process.monitor(pid)
+      # Signals from two senders have no order, so the session's answer is what
+      # shows the monitor is in place before the owner's end can reach it.
+      _ = :sys.get_state(pid)
       Process.exit(owner, :kill)
 
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
     end
 
     test "one address may hold only so many sessions" do
