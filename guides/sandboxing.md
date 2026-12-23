@@ -222,6 +222,26 @@ Lua.set!(lua, [:run], fn [code], state ->
 end)
 ```
 
+A nested evaluation that fails has no state to return, so its instructions
+travel on the error. Keep the rescued exception when you raise your own, or the
+count is dropped:
+
+```elixir
+Lua.set!(lua, [:run], fn [f], state ->
+  try do
+    Lua.call_function!(state, f, [])
+  rescue
+    error ->
+      # Stays charged: the new exception keeps `error`.
+      reraise Lua.RuntimeException, error, __STACKTRACE__
+      # Dropped: `raise "run failed: " <> Exception.message(error)`
+  end
+end)
+```
+
+A host function that rescues the error and returns drops the count too, because
+the state it returns never ran that work.
+
 To run more Lua later, use the state an evaluation returned. A state kept from
 inside a callback and evaluated later continues from the instruction tally and
 call depth it had inside the callback, and does not get a fresh budget:

@@ -161,6 +161,13 @@ defmodule Lua do
         iex> message =~ "instruction budget exceeded"
         true
 
+    A nested call that fails has no state to return, so its instructions travel on the
+    error. They stay charged when the host function lets the error through, or raises an
+    exception that keeps the rescued one: `reraise/2`, `raise Lua.RuntimeException, e`, or
+    any exception with the rescued one in an `:original` field. An exception built from
+    nothing but a message carries no count, and the instructions the failed call ran are
+    dropped. So are they when the host function rescues the error and returns.
+
     The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
     later, use the state an evaluation returned. A state kept from inside a callback and
     evaluated later continues from the instruction tally and call depth it had inside the
@@ -983,7 +990,9 @@ defmodule Lua do
   # `load`) — carry it out unchanged rather than re-wrapping.
   defp finish_call(%__MODULE__{} = lua, {:error, %module{} = e, new_state})
        when module in [Lua.RuntimeException, Lua.CompilerException] do
-    {:error, strip_for(e, lua.state), %{lua | state: ProtectedCall.unwind(new_state, e)}}
+    # A host function that raises this again must not lose the instruction tally.
+    error = ProtectedCall.keep_tally(strip_for(e, lua.state), e, lua.state)
+    {:error, error, %{lua | state: ProtectedCall.unwind(new_state, e)}}
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
