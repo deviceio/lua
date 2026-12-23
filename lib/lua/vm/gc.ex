@@ -66,6 +66,7 @@ defmodule Lua.VM.GC do
   state are not roots: after a sweep they may dangle.
   """
 
+  alias Lua.VM.Display
   alias Lua.VM.State
   alias Lua.VM.Table
 
@@ -465,7 +466,8 @@ defmodule Lua.VM.GC do
           not match?({:tref, id} when id < hide_below, value),
           do: {{:global, name}, value}
 
-    held = if keep == [], do: [], else: [{:keep, keep}]
+    # Without the display wrappers, which would use up how deep `direct/2` looks.
+    held = if keep == [], do: [], else: [{:keep, Enum.map(keep, &Display.unwrap/1)}]
     {traced, rest} = Enum.split(held ++ globals, @snapshot_roots)
 
     roots =
@@ -476,7 +478,8 @@ defmodule Lua.VM.GC do
 
         %{
           name: name,
-          objects: Enum.count(Map.keys(tables), &(&1 >= hide_below)) + map_size(cells) + map_size(userdata),
+          objects:
+            Enum.count(Map.keys(tables), &(&1 >= hide_below and &1 != g_id)) + map_size(cells) + map_size(userdata),
           refs: state |> direct(value) |> Enum.filter(&is_map_key(shown, &1))
         }
       end)

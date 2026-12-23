@@ -236,6 +236,13 @@ defmodule Website.GcSession do
 
   # A process's memory leaves out its larger binaries, which live outside its
   # heap, so those are added. One referred to twice is counted once.
+  # How large a heap one collection leaves depends on the sizes it went through,
+  # so a state over the limit is collected once more before it is dropped.
+  defp over_retained?(limit) do
+    retained_bytes() > limit and
+      (:erlang.garbage_collect() and retained_bytes() > limit)
+  end
+
   defp retained_bytes do
     [memory: memory, binary: binaries] = Process.info(self(), [:memory, :binary])
     memory + (binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.sum_by(&elem(&1, 1)))
@@ -271,7 +278,7 @@ defmodule Website.GcSession do
 
     :erlang.garbage_collect()
 
-    if retained_bytes() > state.limits.retained_bytes do
+    if over_retained?(state.limits.retained_bytes) do
       finish(state, :too_big)
     else
       view = Map.merge(view, %{events: state.events, output: output, error: error})

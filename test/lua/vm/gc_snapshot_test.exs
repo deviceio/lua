@@ -111,4 +111,18 @@ defmodule Lua.VM.GCSnapshotTest do
 
     assert [%{name: {:global, "a"}, objects: 2}] = snap(lua, base).roots
   end
+
+  test "a returned function still points at what it holds" do
+    {[fun], lua} = Lua.eval!(Lua.new(), "local t = {} return function() return t end")
+    base = Lua.new().state.table_next_id
+
+    assert [%{name: :keep, refs: [_ | _]}] = GC.snapshot(lua.state, hide_below: base, keep: [fun]).roots
+  end
+
+  test "the globals table is not counted when nothing is hidden" do
+    {_, lua} = Lua.eval!(Lua.new(), "a = {}")
+    roots = GC.snapshot(lua.state).roots
+
+    assert %{objects: 1} = Enum.find(roots, &(&1.name == {:global, "a"}))
+  end
 end
