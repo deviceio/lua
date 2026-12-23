@@ -139,6 +139,23 @@ lua = Lua.new(max_string_bytes: 16 * 1024 * 1024)
 > string bombs are always refused deterministically and the heap cap
 > stays what it should be: a backstop for what the VM cannot pre-compute.
 
+## Functions a script combines
+
+A host function that builds a new Lua function from others, such as a
+`compose` or `memoize` combinator, lets a script capture one function twice,
+then capture the result twice, and so on. The BEAM walks such a term by every
+path when it hashes or compares it, in one call that no budget can interrupt.
+So when a callback is wrapped (`Lua.set!/3`, `Lua.encode!/2`), what it captures
+more than once is measured, and past 100,000 words the wrap raises
+`Lua.RuntimeException`.
+
+Measuring reads everything the callback captures, so wrapping takes time linear
+in it, and a callback that captures more than 4,000,000 terms is refused. To
+serve a data set larger than that, keep it outside the closure.
+
+This covers functions wrapped by this library. A `{:native_func, fun}` tuple a
+host builds by hand is not measured.
+
 ## Call depth
 
 By default the VM places no limit on call depth, so deeply recursive or
