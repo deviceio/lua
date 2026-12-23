@@ -64,6 +64,8 @@ defmodule Lua.Test.Encoder do
 
       def to_lua(%{how: {:throw, value}}), do: throw(value)
 
+      def to_lua(%{how: {:return, value}}), do: value
+
       def to_lua(%{how: {:report, pid}}) do
         send(pid, :to_lua)
         "reported"

@@ -2264,7 +2264,8 @@ defmodule Lua do
       raise RuntimeError, value: reason, state: kept
     else
       {seen, state} = encode_error_value(reason, lua, function_name, scope)
-      raise RuntimeError, value: reason, lua_value: seen, state: state
+      # Tagged, because an encoder may turn the reason into nil.
+      raise RuntimeError, value: reason, lua_value: {:encoded_reason, seen}, state: state
     end
   end
 
@@ -2300,6 +2301,11 @@ defmodule Lua do
     _e in [ArgumentError, FunctionClauseError] ->
       # The arguments are host data, so the message leaves them out.
       {:error, Lua.RuntimeException.exception(ArgumentError.exception("cannot encode the arguments into Lua values"))}
+
+    # Anything else an encoder raises, for the caller to wrap like a failure of
+    # the function.
+    e ->
+      {:error, e}
   end
 
   # A host exception like the one above, so `pcall` does not see the advice. The

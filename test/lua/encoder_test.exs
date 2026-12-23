@@ -408,6 +408,41 @@ defmodule Lua.EncoderTest do
       end
     end
 
+    for function <- ["failing.fail", "failing.fail_with_state", "set_fail"] do
+      test "a reason of #{function} which its encoder turns into nil is nil to the script" do
+        reason = %Raises{how: {:return, nil}}
+        lua = failing(reason)
+
+        assert {[false, "nil", "nil"], _} =
+                 Lua.eval!(lua, "local ok, e = pcall(#{unquote(function)}) return ok, type(e), tostring(e)")
+
+        error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, "#{unquote(function)}()") end
+
+        assert error.value == nil
+        assert error.original.value == reason
+      end
+    end
+
+    test "a call which fails inside a callback does not show its reason struct" do
+      lua =
+        @secret
+        |> failing()
+        |> Lua.set!([:outer], fn _, state -> Lua.call_function!(state, [:set_fail], []) end)
+
+      assert {[false, seen], _} = Lua.eval!(lua, "local ok, e = pcall(outer) return ok, dump(e)")
+      refute seen =~ "hunter2"
+    end
+
+    test "an encoder which raises on an argument fails the call, not the caller" do
+      lua = Lua.new()
+      argument = %Raises{how: {:raise, KeyError, key: :nope, term: %{}}}
+
+      assert {:error, %Lua.RuntimeException{} = error, _} = Lua.call_function(lua, "type", [argument])
+      assert Exception.message(error) =~ "nope"
+
+      assert_raise Lua.RuntimeException, ~r/nope/, fn -> Lua.call_function!(lua, "type", [argument]) end
+    end
+
     test "Lua.call_function/3 returns the encoded reason with its state" do
       assert {:error, error, lua} = Lua.call_function(failing(%{user: "Ada"}), [:failing, :fail], [])
       assert Lua.decode!(lua, error.value) == [{"user", "Ada"}]
