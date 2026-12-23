@@ -79,6 +79,9 @@ defmodule Lua do
 
   #{Enum.map_join(@default_sandbox, "\n", fn func -> "* `#{inspect(func)}`" end)}
 
+  Allowing `require` gives a script no access to files until the host names them
+  with `set_lua_paths/2`, and then only to modules under those patterns.
+
   To disable, use the `sandboxed` option, passing an empty list
 
       iex> Lua.new(sandboxed: [])
@@ -478,11 +481,33 @@ defmodule Lua do
   Sets the path patterns that the VM will look in when requiring Lua scripts. For example,
   if you store Lua files in your application's priv directory:
 
-      #iex> lua = Lua.new(exclude: [[:package], [:require]])
-      #iex> Lua.set_lua_paths(lua, ["myapp/priv/lua/?.lua", "myapp/lua/?/init.lua"])
+      iex> lua = Lua.new(exclude: [[:package], [:require]])
+      iex> lua = Lua.set_lua_paths(lua, ["myapp/priv/lua/?.lua", "myapp/lua/?/init.lua"])
+      iex> {[path], _lua} = Lua.eval!(lua, "return package.path")
+      iex> path
+      "myapp/priv/lua/?.lua;myapp/lua/?/init.lua"
 
   Now you can use the [Lua require](https://www.lua.org/pil/8.1.html) function to import
   these scripts
+
+  ## What a script can reach
+
+  These patterns are the only places `require` looks for files. Without a call
+  to this function it finds no file at all, and only the standard libraries and
+  `package.preload` can be required. A script cannot widen the search: it reads
+  its copy of the patterns in `package.path`, and assigning that, `package.cpath`
+  or the whole `package` table changes nothing about where `require` looks.
+
+  A module name is turned into a file path by replacing each `.` with `/` and
+  putting the result where the pattern has `?`. A name with a `/`, a `\\` or a
+  NUL byte, or with an empty part (a leading, trailing or doubled `.`), matches
+  no file, so no name leads out of the directory a pattern names. Symlinks
+  inside those directories are followed, wherever they point.
+
+  Choose the patterns with that in mind: every file they can match is one a
+  script can run, and a file that fails to parse is quoted in the error the
+  script receives. `"?.lua"` offers every `.lua` file under the current
+  directory.
 
   > #### Warning {: .warning}
   > In order to use `Lua.set_lua_paths/2`, the following functions cannot be sandboxed:
@@ -497,7 +522,10 @@ defmodule Lua do
   end
 
   def set_lua_paths(%__MODULE__{} = lua, paths) when is_binary(paths) do
-    set!(lua, ["package", "path"], paths)
+    # The copy scripts read. It raises when `package` is sandboxed.
+    lua = set!(lua, ["package", "path"], paths)
+
+    %{lua | state: %{lua.state | module_paths: paths}}
   end
 
   @doc """

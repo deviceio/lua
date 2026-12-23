@@ -69,6 +69,32 @@ an empty list:
 lua = Lua.new(sandboxed: [])
 ```
 
+### Which files `require` can read
+
+Allowing `require` does not give a script the filesystem. `require` reads files
+only from the patterns the host set with `Lua.set_lua_paths/2`, and with none
+set it reads no file at all:
+
+```elixir
+lua =
+  Lua.new(exclude: [[:require], [:package]])
+  |> Lua.set_lua_paths(["priv/lua/?.lua"])
+```
+
+`package.path` shows a script those patterns. Assigning it, `package.cpath` or
+the whole `package` table is accepted and has no effect on where `require`
+looks. A module name cannot contain `/`, `\` or a NUL byte, or have an empty
+part between dots, so it cannot lead out of the directory a pattern names.
+Symlinks inside that directory are followed.
+
+Every file a pattern can match is one a script can run, and a parse error in it
+quotes its lines back to the script. Point the patterns at directories that hold
+only the modules you mean to share, and that nothing untrusted can write to.
+
+The other loaders are governed by the sandbox list on their own: excluding
+`require` does not allow `load`, `loadfile`, `dofile` or any `io` or `os`
+function.
+
 ### Sandboxing a single path
 
 `Lua.sandbox/2` sandboxes one path on an existing VM, which is handy when

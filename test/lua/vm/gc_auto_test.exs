@@ -157,7 +157,7 @@ defmodule Lua.VM.GCAutoTest do
 
       # a major pause this long leaves one pass for each collection
       lua = Lua.new(sandboxed: [], gc: :auto, gc_minor_after: 1, gc_major_pause: 100_000)
-      lua = Lua.set!(lua, [:package, :path], Path.join(dir, "?.lua"))
+      lua = Lua.set_lua_paths(lua, Path.join(dir, "?.lua"))
 
       {{results, lua}, events} =
         GCEvents.capture(fn ->
