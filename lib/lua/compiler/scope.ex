@@ -23,6 +23,8 @@ defmodule Lua.Compiler.Scope do
           | {:captured_local, index :: non_neg_integer()}
           | {:upvalue, index :: non_neg_integer()}
 
+  @max_tracked_locals 200
+
   defmodule FunctionScope do
     @moduledoc false
     defstruct max_register: 0,
@@ -48,6 +50,7 @@ defmodule Lua.Compiler.Scope do
               next_register: 0,
               locals: %{},
               parent_scopes: [],
+              outer_names: MapSet.new(),
               captured_locals: MapSet.new(),
               loop_captures: nil,
               loop_summaries: %{},
@@ -61,6 +64,7 @@ defmodule Lua.Compiler.Scope do
             next_register: non_neg_integer(),
             locals: %{optional(binary()) => non_neg_integer()},
             parent_scopes: [%{locals: map(), function: term()}],
+            outer_names: MapSet.t() | :unknown,
             captured_locals: MapSet.t(),
             loop_captures: nil | :trial | MapSet.t(),
             loop_summaries: %{optional(term()) => {boolean(), MapSet.t()}},
@@ -648,9 +652,24 @@ defmodule Lua.Compiler.Scope do
 
   # Walk up the scope chain to find a variable and create upvalue descriptors.
   # Delegates to ensure_upvalue which handles multi-level nesting correctly.
-  defp find_upvalue(name, parent_scopes, state) do
-    ensure_upvalue(name, state.current_function, parent_scopes, state)
+  #
+  # A global name is in no enclosing function, and walking them all to find
+  # that out costs the nesting depth at every use. `outer_names` answers it
+  # in one lookup.
+  defp find_upvalue(name, parent_scopes, %{outer_names: outer_names} = state) do
+    if outer_names != :unknown and not MapSet.member?(outer_names, name) do
+      :not_found
+    else
+      ensure_upvalue(name, state.current_function, parent_scopes, state)
+    end
   end
+
+  # The names local to any function enclosing a new one. Adding a function's
+  # locals costs their number at every function it defines, so past Lua's own
+  # limit of 200 the set is given up and lookups walk the chain instead.
+  defp extend_outer_names(:unknown, _locals), do: :unknown
+  defp extend_outer_names(_outer_names, locals) when map_size(locals) > @max_tracked_locals, do: :unknown
+  defp extend_outer_names(outer_names, locals), do: Enum.reduce(Map.keys(locals), outer_names, &MapSet.put(&2, &1))
 
   # Resolve `_ENV` as a `var_ref` (`{:register, n}` | `{:captured_local, n}` |
   # `{:upvalue, n}`) usable for env-field access at the current scope.
@@ -767,6 +786,7 @@ defmodule Lua.Compiler.Scope do
     saved_next_register = state.next_register
     saved_function = state.current_function
     saved_parent_scopes = state.parent_scopes
+    saved_outer_names = state.outer_names
     saved_captured_locals = state.captured_locals
     saved_loop_captures = state.loop_captures
 
@@ -793,6 +813,7 @@ defmodule Lua.Compiler.Scope do
         next_register: next_param_reg,
         current_function: func_key,
         parent_scopes: [parent_scope_entry | state.parent_scopes],
+        outer_names: extend_outer_names(state.outer_names, state.locals),
         # A function's own `_ENV` (a parameter or `local _ENV`) is treated as
         # captured from the start, as the chunk's is: a closure created later
         # in a loop can then never reuse an open cell that a plain register
@@ -845,6 +866,7 @@ defmodule Lua.Compiler.Scope do
         next_register: saved_next_register,
         current_function: saved_function,
         parent_scopes: saved_parent_scopes,
+        outer_names: saved_outer_names,
         captured_locals: MapSet.union(saved_captured_locals, newly_captured),
         loop_captures: saved_loop_captures,
         block_path: saved_block_path

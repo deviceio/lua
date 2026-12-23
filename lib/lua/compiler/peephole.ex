@@ -141,6 +141,9 @@ defmodule Lua.Compiler.Peephole do
   # always close.
   @window 16
 
+  # Functions using at most this many registers answer liveness by scanning.
+  @scan_registers 64
+
   @doc """
   Optimise a prototype and every prototype nested within it.
 
@@ -152,26 +155,31 @@ defmodule Lua.Compiler.Peephole do
   @spec optimize(Prototype.t()) :: Prototype.t()
   def optimize(%Prototype{} = proto) do
     prototypes = Enum.map(proto.prototypes, &optimize/1)
-    instructions = optimize_instructions(proto.instructions, prototypes)
+    # Liveness looks a child up by index at every `:closure` it scans, so the
+    # analyses take the children as a tuple.
+    children = List.to_tuple(prototypes)
+    instructions = optimize_instructions(proto.instructions, children, proto.max_registers)
     prototypes = fuse_self_calls(instructions, prototypes)
 
     %{
       proto
       | prototypes: prototypes,
         instructions: instructions,
-        max_registers: recompute_max_registers(proto, instructions, prototypes)
+        max_registers: recompute_max_registers(proto, instructions, List.to_tuple(prototypes))
     }
   end
 
-  defp optimize_instructions(instructions, prototypes) do
+  defp optimize_instructions(instructions, prototypes, register_count) do
     if contains_goto?(instructions) do
       instructions
     else
-      instructions
-      |> drop_redundant_closes()
-      |> drop_unreachable()
-      |> collapse_upvalue_roundtrip()
-      |> fuse_block([], prototypes)
+      instructions =
+        instructions
+        |> drop_redundant_closes()
+        |> drop_unreachable()
+        |> collapse_upvalue_roundtrip()
+
+      fuse_block(instructions, [], {prototypes, maybe_register_readers(instructions, prototypes, register_count)})
     end
   end
 
@@ -282,13 +290,22 @@ defmodule Lua.Compiler.Peephole do
   # it is not the binding shape, and the `local f` declaration has already
   # written that register anyway.
 
+  defp fuse_self_calls(_instructions, []), do: []
+
   defp fuse_self_calls(instructions, prototypes) do
+    # Walked once and shared by every child: rebuilding them per child costs
+    # the number of children times the size of the parent.
+    parent_blocks = blocks(instructions)
+    bindings = binding_sites(parent_blocks)
+    siblings = List.to_tuple(prototypes)
+
     prototypes
     |> Enum.with_index()
     |> Enum.map(fn {child, index} ->
-      case self_upvalue(instructions, prototypes, child, index) do
+      case self_upvalue(parent_blocks, bindings, siblings, child, index) do
         {:ok, upvalue_index} ->
-          %{child | instructions: fuse_self_block(child.instructions, [], upvalue_index, child.prototypes)}
+          children = List.to_tuple(child.prototypes)
+          %{child | instructions: fuse_self_block(child.instructions, [], upvalue_index, children)}
 
         :error ->
           child
@@ -298,14 +315,14 @@ defmodule Lua.Compiler.Peephole do
 
   # The child's own upvalue index for its self-reference, when every step of
   # the proof holds.
-  defp self_upvalue(instructions, prototypes, child, index) do
+  defp self_upvalue(parent_blocks, bindings, siblings, child, index) do
     with false <- child.is_vararg,
          false <- contains_goto?(child.instructions),
-         {:ok, reg, scratch, after_binding} <- binding_site(instructions, index),
+         {:ok, {reg, scratch, after_binding}} <- Map.fetch(bindings, index),
          {:ok, upvalue_index} <- self_descriptor(child, reg),
-         2 <- count_writes(instructions, reg),
-         true <- scratch_confined?(after_binding, scratch, prototypes),
-         true <- callee_only_register?(instructions, prototypes, reg, index),
+         2 <- count_writes(parent_blocks, reg),
+         true <- scratch_confined?(after_binding, scratch, siblings),
+         true <- callee_only_register?(parent_blocks, siblings, reg, index),
          true <- callee_only_upvalue?(child, upvalue_index) do
       {:ok, upvalue_index}
     else
@@ -313,22 +330,24 @@ defmodule Lua.Compiler.Peephole do
     end
   end
 
-  # The `local function` binding shape, before and after move elision.
+  # The `local function` binding shape, before and after move elision, keyed
+  # by the index of the child it binds. The first block holding one wins.
   # The trailing `set_open_upvalue` is what publishes the closure to the
   # cell the body reads, so a binding without it cannot be self-recursive.
-  defp binding_site(instructions, index) do
-    Enum.find_value(blocks(instructions), :error, fn block -> binding_in_block(block, index) end)
+  defp binding_sites(parent_blocks) do
+    Enum.reduce(parent_blocks, %{}, &collect_bindings/2)
   end
 
-  defp binding_in_block(
+  defp collect_bindings(
          [{:closure, scratch, index}, {:move, reg, scratch}, {:set_open_upvalue, reg, scratch} | rest],
-         index
-       ), do: {:ok, reg, scratch, rest}
+         bindings
+       ), do: collect_bindings(rest, Map.put_new(bindings, index, {reg, scratch, rest}))
 
-  defp binding_in_block([{:closure, reg, index}, {:set_open_upvalue, reg, reg} | rest], index), do: {:ok, reg, nil, rest}
+  defp collect_bindings([{:closure, reg, index}, {:set_open_upvalue, reg, reg} | rest], bindings),
+    do: collect_bindings(rest, Map.put_new(bindings, index, {reg, nil, rest}))
 
-  defp binding_in_block([_instr | rest], index), do: binding_in_block(rest, index)
-  defp binding_in_block([], _index), do: nil
+  defp collect_bindings([_instr | rest], bindings), do: collect_bindings(rest, bindings)
+  defp collect_bindings([], bindings), do: bindings
 
   # The child's descriptor for the parent register it was bound to. Exactly
   # one must match: descriptors are deduplicated per function, so two hits
@@ -363,8 +382,8 @@ defmodule Lua.Compiler.Peephole do
   # nothing else. A `:closure` for any *other* prototype that captures the
   # register counts as a read, so a second function closing over the name
   # ends the analysis here.
-  defp callee_only_register?(instructions, prototypes, reg, index) do
-    Enum.all?(blocks(instructions), fn block ->
+  defp callee_only_register?(parent_blocks, prototypes, reg, index) do
+    Enum.all?(parent_blocks, fn block ->
       callee_only_block?(block, prototypes, reg, index)
     end)
   end
@@ -397,9 +416,11 @@ defmodule Lua.Compiler.Peephole do
   # (which would put both the value and its cell within reach of code this
   # analysis cannot see).
   defp callee_only_upvalue?(%Prototype{} = child, upvalue_index) do
+    children = List.to_tuple(child.prototypes)
+
     not captures_upvalue?(child.prototypes, upvalue_index) and
       Enum.all?(blocks(child.instructions), fn block ->
-        callee_only_upvalue_block?(block, child.prototypes, upvalue_index)
+        callee_only_upvalue_block?(block, children, upvalue_index)
       end)
   end
 
@@ -537,12 +558,20 @@ defmodule Lua.Compiler.Peephole do
   # Every straight-line instruction list in a tree: the list itself and,
   # recursively, each nested body. Analyses that ask per-block questions
   # walk these instead of `reads?/3`'s folded-in view of nested bodies.
-  defp blocks(instructions) do
-    [instructions | Enum.flat_map(instructions, fn instr -> Enum.flat_map(bodies(instr), &blocks/1) end)]
+  # Preorder, built back to front: appending each level's blocks to its
+  # parent's copies them once per level of nesting, and an `elseif` chain
+  # nests one level per arm.
+  defp blocks(instructions), do: collect_blocks(instructions, [])
+
+  defp collect_blocks(instructions, rest) do
+    [
+      instructions
+      | List.foldr(instructions, rest, fn instr, acc -> List.foldr(bodies(instr), acc, &collect_blocks/2) end)
+    ]
   end
 
-  defp count_writes(instructions, reg) do
-    Enum.reduce(blocks(instructions), 0, fn block, acc ->
+  defp count_writes(parent_blocks, reg) do
+    Enum.reduce(parent_blocks, 0, fn block, acc ->
       acc + Enum.count(block, fn instr -> may_write_here?(instr, reg) end)
     end)
   end
@@ -556,8 +585,8 @@ defmodule Lua.Compiler.Peephole do
   defp reads_here?({:while_loop, _cond_body, test_reg, _body}, reg, _protos), do: test_reg === reg
   defp reads_here?({:repeat_loop, _body, _cond_body, test_reg}, reg, _protos), do: test_reg === reg
 
-  defp reads_here?({:numeric_for, base, _loop_var, _body}, reg, _protos), do: reg >= base and reg <= base + 2
-  defp reads_here?({:generic_for, base, _var_regs, _body}, reg, _protos), do: reg >= base and reg <= base + 2
+  defp reads_here?({:numeric_for, _base, _loop_var, _body} = instr, reg, _protos), do: in_range?(read_range(instr), reg)
+  defp reads_here?({:generic_for, _base, _var_regs, _body} = instr, reg, _protos), do: in_range?(read_range(instr), reg)
   defp reads_here?(instr, reg, protos), do: reads?(instr, reg, protos)
 
   # Tags whose whole write effect `writes?/2` models exactly.
@@ -645,30 +674,30 @@ defmodule Lua.Compiler.Peephole do
   # relied on only ever moves earlier, and the temporary whose own write
   # disappears was already proven unread on every following path.
 
-  defp fuse_block([], _future, _prototypes), do: []
+  defp fuse_block([], _future, _env), do: []
 
-  defp fuse_block([instr], future, prototypes) do
-    [fuse_bodies(instr, future, prototypes)]
+  defp fuse_block([instr], future, env) do
+    [fuse_bodies(instr, future, env)]
   end
 
-  defp fuse_block([first, second | rest] = block, future, prototypes) do
-    case fuse(first, second, [rest | future], prototypes) do
+  defp fuse_block([first, second | rest] = block, future, env) do
+    case fuse(first, second, [rest | future], env) do
       {:ok, fused} ->
-        fuse_block([fused | rest], future, prototypes)
+        fuse_block([fused | rest], future, env)
 
       :error ->
-        case elide_move(block, future, prototypes) do
+        case elide_move(block, future, env) do
           {:ok, rewritten} ->
-            fuse_block(rewritten, future, prototypes)
+            fuse_block(rewritten, future, env)
 
           :error ->
             tail = [second | rest]
-            [fuse_bodies(first, [tail | future], prototypes) | fuse_block(tail, future, prototypes)]
+            [fuse_bodies(first, [tail | future], env) | fuse_block(tail, future, env)]
         end
     end
   end
 
-  defp fuse_bodies(instr, future, prototypes) do
+  defp fuse_bodies(instr, future, env) do
     case bodies(instr) do
       [] ->
         instr
@@ -677,7 +706,7 @@ defmodule Lua.Compiler.Peephole do
         optimised =
           list
           |> Enum.zip(body_futures(instr, future))
-          |> Enum.map(fn {body, body_future} -> fuse_block(body, body_future, prototypes) end)
+          |> Enum.map(fn {body, body_future} -> fuse_block(body, body_future, env) end)
 
         put_bodies(instr, optimised)
     end
@@ -732,7 +761,7 @@ defmodule Lua.Compiler.Peephole do
   # scratch register the fused form no longer needs. When the field read
   # writes back into `t` its own write kills the value, so no liveness check
   # is needed.
-  defp fuse({:get_upvalue, table_reg, index}, {:get_field, dest, table_reg, name, hint}, future, prototypes) do
+  defp fuse({:get_upvalue, table_reg, index}, {:get_field, dest, table_reg, name, hint}, future, {prototypes, _readers}) do
     if dest == table_reg or dead?(table_reg, future, prototypes) do
       {:ok, {:get_field_upvalue, dest, index, name, hint}}
     else
@@ -740,7 +769,12 @@ defmodule Lua.Compiler.Peephole do
     end
   end
 
-  defp fuse({:get_upvalue, table_reg, index}, {:set_field, table_reg, name, value_reg, hint}, future, prototypes) do
+  defp fuse(
+         {:get_upvalue, table_reg, index},
+         {:set_field, table_reg, name, value_reg, hint},
+         future,
+         {prototypes, _readers}
+       ) do
     if value_reg != table_reg and dead?(table_reg, future, prototypes) do
       {:ok, {:set_field_upvalue, index, name, value_reg, hint}}
     else
@@ -752,27 +786,27 @@ defmodule Lua.Compiler.Peephole do
   # right operand folds, and only when the constant side carries no error
   # hint — which is the shape codegen emits for a literal, so nothing is
   # lost from `Lua.format_exception/1` output.
-  defp fuse({:load_constant, k_reg, value}, {op, dest, a, k_reg, hint_a, nil}, future, prototypes) do
+  defp fuse({:load_constant, k_reg, value}, {op, dest, a, k_reg, hint_a, nil}, future, {prototypes, readers}) do
     with {:ok, fused_op} <- fetch_arith_k(op),
          true <- a != k_reg,
-         true <- dest == k_reg or dead?(k_reg, future, prototypes) do
+         true <- dest == k_reg or dead_after_sole_reader?(k_reg, future, readers, prototypes) do
       {:ok, {fused_op, dest, a, value, hint_a}}
     else
       _ -> :error
     end
   end
 
-  defp fuse({:load_constant, k_reg, value}, {op, dest, a, k_reg}, future, prototypes) do
+  defp fuse({:load_constant, k_reg, value}, {op, dest, a, k_reg}, future, {prototypes, readers}) do
     with {:ok, fused_op} <- fetch_compare_k(op),
          true <- a != k_reg,
-         true <- dest == k_reg or dead?(k_reg, future, prototypes) do
+         true <- dest == k_reg or dead_after_sole_reader?(k_reg, future, readers, prototypes) do
       {:ok, {fused_op, dest, a, value}}
     else
       _ -> :error
     end
   end
 
-  defp fuse(_first, _second, _future, _prototypes), do: :error
+  defp fuse(_first, _second, _future, _env), do: :error
 
   # ── Rule 1: destination coalescing ──────────────────────────────────────
   #
@@ -789,7 +823,7 @@ defmodule Lua.Compiler.Peephole do
   # Only straight-line shapes qualify, so no branch, loop, or `break` can
   # observe the reordering.
 
-  defp elide_move([producer | rest], future, prototypes) do
+  defp elide_move([producer | rest], future, {prototypes, readers}) do
     with true <- coalescible?(producer),
          tmp = :erlang.element(2, producer),
          false <- reads?(producer, tmp, prototypes),
@@ -797,7 +831,7 @@ defmodule Lua.Compiler.Peephole do
          true <- tmp != dest,
          false <- reads?(producer, dest, prototypes),
          true <- Enum.all?(skipped, &transparent?(&1, dest, prototypes)),
-         true <- dead?(tmp, [after_move | future], prototypes) do
+         true <- dead_after_sole_reader?(tmp, [after_move | future], readers, prototypes) do
       {:ok, [:erlang.setelement(2, producer, dest) | Enum.reverse(skipped, after_move)]}
     else
       _ -> :error
@@ -904,6 +938,74 @@ defmodule Lua.Compiler.Peephole do
   end
 
   defp coalescible?(_instr), do: false
+
+  # ── Sole readers ────────────────────────────────────────────────────────
+  #
+  # A table constructor or a long expression gives every literal a temporary
+  # of its own that no later instruction writes, so proving one dead by
+  # scanning runs to the end of the function, once per temporary. Counting
+  # each register's readers once answers the common case directly.
+
+  # Candidates for one register are separated by writes to it, so their scans
+  # do not overlap and a function with few registers costs a few passes at most.
+  # Counting is only cheaper than that once the registers run into the dozens.
+  defp maybe_register_readers(instructions, prototypes, register_count) do
+    if register_count > @scan_registers, do: register_readers(instructions, prototypes), else: :scan
+  end
+
+  # `{counts, open_from}`: how many instructions read each register, and the
+  # lowest register that a run-time-sized or unrecognised operand may reach.
+  defp register_readers(instructions, prototypes) do
+    instructions
+    |> blocks()
+    |> Enum.reduce({%{}, :infinity}, fn block, readers ->
+      Enum.reduce(block, readers, &count_reads(&1, &2, prototypes))
+    end)
+  end
+
+  defp count_reads(instr, {counts, open_from}, prototypes) do
+    # No register is negative, so only the reads-everything default answers.
+    if reads_here?(instr, -1, prototypes) do
+      {counts, 0}
+    else
+      {registers, open_from} =
+        case read_range(instr) do
+          :none -> {[], open_from}
+          {first, :infinity} -> {[], min(first, open_from)}
+          {first, last} -> {Enum.to_list(first..last//1), open_from}
+        end
+
+      counts =
+        (registers ++ operand_registers(instr, prototypes))
+        |> Enum.uniq()
+        |> Enum.reduce(counts, fn reg, counts -> Map.update(counts, reg, 1, &(&1 + 1)) end)
+
+      {counts, open_from}
+    end
+  end
+
+  # The registers an instruction names one by one. Every such operand is an
+  # integer element of the tuple, except the ones a `:closure` captures.
+  defp operand_registers({:closure, _dest, index}, prototypes) when index < tuple_size(prototypes) do
+    for {:parent_local, reg, _name} <- elem(prototypes, index).upvalue_descriptors, do: reg
+  end
+
+  defp operand_registers(instr, prototypes) when is_tuple(instr) do
+    for element <- Tuple.to_list(instr), is_integer(element), reads_here?(instr, element, prototypes), do: element
+  end
+
+  defp operand_registers(_instr, _prototypes), do: []
+
+  # `dead?/3` for a register whose value the instruction being removed is the
+  # only one to read. Inside a loop the scan is left to answer: it folds a
+  # nested block's reads together, the removed instruction's among them.
+  defp dead_after_sole_reader?(reg, future, :scan, prototypes), do: dead?(reg, future, prototypes)
+
+  defp dead_after_sole_reader?(reg, future, {counts, open_from}, prototypes) do
+    sole? = reg < open_from and Map.get(counts, reg) == 1 and not Enum.any?(future, &match?({:back_edge, _}, &1))
+
+    sole? or dead?(reg, future, prototypes)
+  end
 
   # ── Liveness ────────────────────────────────────────────────────────────
 
@@ -1024,10 +1126,8 @@ defmodule Lua.Compiler.Peephole do
   defp reads?({:get_field_upvalue, _dest, _index, _name, _hint}, _reg, _protos), do: false
   defp reads?({:set_field_upvalue, _index, _name, value, _hint}, reg, _protos), do: value === reg
 
-  defp reads?({:set_list, table, start, count, _offset}, reg, _protos) when is_integer(count),
-    do: table === reg or (reg >= start and reg < start + count)
-
-  defp reads?({:set_list, table, start, _multi, _offset}, reg, _protos), do: table === reg or reg >= start
+  defp reads?({:set_list, table, _start, _count, _offset} = instr, reg, _protos),
+    do: table === reg or in_range?(read_range(instr), reg)
 
   defp reads?({:length, _dest, source}, reg, _protos), do: source === reg
   defp reads?({:not, _dest, source}, reg, _protos), do: source === reg
@@ -1047,16 +1147,8 @@ defmodule Lua.Compiler.Peephole do
   # A closure reads every parent register its child prototype captures.
   defp reads?({:closure, _dest, index}, reg, prototypes), do: captures?(prototypes, index, reg)
 
-  defp reads?({:call, base, arg_count, _results, _hint}, reg, _protos) when is_integer(arg_count) and arg_count >= 0,
-    do: reg >= base and reg <= base + arg_count
-
-  defp reads?({:call, base, _arg_count, _results, _hint}, reg, _protos), do: reg >= base
-
-  defp reads?({:return, base, count}, reg, _protos) when is_integer(count) and count > 0,
-    do: reg >= base and reg < base + count
-
-  defp reads?({:return, _base, 0}, _reg, _protos), do: false
-  defp reads?({:return, base, _count}, reg, _protos), do: reg >= base
+  defp reads?({:call, _base, _arg_count, _results, _hint} = instr, reg, _protos), do: in_range?(read_range(instr), reg)
+  defp reads?({:return, _base, _count} = instr, reg, _protos), do: in_range?(read_range(instr), reg)
 
   defp reads?({:test, test_reg, then_body, else_body}, reg, protos),
     do: test_reg === reg or any_reads?(then_body, reg, protos) or any_reads?(else_body, reg, protos)
@@ -1071,13 +1163,11 @@ defmodule Lua.Compiler.Peephole do
   defp reads?({:repeat_loop, body, cond_body, test_reg}, reg, protos),
     do: test_reg === reg or any_reads?(body, reg, protos) or any_reads?(cond_body, reg, protos)
 
-  # The numeric/generic `for` header occupies `base..base + 2` (initial
-  # value, limit, step / iterator, state, control).
-  defp reads?({:numeric_for, base, _loop_var, body}, reg, protos),
-    do: (reg >= base and reg <= base + 2) or any_reads?(body, reg, protos)
+  defp reads?({:numeric_for, _base, _loop_var, body} = instr, reg, protos),
+    do: in_range?(read_range(instr), reg) or any_reads?(body, reg, protos)
 
-  defp reads?({:generic_for, base, _var_regs, body}, reg, protos),
-    do: (reg >= base and reg <= base + 2) or any_reads?(body, reg, protos)
+  defp reads?({:generic_for, _base, _var_regs, body} = instr, reg, protos),
+    do: in_range?(read_range(instr), reg) or any_reads?(body, reg, protos)
 
   defp reads?({op, _dest, a, b, _hint_a, _hint_b}, reg, _protos) when op in @binary_ops, do: a === reg or b === reg
 
@@ -1097,18 +1187,39 @@ defmodule Lua.Compiler.Peephole do
   # it a real clause rather than quietly ride on this catch-all.
   defp reads?(_instr, _reg, _protos), do: true
 
-  defp captures?(prototypes, index, reg) do
-    case Enum.at(prototypes, index) do
-      %Prototype{upvalue_descriptors: descriptors} ->
-        Enum.any?(descriptors, fn
-          {:parent_local, parent_reg, _name} -> parent_reg === reg
-          _descriptor -> false
-        end)
+  # The run of consecutive registers an instruction reads, for the shapes whose
+  # operands are a base and a length rather than the registers themselves. An
+  # upper bound of `:infinity` is a run-time count.
+  defp read_range({:call, base, arg_count, _results, _hint}) when is_integer(arg_count) and arg_count >= 0,
+    do: {base, base + arg_count}
 
-      _missing ->
-        true
-    end
+  defp read_range({:call, base, _arg_count, _results, _hint}), do: {base, :infinity}
+  defp read_range({:return, base, count}) when is_integer(count) and count > 0, do: {base, base + count - 1}
+  defp read_range({:return, _base, 0}), do: :none
+  defp read_range({:return, base, _count}), do: {base, :infinity}
+  defp read_range({:set_list, _table, start, count, _offset}) when is_integer(count), do: {start, start + count - 1}
+  defp read_range({:set_list, _table, start, _multi, _offset}), do: {start, :infinity}
+
+  # The numeric/generic `for` header occupies `base..base + 2` (initial
+  # value, limit, step / iterator, state, control).
+  defp read_range({:numeric_for, base, _loop_var, _body}), do: {base, base + 2}
+  defp read_range({:generic_for, base, _var_regs, _body}), do: {base, base + 2}
+  defp read_range(_instr), do: :none
+
+  defp in_range?(:none, _reg), do: false
+  defp in_range?({first, :infinity}, reg), do: reg >= first
+  defp in_range?({first, last}, reg), do: reg >= first and reg <= last
+
+  defp captures?(prototypes, index, reg) when index < tuple_size(prototypes) do
+    %Prototype{upvalue_descriptors: descriptors} = elem(prototypes, index)
+
+    Enum.any?(descriptors, fn
+      {:parent_local, parent_reg, _name} -> parent_reg === reg
+      _descriptor -> false
+    end)
   end
+
+  defp captures?(_prototypes, _index, _reg), do: true
 
   # ── Register file ───────────────────────────────────────────────────────
   #
@@ -1119,24 +1230,38 @@ defmodule Lua.Compiler.Peephole do
   #
   # The new bound is `Codegen.instruction_peak/1` (every statically-fixed
   # destination) widened to cover every register still *read*, then clamped
-  # to the incoming value. Probing `reads?/3` per register reuses the same
-  # table the rewrites are gated on rather than duplicating it, and its
-  # "reads everything" default makes an unmodelled opcode pin the bound at
-  # the incoming value instead of shrinking it.
+  # to the incoming value. Reads come from the same table the rewrites are
+  # gated on rather than a second copy of it, and its "reads everything"
+  # default makes an unmodelled opcode pin the bound at the incoming value
+  # instead of shrinking it.
 
   defp recompute_max_registers(proto, instructions, prototypes) do
-    peak = Codegen.instruction_peak(instructions)
-    reads = highest_read(instructions, prototypes, proto.max_registers)
+    floor = max(proto.param_count, Codegen.instruction_peak(instructions))
 
-    min(proto.max_registers, Enum.max([proto.param_count, peak, reads]))
+    reads =
+      case maybe_register_readers(instructions, prototypes, proto.max_registers) do
+        :scan -> highest_read(instructions, prototypes, proto.max_registers)
+        {_counts, open_from} when open_from < proto.max_registers -> proto.max_registers
+        {counts, _open_from} -> highest_below(counts, proto.max_registers)
+      end
+
+    min(proto.max_registers, max(floor, reads))
   end
 
-  # Probe downward from the incoming bound and stop at the first hit: the
-  # answer is normally within a slot or two of the top, so this is a couple
-  # of scans rather than one per register.
+  # Probe downward from the incoming bound and stop at the first hit: in a
+  # small register file the answer is normally within a slot or two of the top.
   defp highest_read(instructions, prototypes, limit) do
     Enum.find_value((limit - 1)..0//-1, 0, fn reg ->
       if any_reads?(instructions, reg, prototypes), do: reg + 1
+    end)
+  end
+
+  # The same answer from one pass over a large register file, where asking
+  # register by register costs registers times instructions whenever the upper
+  # ones are only ever written.
+  defp highest_below(counts, limit) do
+    Enum.reduce(counts, 0, fn {reg, _count}, highest ->
+      if reg < limit, do: max(highest, reg + 1), else: highest
     end)
   end
 

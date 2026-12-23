@@ -149,12 +149,12 @@ defmodule Lua.Compiler.GotoValidation do
   end
 
   defp check_statement(%Statement.Local{names: names}, _rest, ctx) do
-    {:ok, %{ctx | nact: ctx.nact + length(names), locals: ctx.locals ++ names}}
+    {:ok, %{ctx | nact: ctx.nact + length(names), locals: Enum.reverse(names, ctx.locals)}}
   end
 
   defp check_statement(%Statement.LocalFunc{name: name} = lf, _rest, ctx) do
     with {:ok, _} <- as_ok(validate_function(lf.body)) do
-      {:ok, %{ctx | nact: ctx.nact + 1, locals: ctx.locals ++ [name]}}
+      {:ok, %{ctx | nact: ctx.nact + 1, locals: [name | ctx.locals]}}
     end
   end
 
@@ -202,7 +202,7 @@ defmodule Lua.Compiler.GotoValidation do
   # The loop variable(s) are in scope for the body. Bump `nact` accordingly
   # for the body walk, then restore.
   defp check_loop_block(body, vars, ctx) do
-    inner = %{ctx | nact: ctx.nact + length(vars), locals: ctx.locals ++ vars}
+    inner = %{ctx | nact: ctx.nact + length(vars), locals: Enum.reverse(vars, ctx.locals)}
 
     with {:ok, inner} <- check_block(body, inner) do
       {:ok, %{inner | nact: ctx.nact, locals: ctx.locals}}
@@ -235,7 +235,8 @@ defmodule Lua.Compiler.GotoValidation do
       {_n, goto_nact, _depth} ->
         # The crossed local is the first one in scope at the label that was not
         # in scope at the goto — index `goto_nact` in the label's live locals.
-        crossed = Enum.at(ctx.locals, goto_nact, "?")
+        # `locals` is newest first.
+        crossed = Enum.at(ctx.locals, length(ctx.locals) - 1 - goto_nact, "?")
         {:error, "jumps into the scope of local '#{crossed}'"}
 
       nil ->

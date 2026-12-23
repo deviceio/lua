@@ -27,6 +27,7 @@ defmodule Lua.Compiler.Codegen do
         source: source,
         scope: scope_state,
         prototypes: [],
+        prototype_count: 0,
         current_function: :chunk
       })
 
@@ -64,25 +65,35 @@ defmodule Lua.Compiler.Codegen do
   end
 
   defp gen_block(%Block{stmts: stmts}, ctx) do
-    Enum.reduce(stmts, {[], ctx}, fn stmt, {instructions, ctx} ->
-      # Save next_reg before each statement so temp registers are recycled.
-      # Scope-assigned locals use fixed registers below this base; codegen temps
-      # are allocated above it and don't need to persist across statements.
-      saved_next_reg = ctx.next_reg
-      # Emit source_line before each statement
-      line_instr = emit_source_line(stmt, ctx)
-      {new_instructions, ctx} = gen_statement(stmt, ctx)
-      # Track peak for max_registers, then reset for next statement.
-      # `record_peak/1` (called at every internal reset of next_reg —
-      # e.g. inside `gen_expr` for `Expr.Call` after the callee is
-      # evaluated) keeps `peak_reg` honest across the statement; the
-      # `max` here picks up any tail allocation that wasn't reset.
-      peak = max(Map.get(ctx, :peak_reg, 0), ctx.next_reg)
-      ctx = %{ctx | next_reg: saved_next_reg}
-      ctx = Map.put(ctx, :peak_reg, peak)
-      {instructions ++ line_instr ++ new_instructions, ctx}
-    end)
+    {chunks, ctx} =
+      Enum.reduce(stmts, {[], ctx}, fn stmt, {chunks, ctx} ->
+        # Save next_reg before each statement so temp registers are recycled.
+        # Scope-assigned locals use fixed registers below this base; codegen temps
+        # are allocated above it and don't need to persist across statements.
+        saved_next_reg = ctx.next_reg
+        # Emit source_line before each statement
+        line_instr = emit_source_line(stmt, ctx)
+        {new_instructions, ctx} = gen_statement(stmt, ctx)
+        # Track peak for max_registers, then reset for next statement.
+        # `record_peak/1` (called at every internal reset of next_reg —
+        # e.g. inside `gen_expr` for `Expr.Call` after the callee is
+        # evaluated) keeps `peak_reg` honest across the statement; the
+        # `max` here picks up any tail allocation that wasn't reset.
+        peak = max(Map.get(ctx, :peak_reg, 0), ctx.next_reg)
+        ctx = %{ctx | next_reg: saved_next_reg}
+        ctx = Map.put(ctx, :peak_reg, peak)
+        {[new_instructions, line_instr | chunks], ctx}
+      end)
+
+    {concat_chunks(chunks), ctx}
   end
+
+  # Instructions collected a chunk at a time, newest first. Appending each
+  # chunk to the ones before it instead copies them all again every time, so a
+  # long block or table constructor would cost the square of its length.
+  # `:lists.append/1` shares the last chunk rather than copying it, which keeps
+  # a block that ends in a nested block from copying the whole body per level.
+  defp concat_chunks(chunks), do: chunks |> Enum.reverse() |> :lists.append()
 
   # Capture the current `ctx.next_reg` as a peak before a downward reset.
   # Each `gen_expr` site that lowers `next_reg` (typically after a callee
@@ -1224,105 +1235,13 @@ defmodule Lua.Compiler.Codegen do
     {[Instruction.load_constant(reg, nil)], reg, ctx}
   end
 
-  defp gen_expr(%Expr.BinOp{op: :and, left: left, right: right}, ctx) do
-    # Short-circuit AND: if left is falsy, return left, else evaluate and return right
-    # Generate code for left operand
-    {left_instructions, left_reg, ctx} = gen_expr(left, ctx)
-
-    # Allocate destination register
-    dest_reg = ctx.next_reg
-    ctx = %{ctx | next_reg: dest_reg + 1}
-
-    # Generate code for right operand (to be executed conditionally)
-    {right_instructions, right_reg, ctx} = gen_expr(right, ctx)
-
-    # Move right result to destination
-    move_instruction =
-      if dest_reg == right_reg do
-        []
-      else
-        [Instruction.move(dest_reg, right_reg)]
-      end
-
-    # test_and: if falsy(left_reg) then dest=left else execute right_body
-    and_instruction =
-      Instruction.test_and(dest_reg, left_reg, right_instructions ++ move_instruction)
-
-    {left_instructions ++ [and_instruction], dest_reg, ctx}
-  end
-
-  defp gen_expr(%Expr.BinOp{op: :or, left: left, right: right}, ctx) do
-    # Short-circuit OR: if left is truthy, return left, else evaluate and return right
-    # Generate code for left operand
-    {left_instructions, left_reg, ctx} = gen_expr(left, ctx)
-
-    # Allocate destination register
-    dest_reg = ctx.next_reg
-    ctx = %{ctx | next_reg: dest_reg + 1}
-
-    # Generate code for right operand (to be executed conditionally)
-    {right_instructions, right_reg, ctx} = gen_expr(right, ctx)
-
-    # Move right result to destination
-    move_instruction =
-      if dest_reg == right_reg do
-        []
-      else
-        [Instruction.move(dest_reg, right_reg)]
-      end
-
-    # test_or: if truthy(left_reg) then dest=left else execute right_body
-    or_instruction =
-      Instruction.test_or(dest_reg, left_reg, right_instructions ++ move_instruction)
-
-    {left_instructions ++ [or_instruction], dest_reg, ctx}
-  end
-
-  defp gen_expr(%Expr.BinOp{op: op, left: left, right: right}, ctx) do
-    # Resolve operand origin hints before codegen consumes them so the
-    # executor can render PUC-Lua-style `(field 'huge')` / `(global 'x')`
-    # suffixes on arithmetic / bitwise type errors. Only meaningful for
-    # ops that can raise on operand type — comparisons and concat go
-    # through different raise paths.
-    hint_a = name_hint(left, ctx)
-    hint_b = name_hint(right, ctx)
-
-    # Generate code for left operand
-    {left_instructions, left_reg, ctx} = gen_expr(left, ctx)
-
-    # Generate code for right operand
-    {right_instructions, right_reg, ctx} = gen_expr(right, ctx)
-
-    # Allocate destination register
-    dest_reg = ctx.next_reg
-    ctx = %{ctx | next_reg: dest_reg + 1}
-
-    # Generate the operation instruction
-    operation_instruction =
-      case op do
-        :add -> Instruction.add(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :sub -> Instruction.subtract(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :mul -> Instruction.multiply(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :div -> Instruction.divide(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :floordiv -> Instruction.floor_divide(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :mod -> Instruction.modulo(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :pow -> Instruction.power(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :band -> Instruction.bitwise_and(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :bor -> Instruction.bitwise_or(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :bxor -> Instruction.bitwise_xor(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :shl -> Instruction.shift_left(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :shr -> Instruction.shift_right(dest_reg, left_reg, right_reg, hint_a, hint_b)
-        :concat -> Instruction.concatenate(dest_reg, left_reg, right_reg)
-        :eq -> Instruction.equal(dest_reg, left_reg, right_reg)
-        :ne -> {:not_equal, dest_reg, left_reg, right_reg}
-        :lt -> Instruction.less_than(dest_reg, left_reg, right_reg)
-        :le -> Instruction.less_equal(dest_reg, left_reg, right_reg)
-        :gt -> {:greater_than, dest_reg, left_reg, right_reg}
-        :ge -> {:greater_equal, dest_reg, left_reg, right_reg}
-        _ -> raise "Unsupported binary operator: #{op}"
-      end
-
-    {left_instructions ++ right_instructions ++ [operation_instruction], dest_reg, ctx}
+  # A binary operator's instructions are built as a nested list and flattened
+  # once, at the top of the operator tree. A long `a + b + c` or `a .. b .. c`
+  # is a tree as deep as it is long, and appending at every node would copy the
+  # instructions below it once per node.
+  defp gen_expr(%Expr.BinOp{} = binop, ctx) do
+    {instructions, dest_reg, ctx} = gen_binop(binop, ctx)
+    {List.flatten(instructions), dest_reg, ctx}
   end
 
   defp gen_expr(%Expr.UnOp{op: op, operand: operand}, ctx) do
@@ -1434,10 +1353,7 @@ defmodule Lua.Compiler.Codegen do
           ctx = %{ctx | next_reg: base_reg + 1 + arg_count}
 
           {arg_instructions, arg_regs, ctx} =
-            Enum.reduce(init_args, {[], [], ctx}, fn arg, {instructions, regs, ctx} ->
-              {arg_instructions, arg_reg, ctx} = gen_expr(arg, ctx)
-              {instructions ++ arg_instructions, regs ++ [arg_reg], ctx}
-            end)
+            gen_args(init_args, ctx)
 
           move_instructions = gen_move_args(arg_regs, base_reg + 1)
 
@@ -1460,10 +1376,7 @@ defmodule Lua.Compiler.Codegen do
           ctx = %{ctx | next_reg: base_reg + 1 + fixed_count}
 
           {arg_instructions, arg_regs, ctx} =
-            Enum.reduce(init_args, {[], [], ctx}, fn arg, {instructions, regs, ctx} ->
-              {arg_instructions, arg_reg, ctx} = gen_expr(arg, ctx)
-              {instructions ++ arg_instructions, regs ++ [arg_reg], ctx}
-            end)
+            gen_args(init_args, ctx)
 
           move_instructions = gen_move_args(arg_regs, base_reg + 1)
 
@@ -1492,10 +1405,7 @@ defmodule Lua.Compiler.Codegen do
           ctx = %{ctx | next_reg: base_reg + 1 + arg_count}
 
           {arg_instructions, arg_regs, ctx} =
-            Enum.reduce(args, {[], [], ctx}, fn arg, {instructions, regs, ctx} ->
-              {arg_instructions, arg_reg, ctx} = gen_expr(arg, ctx)
-              {instructions ++ arg_instructions, regs ++ [arg_reg], ctx}
-            end)
+            gen_args(args, ctx)
 
           move_instructions = gen_move_args(arg_regs, base_reg + 1)
 
@@ -1557,22 +1467,7 @@ defmodule Lua.Compiler.Codegen do
             init_count = length(init_fields)
             ctx = %{ctx | next_reg: start_reg + init_count}
 
-            {init_instructions, ctx} =
-              init_fields
-              |> Enum.with_index()
-              |> Enum.reduce({[], ctx}, fn {val_expr, i}, {instructions, ctx} ->
-                target_reg = start_reg + i
-                {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
-
-                move =
-                  if val_reg == target_reg do
-                    []
-                  else
-                    [Instruction.move(target_reg, val_reg)]
-                  end
-
-                {instructions ++ value_instructions ++ move, ctx}
-              end)
+            {init_instructions, ctx} = gen_list_fields(init_fields, start_reg, ctx)
 
             # Load all varargs starting after init values
             vararg_base = start_reg + init_count
@@ -1595,22 +1490,7 @@ defmodule Lua.Compiler.Codegen do
             init_count = length(init_fields)
             ctx = %{ctx | next_reg: start_reg + init_count}
 
-            {init_instructions, ctx} =
-              init_fields
-              |> Enum.with_index()
-              |> Enum.reduce({[], ctx}, fn {val_expr, i}, {instructions, ctx} ->
-                target_reg = start_reg + i
-                {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
-
-                move =
-                  if val_reg == target_reg do
-                    []
-                  else
-                    [Instruction.move(target_reg, val_reg)]
-                  end
-
-                {instructions ++ value_instructions ++ move, ctx}
-              end)
+            {init_instructions, ctx} = gen_list_fields(init_fields, start_reg, ctx)
 
             # Compile the tail call — its results go after init values
             ctx = %{ctx | next_reg: start_reg + init_count}
@@ -1626,22 +1506,7 @@ defmodule Lua.Compiler.Codegen do
             start_reg = ctx.next_reg
             ctx = %{ctx | next_reg: start_reg + array_hint}
 
-            {value_instructions, ctx} =
-              list_fields
-              |> Enum.with_index()
-              |> Enum.reduce({[], ctx}, fn {val_expr, i}, {instructions, ctx} ->
-                target_reg = start_reg + i
-                {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
-
-                move =
-                  if val_reg == target_reg do
-                    []
-                  else
-                    [Instruction.move(target_reg, val_reg)]
-                  end
-
-                {instructions ++ value_instructions ++ move, ctx}
-              end)
+            {value_instructions, ctx} = gen_list_fields(list_fields, start_reg, ctx)
 
             set_list_instruction = Instruction.set_list(dest, start_reg, array_hint, 0)
             {value_instructions ++ [set_list_instruction], ctx}
@@ -1649,25 +1514,22 @@ defmodule Lua.Compiler.Codegen do
       end
 
     # Compile record fields
-    {record_instructions, ctx} =
-      Enum.reduce(record_fields, {[], ctx}, fn {key_expr, val_expr}, {instructions, ctx} ->
+    {record_chunks, ctx} =
+      Enum.reduce(record_fields, {[], ctx}, fn {key_expr, val_expr}, {chunks, ctx} ->
         {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
 
         case key_expr do
           %Expr.String{value: name} ->
-            {instructions ++ value_instructions ++ [Instruction.set_field(dest, name, val_reg)], ctx}
+            {[[Instruction.set_field(dest, name, val_reg)], value_instructions | chunks], ctx}
 
           _ ->
             {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
 
-            {instructions ++
-               value_instructions ++
-               key_instructions ++
-               [Instruction.set_table(dest, key_reg, val_reg)], ctx}
+            {[[Instruction.set_table(dest, key_reg, val_reg)], key_instructions, value_instructions | chunks], ctx}
         end
       end)
 
-    {[new_table_instruction] ++ list_instructions ++ record_instructions, dest, ctx}
+    {[new_table_instruction] ++ list_instructions ++ concat_chunks(record_chunks), dest, ctx}
   end
 
   defp gen_expr(%Expr.Property{table: table_expr, field: field}, ctx) do
@@ -1733,10 +1595,7 @@ defmodule Lua.Compiler.Codegen do
         ctx = %{ctx | next_reg: base_reg + 2 + arg_count}
 
         {arg_instructions, arg_regs, ctx} =
-          Enum.reduce(init_args, {[], [], ctx}, fn arg, {instructions, regs, ctx} ->
-            {arg_instructions, arg_reg, ctx} = gen_expr(arg, ctx)
-            {instructions ++ arg_instructions, regs ++ [arg_reg], ctx}
-          end)
+          gen_args(init_args, ctx)
 
         move_instructions = gen_move_args(arg_regs, base_reg + 2)
 
@@ -1760,10 +1619,7 @@ defmodule Lua.Compiler.Codegen do
         ctx = %{ctx | next_reg: base_reg + 2 + fixed_count}
 
         {arg_instructions, arg_regs, ctx} =
-          Enum.reduce(init_args, {[], [], ctx}, fn arg, {instructions, regs, ctx} ->
-            {arg_instructions, arg_reg, ctx} = gen_expr(arg, ctx)
-            {instructions ++ arg_instructions, regs ++ [arg_reg], ctx}
-          end)
+          gen_args(init_args, ctx)
 
         move_instructions = gen_move_args(arg_regs, base_reg + 2)
 
@@ -1790,10 +1646,7 @@ defmodule Lua.Compiler.Codegen do
         ctx = %{ctx | next_reg: base_reg + 2 + arg_count}
 
         {arg_instructions, arg_regs, ctx} =
-          Enum.reduce(args, {[], [], ctx}, fn arg, {instructions, regs, ctx} ->
-            {arg_instructions, arg_reg, ctx} = gen_expr(arg, ctx)
-            {instructions ++ arg_instructions, regs ++ [arg_reg], ctx}
-          end)
+          gen_args(args, ctx)
 
         move_instructions = gen_move_args(arg_regs, base_reg + 2)
 
@@ -1868,6 +1721,7 @@ defmodule Lua.Compiler.Codegen do
         source: ctx.source,
         scope: func_locals_scope,
         prototypes: [],
+        prototype_count: 0,
         current_function: func_key
       })
 
@@ -1897,8 +1751,8 @@ defmodule Lua.Compiler.Codegen do
     }
 
     # Add to prototypes list and get its index
-    proto_index = length(ctx.prototypes)
-    ctx = %{ctx | prototypes: [nested_proto | ctx.prototypes]}
+    proto_index = ctx.prototype_count
+    ctx = %{ctx | prototypes: [nested_proto | ctx.prototypes], prototype_count: proto_index + 1}
 
     # Generate closure instruction
     dest_reg = ctx.next_reg
@@ -1923,6 +1777,144 @@ defmodule Lua.Compiler.Codegen do
     else
       _ -> false
     end
+  end
+
+  # Evaluates each list field of a table constructor into the register
+  # `set_list` will read it from.
+  defp gen_list_fields(fields, start_reg, ctx) do
+    {chunks, ctx} =
+      fields
+      |> Enum.with_index()
+      |> Enum.reduce({[], ctx}, fn {val_expr, i}, {chunks, ctx} ->
+        target_reg = start_reg + i
+        {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
+
+        move =
+          if val_reg == target_reg do
+            []
+          else
+            [Instruction.move(target_reg, val_reg)]
+          end
+
+        {[move, value_instructions | chunks], ctx}
+      end)
+
+    {concat_chunks(chunks), ctx}
+  end
+
+  defp gen_operand(%Expr.BinOp{} = binop, ctx), do: gen_binop(binop, ctx)
+  defp gen_operand(expr, ctx), do: gen_expr(expr, ctx)
+
+  defp gen_binop(%Expr.BinOp{op: :and, left: left, right: right}, ctx) do
+    # Short-circuit AND: if left is falsy, return left, else evaluate and return right
+    # Generate code for left operand
+    {left_instructions, left_reg, ctx} = gen_operand(left, ctx)
+
+    # Allocate destination register
+    dest_reg = ctx.next_reg
+    ctx = %{ctx | next_reg: dest_reg + 1}
+
+    # Generate code for right operand (to be executed conditionally)
+    {right_instructions, right_reg, ctx} = gen_expr(right, ctx)
+
+    # Move right result to destination
+    move_instruction =
+      if dest_reg == right_reg do
+        []
+      else
+        [Instruction.move(dest_reg, right_reg)]
+      end
+
+    # test_and: if falsy(left_reg) then dest=left else execute right_body
+    and_instruction =
+      Instruction.test_and(dest_reg, left_reg, right_instructions ++ move_instruction)
+
+    {[left_instructions, and_instruction], dest_reg, ctx}
+  end
+
+  defp gen_binop(%Expr.BinOp{op: :or, left: left, right: right}, ctx) do
+    # Short-circuit OR: if left is truthy, return left, else evaluate and return right
+    # Generate code for left operand
+    {left_instructions, left_reg, ctx} = gen_operand(left, ctx)
+
+    # Allocate destination register
+    dest_reg = ctx.next_reg
+    ctx = %{ctx | next_reg: dest_reg + 1}
+
+    # Generate code for right operand (to be executed conditionally)
+    {right_instructions, right_reg, ctx} = gen_expr(right, ctx)
+
+    # Move right result to destination
+    move_instruction =
+      if dest_reg == right_reg do
+        []
+      else
+        [Instruction.move(dest_reg, right_reg)]
+      end
+
+    # test_or: if truthy(left_reg) then dest=left else execute right_body
+    or_instruction =
+      Instruction.test_or(dest_reg, left_reg, right_instructions ++ move_instruction)
+
+    {[left_instructions, or_instruction], dest_reg, ctx}
+  end
+
+  defp gen_binop(%Expr.BinOp{op: op, left: left, right: right}, ctx) do
+    # Resolve operand origin hints before codegen consumes them so the
+    # executor can render PUC-Lua-style `(field 'huge')` / `(global 'x')`
+    # suffixes on arithmetic / bitwise type errors. Only meaningful for
+    # ops that can raise on operand type — comparisons and concat go
+    # through different raise paths.
+    hint_a = name_hint(left, ctx)
+    hint_b = name_hint(right, ctx)
+
+    # Generate code for left operand
+    {left_instructions, left_reg, ctx} = gen_operand(left, ctx)
+
+    # Generate code for right operand
+    {right_instructions, right_reg, ctx} = gen_operand(right, ctx)
+
+    # Allocate destination register
+    dest_reg = ctx.next_reg
+    ctx = %{ctx | next_reg: dest_reg + 1}
+
+    # Generate the operation instruction
+    operation_instruction =
+      case op do
+        :add -> Instruction.add(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :sub -> Instruction.subtract(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :mul -> Instruction.multiply(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :div -> Instruction.divide(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :floordiv -> Instruction.floor_divide(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :mod -> Instruction.modulo(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :pow -> Instruction.power(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :band -> Instruction.bitwise_and(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :bor -> Instruction.bitwise_or(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :bxor -> Instruction.bitwise_xor(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :shl -> Instruction.shift_left(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :shr -> Instruction.shift_right(dest_reg, left_reg, right_reg, hint_a, hint_b)
+        :concat -> Instruction.concatenate(dest_reg, left_reg, right_reg)
+        :eq -> Instruction.equal(dest_reg, left_reg, right_reg)
+        :ne -> {:not_equal, dest_reg, left_reg, right_reg}
+        :lt -> Instruction.less_than(dest_reg, left_reg, right_reg)
+        :le -> Instruction.less_equal(dest_reg, left_reg, right_reg)
+        :gt -> {:greater_than, dest_reg, left_reg, right_reg}
+        :ge -> {:greater_equal, dest_reg, left_reg, right_reg}
+        _ -> raise "Unsupported binary operator: #{op}"
+      end
+
+    {[left_instructions, right_instructions, operation_instruction], dest_reg, ctx}
+  end
+
+  # Evaluates a call's arguments in order, returning the register each landed in.
+  defp gen_args(args, ctx) do
+    {chunks, regs, ctx} =
+      Enum.reduce(args, {[], [], ctx}, fn arg, {chunks, regs, ctx} ->
+        {arg_instructions, arg_reg, ctx} = gen_expr(arg, ctx)
+        {[arg_instructions | chunks], [arg_reg | regs], ctx}
+      end)
+
+    {concat_chunks(chunks), Enum.reverse(regs), ctx}
   end
 
   # Move argument values to their expected contiguous positions (base_start+i)
