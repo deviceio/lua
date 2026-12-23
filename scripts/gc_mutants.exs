@@ -30,8 +30,8 @@ defmodule GCMutants do
   @mutants [
     {"root: _G dropped", @gc, "      state.g_ref,\n", "", 0},
     {"root: metatables dropped", @gc, "      Map.values(state.metatables),\n", "", 0},
-    {"root: private dropped", @gc, "      Map.to_list(state.private),\n", "", 0},
-    {"root: private keys dropped", @gc, "      Map.to_list(state.private),\n", "      Map.values(state.private),\n", 0},
+    {"root: private dropped", @gc, "      :maps.fold(fn key, value, acc -> [key, value | acc] end, [], state.private),\n", "", 0},
+    {"root: private keys dropped", @gc, "      :maps.fold(fn key, value, acc -> [key, value | acc] end, [], state.private),\n", "      Map.values(state.private),\n", 0},
     {"root: open_upvalues dropped", @gc, "      Map.values(state.open_upvalues),\n      keep", "      keep", 0},
     {"root: :keep dropped", @gc, "      Map.values(state.open_upvalues),\n      keep\n",
      "      Map.values(state.open_upvalues), (_ = keep; [])\n", 0},

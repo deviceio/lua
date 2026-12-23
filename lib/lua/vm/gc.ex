@@ -280,8 +280,9 @@ defmodule Lua.VM.GC do
     [
       state.g_ref,
       Map.values(state.metatables),
-      # As entries: the map itself could pass for a struct, by one of its keys.
-      Map.to_list(state.private),
+      # Keys and values one by one: the map could pass for a struct, and an
+      # entry for a tagged reference, by what its key happens to be.
+      :maps.fold(fn key, value, acc -> [key, value | acc] end, [], state.private),
       Map.values(state.open_upvalues),
       keep
     ]

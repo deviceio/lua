@@ -281,6 +281,16 @@ defmodule Lua.VM.GCTest do
     end
   end
 
+  test "private storage under a key that names a kind of reference is a root" do
+    {[t], lua} = Lua.eval!(Lua.new(), "return {v = 1}", decode: false)
+
+    for key <- [:tref, :udref, :lua_closure, :compiled_closure] do
+      lua = lua |> Lua.put_private(key, [t]) |> Lua.gc(mode: :major)
+
+      assert Lua.decode!(lua, t) == [{"v", 1}], "freed under #{inspect(key)}"
+    end
+  end
+
   describe "native functions that share other functions" do
     # Each level holds the one below twice, so walking a function once per path
     # to it takes 2^40 steps. A message copy does not keep that sharing either, so
