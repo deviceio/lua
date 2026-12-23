@@ -76,8 +76,6 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   literal is called, indexed or used as a method receiver: it now prints
   `("abc"):upper()`, and keeps a statement that starts with `(` separate from
   the one before it. (#499)
-- On Elixir 1.16, `os.time` raised `cannot build date` for years before -9999 or
-  after 9999. It now returns the same result as on newer Elixir versions.
 
 ## [1.1.0] - 2026-12-22
 
