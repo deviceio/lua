@@ -147,11 +147,13 @@ defmodule Lua.VM.FunctionSizeTest do
   end
 
   test "a big integer counts for its digits" do
-    big = Bitwise.bsl(1, 64_000)
+    # Built at run time: a constant would be a literal, not a captured value.
+    big = Bitwise.bsl(1, Enum.random([64_000]))
     {fun, lua} = Lua.encode!(Lua.new(), fn _ -> [big] end)
+    pair = fn f, g -> fn _ -> [f, g] end end
 
     assert_raise Lua.RuntimeException, ~r/too many times over/, fn ->
-      Enum.reduce(1..10, {fun, lua}, fn _, {f, lua} -> Lua.encode!(lua, fn _ -> [f, f] end) end)
+      Enum.reduce(1..10, {fun, lua}, fn _, {f, lua} -> Lua.encode!(lua, pair.(f, f)) end)
     end
   end
 
