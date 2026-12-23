@@ -29,6 +29,15 @@ defmodule Website.GcSessionTest do
 
   defp example(id), do: GcExamples.get(id).source
 
+  test "names of collected cells are forgotten" do
+    pid = start()
+    run(pid, "fs = {} for i = 1, 100 do local x = i fs[i] = function() return x end end")
+    run(pid, "fs = nil")
+    collect(pid, :major)
+
+    assert :sys.get_state(pid).cell_names == %{}
+  end
+
   describe "what each example claims" do
     test "the cache leaves old jobs for a major collection" do
       pid = start()

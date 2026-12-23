@@ -433,8 +433,12 @@ defmodule Website.GcSession do
   end
 
   # Cells are identified by references, which mean nothing to a reader.
+  # Names of collected cells are dropped, so they do not pile up run after run.
   defp name_cells(state, nodes) do
-    Enum.reduce(nodes, state, fn
+    cells = state.lua.state.upvalue_cells
+    names = Map.filter(state.cell_names, fn {ref, _} -> is_map_key(cells, ref) end)
+
+    Enum.reduce(nodes, %{state | cell_names: names}, fn
       %{id: {:cell, ref}}, state when not is_map_key(state.cell_names, ref) ->
         %{
           state
