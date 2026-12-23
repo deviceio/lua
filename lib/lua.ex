@@ -47,13 +47,6 @@ defmodule Lua do
   # the callback itself was measured, for measuring what it wraps.
   defstruct [:state, debug: false, gc_auto?: false, measured: nil]
 
-  # Read once here, not on every `new/1`.
-  @default_max_string_bytes Limits.max_string_bytes()
-  @default_max_element_count Limits.max_element_count()
-  @default_max_decode_nodes Limits.max_decode_nodes()
-  @default_max_shared_function_words Limits.max_shared_function_words()
-  @default_max_function_terms Limits.max_function_terms()
-
   @default_sandbox [
     [:io, :stdin],
     [:io, :stdout],
@@ -390,12 +383,12 @@ defmodule Lua do
         exclude: [],
         debug: false,
         max_call_depth: :infinity,
-        max_string_bytes: @default_max_string_bytes,
+        max_string_bytes: Limits.max_string_bytes(),
         max_instructions: :infinity,
-        max_table_elements: @default_max_element_count,
-        max_decode_nodes: @default_max_decode_nodes,
-        max_shared_function_words: @default_max_shared_function_words,
-        max_function_terms: @default_max_function_terms,
+        max_table_elements: Limits.max_element_count(),
+        max_decode_nodes: Limits.max_decode_nodes(),
+        max_shared_function_words: Limits.max_shared_function_words(),
+        max_function_terms: Limits.max_function_terms(),
         gc: :manual,
         gc_minor_after: 1_000,
         gc_major_pause: 200
