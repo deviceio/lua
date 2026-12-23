@@ -11,6 +11,8 @@ defmodule Lua.VM.ClosureEntryTest do
 
   use ExUnit.Case, async: true
 
+  alias Lua.VM.Executor
+
   @moduletag :tmp_dir
 
   @force "local _q = true and 1 or 2"
@@ -150,6 +152,19 @@ defmodule Lua.VM.ClosureEntryTest do
       assert {^args, _lua} = Lua.call_function!(lua, [:f], args)
       assert {^args, _lua} = Lua.eval!(lua, "return f(#{literals(args)})")
       assert {[true | ^args], _lua} = Lua.eval!(lua, "return pcall(#{literals(["f" | args], :raw_head)})")
+    end
+  end
+
+  for engine <- @engines do
+    test "running out of time in the #{engine} engine leaves no source position behind a host call" do
+      lua = Lua.set!(Lua.new(), [:sleep], fn _ -> Process.sleep(60) && [] end)
+      source = "f = function() #{force(unquote(engine))}\n sleep()\n print() end"
+      {_, lua} = Lua.eval!(lua, source)
+      before = Executor.current_position()
+
+      assert {:error, error, _lua} = lua |> Lua.set_deadline(30) |> Lua.call_function([:f], [])
+      assert Exception.message(error) =~ "deadline exceeded"
+      assert Executor.current_position() == before
     end
   end
 

@@ -1556,11 +1556,12 @@ defmodule Lua.VM.Executor do
         # Carry the tally into the native callback so a callback that
         # re-enters Lua (pcall, a sort comparator, a gsub function) keeps
         # accumulating against the same budget instead of restarting it.
-        state = state |> stamp_tally(instruction_count) |> check_deadline()
+        state = stamp_tally(state, instruction_count)
 
         {results, state} =
           try do
-            case fun.(args, state) do
+            # Inside the `try`: a passed deadline must restore the position too.
+            case fun.(args, check_deadline(state)) do
               {r, %State{} = s} when is_list(r) ->
                 {r, s}
 
