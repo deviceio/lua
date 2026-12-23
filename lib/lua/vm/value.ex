@@ -11,6 +11,7 @@ defmodule Lua.VM.Value do
 
   alias Lua.Numeral
   alias Lua.Util
+  alias Lua.VM.Display
   alias Lua.VM.FunctionSize
   alias Lua.VM.GC
   alias Lua.VM.Limits
@@ -165,7 +166,7 @@ defmodule Lua.VM.Value do
     encoder = Lua.Encoder.impl_for(struct) || raise_no_encoder!(module)
     if depth >= Limits.max_encoder_depth(), do: raise_encoder_depth!(module)
 
-    result = call_encoder(encoder, struct)
+    result = Display.unwrap(call_encoder(encoder, struct))
 
     if Util.encoded?(result),
       do: {result, state},

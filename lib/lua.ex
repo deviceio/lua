@@ -2184,15 +2184,7 @@ defmodule Lua do
   # Encodes a callback's return values which are not all Lua values already, the
   # way `encode!/2` does. A function among them is measured here, once.
   defp encode_returns(values, state, hint, function_name, scope) do
-    fun_wrapper = &wrap_callback(&1, &2, hint, function_name, scope)
-
-    Enum.map_reduce(values, state, fn value, state ->
-      unwrapped = Display.unwrap(value)
-
-      if Util.encoded?(unwrapped),
-        do: {unwrapped, state},
-        else: Value.encode_return(unwrapped, state, fun_wrapper)
-    end)
+    encode_measured(values, state, &wrap_callback(&1, &2, hint, function_name, scope))
   rescue
     _e in [ArgumentError, FunctionClauseError] ->
       reraise_unencodable!(unencodable_reason(values), function_name, scope, __STACKTRACE__)
@@ -2202,6 +2194,27 @@ defmodule Lua do
       # carries the instructions it cost.
       if is_map_key(e, :__lua_tally__), do: reraise(e, __STACKTRACE__)
       reraise_unencodable!(encode_reason(e), function_name, scope, __STACKTRACE__)
+  end
+
+  # Measuring a function is charged to the state, which an encoding error would
+  # lose with it, and `pcall` would then refund the work. So when there is a
+  # function, encode everything once without measuring first.
+  defp encode_measured(values, state, fun_wrapper) do
+    encode_values(values, state, fn _fun, _state -> throw(:function_returned) end)
+  catch
+    :function_returned ->
+      _ = encode_values(values, state, fn _fun, state -> {nil, state} end)
+      encode_values(values, state, fun_wrapper)
+  end
+
+  defp encode_values(values, state, fun_wrapper) do
+    Enum.map_reduce(values, state, fn value, state ->
+      unwrapped = Display.unwrap(value)
+
+      if Util.encoded?(unwrapped),
+        do: {unwrapped, state},
+        else: Value.encode_return(unwrapped, state, fun_wrapper)
+    end)
   end
 
   # Raised as a host exception: the message quotes host data.

@@ -291,6 +291,25 @@ defmodule Lua.EncoderTest do
       assert :refused in outcomes
     end
 
+    # Measuring first would charge a state which the encoding error then drops.
+    test "nothing is measured when another returned value cannot be encoded" do
+      big = Enum.to_list(1..100)
+      callback = fn _ -> [length(big)] end
+      lua = [max_function_terms: 50] |> Lua.new() |> Lua.set!([:f], fn _ -> [%{g: callback}, %URI{}] end)
+
+      error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, "return f()") end
+
+      assert Exception.message(error) =~ "cannot encode URI struct"
+    end
+
+    test "an implementation may return a table reference as decode: false gives it" do
+      {[table], lua} = Lua.eval!(Lua.new(), "return {7}", decode: false)
+
+      {encoded, lua} = Lua.encode!(lua, %Wrapper{value: table})
+
+      assert Lua.decode!(lua, encoded) == [{1, 7}]
+    end
+
     test "a returned function which is too large to measure keeps its own error" do
       big = Enum.to_list(1..100)
       lua = Lua.new(max_function_terms: 50)
