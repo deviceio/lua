@@ -16,6 +16,7 @@ defmodule Lua.Compiler.Bytecode do
   successfully compile, and vice versa.
   """
 
+  alias Lua.Compiler.LabelIndex
   alias Lua.Compiler.Prototype
 
   # Integer opcode tags. Kept in lockstep with the corresponding @op_*
@@ -567,7 +568,7 @@ defmodule Lua.Compiler.Bytecode do
 
   defp resolve_gotos(code, ancestors) do
     entries = Tuple.to_list(code)
-    labels = collect_labels(entries)
+    labels = collect_labels(entries, 1, [])
 
     entries
     |> Enum.with_index(1)
@@ -575,14 +576,11 @@ defmodule Lua.Compiler.Bytecode do
     |> List.to_tuple()
   end
 
-  defp collect_labels(entries) do
-    entries
-    |> Enum.with_index(1)
-    |> Enum.flat_map(fn
-      {{@op_label, name, level, block_path}, pc} -> [{name, pc, level, block_path}]
-      _ -> []
-    end)
-  end
+  defp collect_labels([{@op_label, name, level, block_path} | rest], pc, found),
+    do: collect_labels(rest, pc + 1, [{name, block_path, pc, level} | found])
+
+  defp collect_labels([_entry | rest], pc, found), do: collect_labels(rest, pc + 1, found)
+  defp collect_labels([], _pc, found), do: found |> Enum.reverse() |> LabelIndex.new()
 
   # Labels carry their block path for goto resolution; the dispatcher only
   # needs `{@op_label, name, level}`, so drop the path in the encoded output.
@@ -622,7 +620,7 @@ defmodule Lua.Compiler.Bytecode do
   defp resolve_entry(other, _pc, _labels, _ancestors), do: other
 
   defp resolve_goto_target(name, goto_path, labels, from_pc, ancestors) do
-    case find_label(labels, name, goto_path, from_pc) do
+    case LabelIndex.nearest(labels, name, goto_path, from_pc) do
       {:ok, target_pc, level} -> {:ok, goto_op(target_pc, from_pc), 0, target_pc, level}
       :error -> resolve_in_ancestors(name, goto_path, ancestors, 0)
     end
@@ -633,7 +631,7 @@ defmodule Lua.Compiler.Bytecode do
   defp resolve_in_ancestors(name, goto_path, [{labels, from_pc, weight} | rest], depth) do
     depth = depth + weight
 
-    case find_label(labels, name, goto_path, from_pc) do
+    case LabelIndex.nearest(labels, name, goto_path, from_pc) do
       {:ok, target_pc, level} -> {:ok, goto_op(target_pc, from_pc), depth, target_pc, level}
       :error -> resolve_in_ancestors(name, goto_path, rest, depth)
     end
@@ -642,32 +640,6 @@ defmodule Lua.Compiler.Bytecode do
   # `from_pc` is the goto's own pc, or the enclosing construct's in an ancestor.
   defp goto_op(target_pc, from_pc) when target_pc < from_pc, do: @op_goto_back
   defp goto_op(_target_pc, _from_pc), do: @op_goto
-
-  # Nearest visible label after `from_pc`, else nearest before — matching the
-  # interpreter's `GotoResolution`. A label is visible when its block path is
-  # a prefix of the goto's, excluding nested and sibling `do` blocks flattened
-  # into the same tuple (Lua 5.3 §3.3.4).
-  defp find_label(labels, name, goto_path, from_pc) do
-    matching =
-      Enum.filter(labels, fn {n, _, _, label_path} -> n == name and visible?(label_path, goto_path) end)
-
-    after_label =
-      matching |> Enum.filter(fn {_, pc, _, _} -> pc > from_pc end) |> Enum.min_by(&elem(&1, 1), fn -> nil end)
-
-    before_label =
-      matching |> Enum.filter(fn {_, pc, _, _} -> pc < from_pc end) |> Enum.max_by(&elem(&1, 1), fn -> nil end)
-
-    case after_label || before_label do
-      {_name, pc, level, _path} -> {:ok, pc, level}
-      nil -> :error
-    end
-  end
-
-  # A label is visible to a goto when the label's block path is a prefix of
-  # the goto's — the label's block encloses (or equals) the goto's.
-  defp visible?([], _goto_path), do: true
-  defp visible?([h | label_rest], [h | goto_rest]), do: visible?(label_rest, goto_rest)
-  defp visible?(_label_path, _goto_path), do: false
 
   # ── Opcode tag accessors ────────────────────────────────────────────────
   #
