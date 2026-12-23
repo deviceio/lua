@@ -1243,6 +1243,8 @@ defmodule Lua.VM.StringTest do
       {[ok, msg], _state} = Lua.eval!(code)
       assert ok == false
       assert msg =~ "invalid capture index %2"
+      # Lua 5.3 stops at the index; there is no trailing clause.
+      refute msg =~ "in replacement string"
     end
 
     test "string.gsub raises on a lone '%' escape in replacement string" do

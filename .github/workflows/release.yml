@@ -4,17 +4,54 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   Publish:
     runs-on: ubuntu-latest
-    env:
-      HEX_API_KEY: ${{ secrets.HEXPM_SECRET }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: erlef/setup-beam@v1
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install LuaJIT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit libluajit-5.1-dev
+
+      # Keep these versions equal to the newest pair in the ci.yml build matrix,
+      # so a release is never built on a toolchain CI has not tested.
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
         with:
-          elixir-version: '1.16.1'
-          otp-version: '26.2.1'
-      - run: mix deps.get
-      - run: mix compile --docs
-      - run: mix hex.publish --yes
+          elixir-version: "1.20.0"
+          otp-version: "29.0"
+          version-type: strict
+          install-hex: false
+          install-rebar: false
+
+      # Same OTP 29 workaround as ci.yml.
+      - name: Bootstrap Hex/Rebar via curl
+        run: |
+          curl -fsSL --retry 3 -o /tmp/hex.ez \
+            https://builds.hex.pm/installs/1.19.0/hex-2.4.2-otp-28.ez
+          mix archive.install /tmp/hex.ez --force
+          curl -fsSL --retry 3 -o /tmp/rebar3 \
+            https://github.com/erlang/rebar3/releases/download/3.25.1/rebar3
+          chmod +x /tmp/rebar3
+          mix local.rebar rebar3 /tmp/rebar3 --force
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      # Nothing below runs if the tests or the docs build fail.
+      - name: Run tests
+        run: mix test --include lua53
+
+      - name: Build docs
+        run: mix docs --warnings-as-errors
+
+      - name: Publish
+        run: mix hex.publish --yes
+        env:
+          HEX_API_KEY: ${{ secrets.HEXPM_SECRET }}
