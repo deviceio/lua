@@ -61,7 +61,9 @@ defmodule Lua.VM.Limits do
   """
   @spec charge!(State.t(), integer()) :: State.t()
   def charge!(%{max_instructions: :infinity} = state, _units), do: state
-  def charge!(state, units) when units < @work_per_instruction, do: state
+  # Under one instruction of work is free, but not once the budget is spent.
+  def charge!(%{max_instructions: max, instruction_count: tally} = state, units)
+      when units < @work_per_instruction and tally < max, do: state
 
   def charge!(%{max_instructions: max, instruction_count: tally} = state, units) do
     case tally + div(units, @work_per_instruction) do

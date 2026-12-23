@@ -135,4 +135,16 @@ defmodule Lua.BudgetHostCallsTest do
       assert_raise Lua.RuntimeException, ~r/#{@budget_message}/, fn -> run(lua, code) end
     end
   end
+
+  test "a small stdlib call is refused once the budget is spent" do
+    lua = Lua.new(max_instructions: 100)
+
+    code = """
+    pcall(function() while true do end end)
+    local found = string.find('abc', 'b')
+    return found
+    """
+
+    assert_raise Lua.RuntimeException, ~r/#{@budget_message}/, fn -> run(lua, code) end
+  end
 end
