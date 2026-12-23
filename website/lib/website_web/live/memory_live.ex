@@ -5,6 +5,8 @@ defmodule DemoWeb.MemoryLive do
   """
   use DemoWeb, :live_view
 
+  on_mount DemoWeb.CollectGarbage
+
   import DemoWeb.MemoryComponents
 
   alias Website.ClientInput
