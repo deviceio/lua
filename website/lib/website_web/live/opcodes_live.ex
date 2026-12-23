@@ -114,7 +114,7 @@ defmodule DemoWeb.OpcodesLive do
 
   @impl true
   def handle_event("filter", %{"q" => q}, socket) do
-    {:noreply, assign(socket, :query, q)}
+    {:noreply, assign(socket, :query, Website.ClientInput.text(q, 100))}
   end
 
   @impl true

@@ -125,8 +125,12 @@ const LuaEditor = {
 
     const syncToTextarea = () => {
       const val = this.view.state.doc.toString()
-      if (this.textarea.value !== val) {
-        this.textarea.value = val
+      // The server keeps 20,000 bytes of a script. One character past that is
+      // enough for it to say a script is too long, whatever its length, and
+      // keeps each message within the socket's limit.
+      const sent = val.slice(0, 20001)
+      if (this.textarea.value !== sent) {
+        this.textarea.value = sent
         // Trigger phx-change on the form
         this.textarea.dispatchEvent(new Event("input", {bubbles: true}))
       }

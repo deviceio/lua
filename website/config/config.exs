@@ -22,6 +22,12 @@ config :website, DemoWeb.Endpoint,
   pubsub_server: Demo.PubSub,
   live_view: [signing_salt: "X+z9lCVz"]
 
+# The largest message a browser may send over the socket, whole or in
+# fragments. An editor sends at most 20,001 characters of a script, about
+# 180 KB when every one of them is percent-encoded from three bytes.
+config :website, DemoWeb.Endpoint,
+  http: [websocket_options: [max_frame_size: 262_144, max_fragmented_message_size: 262_144]]
+
 # Configure the mailer
 #
 # By default it uses the "Local" adapter which stores the emails

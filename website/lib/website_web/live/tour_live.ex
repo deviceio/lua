@@ -2,6 +2,7 @@ defmodule DemoWeb.TourLive do
   use DemoWeb, :live_view
 
   import DemoWeb.BytecodeComponents
+  alias Website.ClientInput
   alias Website.LuaSandbox
 
   @lua_timeout_ms 1_500
@@ -53,11 +54,20 @@ defmodule DemoWeb.TourLive do
 
   @impl true
   def handle_event("source-changed", %{"source" => source}, socket) do
-    {:noreply, assign(socket, :source, source)}
+    {:noreply, assign(socket, :source, ClientInput.source(source))}
   end
 
-  def handle_event("run", %{"source" => source}, socket) do
-    {:noreply, start_lua_run(socket, source)}
+  def handle_event("run", %{"source" => source}, socket) when is_binary(source) do
+    if ClientInput.source_too_long?(source) do
+      {:noreply,
+       socket
+       |> cancel_lua_run()
+       |> assign(:running, false)
+       |> assign(:source, ClientInput.source(source))
+       |> assign(:result, too_long_result())}
+    else
+      {:noreply, start_lua_run(socket, source)}
+    end
   end
 
   def handle_event("reset", _params, socket) do
@@ -75,17 +85,24 @@ defmodule DemoWeb.TourLive do
     {:noreply, update(socket, :show_bytecode, &(!&1))}
   end
 
-  def handle_event("select-block", %{"index" => idx}, socket) when is_binary(idx) do
+  def handle_event("select-block", %{"index" => idx}, socket)
+      when is_binary(idx) and byte_size(idx) <= 6 do
     {:noreply, assign(socket, :selected_block, String.to_integer(idx))}
   end
 
   @impl true
-  def handle_async(:lua_run, {:ok, result}, socket) do
+  def handle_async(:lua_run, {:ok, result}, %{assigns: %{running: true}} = socket) do
     {:noreply,
      socket
      |> finish_lua_run()
      |> assign(:result, result)}
   end
+
+  # A result that was already on its way when the page stopped waiting for it.
+  def handle_async(:lua_run, {:ok, _result}, socket), do: {:noreply, socket}
+
+  # A run the page cancelled itself leaves what is already shown in place.
+  def handle_async(:lua_run, {:exit, {:shutdown, :cancel}}, socket), do: {:noreply, socket}
 
   def handle_async(:lua_run, {:exit, _reason}, socket) do
     {:noreply,
@@ -96,7 +113,7 @@ defmodule DemoWeb.TourLive do
 
   @impl true
   def handle_info(:lua_timeout, %{assigns: %{running: true}} = socket) do
-    {:noreply, cancel_async(socket, :lua_run)}
+    {:noreply, cancel_async(socket, :lua_run, :timeout)}
   end
 
   def handle_info(:lua_timeout, socket), do: {:noreply, socket}
@@ -130,6 +147,17 @@ defmodule DemoWeb.TourLive do
     socket
     |> assign(:running, false)
     |> assign(:lua_timer_ref, nil)
+  end
+
+  defp too_long_result do
+    %{
+      status: :error,
+      output: "",
+      returns: [],
+      error: "The source is over #{ClientInput.max_source_bytes()} bytes.",
+      duration_us: 0,
+      bytecode: []
+    }
   end
 
   defp timeout_result do
@@ -373,6 +401,7 @@ defmodule DemoWeb.TourLive do
                   >
                     <textarea
                       name="source"
+                      phx-debounce="300"
                       spellcheck="false"
                       autocomplete="off"
                       readonly={!runnable?(@lesson)}
