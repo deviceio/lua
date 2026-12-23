@@ -94,4 +94,4 @@ mix dialyzer          # must exit 0
 - `.gitignore`: added `/priv/plts/`
 - `.github/workflows/ci.yml`: added `Restore PLT cache` step, split `mix dialyzer` into `Build PLT` + `Run dialyzer`
 
-PR: https://github.com/tv-labs/lua/pull/243
+PR: https://github.com/deviceio/lua/pull/243

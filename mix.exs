@@ -4,7 +4,7 @@ defmodule Lua.MixProject do
   alias Lua.Parser.Error
   alias Mix.Tasks.Lua.Eval
 
-  @url "https://github.com/tv-labs/lua"
+  @url "https://github.com/deviceio/lua"
   @version "1.1.0"
 
   # The curated public API surface rendered on HexDocs. Everything else is an

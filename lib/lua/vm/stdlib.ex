@@ -752,7 +752,9 @@ defmodule Lua.VM.Stdlib do
     package_data = %{
       "loaded" => loaded_tref,
       "preload" => preload_tref,
-      "path" => "?.lua;?/init.lua"
+      # A copy of `state.module_paths` for scripts to read; `require` does not
+      # search by it.
+      "path" => state.module_paths
     }
 
     {package_tref, state} = State.alloc_table(state, package_data)
@@ -810,15 +812,14 @@ defmodule Lua.VM.Stdlib do
   defp load_unloaded(modname, package, state) do
     state = %{state | loading: Map.put(state.loading, modname, true)}
 
-    # First consult package.preload, then fall back to path.
+    # First consult package.preload, then fall back to the host's paths.
     {results, state} =
       case lookup_preload(modname, package, state) do
         {:ok, loader} ->
           load_from_preload(modname, loader, state)
 
         :not_found ->
-          search_path = Map.get(package.data, "path", "?.lua")
-          load_module(modname, search_path, state)
+          load_module(modname, state)
       end
 
     {results, %{state | loading: Map.delete(state.loading, modname)}}
@@ -858,9 +859,10 @@ defmodule Lua.VM.Stdlib do
     {[result], state}
   end
 
-  # Load a module by searching the path
-  defp load_module(modname, search_path, state) do
-    patterns = String.split(search_path, ";", trim: true)
+  # Load a module from the paths the host configured. They are read from the
+  # state, which a script cannot write, never from `package.path`.
+  defp load_module(modname, state) do
+    patterns = String.split(state.module_paths, ";", trim: true)
 
     case find_module_file(modname, patterns) do
       {:ok, file_path, content} ->
@@ -868,7 +870,7 @@ defmodule Lua.VM.Stdlib do
 
       {:error, :not_found} ->
         raise RuntimeError,
-          value: "module '#{modname}' not found:\n\tno file '#{search_path}'"
+          value: "module '#{modname}' not found:\n\tno file '#{state.module_paths}'"
     end
   end
 
@@ -919,16 +921,32 @@ defmodule Lua.VM.Stdlib do
 
   # Find a module file by searching the patterns
   defp find_module_file(modname, patterns) do
-    resolved = String.replace(modname, ".", "/")
+    with {:ok, resolved} <- module_file_name(modname) do
+      Enum.find_value(patterns, {:error, :not_found}, fn pattern ->
+        file_path = String.replace(pattern, "?", resolved)
 
-    Enum.find_value(patterns, {:error, :not_found}, fn pattern ->
-      file_path = String.replace(pattern, "?", resolved)
+        case File.read(file_path) do
+          {:ok, content} -> {:ok, file_path, content}
+          {:error, _} -> nil
+        end
+      end)
+    end
+  end
 
-      case File.read(file_path) do
-        {:ok, content} -> {:ok, file_path, content}
-        {:error, _} -> nil
-      end
-    end)
+  # Turns a module name from a script into the text that replaces `?` in a
+  # pattern. The dots become separators, and each part between them must be a
+  # plain file name: not empty, so the result cannot begin with a separator, and
+  # with no separator or NUL byte of its own. No part can hold a dot, so none
+  # can be `..` and the result cannot climb out of the pattern's directory.
+  # Symlinks are followed: what is inside that directory is the host's choice.
+  defp module_file_name(modname) do
+    parts = String.split(modname, ".")
+
+    if Enum.all?(parts, &(&1 != "" and not String.contains?(&1, ["/", "\\", <<0>>]))) do
+      {:ok, Enum.join(parts, "/")}
+    else
+      {:error, :not_found}
+    end
   end
 
   # Convert a value to string, checking for __tostring metamethod

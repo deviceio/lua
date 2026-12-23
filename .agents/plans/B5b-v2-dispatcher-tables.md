@@ -393,4 +393,4 @@ encoding boundary doesn't introduce a new allocation pattern.
   block that compiles all four `run_table_*` benchmarks and asserts
   they're `:compiled_closure`).
 - Tests: **1882 → 1902** (+20), **0 failures**, 25 skipped.
-- PR: https://github.com/tv-labs/lua/pull/275
+- PR: https://github.com/deviceio/lua/pull/275

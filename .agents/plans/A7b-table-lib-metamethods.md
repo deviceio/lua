@@ -115,7 +115,7 @@ metamethods on __index/__newindex/__len`). Re-verified on main on
 
 ## What changed
 
-PR: [#208](https://github.com/tv-labs/lua/pull/208)
+PR: [#208](https://github.com/deviceio/lua/pull/208)
 
 Files touched:
 

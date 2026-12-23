@@ -6,8 +6,8 @@
 
 [![Hex.pm](https://img.shields.io/hexpm/v/lua.svg)](https://hex.pm/packages/lua)
 [![Documentation](https://img.shields.io/badge/documentation-gray)](https://hexdocs.pm/lua)
-[![CI](https://github.com/tv-labs/lua/actions/workflows/ci.yml/badge.svg)](https://github.com/tv-labs/lua/actions/workflows/ci.yml)
-[![License](https://img.shields.io/hexpm/l/lua.svg)](https://github.com/tv-labs/lua/blob/main/LICENSE)
+[![CI](https://github.com/deviceio/lua/actions/workflows/ci.yml/badge.svg)](https://github.com/deviceio/lua/actions/workflows/ci.yml)
+[![License](https://img.shields.io/hexpm/l/lua.svg)](https://github.com/deviceio/lua/blob/main/LICENSE)
 
 <!-- MDOC !-->
 
@@ -125,8 +125,9 @@ but cannot inspect or dereference it:
 ### Sandboxing
 
 `Lua.new/1` sandboxes dangerous stdlib paths by default, including
-`os.execute`, `os.exit`, `os.getenv`, file I/O (`io.*`), `require`, `load`, and
-`dofile`. Calling a sandboxed function raises rather than touching the host:
+`os.execute`, `os.exit`, `os.getenv`, file I/O (`io.*`), `require`, `load`,
+`dofile`, and every `debug` function but `debug.traceback` and `debug.getinfo`.
+Calling a sandboxed function raises rather than touching the host:
 
 ```elixir
 Lua.eval!(~S[os.execute("rm -rf /")])
@@ -193,38 +194,38 @@ deliberate non-goal rather than a missing feature:
   host filesystem unless you opt in. The `io.*` library and `require`/`dofile`
   are sandboxed by default and raise rather than touching disk, so out of the
   box there is no host-OS file or module resolution. When you *want* it, you
-  enable it explicitly: `Lua.set_lua_paths/2` configures where `require`
-  resolves modules on disk, and `Lua.load_file!/2` loads a Lua file from the
-  host.
+  enable it explicitly: `Lua.set_lua_paths/2` names the only places `require`
+  may read modules from (a script cannot widen them by assigning
+  `package.path`), and `Lua.load_file!/2` loads a Lua file from the host.
 - **Coroutines**, **weak tables** and **`__gc` finalizers**, and the **full
-  `debug` library**. Garbage collection is opt-in (`Lua.new(gc: :auto)`, or
+  `debug` library** (most of what there is of it is sandboxed by default). Garbage collection is opt-in (`Lua.new(gc: :auto)`, or
   `Lua.gc/2` by hand) and runs only between host calls.
   `collectgarbage()` inside a script is still a no-op.
 
 For the live Lua 5.3 official test-suite pass count and the rationale behind
 each deferral, see the
-[`ROADMAP.md`](https://github.com/tv-labs/lua/blob/main/ROADMAP.md).
+[`ROADMAP.md`](https://github.com/deviceio/lua/blob/main/ROADMAP.md).
 
 ## Examples
 
 End-to-end, runnable [Livebook](https://livebook.dev) notebooks live in
-[`guides/examples/`](https://github.com/tv-labs/lua/tree/main/guides/examples).
+[`guides/examples/`](https://github.com/deviceio/lua/tree/main/guides/examples).
 Open any of them in Livebook, or read them rendered under **Examples** on
 [HexDocs](https://hexdocs.pm/lua):
 
-- [`quickstart.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/quickstart.livemd) — eval some Lua and get the result.
-- [`userdata.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/userdata.livemd) — pass an Elixir struct as userdata and call methods on it from Lua.
-- [`custom_stdlib.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/custom_stdlib.livemd) — add an Elixir-defined function to the state and call it from Lua.
-- [`sandboxing.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/sandboxing.livemd) — the default sandbox plus allowing specific `os.*` ops explicitly.
-- [`chunks.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/chunks.livemd) — compile once, eval many times.
-- [`error_handling.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/error_handling.livemd) — `pcall`, structured exception fields, source/line attribution.
+- [`quickstart.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/quickstart.livemd) — eval some Lua and get the result.
+- [`userdata.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/userdata.livemd) — pass an Elixir struct as userdata and call methods on it from Lua.
+- [`custom_stdlib.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/custom_stdlib.livemd) — add an Elixir-defined function to the state and call it from Lua.
+- [`sandboxing.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/sandboxing.livemd) — the default sandbox plus allowing specific `os.*` ops explicitly.
+- [`chunks.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/chunks.livemd) — compile once, eval many times.
+- [`error_handling.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/error_handling.livemd) — `pcall`, structured exception fields, source/line attribution.
 
 ## Documentation
 
 - Full API reference on [HexDocs](https://hexdocs.pm/lua).
 - The [Working with Lua](guides/working-with-lua.livemd) guide is a Livebook
   walkthrough of the embedding patterns.
-- The [`~LUA` sigil and Mix tasks](https://github.com/tv-labs/lua/blob/main/guides/mix_tasks.md)
+- The [`~LUA` sigil and Mix tasks](https://github.com/deviceio/lua/blob/main/guides/mix_tasks.md)
   guide covers compile-time validation and tooling.
 - The [Security and sandboxing](guides/sandboxing.md) guide covers the sandbox,
   allocation guards, recursion limits, and bounding CPU and memory.
@@ -270,4 +271,4 @@ informed many decisions in the new VM, and we benchmark against it.
 ## License
 
 Released under the Apache-2.0 license. See
-[`LICENSE`](https://github.com/tv-labs/lua/blob/main/LICENSE).
+[`LICENSE`](https://github.com/deviceio/lua/blob/main/LICENSE).

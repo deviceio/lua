@@ -276,7 +276,7 @@ A few cross-plan details worth knowing before starting:
 
 ## What changed
 
-PR: https://github.com/tv-labs/lua/pull/213
+PR: https://github.com/deviceio/lua/pull/213
 
 Files touched:
 

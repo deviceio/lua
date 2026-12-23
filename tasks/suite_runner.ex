@@ -15,6 +15,8 @@ defmodule Lua.SuiteRunner do
 
     * `package` and `require` are unsandboxed (suite files `require`
       sibling test modules).
+    * the whole `debug` library is unsandboxed, as the suite expects of
+      PUC-Lua.
     * `package.path` includes `<test_dir>/?.lua` and `<test_dir>/libs/?.lua`.
     * `dostring`, `load`, and `checkerr` helpers are installed as
       global functions.
@@ -24,7 +26,9 @@ defmodule Lua.SuiteRunner do
   """
   @spec prepare(Path.t()) :: Lua.t()
   def prepare(test_dir) do
-    [exclude: [[:package], [:require]]]
+    debug = Enum.map(Lua.VM.Stdlib.Debug.function_names(), &[:debug, String.to_atom(&1)])
+
+    [exclude: [[:package], [:require]] ++ debug]
     |> Lua.new()
     |> add_test_paths(test_dir)
     |> install_helpers()

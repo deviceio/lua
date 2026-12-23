@@ -119,7 +119,7 @@ when init is a string, and `nextvar.lua` line 510's assert fails.
 
 ## What changed
 
-PR: [#209](https://github.com/tv-labs/lua/pull/209)
+PR: [#209](https://github.com/deviceio/lua/pull/209)
 
 Files touched:
 
