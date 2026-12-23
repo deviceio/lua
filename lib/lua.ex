@@ -547,7 +547,7 @@ defmodule Lua do
   end
 
   def set!(%__MODULE__{} = lua, keys, func) when is_function(func, 1) or is_function(func, 2) do
-    keys = keys |> List.wrap() |> Enum.map(&to_lua_key/1)
+    keys = keys |> List.wrap() |> to_lua_path()
     {function_name, scope} = List.pop_at(keys, -1)
 
     wrapped = wrap_callback(func, function_name, scope)
@@ -559,7 +559,7 @@ defmodule Lua do
   end
 
   def set!(%__MODULE__{} = lua, keys, value) do
-    keys = keys |> List.wrap() |> Enum.map(&to_lua_key/1)
+    keys = keys |> List.wrap() |> to_lua_path()
     value = Display.unwrap(value)
     {function_name, scope} = List.pop_at(keys, -1)
 
@@ -651,7 +651,7 @@ defmodule Lua do
   def get!(%__MODULE__{state: state} = lua, keys, opts \\ []) when is_list(keys) do
     opts = Keyword.validate!(opts, decode: true)
 
-    keys = Enum.map(keys, &to_lua_key/1)
+    keys = to_lua_path(keys)
     value = do_get_nested(state, keys)
 
     if opts[:decode] do
@@ -1070,7 +1070,7 @@ defmodule Lua do
   end
 
   defp resolve_and_call(%__MODULE__{} = lua, name, args) do
-    keys = name |> List.wrap() |> Enum.map(&to_lua_key/1)
+    keys = name |> List.wrap() |> to_lua_path()
     func = do_get_nested(lua.state, keys)
 
     if is_tuple(func) do
@@ -1951,10 +1951,16 @@ defmodule Lua do
   defp callback_label([], function_name), do: "#{function_name}()"
   defp callback_label(scope, function_name), do: "#{Enum.join(scope, ".")}.#{function_name}()"
 
-  # As in encode!/2, :inf and :neg_inf are numbers and NaN is no key at all.
+  # The first element of a path is always a global's name. Below it, :inf and
+  # :neg_inf are numbers and NaN is no key at all, as in encode!/2.
+  defp to_lua_path([]), do: []
+  defp to_lua_path([root | keys]), do: [to_name(root) | Enum.map(keys, &to_lua_key/1)]
+
+  defp to_name(name) when is_atom(name), do: Atom.to_string(name)
+  defp to_name(name), do: name
+
   defp to_lua_key(key) when key in [:inf, :neg_inf], do: key
   defp to_lua_key(:nan), do: raise(Lua.RuntimeException, "table index is NaN")
   defp to_lua_key(key) when is_atom(key), do: Atom.to_string(key)
-  defp to_lua_key(key) when is_binary(key), do: key
   defp to_lua_key(key), do: key
 end
