@@ -27,10 +27,11 @@ defmodule Lua.VM.ProtectedCall do
 
   @host_error_message "error in host function"
 
-  # How many `:original` links `tally/2` follows. The library records the count
-  # on each wrapper it builds, so it only has to see past wrappers a host built
-  # by hand, and a fixed bound keeps unwinding linear in the callback depth.
-  @tally_depth 4
+  # How many `:original` links `tally/2` and `raised_after/3` follow. The
+  # library records the count and the state on each wrapper it builds, so they
+  # only have to see past wrappers a host built by hand, and a fixed bound keeps
+  # unwinding linear in the callback depth.
+  @original_depth 4
 
   def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
 
@@ -54,11 +55,77 @@ defmodule Lua.VM.ProtectedCall do
     %{state | instruction_count: max(state.instruction_count, tally(exception))}
   end
 
+  # A protected call hands a script or a host the error value along with the
+  # state it continues with. A host can raise a reference out of a state it then
+  # drops, and the id would go to the next table made, so say so instead.
+  def resolvable({:tref, id} = value, %State{tables: tables}) do
+    if is_map_key(tables, id), do: value, else: "error value is a table that is not in this Lua state"
+  end
+
+  def resolvable({:udref, id} = value, %State{userdata: userdata}) do
+    if is_map_key(userdata, id), do: value, else: "error value is userdata that is not in this Lua state"
+  end
+
+  def resolvable(value, _state), do: value
+
   # An error leaving a call back into a running evaluation (`Lua.eval!/2` or
   # `Lua.call_function!/3` inside a host function) is re-wrapped, and the
-  # native call site outside it only knows the count from before the callback.
-  def keep_tally(wrapper, cause, %State{running: true}), do: Map.put(wrapper, :__lua_tally__, tally(cause))
-  def keep_tally(wrapper, _cause, _state), do: wrapper
+  # native call site outside it only knows the count and the heap from before
+  # the callback. Both travel on the wrapper. The state is behind a function so
+  # that a host which logs the wrapper does not print the heap.
+  def carry_over(wrapper, cause, %State{running: true}) do
+    wrapper = Map.put(wrapper, :__lua_tally__, tally(cause))
+
+    case raised_state(cause) do
+      nil -> wrapper
+      raised -> Map.put(wrapper, :__lua_nested__, fn -> raised end)
+    end
+  end
+
+  def carry_over(wrapper, _cause, _state), do: wrapper
+
+  # For an exception leaving a host function which was handed `entry` marked
+  # with `mark`. A raise-time state with that mark continued from the handed
+  # state, so the script can continue from it: everything it could reach is
+  # still there under the same id. Any other one is from another `Lua.new/1`, a
+  # kept state or an earlier call: it is left alone, and a reference it raised
+  # means nothing here, or names some other object.
+  def leave_callback(exception, mark, %State{callback_mark: outer}) do
+    case raised_after(exception, mark, @original_depth) do
+      nil -> disown(exception)
+      raised -> put_raised(exception, %{raised | callback_mark: outer})
+    end
+  end
+
+  defp disown(%Lua.RuntimeException{value: {tag, _}} = exception) when tag in [:tref, :udref],
+    do: %{exception | value: "error value is from another Lua state"}
+
+  defp disown(exception), do: exception
+
+  defp raised_after(exception, mark, depth) do
+    case {raised_state(exception), exception} do
+      {%State{callback_mark: ^mark} = raised, _} ->
+        raised
+
+      {_, %{__lua_nested__: nested}} ->
+        case nested.() do
+          %State{callback_mark: ^mark} = raised -> raised
+          _ -> nil
+        end
+
+      {_, %{original: original}} when is_exception(original) and depth > 0 ->
+        raised_after(original, mark, depth - 1)
+
+      _ ->
+        nil
+    end
+  end
+
+  # `:state` where the call sites outside would otherwise fill it with their
+  # own, `:__lua_state__` where a host's exception uses the field for itself.
+  defp put_raised(%{state: nil} = exception, raised), do: %{exception | state: raised}
+  defp put_raised(%{state: %State{}} = exception, raised), do: %{exception | state: raised}
+  defp put_raised(exception, raised), do: Map.put(exception, :__lua_state__, raised)
 
   # The state an exception carries is for unwinding inside the library. It holds
   # everything the script and the host keep in the VM, so it comes off any
@@ -70,15 +137,16 @@ defmodule Lua.VM.ProtectedCall do
   # host callbacks would take time with the square of the depth, so the
   # outermost call walks it once, with `strip_state/1`. A host can build a chain
   # that carries state anywhere, so that walk cannot stop early.
-  # An instruction tally already recorded by `keep_tally/3` stays, so a host
-  # function that raises a new exception around this one does not lose it.
-  def strip_outer_state(%{__lua_tally__: count} = exception), do: Map.put(strip(exception, :outer), :__lua_tally__, count)
+  # What `carry_over/3` already recorded stays, so a host function that raises a
+  # new exception around this one does not lose it.
+  def strip_outer_state(%{} = exception),
+    do: Map.merge(strip(exception, :outer), Map.take(exception, [:__lua_tally__, :__lua_nested__]))
 
   def strip_outer_state(term), do: strip(term, :outer)
 
   defp strip(%_{} = exception, depth) do
     exception
-    |> Map.drop([:__lua_state__, :__lua_tally__])
+    |> Map.drop([:__lua_state__, :__lua_tally__, :__lua_nested__])
     |> clear_state()
     |> strip_original(depth)
   end
@@ -101,7 +169,7 @@ defmodule Lua.VM.ProtectedCall do
   defp raised_state(%{__lua_state__: %State{} = state}), do: state
   defp raised_state(_), do: nil
 
-  defp tally(exception, depth \\ @tally_depth) do
+  defp tally(exception, depth \\ @original_depth) do
     exception
     |> Map.take([:state, :__lua_state__])
     |> Enum.reduce(carried_tally(exception, depth), fn

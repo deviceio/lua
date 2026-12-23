@@ -310,7 +310,9 @@ defmodule Lua.VM.Stdlib do
     {results, state} = Executor.call_function(func, args, state)
     {[true | results], state}
   rescue
-    exception -> {[false, ProtectedCall.caught_value(exception)], ProtectedCall.unwind(state, exception)}
+    exception ->
+      state = ProtectedCall.unwind(state, exception)
+      {[false, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)], state}
   end
 
   defp lua_pcall([], state), do: {[false, "bad argument #1 to 'pcall' (value expected)"], state}
@@ -326,7 +328,8 @@ defmodule Lua.VM.Stdlib do
     {[true | results], state}
   rescue
     exception ->
-      run_xpcall_handler(handler, ProtectedCall.caught_value(exception), ProtectedCall.unwind(state, exception))
+      state = ProtectedCall.unwind(state, exception)
+      run_xpcall_handler(handler, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state), state)
   end
 
   defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
