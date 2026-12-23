@@ -21,6 +21,7 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
       {"an invalid capture index", ~S|string.find(s, "a*%2")|, ~S|string.find(s, "a*")|},
       {"an invalid pattern capture", ~S|string.find(s, "a*)")|, ~S|string.find(s, "a*")|},
       {"too many captures", ~S|string.find(s, "a*" .. string.rep("()", 33))|, ~S|string.find(s, "a*")|},
+      {"too many captures opened", ~S|string.find(s, "a*" .. string.rep("(", 33))|, ~S|string.find(s, "a*")|},
       {"a pattern too complex", ~S|string.find(deep, "x*" .. string.rep("a?", 250))|, ~S|string.find(deep, "x*a*")|},
       {"an unfinished capture, find", ~S|string.find(s, "a*(")|, ~S|string.find(s, "a*")|},
       {"an unfinished capture, gmatch", ~S|string.gmatch(s, "a*(")()|, ~S|string.gmatch(s, "a*")()|},
@@ -61,8 +62,33 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
     end
   end
 
-  describe "a callback that spent the budget" do
-    test "and returned too much reports the budget, not the size" do
+  describe "a result too large is charged the matching before it" do
+    # Each call passes the string ceiling at a different check.
+    @oversized [
+      {"the unmatched remainder", ~S|string.gsub(s, "b", "x")|},
+      {"a literal replacement", ~S|string.gsub(s, "a+", big)|},
+      {"an expanded replacement", ~S|string.gsub(s, "a+", "%0")|},
+      {"a callback's result", ~S|string.gsub(s, "a+", function() return big end)|},
+      {"a match kept by a table", ~S|string.gsub(s, "a+", {})|}
+    ]
+
+    for {name, call} <- @oversized do
+      test "#{name}" do
+        lua =
+          [max_instructions: 10_000, max_string_bytes: 100]
+          |> Lua.new()
+          |> Lua.set!([:s], String.duplicate("a", 4_000))
+          |> Lua.set!([:big], String.duplicate("b", 200))
+
+        {[false, message], refused} = Lua.eval!(lua, "return pcall(function() return #{unquote(call)} end)")
+        {[true], matched} = Lua.eval!(lua, ~S|return pcall(function() string.find(s, "a+") end)|)
+
+        assert message =~ "resulting string too large"
+        assert refused.state.instruction_count >= matched.state.instruction_count * 0.9
+      end
+    end
+
+    test "a callback that spent the budget reports the budget, not the size" do
       lua = [max_instructions: 1_000, max_string_bytes: 100] |> Lua.new() |> Lua.set!([:big], String.duplicate("b", 200))
 
       code = ~S"""
