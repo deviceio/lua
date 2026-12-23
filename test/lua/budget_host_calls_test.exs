@@ -161,4 +161,22 @@ defmodule Lua.BudgetHostCallsTest do
 
     assert_raise Lua.RuntimeException, ~r/#{@budget_message}/, fn -> run(lua, code) end
   end
+
+  test "an error from a separate Lua.new/1 leaves the outer state intact" do
+    lua =
+      Lua.set!(Lua.new(), [:other], fn _args ->
+        Lua.eval!(Lua.new(), "load('return 1') local x = os.exit()")
+        []
+      end)
+
+    code = """
+    local t = setmetatable({}, { __index = { kept = 1 } })
+    local big = {}
+    for i = 1, 50 do big[i] = {i} end
+    local ok = pcall(other)
+    return ok, t.kept, big[50][1]
+    """
+
+    assert [false, 1, 50] = run(lua, code)
+  end
 end
