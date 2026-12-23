@@ -63,6 +63,10 @@ defmodule Lua.VM.State do
             # `Lua.VM.GC` refuses to collect while it is `true`. `call_stack`
             # cannot serve instead: some native callbacks see it empty.
             running: false,
+            # A reference set on the state a host callback is handed, so that an
+            # error raised from a state made from it can be told apart from one
+            # raised elsewhere. See `Lua.VM.ProtectedCall.leave_callback/3`.
+            callback_mark: nil,
             metatables: %{},
             upvalue_cells: %{},
             open_upvalues: %{},
@@ -124,6 +128,7 @@ defmodule Lua.VM.State do
           deadline: integer() | :infinity | :passed,
           max_table_elements: pos_integer() | :infinity,
           running: boolean(),
+          callback_mark: reference() | nil,
           metatables: map(),
           upvalue_cells: map(),
           tables: %{optional(non_neg_integer()) => Table.t()},
@@ -330,7 +335,7 @@ defmodule Lua.VM.State do
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           | `loading`                       |
-  | `gc`, `sandbox`                        |                                 |
+  | `gc`, `sandbox`                        | `callback_mark`                 |
 
   The collector's bookkeeping in `gc` (`young_from`, `remembered` and
   `old_cells`) describes the heap, so it travels with the heap fields.
