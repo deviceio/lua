@@ -384,6 +384,9 @@ defmodule Lua.VM.State do
   `dangling_table!/1`: the default `KeyError` would print the whole heap.
   """
   @spec fetch_table!(t(), non_neg_integer()) :: Table.t()
+  # Inlined so that `get_table/2` and `update_table/3`, on the path of every
+  # table constructor and host lookup, do not pay for a call.
+  @compile {:inline, fetch_table!: 2, put_table: 3}
   def fetch_table!(%__MODULE__{tables: tables} = state, id) do
     case tables do
       %{^id => table} -> table

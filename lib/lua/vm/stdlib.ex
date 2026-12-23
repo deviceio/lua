@@ -411,7 +411,13 @@ defmodule Lua.VM.Stdlib do
   # loops that nil out their keys mid-traversal complete cleanly.
   defp lua_next([{:tref, id} | rest], state) do
     key = List.first(rest)
-    table = State.fetch_table!(state, id)
+
+    # `State.fetch_table!/2` without the call: this runs on every `pairs` step.
+    table =
+      case state.tables do
+        %{^id => table} -> table
+        _ -> State.dangling_table!(state)
+      end
 
     # Eagerly flush any deferred-append `order_tail` and build the O(1)
     # iteration memo so subsequent instruction_count are index lookups rather than
