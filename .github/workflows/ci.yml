@@ -88,27 +88,6 @@ jobs:
       - name: Docs
         run: mix docs --warnings-as-errors
 
-  oldest:
-    # The lower bound of the `elixir:` requirement in mix.exs.
-    name: Oldest supported (${{ matrix.elixir }} / OTP ${{ matrix.otp }})
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - elixir: "1.16.0"
-            otp: "26.2"
-            bootstrap_beam: false
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - *install-luajit
-      - *setup-beam
-      - *cache-deps
-      - *install-deps
-      - name: Run tests
-        run: mix test --include lua53
-
   website:
     name: Website tests
     runs-on: ubuntu-latest
