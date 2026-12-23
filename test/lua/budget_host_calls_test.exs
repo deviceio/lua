@@ -147,4 +147,18 @@ defmodule Lua.BudgetHostCallsTest do
 
     assert_raise Lua.RuntimeException, ~r/#{@budget_message}/, fn -> run(lua, code) end
   end
+
+  test "debug.traceback is charged for the text it builds" do
+    lua = Lua.new(max_instructions: 5_000)
+
+    code = """
+    local function deep(n)
+      if n > 0 then local v = deep(n - 1) return v end
+      for i = 1, 100 do debug.traceback() end
+    end
+    deep(190)
+    """
+
+    assert_raise Lua.RuntimeException, ~r/#{@budget_message}/, fn -> run(lua, code) end
+  end
 end

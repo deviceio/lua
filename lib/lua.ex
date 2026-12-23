@@ -187,9 +187,10 @@ defmodule Lua do
         true
 
     Work inside stdlib calls is charged too, one instruction per 16 units: a byte scanned or
-    built, an element visited or returned, a pattern-matcher step. Following a chain of
-    `__index` or `__newindex` tables costs one unit a table, charged in whole instructions.
-    Once the budget is spent, no such work gets through, however small.
+    built, an element visited or returned, a pattern-matcher step, a stack level listed by
+    `debug.traceback`. Following a chain of `__index` or `__newindex` tables costs one unit
+    a table, charged in whole instructions. Once the budget is spent, no such work gets
+    through, however small.
 
         iex> lua = Lua.new(max_instructions: 1000)
         iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
