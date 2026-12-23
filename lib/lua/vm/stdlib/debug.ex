@@ -6,6 +6,9 @@ defmodule Lua.VM.Stdlib.Debug do
   that return plausible values since full debug support is not needed for
   most embedded use cases.
 
+  `Lua.new/1` sandboxes every one of these but `getinfo` and `traceback` by
+  default.
+
   ## Functions
 
   - `debug.getinfo(f [, what])` - Returns info about a function
@@ -33,7 +36,18 @@ defmodule Lua.VM.Stdlib.Debug do
 
   @impl true
   def install(state) do
-    debug_table = %{
+    {tref, state} = State.alloc_table(state, functions())
+    State.set_global(state, "debug", tref)
+  end
+
+  # Every name `install/1` puts in `debug`. `Lua.new/1` builds its default
+  # sandbox from this.
+  @doc false
+  @spec function_names() :: [String.t()]
+  def function_names, do: Map.keys(functions())
+
+  defp functions do
+    %{
       "getinfo" => {:native_func, &debug_getinfo/2},
       "traceback" => {:native_func, &debug_traceback/2},
       "getmetatable" => {:native_func, &debug_getmetatable/2},
@@ -46,9 +60,6 @@ defmodule Lua.VM.Stdlib.Debug do
       "setupvalue" => {:native_func, &debug_setupvalue/2},
       "upvalueid" => {:native_func, &debug_upvalueid/2}
     }
-
-    {tref, state} = State.alloc_table(state, debug_table)
-    State.set_global(state, "debug", tref)
   end
 
   # debug.getinfo(f [, what]) — returns table with function info

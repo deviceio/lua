@@ -184,7 +184,7 @@ defmodule Lua.Compiler.UpvalueDescriptorTest do
       return table.concat(out, ",")
       """
 
-      assert {["a,b"], _} = Lua.eval!(code)
+      assert {["a,b"], _} = Lua.eval!(Lua.new(exclude: [[:debug, :getupvalue]]), code)
     end
   end
 

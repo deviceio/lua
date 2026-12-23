@@ -280,6 +280,15 @@ defmodule Lua.VM.ValueTest do
     test "decodes empty list" do
       assert Value.decode_list([], new_state()) == []
     end
+
+    test "a table decodes in the order Enum.map gives its map, small or large" do
+      for size <- [1, 32, 33, 100] do
+        data = Map.new(1..size, &{"k#{&1}", &1})
+        {tref, state} = State.alloc_table(new_state(), data)
+
+        assert Value.decode(tref, state) == Enum.map(data, & &1)
+      end
+    end
   end
 
   describe "encode/decode round-trip" do
