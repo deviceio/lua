@@ -59,7 +59,10 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   - `malformed pattern (missing ']')`, for example `"[a"` or `"[a-%]"`
   - `malformed pattern (missing arguments to '%b')`
   - `missing '[' after '%f' in pattern`
-  - `unfinished capture`, for example `"(."`
+  - `unfinished capture`, for example `"(."` (in `string.gsub`, only when the
+    replacement reads the open capture: a function is passed every capture, a
+    table is looked up by the first, and a string reads those it names, such as
+    `%1`)
   - `invalid capture index %N`, for `%0`, for a capture that does not exist, and
     for a capture used inside itself
 - As in Lua 5.3, a fault is reported only when matching reaches it.
