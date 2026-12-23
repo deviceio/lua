@@ -127,6 +127,27 @@ details.disclosure:not([open]) > *:not(summary) {
   --lua-satellite: oklch(95% 0.02 280);
 }
 
+/* Device.io logo (DemoWeb.Layouts.device_io_logo/1): one image per theme.
+   Dark applies when data-theme says so, or when it is absent ("Follow
+   system") and the system prefers dark. */
+.device-io-logo-on-dark {
+  display: none;
+}
+:root[data-theme=dark] .device-io-logo-on-light {
+  display: none;
+}
+:root[data-theme=dark] .device-io-logo-on-dark {
+  display: block;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .device-io-logo-on-light {
+    display: none;
+  }
+  :root:not([data-theme]) .device-io-logo-on-dark {
+    display: block;
+  }
+}
+
 /* Orbital satellite — rotates around the SVG's geometric center.
    `transform-box: view-box` resolves the origin in viewBox units so
    `transform-origin: 32px 32px` is the center of our 64x64 viewBox. */
