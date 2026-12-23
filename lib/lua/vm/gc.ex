@@ -182,6 +182,8 @@ defmodule Lua.VM.GC do
 
   defp redact_frame(frame), do: frame
 
+  # Inlined into the check `gc: :auto` makes at the end of every host entry.
+  @compile {:inline, young_count: 1, heap_size: 1, maybe_major: 3}
   defp young_count(%State{gc: gc} = state) do
     state.table_next_id - gc.young_from +
       (map_size(state.upvalue_cells) - map_size(gc.old_cells)) +
