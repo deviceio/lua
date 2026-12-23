@@ -226,12 +226,13 @@ defmodule Lua do
       iex> map_size(lua.state.tables) < 100
       true
 
-  **What survives an automatic collection** is what Lua can reach (globals,
-  metatables, private values, what a callback's closure captured) and, for
-  the call that triggered it, what that call returns and the function and
-  arguments you passed to it. A table, function or userdata reference that
-  only your Elixir code holds may be freed by any later call that does not
-  pass or return it, and using it afterwards raises:
+  **Which references stay valid.** A reference to a table, function or
+  userdata that you hold when a call begins is valid until that call returns.
+  After that it stays valid only if Lua can still reach it, or it is in
+  private storage. A call here is anything that runs Lua, such as `eval!/3` or
+  `call_function/3`. Write your code to this rule even where a reference
+  happens to live longer; "What you can rely on" in `gc/2` has the whole of
+  it. A reference held only by your Elixir code may be freed:
 
       iex> lua = Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100)
       iex> {[table], lua} = Lua.eval!(lua, "return {1, 2}", decode: false)
@@ -246,8 +247,9 @@ defmodule Lua do
       true
 
   To keep a reference for later, store it where Lua can reach it
-  (`set!/3` a global, or `put_private/3`), or leave `:gc` at `:manual` and
-  pass it to `gc/2` in `:keep`.
+  (`set!/3` a global, or `put_private/3`). The `:keep` option of `gc/2` covers
+  only the collection it is passed to, so it does not protect a reference from
+  the next automatic one.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
@@ -1463,16 +1465,44 @@ defmodule Lua do
   default it does nothing until enough new objects have been allocated, and
   then usually traces only the objects created since the previous collection.
 
-  Anything reachable from globals, metatables, private storage, Elixir
-  callbacks or `:keep` survives. A `%Lua{}` that a callback captured is not
-  looked into, though: a reference read out of it is not protected, like any
-  other held only in Elixir. A table or function reference held only
-  by Elixir code is **not** a root and may dangle afterwards — pass it in
-  `:keep`, or store it in a global first. Using a freed table or userdata
-  raises, and so does calling a function whose captured variables were freed
-  (or reading one with `debug.getupvalue`). A `string.gmatch`
-  iterator is the exception: held without `:keep`, it reports that it has
-  no more matches.
+  ## What you can rely on
+
+  These rules cover references to tables, functions and userdata that your
+  Elixir code holds, for example from `decode: false` or `encode!/2`. A
+  *call* is anything that runs Lua, such as `eval!/3` or `call_function/3`.
+
+    1. A reference you hold when a call begins is valid until that call
+       returns, including inside the callbacks it runs. What a call returns
+       is valid when you get it.
+    2. After that it stays valid only if Lua can still reach it (from a
+       global, say, or from what one of your callbacks captured), or it is in
+       private storage, or you passed it to this function in `:keep`.
+       Anything else may be freed. `:keep` covers only the collection it is
+       passed to, so pass it again each time. An automatic collection takes
+       no `:keep`: with `gc: :auto`, store what you want to keep. This
+       function is not a call in the sense above, and may free at once
+       whatever this rule does not protect.
+    3. A collection never reuses an id, so a reference to something freed does
+       not come to mean another value. Reading or writing a freed table,
+       reading freed userdata and reading a freed function's captured
+       variables raise an error that says so. Not every use is checked,
+       though: a freed reference can be passed along, stored or asked its
+       type, a function can assign to a freed captured variable, and a held
+       `string.gmatch` iterator just reports no more matches. Do not count on
+       an error to find a lost reference.
+    4. Older copies of a state keep working: a collection leaves the state it
+       was given as it was.
+    5. A callback must return the state it was given, or one derived from it.
+       Returning one kept from an earlier callback or call is not supported
+       and is not checked: it may raise, or silently give the script a
+       different table.
+
+  Write your code to these rules. A given collection may free less than they
+  allow, for instance an automatic one also spares the arguments of the call
+  that triggered it, but that is not something to depend on.
+
+  A `%Lua{}` that a callback captured is not looked into: a reference read out
+  of it is not protected, like any other held only in Elixir.
 
   Weak tables are not supported: a table whose metatable sets `__mode` is
   traced as a strong table, so its entries are never cleared. A `__gc`
