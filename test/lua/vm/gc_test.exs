@@ -765,6 +765,21 @@ defmodule Lua.VM.GCTest do
 
       assert tables == 0
     end
+
+    test "is still told apart after a major collection" do
+      earlier =
+        Enum.reduce(1..3, Lua.new(), fn _, lua ->
+          {_, lua} = Lua.gc_reentrant(lua, &{nil, &1})
+          lua
+        end)
+
+      {_, earlier} = Lua.eval!(earlier, "for i = 1, 10 do local t = {} end")
+      later = Lua.gc(earlier, mode: :major)
+
+      {_, returned} = Lua.gc_reentrant(later, fn _ -> {nil, earlier} end)
+
+      assert returned.state.tables == earlier.state.tables
+    end
   end
 
   describe "gc_reentrant/2 followed by a caught error" do
