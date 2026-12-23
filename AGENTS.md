@@ -169,3 +169,38 @@ PR description; it does not belong in the file the PR produces.
 The same principle drives the existing rule in
 `.agents/skills/ship-a-plan/SKILL.md` that commit subjects and PR titles
 use the affected subsystem as scope, never the plan id.
+
+### Changelog notes go in the PR description
+
+Do not edit `CHANGELOG.md` in a feature PR. Every PR used to add lines at
+the same place in it, so each merge gave all the other open PRs a conflict.
+The changelog is now built from PR descriptions when a release is prepared
+(the `prepare-release` skill).
+
+Each PR description has a `## Changelog` section:
+
+- Group entries under `### Added`, `### Changed`, `### Deprecated`,
+  `### Removed`, `### Fixed` or `### Security`, using only the ones you need.
+- Say what changed for a user of the library, in plain words. Leave out how it
+  was implemented.
+- Mark a breaking or behaviour-changing entry as such, and say what the user
+  should do about it.
+- If nothing is visible to a user, write `None`.
+- Keep the section accurate when the PR changes during review. It is the
+  source for the release.
+
+Example:
+
+```markdown
+## Changelog
+
+### Changed
+
+- **Breaking:** `string.rep` now raises when the result would be larger than
+  the string limit. Raise the limit with `Lua.new(max_string_bytes: n)` if a
+  script needs longer strings.
+
+### Fixed
+
+- `print` no longer crashes on strings that are not valid UTF-8.
+```
