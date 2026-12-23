@@ -51,6 +51,16 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ### Changed
 
+- A `deflua` that returns a map, a struct or a list of pairs without encoding it now
+  behaves like any other unencoded return. `pcall` sees only `error in host function`,
+  and `:original` on the `Lua.RuntimeException` is an `%ArgumentError{}` instead of a
+  keyword list. `Exception.message/1` reads as before.
+
+  If you match on `:original` for this case, match `%ArgumentError{message: message}`
+  instead of `[function: _, scope: _, message: message]`. The message is now the whole
+  sentence, including the function name. If a script reads the text `pcall` returns
+  here, encode the value with `Lua.encode!/2` before returning it, or use
+  `runtime_exception!/1` to send the script a message of your own.
 - A malformed pattern passed to `string.find`, `string.match`, `string.gmatch` or
   `string.gsub` now raises, as in Lua 5.3. Before, many of these calls returned a
   result, usually no match. If a pattern comes from user input, call these
@@ -73,6 +83,11 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ### Fixed
 
+- A `deflua` can return a list that starts with a table, userdata or native function
+  reference, such as `[table]`. It was refused as a keyword list.
+- `string.gsub` reports an out-of-range capture in the replacement string as
+  `invalid capture index %2`, as Lua 5.3 does, without the trailing
+  `in replacement string`.
 - The frontier pattern `%f[set]` now works. It was read as the letter `f`
   followed by a set, so `string.find("hello world", "%f[%w]%a+", 2)` returned
   `nil` instead of `7 11`.
