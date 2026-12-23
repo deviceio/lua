@@ -374,7 +374,8 @@ defmodule DemoWeb.MemoryLive do
           )} MB between runs, {limit(:deadline_ms) / 1000} s and an instruction budget per request,
           sessions end after {div(limit(:idle_ms), 60_000)} idle minutes. At most {limit(:sessions)} sessions
           are open and {Website.RunGate.limits().slots} scripts run at once across the site, one per visitor and
-          at most {Website.RunGate.limits().session_slots} of them from this page. The collector runs between
+          at most {Website.RunGate.limits().session_slots} of them from this page. A run that finds them taken waits, and a freed slot
+          goes to the visitor who has gone longest without one. The collector runs between
           evaluations only, so a long single evaluation is not collected. Counts are objects, not bytes.
         </p>
       </div>
