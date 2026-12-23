@@ -311,7 +311,7 @@ defmodule Lua.VM.SpecialFloatTest do
 
     test "a NaN path element raises below the global name" do
       assert_raise Lua.RuntimeException, ~r/table index is NaN/, fn -> Lua.set!(Lua.new(), [:t, :nan], 1) end
-      assert Lua.get!(Lua.set!(Lua.new(), [:nan], 1), "nan") == 1
+      assert Lua.get!(Lua.set!(Lua.new(), [:nan], 1), [:nan]) == 1
     end
 
     test "as_string writes expressions that evaluate back to the numbers" do
