@@ -1,0 +1,401 @@
+defmodule Lua.Sandbox do
+  @moduledoc """
+  Says which standard-library functions a Lua state has.
+
+  A sandbox is a plain value. Build one, then give it to `Lua.new/1`:
+
+      iex> alias Lua.Sandbox
+      iex> lua = Lua.new(sandbox: Sandbox.allow("os.getenv"))
+      iex> {[kind], _lua} = Lua.eval!(lua, ~S[return type(os.getenv("HOME"))])
+      iex> kind
+      "string"
+
+  ## Where to start
+
+    * `default/0` - what `Lua.new/0` uses, safe for scripts you did not write
+    * `none/0` - no function at all, to add to
+    * `only/1` - these and no others
+    * `trusted/0` - every function there is, for scripts you trust like your own code
+
+  ## What to change
+
+    * `allow/2` - the function works
+    * `block/2` - the function is there and raises `"... is sandboxed"` when called
+    * `remove/2` - the function is not there: a script reads `nil`
+    * `require_from/2` - `require` works, and reads modules from these directories only
+
+  Each step changes the sandbox it is given, so the last one wins. Without a
+  sandbox to change, they start from `default/0`: `Sandbox.allow("os.getenv")`
+  is `Sandbox.default() |> Sandbox.allow("os.getenv")`.
+
+      iex> alias Lua.Sandbox
+      iex> sandbox = Sandbox.default() |> Sandbox.block(:os) |> Sandbox.allow(:datetime)
+      iex> Sandbox.allowed?(sandbox, "os.time")
+      true
+      iex> Sandbox.allowed?(sandbox, "os.setlocale")
+      false
+
+  ## Naming functions
+
+  A string names one function, spelled the way a script spells it: `"os.time"`,
+  `"print"`. An atom names a set:
+
+  | Set | Functions |
+  | --- | --- |
+  | `:base` | `assert`, `collectgarbage`, `error`, `getmetatable`, `ipairs`, `next`, `pairs`, `pcall`, `rawequal`, `rawget`, `rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`, `tostring`, `type`, `xpcall` |
+  | `:string`, `:table`, `:math`, `:utf8`, `:os`, `:debug`, `:io` | the whole library, with any function a later release adds to it |
+  | `:datetime` | `os.clock`, `os.date`, `os.difftime`, `os.time`, `os.time_ms`, `os.time_us` |
+
+  `print`, `load`, `dofile` and `require` are in no set. Lists hold both kinds,
+  and other lists, so a set of your own is a list:
+
+      iex> alias Lua.Sandbox
+      iex> pure = [:base, :string, :table, :math]
+      iex> Sandbox.only([pure, "os.time"]) |> Sandbox.allowed?("os.time")
+      true
+
+  A name that does not exist raises, with the closest one that does. So does
+  allowing a function that this library does not have, such as `io.open`.
+
+  ## What it does not cover
+
+  A sandbox covers the standard library. What the host adds with `Lua.set!/3` or
+  `Lua.load_api/2` is always there, also under a name the sandbox blocks. Values
+  that are not functions, such as `math.pi`, stay until everything in their
+  library is removed. For limits on work and memory see `Lua.new/1`.
+  """
+
+  @libraries %{
+    base:
+      ~w(assert collectgarbage error getmetatable ipairs next pairs pcall rawequal rawget rawlen rawset select setmetatable tonumber tostring type xpcall),
+    string:
+      ~w(string.byte string.char string.find string.format string.gmatch string.gsub string.len string.lower string.match string.pack string.packsize string.rep string.reverse string.sub string.unpack string.upper),
+    table: ~w(table.concat table.insert table.move table.pack table.remove table.sort table.unpack),
+    math:
+      ~w(math.abs math.acos math.asin math.atan math.ceil math.cos math.deg math.exp math.floor math.fmod math.log math.max math.min math.modf math.rad math.random math.randomseed math.sin math.sqrt math.tan math.tointeger math.type math.ult),
+    utf8: ~w(utf8.char utf8.codepoint utf8.codes utf8.len utf8.offset),
+    os:
+      ~w(os.clock os.date os.difftime os.execute os.exit os.getenv os.remove os.rename os.setlocale os.time os.time_ms os.time_us os.tmpname),
+    debug:
+      ~w(debug.gethook debug.getinfo debug.getlocal debug.getmetatable debug.getupvalue debug.sethook debug.setlocal debug.setmetatable debug.setupvalue debug.traceback debug.upvalueid),
+    io:
+      ~w(io.close io.flush io.input io.lines io.open io.output io.popen io.read io.stderr io.stdin io.stdout io.tmpfile io.type io.write)
+  }
+
+  # Not `:time`: `[:os, :time]`, the spelling of a path in `Lua.sandbox/2`, would
+  # then name two sets and allow all of `os`.
+  @datetime ~w(os.clock os.date os.difftime os.time os.time_ms os.time_us)
+  @sets Map.put(@libraries, :datetime, @datetime)
+  @set_names @sets |> Map.keys() |> Enum.sort()
+
+  # In no set: each reaches past the script itself, so a host names it.
+  @single ~w(dofile file load loadfile loadstring print require)
+
+  @names @libraries |> Map.values() |> List.flatten() |> Enum.concat(@single) |> Enum.sort()
+
+  # Real Lua has these and this library does not. The default blocks them, which
+  # gives a script a clear error; there is nothing to allow.
+  @unimplemented @libraries.io ++ ~w(file loadfile loadstring os.execute os.remove os.rename)
+
+  # An allowlist, so that a function added to the library stays blocked until
+  # someone adds it here.
+  @default_allowed @libraries.base ++
+                     @libraries.string ++
+                     @libraries.table ++
+                     @libraries.math ++
+                     @libraries.utf8 ++
+                     @datetime ++ ~w(os.setlocale debug.getinfo debug.traceback print)
+
+  @default_functions Map.new(@names, &{&1, if(&1 in @default_allowed, do: :allow, else: :block)})
+  @none_functions Map.new(@names, &{&1, :block})
+  @trusted_functions Map.new(@names, &{&1, if(&1 in @unimplemented, do: :remove, else: :allow)})
+
+  # One function under two names, and `require` with the table it works on.
+  # Changing the first changes the others, so that blocking `table.unpack` does
+  # not leave the same function open as `unpack`.
+  @aliases %{"table.unpack" => ["unpack"], "require" => ["package"]}
+  @alias_names Map.new(for {name, others} <- @aliases, other <- others, do: {other, name})
+
+  @enforce_keys [:functions]
+  defstruct [:functions, require_paths: []]
+
+  @typedoc "Holds a status for every function, and where `require` looks. Compare with `==`."
+  @type t :: %__MODULE__{
+          functions: %{String.t() => :allow | :block | :remove},
+          require_paths: [String.t()]
+        }
+
+  @typedoc "A function (`\"os.time\"`), a set (`:string`), or a list of either."
+  @type names :: String.t() | atom() | [names()]
+
+  @doc "The sandbox `Lua.new/0` uses."
+  @spec default() :: t()
+  def default, do: %__MODULE__{functions: @default_functions}
+
+  @doc "Every function blocked, to add to."
+  @spec none() :: t()
+  def none, do: %__MODULE__{functions: @none_functions}
+
+  @doc """
+  Every function this library has. Only for scripts you trust like your own code.
+  """
+  @spec trusted() :: t()
+  def trusted, do: %__MODULE__{functions: @trusted_functions}
+
+  @doc """
+  These functions and no others. The rest raise.
+
+  Most scripts need `:base` too: without it there is no `pairs` or `type`.
+
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.only([:base, :string]))
+      iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() return os.time() end)")
+      iex> message
+      "Lua runtime error: os.time() is sandboxed"
+  """
+  @spec only(names()) :: t()
+  def only(names), do: allow(none(), names)
+
+  @doc """
+  Makes functions work.
+
+  Raises `ArgumentError` when it would allow nothing: for a name that does not
+  exist, and for a function or library that this library does not implement.
+  """
+  @spec allow(t(), names()) :: t()
+  def allow(sandbox \\ default(), names) do
+    # A set may hold functions there is nothing behind (`os.execute` in `:os`).
+    # They keep their status; naming one, or a set of nothing else, is a mistake.
+    put(sandbox, resolve!(names, &implemented!/2), :allow)
+  end
+
+  @doc """
+  Makes functions raise when called. A script can still see that they exist.
+
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.block("string.rep"))
+      iex> {[false, message], _lua} = Lua.eval!(lua, ~S[return pcall(string.rep, "x", 3)])
+      iex> message
+      "Lua runtime error: string.rep(_, _) is sandboxed"
+  """
+  @spec block(t(), names()) :: t()
+  def block(sandbox \\ default(), names), do: put(sandbox, resolve!(names), :block)
+
+  @doc """
+  Takes functions away: a script reads `nil`, as if Lua never had them. A
+  library with every function removed is `nil` itself.
+
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.remove(["os.exit", :io]))
+      iex> {[exit, io], _lua} = Lua.eval!(lua, "return os.exit, io")
+      iex> {exit, io}
+      {nil, nil}
+
+  To have everything blocked read `nil` instead of raising:
+
+      iex> alias Lua.Sandbox
+      iex> sandbox = Sandbox.default()
+      iex> sandbox = Sandbox.remove(sandbox, Sandbox.blocked(sandbox))
+      iex> Sandbox.blocked(sandbox)
+      []
+  """
+  @spec remove(t(), names()) :: t()
+  def remove(sandbox \\ default(), names), do: put(sandbox, resolve!(names), :remove)
+
+  @doc """
+  Allows `require`, reading modules from these directories and nowhere else.
+
+      Lua.new(sandbox: Lua.Sandbox.require_from("priv/lua"))
+
+  `require("a.b")` then reads `priv/lua/a/b.lua`. An entry with a `?` is a
+  pattern and is used as it is; see `Lua.set_lua_paths/2`. Calling it again
+  replaces the directories.
+  """
+  @spec require_from(t(), String.t() | [String.t()]) :: t()
+  def require_from(sandbox \\ default(), paths) do
+    paths = paths |> List.wrap() |> Enum.map(&pattern!/1)
+    if paths == [], do: raise(ArgumentError, "require_from needs at least one directory")
+
+    %{put(sandbox, ["require"], :allow) | require_paths: paths}
+  end
+
+  @doc """
+  Whether a sandbox allows a function, or every function of a set or list.
+  """
+  @spec allowed?(t(), names()) :: boolean()
+  def allowed?(%__MODULE__{functions: functions}, names) do
+    names |> resolve!() |> Enum.all?(&(Map.fetch!(functions, &1) == :allow))
+  end
+
+  @doc "The functions that work, sorted. This and the next two return what `allow/2` and the others take."
+  @spec allowed(t()) :: [String.t()]
+  def allowed(%__MODULE__{} = sandbox), do: with_status(sandbox, :allow)
+
+  @doc "The functions that raise, sorted."
+  @spec blocked(t()) :: [String.t()]
+  def blocked(%__MODULE__{} = sandbox), do: with_status(sandbox, :block)
+
+  @doc "The functions that read `nil`, sorted."
+  @spec removed(t()) :: [String.t()]
+  def removed(%__MODULE__{} = sandbox), do: with_status(sandbox, :remove)
+
+  @doc """
+  The sandbox of a Lua state, also of one made with `:sandboxed` or `:exclude`
+  or changed with `Lua.sandbox/2`.
+
+      iex> lua = Lua.new() |> Lua.sandbox([:string, :rep])
+      iex> lua |> Lua.Sandbox.of() |> Lua.Sandbox.allowed?("string.rep")
+      false
+
+  It is what the host set up. What a script or `Lua.set!/3` has since put under
+  a name is not part of it. The state a host function receives does not carry it.
+  """
+  @spec of(Lua.t()) :: t()
+  def of(%Lua{sandbox: {started_as, paths}}) do
+    sandbox = if started_as == :trusted, do: trusted(), else: started_as
+    Enum.reduce(paths, sandbox, &block_path(&2, &1))
+  end
+
+  def of(%Lua{}) do
+    raise ArgumentError, "this state does not carry its sandbox. Ask the one Lua.new/1 returned"
+  end
+
+  @doc "The named sets, and what is in each."
+  @spec sets() :: %{atom() => [String.t()]}
+  def sets, do: @sets
+
+  # Every global path whose status differs between the two, for `Lua.new/1`:
+  # `{path, status}`, with a library that has nothing left as `{[library], :remove}`.
+  @doc false
+  @spec changes(t(), t()) :: [{[String.t()], :allow | :block | :remove}]
+  def changes(%__MODULE__{functions: from}, %__MODULE__{functions: to}) do
+    functions =
+      for {name, status} <- to,
+          Map.fetch!(from, name) != status,
+          name <- [name | Map.get(@aliases, name, [])] do
+        {String.split(name, "."), status}
+      end
+
+    emptied =
+      for {[library, _], :remove} <- functions, uniq: true, do: library
+
+    gone =
+      for library <- emptied,
+          Enum.all?(to, fn {name, status} -> status == :remove or not String.starts_with?(name, library <> ".") end) do
+        {[library], :remove}
+      end
+
+    functions ++ gone
+  end
+
+  # A path blocked through `Lua.sandbox/2`, which blocks exactly that path
+  # and takes ones that are no part of the standard library.
+  defp block_path(sandbox, path) do
+    name = Enum.join(List.wrap(path), ".")
+
+    cond do
+      # Still callable under its other name.
+      name in ["table.unpack", "unpack"] -> sandbox
+      name in @names or is_map_key(@alias_names, name) -> put(sandbox, resolve!(name), :block)
+      true -> put(sandbox, Enum.filter(@names, &String.starts_with?(&1, name <> ".")), :block)
+    end
+  end
+
+  defp put(%__MODULE__{functions: functions} = sandbox, names, status) do
+    functions = Enum.reduce(names, functions, &Map.replace!(&2, &1, status))
+    paths = if functions["require"] == :allow, do: sandbox.require_paths, else: []
+    %{sandbox | functions: functions, require_paths: paths}
+  end
+
+  defp with_status(%__MODULE__{functions: functions}, status) do
+    Enum.sort(for {name, ^status} <- functions, do: name)
+  end
+
+  defp resolve!(names, check \\ fn _name, functions -> functions end)
+
+  defp resolve!(names, check) when is_list(names), do: Enum.flat_map(names, &resolve!(&1, check))
+
+  defp resolve!(name, check) when is_map_key(@sets, name), do: check.(name, Map.fetch!(@sets, name))
+  defp resolve!(name, check) when is_map_key(@default_functions, name), do: check.(name, [name])
+  defp resolve!(name, check) when is_map_key(@alias_names, name), do: resolve!(@alias_names[name], check)
+  defp resolve!(name, _check), do: raise(ArgumentError, unknown(name))
+
+  defp implemented!(name, functions) do
+    case functions -- @unimplemented do
+      [] ->
+        raise ArgumentError,
+              "cannot allow #{inspect(name)}: this library does not implement it, so there is nothing to allow. " <>
+                "Lua.set!/3 can give scripts a function of your own under that name"
+
+      functions ->
+        functions
+    end
+  end
+
+  defp pattern!(path) when is_binary(path) and path != "" do
+    if String.contains?(path, "?"), do: path, else: Path.join(path, "?.lua")
+  end
+
+  defp pattern!(other) do
+    raise ArgumentError, "require_from takes directories as strings, got: #{inspect(other)}"
+  end
+
+  defp unknown(name) when is_binary(name) or is_atom(name) do
+    kind = if is_atom(name), do: "set", else: "function"
+    "no #{kind} named #{inspect(name)} in the Lua standard library.#{hint(to_string(name))}"
+  end
+
+  defp unknown(other) do
+    "expected a function such as \"os.time\", a set such as :string, or a list of them, got: #{inspect(other)}"
+  end
+
+  # Compares with the full name and with the part after the dot, so that
+  # `:getenv` finds "os.getenv", and with the sets, so that "debug" finds :debug.
+  defp hint(typed) do
+    sets = for set <- @set_names, do: {set, [Atom.to_string(set)]}
+    functions = for name <- @names, do: {name, [name, name |> String.split(".") |> List.last()]}
+    aliases = Enum.map(@alias_names, fn {other, name} -> {name, [other]} end)
+    {name, _spellings} = best = Enum.max_by(functions ++ aliases ++ sets, &closeness(&1, typed))
+
+    if closeness(best, typed) >= 0.8 do
+      " Did you mean #{inspect(name)}?"
+    else
+      " The sets are #{Enum.map_join(@set_names, ", ", &inspect/1)}"
+    end
+  end
+
+  defp closeness({_name, spellings}, typed) do
+    spellings |> Enum.map(&String.jaro_distance(&1, typed)) |> Enum.max()
+  end
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    alias Lua.Sandbox
+
+    # The nearest starting point and what differs from it: over a hundred
+    # statuses would bury the few a host set.
+    def inspect(sandbox, opts) do
+      {label, base} =
+        Enum.min_by(
+          [default: Sandbox.default(), none: Sandbox.none(), trusted: Sandbox.trusted()],
+          fn {_label, base} -> length(differences(base, sandbox)) end
+        )
+
+      by_status = Enum.group_by(differences(base, sandbox), &elem(&1, 1), &elem(&1, 0))
+
+      parts =
+        for status <- [:allow, :block, :remove], names = by_status[status] do
+          concat(["#{status}: ", to_doc(Enum.sort(names), opts)])
+        end
+
+      paths =
+        if sandbox.require_paths == [],
+          do: [],
+          else: [concat("require_from: ", to_doc(sandbox.require_paths, opts))]
+
+      container_doc("#Lua.Sandbox<", [to_string(label) | parts ++ paths], ">", opts, fn doc, _opts -> doc end)
+    end
+
+    defp differences(base, sandbox) do
+      for {name, status} <- sandbox.functions, base.functions[name] != status, do: {name, status}
+    end
+  end
+end

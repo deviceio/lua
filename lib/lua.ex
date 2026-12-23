@@ -6,6 +6,7 @@ defmodule Lua do
              |> String.split("<!-- MDOC !-->")
              |> Enum.fetch!(1)
 
+  alias Lua.Sandbox
   alias Lua.Util
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
@@ -33,7 +34,12 @@ defmodule Lua do
   # `gc_auto?` repeats `state.gc.auto?`, so that the host entry points of a state
   # which does not collect can tell from this small struct and skip the look into
   # the VM state on every call. Whatever puts a state in a new `%Lua{}` sets it.
-  defstruct [:state, debug: false, gc_auto?: false]
+  defstruct [:state, debug: false, gc_auto?: false, sandbox: nil]
+
+  # Read once here, not on every `new/1`.
+  @default_max_string_bytes Limits.max_string_bytes()
+  @default_max_element_count Limits.max_element_count()
+  @default_max_decode_nodes Limits.max_decode_nodes()
 
   @default_sandbox [
     [:io, :stdin],
@@ -115,6 +121,9 @@ defmodule Lua do
   `exclude: [[:debug]]` allows nothing: name each function.
 
   ## Options
+  * `:sandbox` - a `Lua.Sandbox`, which says which standard-library functions scripts have,
+    e.g. `sandbox: Lua.Sandbox.allow("os.getenv")`. Cannot be combined with the next two, which
+    say the same in an older way.
   * `:sandboxed` - list of paths to be sandboxed, e.g. `sandboxed: [[:require], [:os, :exit]]`
   * `:exclude` - list of paths to exclude from the sandbox, e.g. `exclude: [[:require], [:package]]`
   * `:debug` - (default `false`) when `true`, internal Lua VM frames are preserved in stack traces
@@ -321,20 +330,23 @@ defmodule Lua do
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
+    given = opts
+
     opts =
-      Keyword.validate!(opts,
+      Keyword.validate!(opts, [
+        :sandbox,
         sandboxed: @default_sandbox,
         exclude: [],
         debug: false,
         max_call_depth: :infinity,
-        max_string_bytes: Limits.max_string_bytes(),
+        max_string_bytes: @default_max_string_bytes,
         max_instructions: :infinity,
-        max_table_elements: Limits.max_element_count(),
-        max_decode_nodes: Limits.max_decode_nodes(),
+        max_table_elements: @default_max_element_count,
+        max_decode_nodes: @default_max_decode_nodes,
         gc: :manual,
         gc_minor_after: 1_000,
         gc_major_pause: 200
-      )
+      ])
 
     sandboxed = Keyword.fetch!(opts, :sandboxed)
     exclude = Keyword.fetch!(opts, :exclude)
@@ -348,7 +360,11 @@ defmodule Lua do
     gc_minor_after = validate_gc_minor_after!(Keyword.fetch!(opts, :gc_minor_after))
     gc_major_pause = validate_gc_major_pause!(Keyword.fetch!(opts, :gc_major_pause))
 
-    lua = template(sandboxed, exclude)
+    lua =
+      case Keyword.fetch(opts, :sandbox) do
+        :error -> template(sandboxed, exclude)
+        {:ok, sandbox} -> sandbox_template(sandbox, given)
+      end
 
     state = %{
       lua.state
@@ -378,11 +394,68 @@ defmodule Lua do
   defp template(sandboxed, exclude), do: sandbox_all(sandboxed, exclude)
 
   defp sandbox_all(sandboxed, exclude) do
-    lua = %__MODULE__{state: base_state()}
+    lua = %__MODULE__{state: base_state(), sandbox: {:trusted, []}}
 
     sandboxed
     |> Enum.reject(fn path -> path in exclude end)
     |> Enum.reduce(lua, &sandbox(&2, &1))
+  end
+
+  defp sandbox_template(%Sandbox{} = sandbox, given) do
+    # They say the same thing in another way, so there is no telling which was meant.
+    if Keyword.has_key?(given, :sandboxed) or Keyword.has_key?(given, :exclude) do
+      raise ArgumentError,
+            ":sandbox cannot be combined with :sandboxed or :exclude. " <>
+              "Say it all in :sandbox: Lua.Sandbox.allow/2 does what :exclude did"
+    end
+
+    default = Sandbox.default()
+
+    lua =
+      cond do
+        sandbox.functions == default.functions -> template(@default_sandbox, [])
+        sandbox.functions == Sandbox.trusted().functions -> %__MODULE__{state: base_state()}
+        true -> apply_changes(template(@default_sandbox, []), Sandbox.changes(default, sandbox))
+      end
+
+    lua = %{lua | sandbox: {sandbox, []}}
+
+    case sandbox.require_paths do
+      [] -> lua
+      paths -> set_lua_paths(lua, paths)
+    end
+  end
+
+  defp sandbox_template(other, _given) do
+    raise ArgumentError, ":sandbox must be a Lua.Sandbox, such as Lua.Sandbox.default(), got: #{inspect(other)}"
+  end
+
+  # Starts from the default template, so a sandbox costs what it changes.
+  defp apply_changes(lua, changes) do
+    base = base_state()
+
+    Enum.reduce(changes, lua, fn
+      {path, :allow}, lua -> put_global(lua, path, get_global(base, path))
+      {path, :block}, lua -> sandbox(lua, path)
+      {path, :remove}, lua -> put_global(lua, path, nil)
+    end)
+  end
+
+  # Raw reads and writes of a value already in Lua's form. The standard
+  # library's tables are the same references in every template.
+  defp get_global(state, [name]), do: State.get_global(state, name)
+
+  defp get_global(state, [library, name]) do
+    {:tref, _id} = table = State.get_global(state, library)
+    Map.get(State.get_table(state, table).data, name)
+  end
+
+  defp put_global(lua, [name], value), do: %{lua | state: State.set_global(lua.state, name, value)}
+
+  defp put_global(lua, [library, name], value) do
+    {:tref, _id} = table = State.get_global(lua.state, library)
+    state = State.update_table(lua.state, table, &Table.put(&1, name, value))
+    %{lua | state: state}
   end
 
   defp base_state do
@@ -493,10 +566,17 @@ defmodule Lua do
   """
   @spec sandbox(t(), [atom() | String.t()]) :: t()
   def sandbox(lua, path) do
-    set!(lua, path, fn args ->
-      raise Lua.RuntimeException,
-            "#{Util.format_function(path, Enum.count(args))} is sandboxed"
-    end)
+    lua =
+      set!(lua, path, fn args ->
+        raise Lua.RuntimeException,
+              "#{Util.format_function(path, Enum.count(args))} is sandboxed"
+      end)
+
+    # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
+    case lua.sandbox do
+      nil -> lua
+      {sandbox, paths} -> %{lua | sandbox: {sandbox, [path | paths]}}
+    end
   end
 
   @doc """

@@ -78,14 +78,15 @@ lua = Lua.new(sandboxed: [])
 ### Which files `require` can read
 
 Allowing `require` does not give a script the filesystem. `require` reads files
-only from the patterns the host set with `Lua.set_lua_paths/2`, and with none
-set it reads no file at all:
+only from the directories the host names:
 
 ```elixir
-lua =
-  Lua.new(exclude: [[:require], [:package]])
-  |> Lua.set_lua_paths(["priv/lua/?.lua"])
+lua = Lua.new(sandbox: Lua.Sandbox.require_from("priv/lua"))
 ```
+
+`require("a.b")` reads `priv/lua/a/b.lua`. For another layout give a pattern,
+such as `"priv/lua/?/init.lua"`, or a list. `Lua.set_lua_paths/2` changes the
+patterns of a state that already exists. With none set, `require` reads no file.
 
 `package.path` shows a script those patterns. Assigning it, `package.cpath` or
 the whole `package` table is accepted and has no effect on where `require`
