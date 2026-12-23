@@ -37,7 +37,7 @@ defmodule Lua.VM.Bootstrap do
   keeps serving templates built against the replaced code.
   """
 
-  @typep fingerprint :: :static | [{module(), binary() | nil}]
+  @typep fingerprint :: :static | [{module(), binary()}]
 
   # Modules whose code shapes a built template without necessarily leaving a
   # captured closure inside it: struct layouts, table splitting, and default
@@ -106,19 +106,18 @@ defmodule Lua.VM.Bootstrap do
 
   defp current?(:static), do: true
 
+  # This runs on every `fetch/2` hit, so it calls `module_info/1` directly
+  # rather than asking `:code.ensure_loaded/1` first: in `:interactive` mode the
+  # call loads a module that is not loaded anyway. A fingerprinted module that
+  # has since been deleted raises, and the caller rebuilds.
   defp current?(fingerprint) do
-    Enum.all?(fingerprint, fn {module, md5} -> loaded_md5(module) === md5 end)
+    md5s_match?(fingerprint)
+  rescue
+    UndefinedFunctionError -> false
   end
 
-  # A fingerprinted module that has since been deleted has no md5 to compare;
-  # returning nil makes the comparison fail, so the caller rebuilds instead of
-  # raising `UndefinedFunctionError` mid-fetch.
-  defp loaded_md5(module) do
-    case :code.ensure_loaded(module) do
-      {:module, ^module} -> module.module_info(:md5)
-      {:error, _reason} -> nil
-    end
-  end
+  defp md5s_match?([{module, md5} | rest]), do: module.module_info(:md5) === md5 and md5s_match?(rest)
+  defp md5s_match?([]), do: true
 
   @spec fingerprint(term()) :: fingerprint()
   defp fingerprint(term) do
@@ -128,7 +127,7 @@ defmodule Lua.VM.Bootstrap do
         |> fun_modules()
         |> Enum.concat(@template_modules)
         |> Enum.uniq()
-        |> Enum.map(fn module -> {module, loaded_md5(module)} end)
+        |> Enum.map(fn module -> {module, module.module_info(:md5)} end)
 
       _embedded ->
         :static

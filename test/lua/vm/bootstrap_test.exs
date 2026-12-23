@@ -193,6 +193,38 @@ defmodule Lua.VM.BootstrapTest do
       assert Bootstrap.fetch(key, fn -> :again end) == :rebuilt
     end
 
+    @tag :tmp_dir
+    test "a fingerprinted module that is not loaded yet is loaded and compared", %{key: key, tmp_dir: tmp_dir} do
+      module = Module.concat(__MODULE__, "Unloaded#{System.unique_integer([:positive])}")
+
+      [{^module, beam}] =
+        Code.compile_quoted(
+          quote do
+            defmodule unquote(module) do
+            end
+          end
+        )
+
+      md5 = module.module_info(:md5)
+      File.write!(Path.join(tmp_dir, "#{module}.beam"), beam)
+      true = Code.prepend_path(tmp_dir)
+
+      on_exit(fn ->
+        Code.delete_path(tmp_dir)
+        :code.purge(module)
+        :code.delete(module)
+      end)
+
+      :code.purge(module)
+      true = :code.delete(module)
+      refute :erlang.module_loaded(module)
+
+      :persistent_term.put(key, {[{module, md5}], :stored})
+
+      assert Bootstrap.fetch(key, fn -> :rebuilt end) == :stored
+      assert :erlang.module_loaded(module)
+    end
+
     test "the fingerprint covers template-shaping modules even without captured funs", %{key: key} do
       # The stored term carries no closures at all, so every module below gets
       # into the fingerprint only via the explicit template-module list: a
