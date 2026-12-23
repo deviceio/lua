@@ -277,7 +277,8 @@ defmodule Lua.VM.GC do
     [
       state.g_ref,
       Map.values(state.metatables),
-      state.private,
+      # As entries: the map itself could pass for a struct, by one of its keys.
+      Map.to_list(state.private),
       Map.values(state.open_upvalues),
       keep
     ]

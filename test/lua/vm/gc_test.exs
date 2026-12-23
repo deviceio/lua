@@ -270,6 +270,17 @@ defmodule Lua.VM.GCTest do
     end
   end
 
+  test "private storage under any key, :__struct__ included, is a root" do
+    {[a, b], lua} = Lua.eval!(Lua.new(), "return {v = 1}, {v = 2}", decode: false)
+
+    for struct <- [Lua, State, a] do
+      lua = lua |> Lua.put_private(:__struct__, struct) |> Lua.put_private(:kept, [a, b]) |> Lua.gc(mode: :major)
+
+      assert Lua.decode!(lua, a) == [{"v", 1}]
+      assert Lua.decode!(lua, b) == [{"v", 2}]
+    end
+  end
+
   describe "native functions that share other functions" do
     # Each level holds the one below twice, so walking a function once per path
     # to it takes 2^40 steps. A message copy does not keep that sharing either, so
