@@ -8,7 +8,7 @@ defmodule Lua.VM.Stdlib.Util do
   """
   def typeof(nil), do: "nil"
   def typeof(v) when is_boolean(v), do: "boolean"
-  def typeof(v) when is_number(v), do: "number"
+  def typeof(v) when is_number(v) or v == :nan, do: "number"
   def typeof(v) when is_binary(v), do: "string"
   def typeof({:tref, _}), do: "table"
   def typeof({:lua_closure, _, _}), do: "function"
@@ -22,6 +22,6 @@ defmodule Lua.VM.Stdlib.Util do
   def to_lua_string(nil), do: "nil"
   def to_lua_string(val) when is_binary(val), do: val
   def to_lua_string(val) when is_boolean(val), do: to_string(val)
-  def to_lua_string(val) when is_number(val), do: Lua.VM.Value.to_string(val)
+  def to_lua_string(val) when is_number(val) or val == :nan, do: Lua.VM.Value.to_string(val)
   def to_lua_string(_), do: "table"
 end

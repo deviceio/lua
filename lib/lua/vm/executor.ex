@@ -3983,9 +3983,10 @@ defmodule Lua.VM.Executor do
 
   # ── Type-safe comparison ───────────────────────────────────────────────────
 
-  # IEEE 754 §5.11: any ordered comparison involving NaN is false.
-  defp safe_compare_lt(:nan, _, _, _, _state), do: false
-  defp safe_compare_lt(_, :nan, _, _, _state), do: false
+  # IEEE 754 §5.11: any ordered comparison of NaN with a number is false. NaN
+  # against any other type is the same type error as any other number.
+  defp safe_compare_lt(:nan, b, _, _, _state) when is_number(b) or b == :nan, do: false
+  defp safe_compare_lt(a, :nan, _, _, _state) when is_number(a), do: false
 
   defp safe_compare_lt(a, b, line, source, state) do
     cond do
@@ -4000,8 +4001,8 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  defp safe_compare_le(:nan, _, _, _, _state), do: false
-  defp safe_compare_le(_, :nan, _, _, _state), do: false
+  defp safe_compare_le(:nan, b, _, _, _state) when is_number(b) or b == :nan, do: false
+  defp safe_compare_le(a, :nan, _, _, _state) when is_number(a), do: false
 
   defp safe_compare_le(a, b, line, source, state) do
     cond do

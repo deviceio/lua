@@ -638,7 +638,12 @@ defmodule Lua.VM.Stdlib.String.Pack do
   # IEEE infinity for 64-bit floats.
   @inf_bits_64 0x7FF0000000000000
   @neg_inf_bits_64 0xFFF0000000000000
+  @nan_bits_32 0x7FC00000
+  @nan_bits_64 0x7FF8000000000000
 
+  # Quiet NaN: binary syntax can neither build nor match one as a float.
+  defp encode_float(:nan, 4, endian), do: encode_int(@nan_bits_32, 4, false, endian)
+  defp encode_float(:nan, 8, endian), do: encode_int(@nan_bits_64, 8, false, endian)
   defp encode_float(f, 4, :little), do: <<f::little-float-size(32)>>
   defp encode_float(f, 4, :big), do: <<f::big-float-size(32)>>
   defp encode_float(f, 8, :little), do: <<f::little-float-size(64)>>
@@ -648,6 +653,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
     case unsigned_bits(bytes, endian) do
       @inf_bits_32 -> 1.0e308
       @neg_inf_bits_32 -> -1.0e308
+      bits when (bits &&& @inf_bits_32) == @inf_bits_32 and (bits &&& 0x007FFFFF) != 0 -> :nan
       _ -> raw_decode_float(bytes, 4, endian)
     end
   end
@@ -656,6 +662,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
     case unsigned_bits(bytes, endian) do
       @inf_bits_64 -> 1.0e308
       @neg_inf_bits_64 -> -1.0e308
+      bits when (bits &&& @inf_bits_64) == @inf_bits_64 and (bits &&& 0x000FFFFFFFFFFFFF) != 0 -> :nan
       _ -> raw_decode_float(bytes, 8, endian)
     end
   end
@@ -689,6 +696,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   defp to_integer(_, fname), do: raise_runtime("bad argument to '#{fname}' (number expected)")
 
+  defp to_float(:nan, _), do: :nan
   defp to_float(n, _) when is_number(n), do: n / 1
   defp to_float(_, fname), do: raise_runtime("bad argument to '#{fname}' (number expected)")
 
