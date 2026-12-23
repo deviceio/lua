@@ -243,8 +243,10 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   When `repl` is a function it must have arity 2 — `(args, state) -> {result, state}`
   — so callbacks that mutate Lua state (upvalues, tables) thread their
-  changes back out. A table replacement is `{:lookup, function}`,
-  called with the first capture only. String and table replacements are state-pass-through.
+  changes back out. A table replacement is `{:lookup, function}`, called
+  like a function replacement but with the first capture only: its `__index`
+  may run Lua too. Only a string replacement leaves the state as it was, apart
+  from the charge.
 
   The matcher and a function replacement charge the same instruction budget.
   """
