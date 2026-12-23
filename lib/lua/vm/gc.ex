@@ -104,7 +104,7 @@ defmodule Lua.VM.GC do
         gc_remembered: %{},
         gc: %{
           gc
-          | old_cells: cell_set(state.upvalue_cells),
+          | old_cells: promoted_cells(gc.old_cells, state.upvalue_cells),
             userdata_from: state.userdata_next_id,
             fences: gc.fences + 1
         }
@@ -144,6 +144,11 @@ defmodule Lua.VM.GC do
 
   # `old_cells` records only which cells are old. Keeping their values as well would
   # hold each one until the next collection, after the script had dropped it.
+  # Every recorded cell exists, so records of the same size are the same cells.
+  # Reusing them spares a fence a pass over every cell when none is new.
+  defp promoted_cells(old, cells) when map_size(old) == map_size(cells), do: old
+  defp promoted_cells(_old, cells), do: cell_set(cells)
+
   defp cell_set(cells), do: :maps.map(fn _ref, _value -> true end, cells)
 
   defp heap_size(state), do: map_size(state.tables) + map_size(state.upvalue_cells) + map_size(state.userdata)
