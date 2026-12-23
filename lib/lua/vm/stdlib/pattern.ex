@@ -445,6 +445,7 @@ defmodule Lua.VM.Stdlib.Pattern do
       case result do
         result when is_binary(result) -> result
         result when is_number(result) -> to_string(result)
+        :nan -> "nan"
         false -> whole_match
         nil -> whole_match
         other -> raise_invalid_replacement(other, state)

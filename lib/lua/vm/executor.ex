@@ -3426,8 +3426,38 @@ defmodule Lua.VM.Executor do
             {List.first(results), state}
 
           other ->
-            raise_index_type_error(other, line, source, nil, state)
+            index_through(other, key, state, 1, line, source)
         end
+    end
+  end
+
+  # An `__index` that is neither a table nor a function is indexed itself, so a
+  # string there looks the key up through the string metatable. `depth` counts
+  # the hops, which a metatable set on such a value can make endless.
+  defp index_through(value, key, state, depth, line, source) do
+    if depth >= @metamethod_chain_limit do
+      raise RuntimeError, value: "'__index' chain too long; possible loop", state: state
+    end
+
+    index =
+      case get_metatable(value, state) do
+        nil -> nil
+        {:tref, mt_id} -> Map.get(table_value(state, mt_id).data, "__index")
+      end
+
+    case index do
+      nil ->
+        raise_index_type_error(value, line, source, nil, state)
+
+      {:tref, _} = index_table ->
+        table_index(index_table, key, state, depth)
+
+      func when is_tuple(func) ->
+        {results, state} = call_function(func, [value, key], state)
+        {List.first(results), state}
+
+      other ->
+        index_through(other, key, state, depth + 1, line, source)
     end
   end
 
@@ -3551,7 +3581,7 @@ defmodule Lua.VM.Executor do
                 {List.first(results), state}
 
               other ->
-                raise_index_type_error(other, nil, nil, nil, state)
+                index_through(other, key, state, depth + 1, nil, nil)
             end
         end
 
