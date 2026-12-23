@@ -1365,7 +1365,9 @@ defmodule Lua do
   usually traces only the objects created since the previous collection.
 
   Anything reachable from globals, metatables, private storage, Elixir
-  callbacks or `:keep` survives. A table or function reference held only
+  callbacks or `:keep` survives. A `%Lua{}` that a callback captured is not
+  looked into, though: a reference read out of it is not protected, like any
+  other held only in Elixir. A table or function reference held only
   by Elixir code is **not** a root and may dangle afterwards — pass it in
   `:keep`, or store it in a global first. Using a freed table raises, and so
   does calling a function whose captured variables were freed. A `string.gmatch`
@@ -1375,10 +1377,21 @@ defmodule Lua do
   Weak tables are not supported: a table whose metatable sets `__mode` is
   traced as a strong table, so its entries are never cleared. A `__gc`
   metamethod is never called, even when its table is freed. Lua code cannot
-  trigger a collection either, since `collectgarbage()` stays a no-op.
+  trigger a collection either, since `collectgarbage()` stays a no-op. It
+  also differs from the 5.3 manual: `"count"` returns `0.0, 0` whatever the
+  heap holds, `"step"` returns `0` rather than a boolean, `"isrunning"` is
+  `true` even after `"stop"`, and an unknown option is accepted rather than
+  raising an error.
 
   Must be called between evaluations, not from inside an Elixir callback
-  that Lua is running.
+  that Lua is running. A `%Lua{}` that leaves a callback by `throw`, or by
+  any route other than the callback returning, still counts as running and
+  can never be collected; go on with the state you had before the call.
+
+  A collection runs in the calling process and nothing bounds how long it
+  takes. A major one grows with the live heap, and `:max_instructions` does
+  not count it. Elixir data in private storage, or captured by callbacks, is
+  walked by every collection.
 
   ## Options
 
@@ -1425,6 +1438,18 @@ defmodule Lua do
   depth it was given, with every frame it started returned. Values in
   `result` are kept, as are globals, private values and anything reachable
   from them.
+
+  Anything that existed before the call also survives, even if the call made
+  it garbage. A host that stays inside one callback and serves call after call
+  therefore still grows: a script that replaces a table on each call leaves
+  every replaced one behind until a major `Lua.gc/2` after the outer
+  evaluation returns.
+
+  There is no threshold, unlike `Lua.gc/2` in `:auto` mode: every call
+  collects. The cost grows with what the call allocated and wrote to, and also
+  with the number of closure variables, the userdata and the Elixir data in
+  private storage and callbacks, however little the call did. Nothing bounds
+  the pause, and `:max_instructions` does not count it.
 
   A host that discards the call, say after an error, may return the `lua` it
   was given in place of the one the call produced. Nothing is freed then: what

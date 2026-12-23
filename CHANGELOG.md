@@ -79,6 +79,14 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   keys and values are never cleared, and `__gc` finalizers never run.
 - Collection only runs between host calls. A single evaluation that allocates
   without bound still grows, and `collectgarbage()` inside Lua stays a no-op.
+- A host that stays inside one callback and serves calls with
+  `Lua.gc_reentrant/2` still grows: what existed before a call is only freed by
+  `Lua.gc/2` after the outer evaluation returns.
+- `Lua.gc_reentrant/2` collects on every call, with no threshold, and its cost
+  grows with the closure variables, userdata and Elixir data the state holds,
+  not only with what the call allocated. No collection has a bound on its pause,
+  and `:max_instructions` does not count the time.
+- A `%Lua{}` that leaves a callback by `throw` can never be collected.
 
 ## [1.1.0] - 2026-12-22
 
