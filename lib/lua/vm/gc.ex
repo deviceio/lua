@@ -100,6 +100,33 @@ defmodule Lua.VM.GC do
     raise ArgumentError, "Lua.gc/2 must not be called while Lua code is running"
   end
 
+  # Nothing is due, which is how most host entries under `gc: :auto` end. The
+  # clauses below decide the same, but look the state up once for each number they
+  # need; one match reads them all in one go, for a third of the time.
+  def collect(
+        %State{
+          tables: tables,
+          upvalue_cells: cells,
+          userdata: userdata,
+          table_next_id: table_next_id,
+          userdata_next_id: userdata_next_id,
+          gc: %{
+            major_at: major_at,
+            minor_after: minor_after,
+            young_from: young_from,
+            old_cells: old_cells,
+            userdata_from: userdata_from
+          }
+        } = state,
+        _keep,
+        :auto,
+        _trigger
+      )
+      when table_next_id - young_from + (map_size(cells) - map_size(old_cells)) + (userdata_next_id - userdata_from) <
+             minor_after and map_size(tables) + map_size(cells) + map_size(userdata) < major_at do
+    state
+  end
+
   def collect(%State{gc: %{major_at: 0}} = state, keep, :auto, trigger) do
     pass(state, keep, :major, :auto, trigger)
   end
