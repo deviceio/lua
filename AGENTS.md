@@ -170,6 +170,16 @@ The same principle drives the existing rule in
 `.agents/skills/ship-a-plan/SKILL.md` that commit subjects and PR titles
 use the affected subsystem as scope, never the plan id.
 
+### Use ExUnit's `:tmp_dir` for temporary files in tests
+
+Tag the test with `:tmp_dir` and take `tmp_dir` from its context. ExUnit
+makes a fresh directory for each test, so there is no unique name to
+invent and no `mkdir` or cleanup to write. In general, reach for what
+ExUnit, Elixir and OTP already provide before writing a helper for it.
+
+- ✅ `@tag :tmp_dir`, then `test "...", %{tmp_dir: tmp_dir} do`
+- ❌ `Path.join(System.tmp_dir!(), "my_test_#{System.unique_integer()}")`
+
 ### Changelog notes go in the PR description
 
 Do not edit `CHANGELOG.md` in a feature PR. Every PR used to add lines at

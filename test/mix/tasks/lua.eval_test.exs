@@ -15,29 +15,27 @@ defmodule Mix.Tasks.Lua.EvalTest do
       assert output =~ "[5]"
     end
 
-    test "captures Lua print() output before the result" do
-      path = Path.join(System.tmp_dir!(), "mix_lua_eval_print_#{System.pid()}.lua")
+    @tag :tmp_dir
+    test "captures Lua print() output before the result", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "print.lua")
       File.write!(path, ~s|print("hi from lua")\nreturn 42\n|)
 
-      try do
-        output =
-          capture_io(fn ->
-            Eval.run([path])
-          end)
+      output =
+        capture_io(fn ->
+          Eval.run([path])
+        end)
 
-        # print() and result both go to stdout; the print line comes first.
-        assert output =~ "hi from lua"
-        assert output =~ "[42]"
+      # print() and result both go to stdout; the print line comes first.
+      assert output =~ "hi from lua"
+      assert output =~ "[42]"
 
-        ["hi from lua", _ | _] = String.split(output, "\n", trim: true)
-      after
-        File.rm(path)
-      end
+      ["hi from lua", _ | _] = String.split(output, "\n", trim: true)
     end
 
-    test "raises Mix error for missing file" do
+    @tag :tmp_dir
+    test "raises Mix error for missing file", %{tmp_dir: tmp_dir} do
       assert_raise Mix.Error, ~r/could not read/, fn ->
-        Eval.run(["definitely_not_a_real_file_3491.lua"])
+        Eval.run([Path.join(tmp_dir, "missing.lua")])
       end
     end
   end
