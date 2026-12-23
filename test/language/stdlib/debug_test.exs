@@ -182,4 +182,70 @@ defmodule Lua.Language.Stdlib.DebugTest do
 
     assert {[nil, nil], _} = Lua.eval!(lua, code)
   end
+
+  test "debug.getinfo of a level outside the stack is nil", %{lua: lua} do
+    code = """
+    local function f() return debug.getinfo(3), debug.getinfo(4) end
+    local inside, outside = f()
+    return debug.getinfo(3), debug.getinfo(-1), debug.getinfo(math.maxinteger), inside.what, outside
+    """
+
+    assert {[nil, nil, nil, "main", nil], _} = Lua.eval!(lua, code)
+  end
+
+  # Reductions rather than time, and a wide margin: a walk of the whole stack
+  # costs twice the bound at this depth.
+  test "debug.getinfo of a low level does not walk the whole stack", %{lua: lua} do
+    {_, lua} =
+      Lua.eval!(lua, """
+      function at(depth, level, calls)
+        if depth > 0 then return (at(depth - 1, level, calls)) end
+        for _ = 1, calls do debug.getinfo(level) end
+      end
+      """)
+
+    reductions = fn level, calls ->
+      {:reductions, before} = Process.info(self(), :reductions)
+      Lua.eval!(lua, "at(5000, #{level}, #{calls})")
+      {:reductions, later} = Process.info(self(), :reductions)
+      later - before
+    end
+
+    for level <- 1..3 do
+      assert reductions.(level, 2000) - reductions.(level, 0) < 2000 * 200
+    end
+  end
+
+  test "debug.getinfo takes a float only when it equals an integer", %{lua: lua} do
+    assert {["C"], _} = Lua.eval!(lua, "return debug.getinfo(0.0).what")
+
+    for level <- ["1e300", "-1e300", "1.5", "2^63"] do
+      code = "return select(2, pcall(debug.getinfo, #{level}))"
+
+      assert {[message], _} = Lua.eval!(lua, code)
+      assert message =~ "bad argument #1 to 'debug.getinfo' (number has no integer representation)"
+    end
+  end
+
+  test "debug.setmetatable refuses a metatable that is not nil or a table", %{lua: lua} do
+    code = """
+    local mt = {}
+    local t = setmetatable({}, mt)
+    local results = {}
+    for _, call in ipairs({{t, 5}, {t, false}, {t}, {1, "x"}}) do
+      local ok, message = pcall(debug.setmetatable, table.unpack(call))
+      assert(not ok)
+      results[#results + 1] = message
+    end
+    local kept = getmetatable(t) == mt
+    debug.setmetatable(t, nil)
+    return kept, getmetatable(t), table.unpack(results)
+    """
+
+    assert {[true, nil | messages], _} = Lua.eval!(lua, code)
+
+    for {message, got} <- Enum.zip(messages, ["number", "boolean", "no value", "string"]) do
+      assert message =~ "bad argument #2 to 'debug.setmetatable' (nil or table expected, got #{got})"
+    end
+  end
 end
