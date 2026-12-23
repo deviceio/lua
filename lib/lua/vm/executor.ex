@@ -3029,8 +3029,6 @@ defmodule Lua.VM.Executor do
   # bookkeeping it sits beside.
   defp finish_instructions(state, instruction_count), do: stamp_tally(state, instruction_count)
 
-  # Under a finite budget the tick also stamps the tally into the struct, so
-  # work charged behind a bridge is folded back in (see `State.tick!/2`).
   @compile {:inline, table_value: 2}
   defp table_value(%{tables: tables} = state, id) do
     case tables do
@@ -3059,6 +3057,8 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  # Under a finite budget the tick also stamps the tally into the struct, so
+  # work charged behind a bridge is folded back in (see `State.tick!/2`).
   @compile {:inline, tick: 2, stamp_tally: 2}
   defp tick(%State{max_instructions: :infinity} = state, instruction_count), do: {state, instruction_count}
 

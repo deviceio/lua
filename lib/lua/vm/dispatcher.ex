@@ -2834,13 +2834,6 @@ defmodule Lua.VM.Dispatcher do
     copy_regs(src, off, Tuple.duplicate(nil, size), 0, params)
   end
 
-  # Static-arity constructors. The arguments arrive already read out of the
-  # caller's registers, so the only run-time inputs are the callee's file
-  # width and its parameter count — the second clause of each size covers
-  # every callee that takes at least that many parameters, which is why no
-  # `min/2` clamp is needed. Surplus arguments (callee declares fewer
-  # parameters than the call site passes) are dropped here exactly as
-  # `copy_regs/5` dropped them.
   # A missing cell or table was freed by a collection. Reading a cell as nil would
   # let a script take another branch without a word, so it raises. The match costs
   # nothing extra when the entry is there. The error path syncs the state first, so
@@ -2869,6 +2862,13 @@ defmodule Lua.VM.Dispatcher do
 
   defp store_table(state, id, table), do: State.put_table(state, id, table)
 
+  # Static-arity constructors. The arguments arrive already read out of the
+  # caller's registers, so the only run-time inputs are the callee's file
+  # width and its parameter count — the second clause of each size covers
+  # every callee that takes at least that many parameters, which is why no
+  # `min/2` clamp is needed. Surplus arguments (callee declares fewer
+  # parameters than the call site passes) are dropped here exactly as
+  # `copy_regs/5` dropped them.
   @compile {:inline, regs_size: 1}
   defp regs_size(%{max_registers: max_registers, param_count: param_count}) do
     max(max_registers, param_count)
