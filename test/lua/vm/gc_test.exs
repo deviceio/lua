@@ -624,6 +624,47 @@ defmodule Lua.VM.GCTest do
     end
   end
 
+  describe "gc_reentrant/2 and :max_instructions" do
+    # How many calls a script gets served before its budget runs out.
+    defp calls_within_budget(serve) do
+      lua = Lua.new(max_instructions: 1_000)
+      {_, lua} = Lua.eval!(lua, "function work() local t = {} for i = 1, 100 do t[i] = {i} end end")
+
+      lua =
+        Lua.set!(lua, [:serve], fn _args, lua ->
+          send(self(), :served)
+          {[], serve.(lua)}
+        end)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        Lua.eval!(lua, "while true do serve() end")
+      end
+
+      count_served(0)
+    end
+
+    defp count_served(n) do
+      receive do
+        :served -> count_served(n + 1)
+      after
+        0 -> n
+      end
+    end
+
+    test "calls served through it are charged to the waiting script as before" do
+      call = fn lua ->
+        {:ok, _, lua} = Lua.call_function(lua, [:work], [])
+        lua
+      end
+
+      plain = calls_within_budget(call)
+      collecting = calls_within_budget(fn lua -> elem(Lua.gc_reentrant(lua, &{[], call.(&1)}), 1) end)
+
+      assert plain > 1
+      assert collecting == plain
+    end
+  end
+
   describe "a function held without :keep" do
     # The collector frees the variables such a function closed over. Calling it has to
     # fail, or `if limit and x > limit` quietly takes the other branch.
