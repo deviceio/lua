@@ -105,13 +105,10 @@ defmodule Lua.VM.BootstrapTest do
     end
 
     test "sandboxed: [] leaves the library intact" do
-      lua = Lua.new(sandboxed: [])
+      lua = Lua.set_lua_paths(Lua.new(sandboxed: []), "./test/fixtures/?.lua")
 
       assert {["required file successfully"], _} =
-               Lua.eval!(lua, ~S"""
-               package.path = "./test/fixtures/?.lua"
-               return require("test_require")
-               """)
+               Lua.eval!(lua, ~S[return require("test_require")])
     end
 
     test "a custom deny-list sandboxes only what it names" do

@@ -1256,14 +1256,14 @@ defmodule LuaTest do
   end
 
   describe "require" do
-    test "it can find lua code when modifying package.path" do
+    test "modifying package.path does not widen where require looks" do
       lua = Lua.new(sandboxed: [])
 
-      assert {["required file successfully"], _} =
+      assert {[false], _} =
                Lua.eval!(lua, """
                package.path = "./test/fixtures/?.lua"
 
-               return require("test_require")
+               return (pcall(require, "test_require"))
                """)
     end
 

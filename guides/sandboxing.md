@@ -29,9 +29,11 @@ the standard library:
   `os.remove`, `os.rename`, `os.tmpname`
 * **Code loading** — `package`, `require`, `load`, `loadfile`,
   `loadstring`, `dofile`
+* **Introspection** — every `debug` function except `debug.traceback` and
+  `debug.getinfo`
 
-Everything else — `string`, `table`, `math`, `utf8`, the `debug`
-library, metatables, coroutine-free control flow — remains available.
+Everything else — `string`, `table`, `math`, `utf8`, metatables,
+coroutine-free control flow — remains available.
 
 ```elixir
 # os.exit is sandboxed by default
@@ -62,12 +64,42 @@ holes in the default deny-list rather than re-listing everything.
 lua = Lua.new(exclude: [[:require], [:package]])
 ```
 
+`:exclude` matches the entries of the deny-list path for path. A library that
+is listed one function at a time, such as `debug` or `io`, is opened one
+function at a time: `exclude: [[:debug]]` allows nothing.
+
 To disable capability sandboxing entirely (for trusted code only), pass
 an empty list:
 
 ```elixir
 lua = Lua.new(sandboxed: [])
 ```
+
+### Which files `require` can read
+
+Allowing `require` does not give a script the filesystem. `require` reads files
+only from the patterns the host set with `Lua.set_lua_paths/2`, and with none
+set it reads no file at all:
+
+```elixir
+lua =
+  Lua.new(exclude: [[:require], [:package]])
+  |> Lua.set_lua_paths(["priv/lua/?.lua"])
+```
+
+`package.path` shows a script those patterns. Assigning it, `package.cpath` or
+the whole `package` table is accepted and has no effect on where `require`
+looks. A module name cannot contain `/`, `\` or a NUL byte, or have an empty
+part between dots, so it cannot lead out of the directory a pattern names.
+Symlinks inside that directory are followed.
+
+Every file a pattern can match is one a script can run, and a parse error in it
+quotes its lines back to the script. Point the patterns at directories that hold
+only the modules you mean to share, and that nothing untrusted can write to.
+
+The other loaders are governed by the sandbox list on their own: excluding
+`require` does not allow `load`, `loadfile`, `dofile` or any `io` or `os`
+function.
 
 ### Sandboxing a single path
 
@@ -79,6 +111,89 @@ lua =
   Lua.new(sandboxed: [])
   |> Lua.sandbox([:os, :exit])
   |> Lua.sandbox([:os, :execute])
+```
+
+### The `debug` library
+
+The `debug` functions reach inside other functions and tables. With
+`debug.getupvalue` and `debug.setupvalue` a script reads and replaces the
+variables a function captured, including its `_ENV`, and with
+`debug.getmetatable` and `debug.setmetatable` it reads and removes a metatable
+locked with `__metatable`. So the default sandbox leaves only
+`debug.traceback` and `debug.getinfo`.
+
+A host whose own scripts need one of the others names it:
+
+```elixir
+lua = Lua.new(exclude: [[:debug, :getmetatable], [:debug, :setmetatable]])
+```
+
+Give these only to scripts you trust with everything in the state.
+
+A `:sandboxed` list of your own replaces the default, so it closes only the
+`debug` functions you write in it.
+
+## What the sandbox does not protect
+
+The sandbox decides which functions a script can call. It does not wall off the
+Lua code you run in the same state from the script you run after it: the two
+share tables, and your functions run on the values the script passes them.
+
+**A read-only proxy can be written over.** `rawset` puts a key on the proxy
+itself, where it is found before `__index` is asked:
+
+```elixir
+{_, lua} =
+  Lua.eval!(Lua.new(), """
+  local settings = {mode = "safe"}
+  config = setmetatable({}, {
+    __index = settings,
+    __newindex = function() error("config is read-only") end,
+    __metatable = "locked"
+  })
+  """)
+
+{[mode], _} = Lua.eval!(lua, ~s|rawset(config, "mode", "unsafe") return config.mode|)
+
+mode
+#=> "unsafe"
+```
+
+**A Lua local is not a safe place for a secret.** A function that passes a
+captured value through an operator hands it to any metamethod the script
+supplies for the other side:
+
+```elixir
+{_, lua} =
+  Lua.eval!(Lua.new(), """
+  local api_key = "EXAMPLE_KEY"
+  function sign(body) return api_key .. body end
+  """)
+
+{[leaked], _} =
+  Lua.eval!(lua, """
+  local leaked
+  local body = setmetatable({}, {__concat = function(key) leaked = key return "" end})
+  sign(body)
+  return leaked
+  """)
+
+leaked
+#=> "EXAMPLE_KEY"
+```
+
+Keep secrets, and anything a script must not change, in Elixir: in the closure
+of a function you expose with `Lua.set!/3` or `deflua`, or in private storage
+(`Lua.put_private/3`). A script can call the function but cannot read what it
+holds:
+
+```elixir
+api_key = "EXAMPLE_KEY"
+
+lua =
+  Lua.set!(Lua.new(), [:sign], fn [body] when is_binary(body) ->
+    [Base.encode16(:crypto.mac(:hmac, :sha256, api_key, body))]
+  end)
 ```
 
 ## Resource limits (always on)
