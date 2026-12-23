@@ -3821,9 +3821,10 @@ defmodule Lua.VM.Executor do
   defp try_length(value, state, default_fn) when is_binary(value), do: {default_fn.(), state}
   defp try_length(value, state, default_fn), do: try_unary_metamethod("__len", value, state, default_fn)
 
+  # As in PUC-Lua, a unary metamethod receives its operand twice.
   defp try_unary_metamethod(metamethod_name, a, state, default_fn) do
     metamethod = lookup_metamethod(a, metamethod_name, state)
-    invoke_metamethod(metamethod, [a], state, default_fn)
+    invoke_metamethod(metamethod, [a, a], state, default_fn)
   end
 
   # Per Lua 5.3 §3.4.4, __eq is only consulted when both operands have the

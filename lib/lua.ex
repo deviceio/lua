@@ -1318,7 +1318,7 @@ defmodule Lua do
          args,
          %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
        ) do
-    {results, new_state} = call_uncharged(function, args, %{state | running: true})
+    {results, new_state} = Executor.call_function_uncharged(function, args, %{state | running: true})
     {:ok, results, %{new_state | running: state.running}}
   rescue
     e -> {:error, e, %{recover_state(e, state) | running: state.running}}
@@ -1328,30 +1328,12 @@ defmodule Lua do
     entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
 
     try do
-      {results, new_state} = call_uncharged(function, args, State.charge_call!(entry))
+      {results, new_state} = Executor.call_function_uncharged(function, args, State.charge_call!(entry))
       {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
     end
   end
-
-  defp call_uncharged({:lua_closure, proto, upvalues}, args, state) do
-    callee_regs = Tuple.duplicate(nil, max(proto.max_registers, proto.param_count) + 64)
-
-    callee_regs =
-      args
-      |> Enum.with_index()
-      |> Enum.reduce(callee_regs, fn {arg, i}, regs ->
-        if i < proto.param_count, do: put_elem(regs, i, arg), else: regs
-      end)
-
-    {results, _regs, new_state} =
-      Executor.execute(proto.instructions, callee_regs, upvalues, proto, state)
-
-    {results, new_state}
-  end
-
-  defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)
 
   # This is a protected-call boundary like pcall: trapping the error
   # unwinds control state, but heap effects the callee made before raising

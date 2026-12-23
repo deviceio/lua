@@ -864,10 +864,10 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
-  # Call a preload loader (closure or native_func) with the module name
-  # and cache its result, mirroring `parse_and_execute_module`.
+  # Call a preload loader (closure or native_func) with the module name and,
+  # as in Lua 5.3, nil, then cache its result, mirroring `parse_and_execute_module`.
   defp load_from_preload(modname, loader, state) do
-    {results, state} = Executor.call_function(loader, [modname], state)
+    {results, state} = Executor.call_function(loader, [modname, nil], state)
 
     result =
       case results do
@@ -898,6 +898,8 @@ defmodule Lua.VM.Stdlib do
   defp parse_and_execute_module(modname, file_path, content, state) do
     with {:ok, ast} <- Lua.Parser.parse(content),
          {:ok, proto} <- Lua.Compiler.compile(ast),
+         # A module chunk receives its name and the file it was read from as `...`.
+         proto = %{proto | varargs: [modname, file_path]},
          # `require` runs mid-evaluation: inherit the caller's instruction
          # budget instead of resetting it, so a looping module body counts
          # against the same `:max_instructions` and the pre-require work is preserved.
