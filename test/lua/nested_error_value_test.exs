@@ -66,6 +66,74 @@ defmodule Lua.NestedErrorValueTest do
 
   defp assert_no_state(_), do: :ok
 
+  # The exception a host function rescues when a nested `eval!/2` fails in turn
+  # on a `call_function!/3` of its own.
+  defp kept_exception(opts) do
+    lua = lua(opts, &call_g/2)
+
+    lua =
+      Lua.set!(lua, [:keep], fn _, lua ->
+        try do
+          Lua.eval!(lua, "who = 'kept' cb()")
+        rescue
+          e -> send(self(), {:kept, e})
+        end
+
+        []
+      end)
+
+    {_, _} = Lua.eval!(lua, "keep()")
+    assert_received {:kept, exception}
+    exception
+  end
+
+  # Raises it from a host function of a second state, in the evaluation that made
+  # the marker and in a later one.
+  defp assert_kept_does_not_replace(opts, raising) do
+    lua = lua(opts, raising.(kept_exception(opts)))
+    probe = "local ok = pcall(cb) return ok, who, mine[1]"
+
+    assert {[false, "this", 1], _} = Lua.eval!(lua, "who = 'this' mine = {1} " <> probe)
+
+    {_, lua} = Lua.eval!(lua, "who = 'this' mine = {1}")
+    assert {[false, "this", 1], _} = Lua.eval!(lua, probe)
+
+    assert {:error, _, lua} = Lua.call_function(lua, [:inner], [])
+    assert Lua.get!(lua, [:who]) == "this"
+  end
+
+  # What a copy of the exception to another process would take, after it has
+  # crossed `depth` host functions.
+  defp exception_size(opts, nested, depth) do
+    lua =
+      Lua.set!(Lua.new(opts), [:host], fn
+        [0], lua -> Lua.eval!(lua, "error({})")
+        [n], lua -> nested.(lua, n - 1)
+      end)
+
+    lua =
+      Lua.set!(lua, [:top], fn [n], lua ->
+        try do
+          nested.(lua, n)
+        rescue
+          e -> send(self(), {:size, :erts_debug.flat_size(e)})
+        end
+
+        []
+      end)
+
+    {_, lua} =
+      Lua.eval!(lua, """
+      big = {}
+      for i = 1, 2000 do big[i] = {i} end
+      function down(n) host(n) end
+      """)
+
+    Lua.eval!(lua, "top(#{depth})")
+    assert_received {:size, size}
+    size
+  end
+
   for {mode, opts} <- @modes do
     describe "with gc #{mode}" do
       @describetag opts: opts
@@ -191,6 +259,11 @@ defmodule Lua.NestedErrorValueTest do
         assert {[false, 42], _} = Lua.eval!(lua, "local ok = pcall(cb) return ok, later[1]")
       end
 
+      test "an exception from a nested eval!/2 kept for later does not replace the state", %{opts: opts} do
+        assert_kept_does_not_replace(opts, fn e -> fn _, _ -> raise e end end)
+        assert_kept_does_not_replace(opts, fn e -> fn _ -> raise e end end)
+      end
+
       test "a call on another Lua state does not replace this one", %{opts: opts} do
         {_, other} = Lua.eval!(Lua.new(opts), "function g() error({other = true}) end")
         callback = fn _, _lua -> Lua.call_function!(other, [:g], []) end
@@ -202,6 +275,13 @@ defmodule Lua.NestedErrorValueTest do
         # Its table ids name other tables here, so the reference is not handed on.
         assert {:error, exception, _} = Lua.call_function(lua, [:inner], [])
         assert exception.value == "error value is from another Lua state"
+      end
+
+      test "an exception that crossed many host functions holds one heap", %{opts: opts} do
+        for nested <- [&Lua.call_function!(&1, [:down], [&2]), &Lua.eval!(&1, "down(#{&2})")] do
+          shallow = exception_size(opts, nested, 1)
+          assert exception_size(opts, nested, 20) < shallow * 2
+        end
       end
 
       test "a table resolves through a deflua function", %{opts: opts} do

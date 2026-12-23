@@ -172,10 +172,12 @@ defmodule Lua do
     when the host function rescues the error and returns.
 
     To rescue the error and hand its value on yourself, use `call_function/3`, which
-    returns the state the value belongs to. An error value from `call_function!/3` belongs
-    to no state the host function holds: handing it back with that state gives
-    `"error value is a table that is not in this Lua state"`, and after more tables have
-    been made it can name one of those instead.
+    returns the state the value belongs to. A table, function or userdata in an error value
+    from `call_function!/3` belongs to no state the host function holds, on its own or
+    inside another value such as `{[nil, e.value], lua}`. Handing it back with that state
+    is not reliably rejected: the next one made, by the script or by the host, can take the
+    same id, and the script then sees that unrelated value as the error. The host function
+    does not have to create anything for this to happen.
 
     The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
     later, use the state an evaluation returned. A state kept from inside a callback and
@@ -839,8 +841,11 @@ defmodule Lua do
 
   # Raised by a host function or `load` inside a nested evaluation: the error is
   # still inside the running script, and an enclosing `pcall` continues with the
-  # writes on its `:state`. The outermost call takes the state off.
-  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true}}), do: exception
+  # writes of this one. The host can keep the exception and raise it anywhere,
+  # so the state goes where only `ProtectedCall.leave_callback/3` adopts it.
+  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true} = state}) do
+    ProtectedCall.carry_over(ProtectedCall.strip_outer_state(exception), exception, state)
+  end
 
   # An exception that is already host-facing keeps its type, but not the VM
   # state the executor put on it.

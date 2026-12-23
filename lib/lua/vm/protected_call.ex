@@ -27,10 +27,10 @@ defmodule Lua.VM.ProtectedCall do
 
   @host_error_message "error in host function"
 
-  # How many `:original` links `tally/2` and `raised_after/3` follow. The
-  # library records the count and the state on each wrapper it builds, so they
-  # only have to see past wrappers a host built by hand, and a fixed bound keeps
-  # unwinding linear in the callback depth.
+  # How many `:original` links `tally/2`, `raised_after/3` and
+  # `forget_inner_states/2` follow. The library records the count and the state
+  # on each wrapper it builds, so they only have to see past wrappers a host
+  # built by hand, and a fixed bound keeps unwinding linear in the callback depth.
   @original_depth 4
 
   def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
@@ -78,11 +78,19 @@ defmodule Lua.VM.ProtectedCall do
 
     case raised_state(cause) do
       nil -> wrapper
-      raised -> Map.put(wrapper, :__lua_nested__, fn -> raised end)
+      raised -> wrapper |> Map.put(:__lua_nested__, fn -> raised end) |> forget_inner_states(@original_depth)
     end
   end
 
   def carry_over(wrapper, _cause, _state), do: wrapper
+
+  # The wrapper's state is the latest, and one is enough: copying the exception
+  # to another process would repeat the heap for each one left underneath.
+  defp forget_inner_states(%{original: %_{} = original} = wrapper, depth) when depth > 0 do
+    %{wrapper | original: forget_inner_states(Map.delete(original, :__lua_nested__), depth - 1)}
+  end
+
+  defp forget_inner_states(wrapper, _depth), do: wrapper
 
   # For an exception leaving a host function which was handed `entry` marked
   # with `mark`. A raise-time state with that mark continued from the handed
