@@ -399,7 +399,11 @@ defmodule Lua.VM.Stdlib do
 
   # rawequal(a, b) — equality without metamethods
   defp lua_rawequal([a, b | _], state) do
-    {[a === b], state}
+    # Lua equality without `__eq`: `1` equals `1.0`, and NaN equals nothing.
+    # Only numbers compare by value: `==` would also match the `1` and `1.0`
+    # inside two different closures.
+    equal? = if is_number(a) and is_number(b), do: a == b, else: a === b and a != :nan
+    {[equal?], state}
   end
 
   defp lua_rawequal(args, _state), do: raise(missing_argument_error("rawequal", args))

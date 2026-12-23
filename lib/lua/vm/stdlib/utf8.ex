@@ -283,6 +283,10 @@ defmodule Lua.VM.Stdlib.Utf8 do
   defp scanned_bytes([nil], _n, posi, _len), do: posi - 1
   defp scanned_bytes([pos], _n, posi, _len), do: abs(pos - posi)
 
+  # The end of the string is where its terminating zero would be, which starts
+  # no character to scan back through.
+  defp do_offset(_s, 0, len, len), do: [len + 1]
+
   defp do_offset(s, 0, pos, _len) do
     pos = scan_back_to_char_start(s, pos)
     [pos + 1]
