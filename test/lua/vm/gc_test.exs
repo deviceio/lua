@@ -683,7 +683,7 @@ defmodule Lua.VM.GCTest do
       test "raises an error naming :keep when it #{name}" do
         {function, lua} = freed(unquote(script))
 
-        assert_raise Lua.RuntimeException, ~r/freed by Lua\.gc.*:keep/s, fn ->
+        assert_raise Lua.RuntimeException, ~r/captured variables are not in this Lua state.*:keep/s, fn ->
           Lua.call_function!(lua, function, [500])
         end
       end
@@ -892,5 +892,154 @@ defmodule Lua.VM.GCTest do
     {:error, _, lua} = Lua.call_function(lua, [:boom], [])
     assert lua.state.entry_depth == 0
     assert %Lua{} = Lua.gc(lua, mode: :major)
+  end
+
+  describe "the instruction budget after a freed-value error" do
+    # A script can trap the error with pcall, so what the failed call ran has to stay
+    # charged. Otherwise it can repeat the call for as long as it likes.
+    defp charged(engine, tail) do
+      script = """
+      local n = 5 local t = {}
+      return function() local s = 0 for i = 1, 1000 do s = s + i end #{tail} end
+      """
+
+      {[function], lua} = Lua.eval!(Lua.new(max_instructions: 1_000_000), script, decode: false)
+      lua = Lua.gc(lua, mode: :major)
+
+      function =
+        case {engine, Lua.unwrap(function)} do
+          {:dispatcher, {:compiled_closure, _, _} = compiled} -> compiled
+          {:interpreter, {:compiled_closure, proto, upvalues}} -> {:lua_closure, proto, upvalues}
+        end
+
+      lua = %{lua | state: State.set_global(lua.state, "f", function)}
+      {_, lua} = Lua.eval!(lua, "for i = 1, 10 do assert(not pcall(f)) end")
+      lua.state.instruction_count
+    end
+
+    for engine <- [:dispatcher, :interpreter],
+        {name, tail} <- [
+          {"returns a freed variable", "return n"},
+          {"reads a field of a freed table", "return t.x"},
+          {"calls a method of a freed table", "return t:x()"},
+          {"writes a freed table", "t.x = 1"},
+          {"indexes a freed table by number", "return t[1]"},
+          {"measures a freed table", "return #t"}
+        ] do
+      test "is charged when the #{engine} #{name}" do
+        assert charged(unquote(engine), unquote(tail)) == charged(unquote(engine), "error('x')")
+      end
+    end
+  end
+
+  describe "a table or userdata held without :keep" do
+    # The default failure printed the whole heap, so a script's data reached whatever
+    # logs the host's errors.
+    defp freed_value(value) do
+      {_, lua} = Lua.eval!(Lua.new(), "for i = 1, 60 do _G['s' .. i] = {password = 'hunter2'} end")
+      lua = Lua.put_private(lua, :secret, "hunter2")
+      {_, lua} = Lua.encode!(lua, {:userdata, "hunter2"})
+      {reference, lua} = Lua.encode!(lua, value)
+      lua = Lua.gc(lua, mode: :major)
+      {reference, %{lua | state: State.set_global(lua.state, "v", reference)}}
+    end
+
+    defp assert_named(exception) do
+      message = Exception.message(exception)
+
+      assert %Lua.RuntimeException{} = exception
+      assert message =~ ~r/not in this Lua state.*:keep/s
+      refute inspect(exception, limit: :infinity, printable_limit: :infinity) =~ "hunter2"
+      refute message =~ "hunter2"
+      assert byte_size(message) < 400
+    end
+
+    for script <- [
+          "return v.x",
+          "return v[1]",
+          "return #v",
+          "return next(v)",
+          "return rawget(v, 1)",
+          "return rawlen(v)",
+          "return pairs(v)",
+          "return tostring(v)",
+          "return getmetatable(v)",
+          "return debug.getmetatable(v)",
+          "return table.unpack(v)",
+          "return table.concat(v)",
+          "return table.move(v, 1, 1, 2)",
+          "v.x = 1",
+          "v[1] = 1",
+          "rawset(v, 1, 1)",
+          "table.insert(v, 1)",
+          "table.sort(v)",
+          "table.remove(v)",
+          "setmetatable(v, {})",
+          "for k in ipairs(v) do end",
+          "local u = setmetatable({}, {__index = v}) return u.x",
+          "local u = setmetatable({}, {__newindex = v}) u.x = 1",
+          "local u = setmetatable({}, v) return u.x",
+          "return v == v",
+          "return v .. 'a'",
+          "return v + 1",
+          "v:method()",
+          "return string.gsub('a', 'a', v)",
+          "print(v)",
+          "return v"
+        ] do
+      test "a script running #{inspect(script)} raises without the heap" do
+        {_, lua} = freed_value(%{a: 1})
+
+        exception = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, unquote(script)) end
+        assert_named(exception)
+      end
+    end
+
+    test "the host's own reads and writes raise without the heap" do
+      {table, lua} = freed_value(%{a: 1})
+
+      for read <- [
+            fn -> Lua.get!(lua, [:v, :x]) end,
+            fn -> Lua.get!(lua, [:v]) end,
+            fn -> Lua.set!(lua, [:v, :x], 1) end,
+            fn -> Lua.set!(lua, [:v, :x, :y], 1) end,
+            fn -> Lua.decode!(lua, table) end,
+            fn -> Lua.decode_list!(lua, [table]) end,
+            fn -> Lua.call_function!(lua, [:v, :x], []) end,
+            fn -> Lua.call_function!(lua, [:next], [table]) end
+          ] do
+        assert_named(assert_raise(Lua.RuntimeException, read))
+      end
+
+      assert {:error, exception, _} = Lua.call_function(lua, [:v, :x], [])
+      assert_named(exception)
+      assert {:error, exception, _} = Lua.call_function(lua, [:next], [table])
+      assert_named(exception)
+    end
+
+    test "userdata raises the same way" do
+      {userdata, lua} = freed_value({:userdata, :mine})
+
+      assert_named(assert_raise(Lua.RuntimeException, fn -> Lua.decode!(lua, userdata) end))
+      assert_named(assert_raise(Lua.RuntimeException, fn -> Lua.eval!(lua, "return v") end))
+    end
+
+    test "a later collection leaves a freed reference to fail when it is used" do
+      {_, lua} = freed_value(%{a: 1})
+      lua = Lua.gc(lua, mode: :major)
+
+      assert_named(assert_raise(Lua.RuntimeException, fn -> Lua.eval!(lua, "return v.a") end))
+    end
+
+    test "debug.getupvalue raises for a freed variable, as reading it does" do
+      script = "local n = 5 return function() return n end"
+      {[function], lua} = Lua.eval!(Lua.new(sandboxed: []), script, decode: false)
+      lua = Lua.gc(lua, mode: :major)
+      lua = %{lua | state: State.set_global(lua.state, "f", Lua.unwrap(function))}
+
+      assert_raise Lua.RuntimeException, ~r/captured variables are not in this Lua state/, fn ->
+        Lua.eval!(lua, "return debug.getupvalue(f, 1)")
+      end
+    end
   end
 end

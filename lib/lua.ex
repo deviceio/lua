@@ -434,6 +434,8 @@ defmodule Lua do
 
     state = do_set_nested(lua.state, keys, wrapped)
     %{lua | state: state}
+  rescue
+    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
   end
 
   def set!(%__MODULE__{} = lua, keys, value) do
@@ -450,6 +452,8 @@ defmodule Lua do
 
     state = do_set_nested(state, keys, encoded)
     %{lua | state: state}
+  rescue
+    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
   end
 
   # Sets a value at a nested key path, auto-allocating intermediate tables
@@ -524,7 +528,7 @@ defmodule Lua do
   * `:decode` - (default `true`) - By default, values are decoded
   """
   @spec get!(t(), [atom() | String.t()], keyword()) :: term()
-  def get!(%__MODULE__{state: state}, keys, opts \\ []) when is_list(keys) do
+  def get!(%__MODULE__{state: state} = lua, keys, opts \\ []) when is_list(keys) do
     opts = Keyword.validate!(opts, decode: true)
 
     keys = Enum.map(keys, &to_lua_key/1)
@@ -535,6 +539,8 @@ defmodule Lua do
     else
       value
     end
+  rescue
+    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
   end
 
   defp do_get_nested(state, [key]) do
@@ -948,6 +954,9 @@ defmodule Lua do
       error = Executor.call_type_error(func, call_target_hint(name), lua.state)
       {:error, error, lua.state}
     end
+  rescue
+    # A table on the way to the name was freed by a collection.
+    e in [RuntimeError] -> {:error, e, lua.state}
   end
 
   # Derives a `format_target_hint/1` tag from the name passed to
@@ -1190,9 +1199,9 @@ defmodule Lua do
   def decode!(%__MODULE__{state: state}, value) do
     value |> unwrap_encoded!() |> Value.decode(state)
   rescue
-    _e in [ArgumentError, KeyError] ->
+    e in [ArgumentError, KeyError, RuntimeError] ->
       reraise Lua.RuntimeException,
-              ArgumentError.exception("Failed to decode #{inspect(value)}"),
+              ArgumentError.exception("Failed to decode #{inspect(value)}" <> decode_reason(e)),
               __STACKTRACE__
   end
 
@@ -1211,11 +1220,18 @@ defmodule Lua do
   def decode_list!(%__MODULE__{state: state}, list) when is_list(list) do
     list |> Enum.map(&unwrap_encoded!/1) |> Value.decode_list(state)
   rescue
-    _e in [ArgumentError, KeyError] ->
+    e in [ArgumentError, KeyError, RuntimeError] ->
       reraise Lua.RuntimeException,
-              ArgumentError.exception("Failed to decode #{inspect(undecodable_element(list, state))}"),
+              ArgumentError.exception(
+                "Failed to decode #{inspect(undecodable_element(list, state))}" <> decode_reason(e)
+              ),
               __STACKTRACE__
   end
+
+  # A freed value's error says what happened and nothing about the heap. The
+  # others can carry host data in their message, so they are left out.
+  defp decode_reason(%RuntimeError{value: value}), do: ": " <> value
+  defp decode_reason(_), do: ""
 
   # The element that fails when decoded on its own, so the error names it
   # instead of printing the whole list. Falls back to the list if none does.
@@ -1225,7 +1241,7 @@ defmodule Lua do
     element |> unwrap_encoded!() |> Value.decode(state)
     false
   rescue
-    _e in [ArgumentError, KeyError] -> true
+    _e in [ArgumentError, KeyError, RuntimeError] -> true
     _e in Lua.RuntimeException -> false
   end
 
@@ -1369,8 +1385,9 @@ defmodule Lua do
   looked into, though: a reference read out of it is not protected, like any
   other held only in Elixir. A table or function reference held only
   by Elixir code is **not** a root and may dangle afterwards — pass it in
-  `:keep`, or store it in a global first. Using a freed table raises, and so
-  does calling a function whose captured variables were freed. A `string.gmatch`
+  `:keep`, or store it in a global first. Using a freed table or userdata
+  raises, and so does calling a function whose captured variables were freed
+  (or reading one with `debug.getupvalue`). A `string.gmatch`
   iterator is the exception: held without `:keep`, it reports that it has
   no more matches.
 
@@ -1453,7 +1470,10 @@ defmodule Lua do
 
   A host that discards the call, say after an error, may return the `lua` it
   was given in place of the one the call produced. Nothing is freed then: what
-  the call allocated went with the state that was thrown away.
+  the call allocated went with the state that was thrown away. Do not return
+  the thrown-away call's result with it: a table reference in that result can
+  later name a different table, since the discarded ids are handed out again.
+  That is true without the collector too.
 
       iex> lua = Lua.set!(Lua.new(), [:serve], fn _args, lua ->
       ...>   Lua.gc_reentrant(lua, fn lua ->

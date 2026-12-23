@@ -285,7 +285,7 @@ defmodule Lua.VM.Value do
   defp decode_value(value, _state, walk), do: {value, walk}
 
   defp decode_table({:tref, id}, state, {memo, nodes_used}) do
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
     walk = reserve_nodes!({Map.put(memo, id, :in_progress), nodes_used}, Table.entry_count(table), state)
     {decoded, {memo, nodes_used_after}} = Enum.map_reduce(Table.to_map(table), walk, &decode_entry(&1, state, &2))
     {decoded, {Map.put(memo, id, {decoded, nodes_used_after - nodes_used}), nodes_used_after}}

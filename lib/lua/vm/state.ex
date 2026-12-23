@@ -369,7 +369,21 @@ defmodule Lua.VM.State do
   """
   @spec get_table(t(), {:tref, non_neg_integer()}) :: Table.t()
   def get_table(state, {:tref, id}) do
-    Map.fetch!(state.tables, id)
+    fetch_table!(state, id)
+  end
+
+  @doc """
+  The table with `id`, raising if a collection has freed it.
+
+  Every read of `state.tables` by id goes through a match that raises through
+  `dangling_table!/1`: the default `KeyError` would print the whole heap.
+  """
+  @spec fetch_table!(t(), non_neg_integer()) :: Table.t()
+  def fetch_table!(%__MODULE__{tables: tables} = state, id) do
+    case tables do
+      %{^id => table} -> table
+      _ -> dangling_table!(state)
+    end
   end
 
   @doc """
@@ -377,7 +391,7 @@ defmodule Lua.VM.State do
   """
   @spec update_table(t(), {:tref, non_neg_integer()}, (Table.t() -> Table.t())) :: t()
   def update_table(state, {:tref, id}, fun) do
-    put_table(state, id, fun.(Map.fetch!(state.tables, id)))
+    put_table(state, id, fun.(fetch_table!(state, id)))
   end
 
   @doc """
@@ -423,17 +437,28 @@ defmodule Lua.VM.State do
   end
 
   @doc """
-  Raises for a closure variable that is no longer in the heap.
+  Raises for a closure variable that is not in the heap.
 
-  Only a collection removes one a function can still name: the function was
-  held by the host alone, so nothing marked what it closed over.
+  A collection removes one that only the host could still reach: the function
+  was held by the host alone, so nothing marked what it closed over. A function
+  taken from another state has none here either.
   """
   @spec dangling_cell!(t()) :: no_return()
-  def dangling_cell!(%__MODULE__{} = state) do
+  def dangling_cell!(%__MODULE__{} = state), do: dangling!(state, "a function whose captured variables are")
+
+  @doc """
+  Raises for a table reference with no table in the heap. See `dangling_cell!/1`.
+  """
+  @spec dangling_table!(t()) :: no_return()
+  def dangling_table!(%__MODULE__{} = state), do: dangling!(state, "a table that is")
+
+  # The message must hold however the value went missing, and must say nothing
+  # about what the heap holds: a host logs it.
+  defp dangling!(state, what) do
     raise RuntimeError,
       value:
-        "cannot use a function whose captured variables were freed by Lua.gc/2 " <>
-          "(pass functions held outside the state in :keep)",
+        "cannot use #{what} not in this Lua state: a collection frees what the script cannot reach " <>
+          "(pass values held outside the state in Lua.gc/2's :keep)",
       state: state
   end
 
@@ -472,7 +497,10 @@ defmodule Lua.VM.State do
   """
   @spec get_userdata(t(), {:udref, non_neg_integer()}) :: term()
   def get_userdata(state, {:udref, id}) do
-    Map.fetch!(state.userdata, id)
+    case state.userdata do
+      %{^id => value} -> value
+      _ -> dangling!(state, "userdata that is")
+    end
   end
 
   @doc """

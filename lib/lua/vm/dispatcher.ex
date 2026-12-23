@@ -284,7 +284,7 @@ defmodule Lua.VM.Dispatcher do
       {@op_load_env, dest} ->
         env =
           if tuple_size(upvalues) > 0 do
-            cell_value(state, :erlang.element(1, upvalues))
+            cell_value(state, :erlang.element(1, upvalues), cs, cd, instruction_count)
           else
             State.g_ref(state)
           end
@@ -294,7 +294,7 @@ defmodule Lua.VM.Dispatcher do
 
       {@op_get_upvalue, dest, index} ->
         cell_ref = :erlang.element(index + 1, upvalues)
-        v = cell_value(state, cell_ref)
+        v = cell_value(state, cell_ref, cs, cd, instruction_count)
         regs = :erlang.setelement(dest + 1, regs, v)
         dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
@@ -311,7 +311,7 @@ defmodule Lua.VM.Dispatcher do
         # keys, or metatable cases keeps fidelity.
         case table_val do
           {:tref, id} ->
-            table = :erlang.map_get(id, state.tables)
+            table = table_value(state, id, cs, cd, instruction_count)
             data = :erlang.map_get(:data, table)
 
             case data do
@@ -353,11 +353,11 @@ defmodule Lua.VM.Dispatcher do
       # `get_upvalue` + `get_field` pair every global read compiles to.
       {@op_get_field_upvalue, dest, index, name, name_hint} ->
         cell_ref = :erlang.element(index + 1, upvalues)
-        table_val = cell_value(state, cell_ref)
+        table_val = cell_value(state, cell_ref, cs, cd, instruction_count)
 
         case table_val do
           {:tref, id} ->
-            table = :erlang.map_get(id, state.tables)
+            table = table_value(state, id, cs, cd, instruction_count)
             data = :erlang.map_get(:data, table)
 
             case data do
@@ -398,12 +398,12 @@ defmodule Lua.VM.Dispatcher do
       # the fused form of the pair every global write compiles to.
       {@op_set_field_upvalue, index, name, value_reg, name_hint} ->
         cell_ref = :erlang.element(index + 1, upvalues)
-        table_val = cell_value(state, cell_ref)
+        table_val = cell_value(state, cell_ref, cs, cd, instruction_count)
         value = :erlang.element(value_reg + 1, regs)
 
         case table_val do
           {:tref, id} ->
-            table = :erlang.map_get(id, state.tables)
+            table = table_value(state, id, cs, cd, instruction_count)
 
             state =
               case :erlang.map_get(:metatable, table) do
@@ -1538,7 +1538,7 @@ defmodule Lua.VM.Dispatcher do
 
         case table_val do
           {:tref, id} when is_integer(key) and key >= 1 ->
-            table = :erlang.map_get(id, state.tables)
+            table = table_value(state, id, cs, cd, instruction_count)
 
             case Table.get(table, key) do
               nil ->
@@ -1567,7 +1567,7 @@ defmodule Lua.VM.Dispatcher do
             end
 
           {:tref, id} when is_integer(key) or is_binary(key) ->
-            table = :erlang.map_get(id, state.tables)
+            table = table_value(state, id, cs, cd, instruction_count)
             data = :erlang.map_get(:data, table)
 
             case data do
@@ -1625,7 +1625,7 @@ defmodule Lua.VM.Dispatcher do
 
         case table_val do
           {:tref, id} ->
-            table = :erlang.map_get(id, state.tables)
+            table = table_value(state, id, cs, cd, instruction_count)
 
             state =
               case :erlang.map_get(:metatable, table) do
@@ -1690,7 +1690,7 @@ defmodule Lua.VM.Dispatcher do
 
         case value do
           {:tref, id} ->
-            table = :erlang.map_get(id, state.tables)
+            table = table_value(state, id, cs, cd, instruction_count)
 
             case :erlang.map_get(:metatable, table) do
               nil ->
@@ -1917,7 +1917,7 @@ defmodule Lua.VM.Dispatcher do
         value =
           case :maps.get(reg, ou, nil) do
             nil -> :erlang.element(reg + 1, regs)
-            cell_ref -> cell_value(state, cell_ref)
+            cell_ref -> cell_value(state, cell_ref, cs, cd, instruction_count)
           end
 
         regs = :erlang.setelement(dest + 1, regs, value)
@@ -2841,14 +2841,22 @@ defmodule Lua.VM.Dispatcher do
   # `min/2` clamp is needed. Surplus arguments (callee declares fewer
   # parameters than the call site passes) are dropped here exactly as
   # `copy_regs/5` dropped them.
-  @compile {:inline, cell_value: 2}
-  # A missing cell was freed by a collection. Reading it as nil would let a script
-  # take another branch without a word, so it raises. The match costs nothing extra
-  # when the cell is there.
-  defp cell_value(%{upvalue_cells: cells} = state, cell_ref) do
+  # A missing cell or table was freed by a collection. Reading a cell as nil would
+  # let a script take another branch without a word, so it raises. The match costs
+  # nothing extra when the entry is there. The error path syncs the state first, so
+  # that the work done before the error stays charged when a `pcall` traps it.
+  @compile {:inline, cell_value: 5, table_value: 5}
+  defp cell_value(%{upvalue_cells: cells} = state, cell_ref, cs, cd, instruction_count) do
     case cells do
       %{^cell_ref => value} -> value
-      _ -> State.dangling_cell!(state)
+      _ -> State.dangling_cell!(sync(state, cs, cd, instruction_count))
+    end
+  end
+
+  defp table_value(%{tables: tables} = state, id, cs, cd, instruction_count) do
+    case tables do
+      %{^id => table} -> table
+      _ -> State.dangling_table!(sync(state, cs, cd, instruction_count))
     end
   end
 
