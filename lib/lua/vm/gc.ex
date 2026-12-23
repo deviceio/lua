@@ -60,7 +60,8 @@ defmodule Lua.VM.GC do
   and the `keep` values the caller passes. A userdata payload is traced
   when its userdata is reached. Elixir functions are traced through their
   captured environment, so a native function or `Lua.set!/3` callback keeps
-  the tables it captured alive. A captured `%Lua{}` or `%Lua.VM.State{}` is
+  the tables it captured alive; each function is
+  entered once, however many others share it. A captured `%Lua{}` or `%Lua.VM.State{}` is
   a stale snapshot and is not traced. References held only in Elixir terms
   outside the state are not roots: after a sweep they may dangle.
   """
@@ -210,8 +211,8 @@ defmodule Lua.VM.GC do
 
     old_cell_values = for {ref, _} <- gc.old_cells, do: Map.fetch!(state.upvalue_cells, ref)
 
-    {tables, cells, userdata} =
-      drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}})
+    {tables, cells, userdata, _funs} =
+      drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}, %{}})
 
     dead_tables =
       for id <- gc.young_from..(state.table_next_id - 1)//1, not is_map_key(tables, id), do: id
@@ -241,7 +242,7 @@ defmodule Lua.VM.GC do
   end
 
   defp major(state, keep) do
-    {tables, cells, userdata} = drain([roots(state, keep)], context(state, 0, %{}), {%{}, %{}, %{}})
+    {tables, cells, userdata, _funs} = drain([roots(state, keep)], context(state, 0, %{}), {%{}, %{}, %{}, %{}})
     live = map_size(tables) + map_size(cells) + map_size(userdata)
 
     %{
@@ -286,26 +287,26 @@ defmodule Lua.VM.GC do
   # The remembered set and the old-cell scan supply their young references.
   defp drain([], _ctx, marks), do: marks
 
-  defp drain([{:tref, id} | rest], ctx, {tables, cells, userdata} = marks) do
+  defp drain([{:tref, id} | rest], ctx, {tables, cells, userdata, funs} = marks) do
     cond do
       id < ctx.young_from or is_map_key(tables, id) ->
         drain(rest, ctx, marks)
 
       is_map_key(ctx.tables, id) ->
         table = Map.fetch!(ctx.tables, id)
-        drain(table_children(table, rest), ctx, {Map.put(tables, id, table), cells, userdata})
+        drain(table_children(table, rest), ctx, {Map.put(tables, id, table), cells, userdata, funs})
 
       true ->
         drain(rest, ctx, marks)
     end
   end
 
-  defp drain([{:udref, id} | rest], ctx, {tables, cells, userdata} = marks) do
+  defp drain([{:udref, id} | rest], ctx, {tables, cells, userdata, funs} = marks) do
     if is_map_key(userdata, id) or not is_map_key(ctx.userdata, id) do
       drain(rest, ctx, marks)
     else
       payload = Map.fetch!(ctx.userdata, id)
-      drain([payload | rest], ctx, {tables, cells, Map.put(userdata, id, payload)})
+      drain([payload | rest], ctx, {tables, cells, Map.put(userdata, id, payload), funs})
     end
   end
 
@@ -313,23 +314,38 @@ defmodule Lua.VM.GC do
     drain([upvalues | rest], ctx, marks)
   end
 
-  defp drain([ref | rest], ctx, {tables, cells, userdata} = marks) when is_reference(ref) do
+  defp drain([ref | rest], ctx, {tables, cells, userdata, funs} = marks) when is_reference(ref) do
     cond do
       is_map_key(cells, ref) or is_map_key(ctx.old_cells, ref) ->
         drain(rest, ctx, marks)
 
       is_map_key(ctx.cells, ref) ->
         value = Map.fetch!(ctx.cells, ref)
-        drain([value | rest], ctx, {tables, Map.put(cells, ref, value), userdata})
+        drain([value | rest], ctx, {tables, Map.put(cells, ref, value), userdata, funs})
 
       true ->
         drain(rest, ctx, marks)
     end
   end
 
-  defp drain([fun | rest], ctx, marks) when is_function(fun) do
-    {:env, env} = Function.info(fun, :env)
-    drain([env | rest], ctx, marks)
+  # A function is entered once. Functions can share others without limit (each of
+  # forty can hold the one below twice), so walking every path to one would not
+  # finish.
+  defp drain([fun | rest], ctx, {tables, cells, userdata, funs} = marks) when is_function(fun) do
+    case Function.info(fun, :env) do
+      {:env, []} ->
+        drain(rest, ctx, marks)
+
+      {:env, env} ->
+        key = fun_key(fun, env)
+        seen = Map.get(funs, key, [])
+
+        if Enum.any?(seen, &:erts_debug.same(&1, fun)) do
+          drain(rest, ctx, marks)
+        else
+          drain([env | rest], ctx, {tables, cells, userdata, Map.put(funs, key, [fun | seen])})
+        end
+    end
   end
 
   defp drain([%{__struct__: struct} | rest], ctx, marks) when struct in [Lua, State] do
@@ -352,6 +368,17 @@ defmodule Lua.VM.GC do
   end
 
   defp drain([_leaf | rest], ctx, marks), do: drain(rest, ctx, marks)
+
+  # Where to look for a function already entered. A function cannot be a map key
+  # itself: hashing one walks everything it captured, by every path, and cannot
+  # be interrupted. So the key is its code and the references it captured, which
+  # is enough to tell wrapped callbacks and `gmatch` iterators apart, and the
+  # functions under one key are then compared by identity.
+  defp fun_key(fun, env) do
+    {:module, module} = Function.info(fun, :module)
+    {:name, name} = Function.info(fun, :name)
+    {module, name, Enum.filter(env, &is_reference/1)}
+  end
 
   defp table_children(%Table{arr: :undefined} = table, rest), do: [table.metatable, table.data | rest]
 

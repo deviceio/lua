@@ -270,6 +270,75 @@ defmodule Lua.VM.GCTest do
     end
   end
 
+  describe "native functions that share other functions" do
+    # Each level holds the one below twice, so walking a function once per path
+    # to it takes 2^40 steps. A message copy does not keep that sharing either, so
+    # the task builds what it needs itself and returns nothing.
+    defp within_deadline(fun) do
+      task = Task.async(fun)
+
+      case Task.yield(task, to_timeout(second: 20)) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        nil -> flunk("the collection did not finish")
+      end
+    end
+
+    for arity <- [1, 2] do
+      test "a callback that composes functions (arity #{arity}) leaves a heap that collects quickly" do
+        compose =
+          case unquote(arity) do
+            1 ->
+              fn [f, g] ->
+                {fun, _} = Lua.encode!(Lua.new(), fn _ -> [f, g] end)
+                [fun]
+              end
+
+            2 ->
+              fn [f, g], lua ->
+                {fun, lua} = Lua.encode!(lua, fn _, lua -> {[f, g], lua} end)
+                {[fun], lua}
+              end
+          end
+
+        lua = Lua.set!(Lua.new(), [:compose], compose)
+
+        within_deadline(fn ->
+          {_, lua} =
+            Lua.eval!(lua, """
+            do
+              local kept = {v = 1}
+              f = function() return kept end
+            end
+            for i = 1, 40 do f = compose(f, f) end
+            """)
+
+          lua = Lua.gc(lua, mode: :major)
+          {_, _} = Lua.eval!(lua, "local g = f for i = 1, 40 do g = g() end assert(g().v == 1)")
+          :ok
+        end)
+      end
+    end
+
+    test "Elixir functions in private storage that share others are walked once" do
+      within_deadline(fn ->
+        pair = fn f, g -> fn -> {f, g} end end
+        shared = Enum.reduce(1..40, fn -> :ok end, fn _, f -> pair.(f, f) end)
+        Lua.gc(Lua.put_private(Lua.new(), :fun, shared), mode: :major)
+        :ok
+      end)
+    end
+
+    test "functions from the same code that capture different tables are all traced" do
+      {[a, b], lua} = Lua.eval!(Lua.new(), "return {v = 1}, {v = 2}", decode: false)
+      hold = fn ref -> fn -> ref end end
+      lua = Lua.put_private(lua, :funs, [hold.(Lua.unwrap(a)), hold.(Lua.unwrap(b))])
+      lua = Lua.gc(lua, mode: :major)
+
+      assert Lua.decode!(lua, a) == [{"v", 1}]
+      assert Lua.decode!(lua, b) == [{"v", 2}]
+    end
+  end
+
   describe "roots" do
     test "a Lua.set! callback keeps the tables it captured alive" do
       {[t], lua} = Lua.eval!(Lua.new(), "return {x = 1}", decode: false)

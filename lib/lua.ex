@@ -1705,9 +1705,15 @@ defmodule Lua do
   # keeps `Lua.set!/3` at a path, functions nested inside a `set!` value, and
   # `Lua.encode!/2` on the same convention. `function_name`/`scope` feed only
   # the error message.
+  #
+  # `mark` tells the collector one wrapped function from another without
+  # looking into it (see `Lua.VM.GC`). The guard always passes: it is there so
+  # that the closure keeps the reference.
   defp wrap_callback(func, function_name, scope) when is_function(func, 1) do
+    mark = make_ref()
+
     {:native_func,
-     fn args, state ->
+     fn args, state when args !== mark ->
        return = List.wrap(func.(args))
        validate_encoded!(return, function_name, scope)
        {return, state}
@@ -1715,8 +1721,10 @@ defmodule Lua do
   end
 
   defp wrap_callback(func, function_name, scope) when is_function(func, 2) do
+    mark = make_ref()
+
     {:native_func,
-     fn args, state ->
+     fn args, state when args !== mark ->
        case func.(args, wrap(state)) do
          {:error, reason, %__MODULE__{} = returned_lua} ->
            raise RuntimeError, value: reason, state: returned_lua.state
