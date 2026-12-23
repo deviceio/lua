@@ -30,6 +30,18 @@ defmodule DemoWeb.ClientInputTest do
     end
   end
 
+  for path <- ["/playground/hello", "/tour"] do
+    test "#{path} keeps the too-long message when it stops a run in progress", %{conn: conn} do
+      {:ok, view, _html} = live(conn, unquote(path), on_error: :warn)
+
+      render_submit(view, "run", %{"source" => "while true do end"})
+      render_submit(view, "run", %{"source" => @huge})
+      Process.sleep(200)
+
+      assert render(view) =~ "The source is over 20000 bytes."
+    end
+  end
+
   test "an unknown example id is not kept", %{conn: conn} do
     {:ok, view, _html} = live(conn, "/playground/hello", on_error: :warn)
 
@@ -84,6 +96,15 @@ defmodule DemoWeb.ClientInputTest do
         conn
         |> put_req_header("content-type", "application/x-ndjson")
         |> put_req_header("transfer-encoding", "chunked")
+        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
+
+      assert conn.status == 411
+    end
+
+    test "with neither length header, as HTTP/2 allows, is refused", %{conn: conn} do
+      conn =
+        conn
+        |> put_req_header("content-type", "application/x-ndjson")
         |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
 
       assert conn.status == 411

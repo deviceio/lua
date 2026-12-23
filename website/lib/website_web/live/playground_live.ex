@@ -159,6 +159,9 @@ defmodule DemoWeb.PlaygroundLive do
     {:noreply, socket}
   end
 
+  # A run the page cancelled itself leaves what is already shown in place.
+  def handle_async(:lua_run, {:exit, {:shutdown, :cancel}}, socket), do: {:noreply, socket}
+
   def handle_async(:lua_run, {:exit, _reason}, socket) do
     # Only the wall-clock cancel reaches here now — a memory kill is
     # contained inside `LuaSandbox.run/1` and returns a normal result.
@@ -170,7 +173,7 @@ defmodule DemoWeb.PlaygroundLive do
 
   @impl true
   def handle_info(:lua_timeout, %{assigns: %{running: true}} = socket) do
-    {:noreply, cancel_async(socket, :lua_run)}
+    {:noreply, cancel_async(socket, :lua_run, :timeout)}
   end
 
   def handle_info(:lua_timeout, socket), do: {:noreply, socket}
@@ -444,6 +447,7 @@ defmodule DemoWeb.PlaygroundLive do
         <textarea
           id="lua-source"
           name="source"
+          phx-debounce="300"
           spellcheck="false"
           autocomplete="off"
           class="w-full h-full font-mono text-sm leading-6 p-4 bg-transparent resize-none focus:outline-none"

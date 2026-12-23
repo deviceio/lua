@@ -95,6 +95,9 @@ defmodule DemoWeb.TourLive do
      |> assign(:result, result)}
   end
 
+  # A run the page cancelled itself leaves what is already shown in place.
+  def handle_async(:lua_run, {:exit, {:shutdown, :cancel}}, socket), do: {:noreply, socket}
+
   def handle_async(:lua_run, {:exit, _reason}, socket) do
     {:noreply,
      socket
@@ -104,7 +107,7 @@ defmodule DemoWeb.TourLive do
 
   @impl true
   def handle_info(:lua_timeout, %{assigns: %{running: true}} = socket) do
-    {:noreply, cancel_async(socket, :lua_run)}
+    {:noreply, cancel_async(socket, :lua_run, :timeout)}
   end
 
   def handle_info(:lua_timeout, socket), do: {:noreply, socket}
@@ -387,6 +390,7 @@ defmodule DemoWeb.TourLive do
                   >
                     <textarea
                       name="source"
+                      phx-debounce="300"
                       spellcheck="false"
                       autocomplete="off"
                       readonly={!runnable?(@lesson)}

@@ -19,10 +19,17 @@ defmodule DemoWeb.Plugs.BodyLimit do
   def call(conn, _opts) do
     cond do
       # A body whose length is not declared cannot be judged before it is read.
-      get_req_header(conn, "transfer-encoding") != [] -> refuse(conn, 411)
+      undeclared_length?(conn) -> refuse(conn, 411)
       Enum.any?(get_req_header(conn, "content-length"), &too_long?/1) -> refuse(conn, 413)
       true -> conn
     end
+  end
+
+  # HTTP/2 can carry a body with neither header, so a method that has a body
+  # must declare its length.
+  defp undeclared_length?(conn) do
+    get_req_header(conn, "transfer-encoding") != [] or
+      (conn.method in ["POST", "PUT", "PATCH"] and get_req_header(conn, "content-length") == [])
   end
 
   defp too_long?(length) do
