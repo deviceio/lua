@@ -2,9 +2,10 @@ defmodule DemoWeb.PlaygroundLive do
   use DemoWeb, :live_view
 
   import DemoWeb.BytecodeComponents
+  alias Website.ClientInput
   alias Website.LuaSandbox
+  alias Website.SharedSource
 
-  @max_shared_bytes 20_000
   @lua_timeout_ms 1_500
 
   @impl true
@@ -37,7 +38,10 @@ defmodule DemoWeb.PlaygroundLive do
           not Enum.any?(LuaSandbox.examples(), &(&1.id == id)) ->
             {:noreply,
              socket
-             |> put_flash(:error, "No example named \"#{id}\". Showing the default.")
+             |> put_flash(
+               :error,
+               "No example named \"#{ClientInput.text(id, 50)}\". Showing the default."
+             )
              |> push_patch(to: ~p"/playground")}
 
           socket.assigns.active_example == id ->
@@ -58,7 +62,7 @@ defmodule DemoWeb.PlaygroundLive do
         end
 
       Map.has_key?(params, "source") ->
-        case decode_shared_source(params["source"]) do
+        case SharedSource.decode(params["source"]) do
           {:ok, source} ->
             {:noreply,
              socket
@@ -82,54 +86,38 @@ defmodule DemoWeb.PlaygroundLive do
     end
   end
 
-  defp decode_shared_source(encoded) when is_binary(encoded) do
-    with {:ok, gzipped} <- Base.url_decode64(encoded, padding: false),
-         {:ok, source} <- safe_gunzip(gzipped),
-         true <- byte_size(source) <= @max_shared_bytes do
-      {:ok, source}
-    else
-      _ -> :error
-    end
-  end
-
-  defp decode_shared_source(_), do: :error
-
-  defp safe_gunzip(bin) do
-    {:ok, :zlib.gunzip(bin)}
-  rescue
-    _ -> :error
-  catch
-    _, _ -> :error
-  end
-
   @impl true
   def handle_event("source-changed", %{"source" => source}, socket) do
-    {:noreply, assign(socket, :source, source)}
+    {:noreply, assign(socket, :source, ClientInput.source(source))}
   end
 
   def handle_event("load-example", %{"id" => id}, socket) do
-    source = default_source(id)
-
-    {:noreply,
-     socket
-     |> assign(:active_example, id)
-     |> assign(:source, source)
-     |> assign(:blocks, LuaSandbox.example_blocks(id))
-     |> assign(:result, nil)
-     |> assign(:selected_block, 0)
-     |> push_event("lua-editor:set-source", %{source: source, example_id: id})
-     |> push_patch(to: ~p"/playground/#{id}")}
+    if Enum.any?(LuaSandbox.examples(), &(&1.id == id)) do
+      {:noreply, load_example(socket, id)}
+    else
+      {:noreply, socket}
+    end
   end
 
-  def handle_event("run", %{"source" => source}, socket) do
-    {:noreply, start_lua_run(socket, source)}
+  def handle_event("run", %{"source" => source}, socket) when is_binary(source) do
+    if ClientInput.source_too_long?(source) do
+      {:noreply,
+       socket
+       |> cancel_lua_run()
+       |> assign(:running, false)
+       |> assign(:source, ClientInput.source(source))
+       |> assign(:result, too_long_result())}
+    else
+      {:noreply, start_lua_run(socket, source)}
+    end
   end
 
   def handle_event("toggle-bytecode", _, socket) do
     {:noreply, update(socket, :show_bytecode, &(!&1))}
   end
 
-  def handle_event("select-block", %{"index" => idx}, socket) when is_binary(idx) do
+  def handle_event("select-block", %{"index" => idx}, socket)
+      when is_binary(idx) and byte_size(idx) <= 6 do
     {:noreply, assign(socket, :selected_block, String.to_integer(idx))}
   end
 
@@ -187,6 +175,19 @@ defmodule DemoWeb.PlaygroundLive do
 
   def handle_info(:lua_timeout, socket), do: {:noreply, socket}
 
+  defp load_example(socket, id) do
+    source = default_source(id)
+
+    socket
+    |> assign(:active_example, id)
+    |> assign(:source, source)
+    |> assign(:blocks, LuaSandbox.example_blocks(id))
+    |> assign(:result, nil)
+    |> assign(:selected_block, 0)
+    |> push_event("lua-editor:set-source", %{source: source, example_id: id})
+    |> push_patch(to: ~p"/playground/#{id}")
+  end
+
   defp start_lua_run(socket, source) do
     socket
     |> cancel_lua_run()
@@ -210,6 +211,17 @@ defmodule DemoWeb.PlaygroundLive do
     socket
     |> assign(:running, false)
     |> assign(:lua_timer_ref, nil)
+  end
+
+  defp too_long_result do
+    %{
+      status: :error,
+      output: "",
+      returns: [],
+      error: "The source is over #{ClientInput.max_source_bytes()} bytes.",
+      duration_us: 0,
+      bytecode: []
+    }
   end
 
   defp timeout_result do
