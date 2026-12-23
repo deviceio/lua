@@ -271,8 +271,7 @@ defmodule Lua.Parser do
         {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, rest}
 
       {:delimiter, :semicolon, _} ->
-        {_, rest2} = consume(skip_comments(rest))
-        {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, rest2}
+        {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, drop_semicolon(rest, pos.line)}
 
       _ ->
         case parse_expr_list(rest) do
@@ -1421,6 +1420,24 @@ defmodule Lua.Parser do
   # trailing or interleaved comment must be skipped before peeking for a
   # separator (`,`, `;`) or terminator (`)`, `}`, `]`). Without this skip,
   # a comment leaks into `expect/3` and crashes the executor.
+  # A comment after "return;" trails the return, as long as no code follows it on
+  # that line. Taking the ";" out from behind it lets it be read that way, ahead
+  # of any comment before the ";". Otherwise the tokens are left alone.
+  defp drop_semicolon(tokens, line) do
+    {before, [semicolon | rest]} = Enum.split_while(tokens, &match?({:comment, _, _, _}, &1))
+
+    with [{:comment, _, _, %{line: ^line}} = trailing | others] <- rest,
+         true <- ends_line?(skip_comments(others), line) do
+      [trailing | before] ++ others
+    else
+      _ -> before ++ [semicolon | rest]
+    end
+  end
+
+  defp ends_line?([{:keyword, terminator, _} | _], _line) when terminator in [:end, :else, :elseif, :until], do: true
+  defp ends_line?([{:eof, _} | _], _line), do: true
+  defp ends_line?([token | _], line), do: elem(token, tuple_size(token) - 1).line != line
+
   defp skip_comments([{:comment, _, _, _} | rest]), do: skip_comments(rest)
   defp skip_comments(tokens), do: tokens
 
