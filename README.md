@@ -113,6 +113,33 @@ lua = Lua.new() |> Lua.load_api(MyAPI)
 {[10], _lua} = Lua.eval!(lua, "return double(5)")
 ```
 
+### Infinity and NaN
+
+The BEAM has no infinite or NaN floats, so Lua's are the atoms `:inf`,
+`:neg_inf` and `:nan`, both inside the VM and on the Elixir side. `Lua.eval!/2`
+and `Lua.decode!/2` return them, and `Lua.encode!/2`, `Lua.set!/3`, `deflua`
+arguments and `deflua` return values take them as numbers.
+
+```elixir
+iex> {result, _lua} = Lua.eval!("return 1/0, -1/0, 1e308 * 10, math.type(0/0)")
+iex> result
+[:inf, :neg_inf, :inf, "float"]
+```
+
+> #### Do not compare these with `<` or `>` {: .warning}
+>
+> Elixir orders every atom above every number, so `:neg_inf > 100` is `true`.
+> Match on the atoms before comparing a number that came from Lua. In the same
+> way `is_number/1` is `false` for them, so a `deflua` clause guarded with it
+> does not accept infinity or NaN.
+
+```elixir
+def clamp(:inf), do: 100
+def clamp(:neg_inf), do: 0
+def clamp(:nan), do: 0
+def clamp(number) when is_number(number), do: number |> max(0) |> min(100)
+```
+
 ### Userdata
 
 Pass an arbitrary Elixir term across the boundary as a `{:userdata, term}`

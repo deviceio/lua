@@ -27,14 +27,18 @@ defmodule Lua.VM.Stdlib.Table do
 
   @behaviour Lua.VM.Stdlib.Library
 
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
+
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
   alias Lua.VM.RuntimeError
+  alias Lua.VM.Special
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Util
   alias Lua.VM.Table
+  alias Lua.VM.Value
 
   # ltablib.c sort rejects arrays whose length reaches INT_MAX (2^31 - 1)
   # with "array too big"; we match that ceiling exactly.
@@ -66,6 +70,8 @@ defmodule Lua.VM.Stdlib.Table do
     state = Executor.table_newindex(tref, len + 1, value, state)
     {[], state}
   end
+
+  defp table_insert([{:tref, _}, pos, _], _state) when is_special(pos), do: no_integer_representation!("table.insert", 2)
 
   defp table_insert([{:tref, _} = tref, pos, value], state) when is_integer(pos) do
     # Insert at position, shift elements up.
@@ -120,6 +126,8 @@ defmodule Lua.VM.Stdlib.Table do
     {len, state} = Executor.table_length(tref, state)
     do_table_remove(tref, len, len, state)
   end
+
+  defp table_remove([{:tref, _}, pos], _state) when is_special(pos), do: no_integer_representation!("table.remove", 2)
 
   defp table_remove([{:tref, _} = tref, pos], state) when is_integer(pos) do
     {len, state} = Executor.table_length(tref, state)
@@ -206,6 +214,8 @@ defmodule Lua.VM.Stdlib.Table do
         got: Util.typeof(sep)
     end
 
+    if is_special(i), do: no_integer_representation!("table.concat", 3)
+
     if !is_integer(i) do
       raise ArgumentError,
         function_name: "table.concat",
@@ -213,6 +223,8 @@ defmodule Lua.VM.Stdlib.Table do
         expected: "number",
         got: Util.typeof(i)
     end
+
+    if is_special(j), do: no_integer_representation!("table.concat", 4)
 
     if !is_integer(j) do
       raise ArgumentError,
@@ -282,6 +294,8 @@ defmodule Lua.VM.Stdlib.Table do
   # through; numbers stringify; anything else is an error naming the index.
   defp concat_value(v, _idx) when is_binary(v), do: v
   defp concat_value(v, _idx) when is_number(v), do: to_string(v)
+
+  defp concat_value(v, _idx) when is_special(v), do: Value.to_string(v)
 
   defp concat_value(v, idx) do
     raise ArgumentError,
@@ -435,6 +449,8 @@ defmodule Lua.VM.Stdlib.Table do
   defp default_compare(a, b) when is_number(a) and is_number(b), do: a < b
   defp default_compare(a, b) when is_binary(a) and is_binary(b), do: a < b
 
+  defp default_compare(a, b) when is_lua_number(a) and is_lua_number(b), do: Special.lt(a, b)
+
   defp default_compare(a, b) do
     raise ArgumentError,
       function_name: "table.sort",
@@ -472,6 +488,8 @@ defmodule Lua.VM.Stdlib.Table do
           {explicit, state}
       end
 
+    if is_special(i), do: no_integer_representation!("table.unpack", 2)
+
     if !is_integer(i) do
       raise ArgumentError,
         function_name: "table.unpack",
@@ -479,6 +497,8 @@ defmodule Lua.VM.Stdlib.Table do
         expected: "number",
         got: Util.typeof(i)
     end
+
+    if is_special(j), do: no_integer_representation!("table.unpack", 3)
 
     if !is_integer(j) do
       raise ArgumentError,
@@ -526,6 +546,10 @@ defmodule Lua.VM.Stdlib.Table do
   end
 
   # table.move(a1, f, e, t [, a2])
+  defp table_move([_, f, _, _ | _], _state) when is_special(f), do: no_integer_representation!("table.move", 2)
+  defp table_move([_, _, e, _ | _], _state) when is_special(e), do: no_integer_representation!("table.move", 3)
+  defp table_move([_, _, _, t | _], _state) when is_special(t), do: no_integer_representation!("table.move", 4)
+
   defp table_move([{:tref, _} = tref1, f, e, t | rest], state) when is_integer(f) and is_integer(e) and is_integer(t) do
     tref2 = List.first(rest) || tref1
 
@@ -684,5 +708,12 @@ defmodule Lua.VM.Stdlib.Table do
       {:ok, table} -> table.metatable == nil
       :error -> true
     end
+  end
+
+  defp no_integer_representation!(function_name, arg_num) do
+    raise ArgumentError,
+      function_name: function_name,
+      arg_num: arg_num,
+      details: "number has no integer representation"
   end
 end

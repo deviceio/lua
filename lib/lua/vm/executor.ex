@@ -17,11 +17,14 @@ defmodule Lua.VM.Executor do
              never per opcode — so the default `:infinity` budget is free.
   """
 
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
+
   alias Lua.VM.Dispatcher
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
   alias Lua.VM.RuntimeError
+  alias Lua.VM.Special
   alias Lua.VM.State
   alias Lua.VM.Table
   alias Lua.VM.TypeError
@@ -533,7 +536,7 @@ defmodule Lua.VM.Executor do
 
   @doc false
   @spec dispatcher_coerce_numeric_for_controls(term(), term(), term(), State.t()) ::
-          {number(), number(), number()}
+          {Lua.lua_number(), Lua.lua_number(), Lua.lua_number()}
   def dispatcher_coerce_numeric_for_controls(init, limit, step, state) do
     coerce_numeric_for_controls(init, limit, step, state)
   end
@@ -831,19 +834,28 @@ defmodule Lua.VM.Executor do
       [{:cps_numeric_for, base, loop_var, body, rest, outer_cont} | _] ->
         counter = elem(regs, base)
         step = elem(regs, base + 2)
-        # A float counter that steps past the float range has passed any limit.
+        # A float counter that steps past the float range becomes an infinity.
         new_counter =
           try do
             counter + step
           rescue
-            ArithmeticError -> :overflow
+            ArithmeticError -> Special.add(counter, step)
           end
 
         regs = put_elem(regs, base, new_counter)
         limit = elem(regs, base + 1)
 
         should_continue =
-          new_counter != :overflow and if(step > 0, do: new_counter <= limit, else: new_counter >= limit)
+          cond do
+            not (is_number(new_counter) and is_number(limit) and is_number(step)) ->
+              Special.for_continue?(new_counter, limit, step)
+
+            step > 0 ->
+              new_counter <= limit
+
+            true ->
+              new_counter >= limit
+          end
 
         if should_continue do
           {state, instruction_count} = tick(state, instruction_count)
@@ -1242,10 +1254,10 @@ defmodule Lua.VM.Executor do
       |> put_elem(base + 2, step)
 
     should_continue =
-      if step > 0 do
-        counter <= limit
-      else
-        counter >= limit
+      cond do
+        not (is_number(counter) and is_number(limit) and is_number(step)) -> Special.for_start?(counter, limit, step)
+        step > 0 -> counter <= limit
+        true -> counter >= limit
       end
 
     if should_continue do
@@ -1779,7 +1791,7 @@ defmodule Lua.VM.Executor do
         try do
           val_a + val_b
         rescue
-          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+          ArithmeticError -> Special.add(val_a, val_b)
         end
 
       regs = put_elem(regs, dest, result)
@@ -1833,7 +1845,7 @@ defmodule Lua.VM.Executor do
         try do
           val_a - val_b
         rescue
-          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+          ArithmeticError -> Special.sub(val_a, val_b)
         end
 
       regs = put_elem(regs, dest, result)
@@ -1887,7 +1899,7 @@ defmodule Lua.VM.Executor do
         try do
           val_a * val_b
         rescue
-          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+          ArithmeticError -> Special.mul(val_a, val_b)
         end
 
       regs = put_elem(regs, dest, result)
@@ -2027,7 +2039,7 @@ defmodule Lua.VM.Executor do
         regs = put_elem(regs, dest, concat_checked(left, right, state))
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
-      (is_binary(left) or is_number(left)) and (is_binary(right) or is_number(right)) ->
+      (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) ->
         src = proto.source
         result = concat_checked(concat_coerce(left, line, src, state), concat_coerce(right, line, src, state), state)
         regs = put_elem(regs, dest, result)
@@ -2240,7 +2252,7 @@ defmodule Lua.VM.Executor do
         try do
           val_a + k
         rescue
-          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+          ArithmeticError -> Special.add(val_a, k)
         end
 
       regs = put_elem(regs, dest, result)
@@ -2293,7 +2305,7 @@ defmodule Lua.VM.Executor do
         try do
           val_a - k
         rescue
-          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+          ArithmeticError -> Special.sub(val_a, k)
         end
 
       regs = put_elem(regs, dest, result)
@@ -2346,7 +2358,7 @@ defmodule Lua.VM.Executor do
         try do
           val_a * k
         rescue
-          ArithmeticError -> arith_result!(:overflow, line, proto.source, state)
+          ArithmeticError -> Special.mul(val_a, k)
         end
 
       regs = put_elem(regs, dest, result)
@@ -3402,6 +3414,8 @@ defmodule Lua.VM.Executor do
   defp concat_coerce(value, _line, _source, _state) when is_integer(value), do: Integer.to_string(value)
   defp concat_coerce(value, _line, _source, _state) when is_float(value), do: Value.to_string(value)
 
+  defp concat_coerce(value, _line, _source, _state) when is_special(value), do: Value.to_string(value)
+
   defp concat_coerce(value, line, source, state) do
     raise TypeError,
       value: "attempt to concatenate a #{Value.type_name(value)} value",
@@ -3872,19 +3886,19 @@ defmodule Lua.VM.Executor do
   defp safe_add(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-    na |> Numeric.checked_add(nb) |> arith_result!(line, source, state) |> narrow_if_integer()
+    na |> Special.add(nb) |> narrow_if_integer()
   end
 
   defp safe_subtract(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-    na |> Numeric.checked_sub(nb) |> arith_result!(line, source, state) |> narrow_if_integer()
+    na |> Special.sub(nb) |> narrow_if_integer()
   end
 
   defp safe_multiply(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-    na |> Numeric.checked_mul(nb) |> arith_result!(line, source, state) |> narrow_if_integer()
+    na |> Special.mul(nb) |> narrow_if_integer()
   end
 
   # Coerce a value to a number, or raise an arithmetic type error pointing
@@ -3911,110 +3925,50 @@ defmodule Lua.VM.Executor do
       state: state
   end
 
-  # Lua 5.3 §3.4.1: `/` is always float division and never raises. Division
-  # by zero produces ±inf or NaN. The BEAM has no IEEE float infinity or NaN
-  # (Erlang raises `:badarith` on `1.0 / 0.0`), so we use finite stand-ins
-  # consistent with `math.huge = 1.0e308`:
-  #
-  #   * `1/0`  → `+1.0e308`
-  #   * `-1/0` → `-1.0e308`
-  #   * `0/0`  → `:nan` (sentinel atom)
-  #
-  # Sign of an inf result follows sign of the numerator. Equality on `:nan`
-  # is overridden in `lua_equal/2` so the canonical `nan ~= nan` test holds.
-  # Arithmetic on `:nan` will surface a TypeError via `to_number/1`; that's
-  # an accepted divergence from real IEEE 754, since the suite tests we
-  # care about don't propagate NaN through further arithmetic.
+  # Lua 5.3 §3.4.1: `/` is always float division and never raises. Division by
+  # zero gives `:inf`, `:neg_inf` or `:nan`, see `Lua.VM.Special`.
   defp safe_divide(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-
-    if nb == 0 or nb == 0.0 do
-      cond do
-        na == 0 or na == 0.0 -> :nan
-        na > 0 -> 1.0e308
-        true -> -1.0e308
-      end
-    else
-      na |> Numeric.checked_div(nb) |> arith_result!(line, source, state)
-    end
+    Special.div(na, nb)
   end
 
-  # Lua 5.3 §3.4.1: floor division of floats is `floor(a/b)`. With a zero
-  # divisor where either operand is a float, `a/b` is the inf/nan stand-in
-  # produced by `safe_divide`, and the floor of that flows through to the
-  # result:
-  #
-  #   * ` 1.0 // 0` / ` 1.0 // 0.0` → `+math.huge`
-  #   * `-1.0 // 0` / `-1.0 // 0.0` → `-math.huge`
-  #   * ` 0.0 // 0` / ` 0.0 // 0.0` → `:nan`
-  #
-  # Only an integer `//` integer with a zero divisor raises — that's correct
-  # per spec, since `//` between two integers is integer floor division.
-  # PUC-Lua reports this as "attempt to divide by zero".
+  # Lua 5.3 §3.4.1: floor division of floats is `floor(a/b)`, infinities and NaN
+  # included. Only an integer `//` integer with a zero divisor raises, since
+  # that is integer division. PUC-Lua reports it as "attempt to divide by zero".
   defp safe_floor_divide(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
 
     cond do
-      is_integer(na) and is_integer(nb) and nb == 0 ->
+      not (is_integer(na) and is_integer(nb)) ->
+        Special.floor_div(na, nb)
+
+      nb == 0 ->
         raise RuntimeError, value: "attempt to divide by zero", line: line, source: source, state: state
 
-      is_integer(na) and is_integer(nb) ->
-        Numeric.to_signed_int64(lua_idiv(na, nb))
-
-      nb == 0 or nb == 0.0 ->
-        cond do
-          na == 0 or na == 0.0 -> :nan
-          na > 0 -> 1.0e308
-          true -> -1.0e308
-        end
-
       true ->
-        (na |> Numeric.checked_div(nb) |> arith_result!(line, source, state) |> Float.floor()) * 1.0
+        Numeric.to_signed_int64(lua_idiv(na, nb))
     end
   end
 
-  # Lua 5.3 §3.4.1: `a % b = a - floor(a/b)*b`. With a zero divisor where
-  # either operand is a float, `a/0.0` is inf or nan and `inf * 0.0 = nan`,
-  # so the result is always `:nan` regardless of `a`. Only an integer `%`
-  # integer with a zero divisor raises; PUC-Lua reports it as `'n%0'`.
+  # Lua 5.3 §3.4.1: `a % b = a - floor(a/b)*b`. Only an integer `%` integer with
+  # a zero divisor raises; PUC-Lua reports it as `'n%0'`.
   defp safe_modulo(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
 
     cond do
-      is_integer(na) and is_integer(nb) and nb == 0 ->
+      not (is_integer(na) and is_integer(nb)) ->
+        Special.mod(na, nb)
+
+      nb == 0 ->
         raise RuntimeError, value: "attempt to perform 'n%0'", line: line, source: source, state: state
 
-      is_integer(na) and is_integer(nb) ->
-        Numeric.to_signed_int64(na - lua_idiv(na, nb) * nb)
-
-      nb == 0 or nb == 0.0 ->
-        :nan
-
       true ->
-        float_modulo(na, nb)
+        Numeric.to_signed_int64(na - lua_idiv(na, nb) * nb)
     end
   end
-
-  # At the edge of the float range the quotient or the product overflows though
-  # the remainder itself fits. `fmod` cannot overflow, so it finishes the job.
-  defp float_modulo(na, nb) do
-    na - Float.floor(na / nb) * nb
-  rescue
-    ArithmeticError ->
-      remainder = :math.fmod(na, nb)
-      if remainder != 0 and remainder < 0 != nb < 0, do: remainder + nb, else: remainder
-  end
-
-  # A float result past the float range, which the BEAM cannot hold.
-  @doc false
-  def arith_result!(:overflow, line, source, state) do
-    raise RuntimeError, value: "bad argument in arithmetic expression", line: line, source: source, state: state
-  end
-
-  def arith_result!(result, _line, _source, _state), do: result
 
   defp lua_idiv(a, b) do
     q = div(a, b)
@@ -4025,24 +3979,16 @@ defmodule Lua.VM.Executor do
   defp safe_power(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
-    pow_ieee(na, nb)
+    Special.pow(na, nb)
   end
 
-  # `:math.pow` raises ArithmeticError on 0^(negative), inf ^ 0, etc.
-  # Lua 5.3 follows IEEE 754: 0^(-x) is +inf for positive x; we approximate
-  # inf with our sentinel float (`1.0e308`) since BEAM has no float inf.
-  defp pow_ieee(base, exp) when base == 0 and is_number(exp) and exp < 0, do: 1.0e308
-
-  defp pow_ieee(base, exp) do
-    :math.pow(base / 1, exp / 1)
-  rescue
-    ArithmeticError -> :nan
-  end
+  # An ordinary number is negated here, without the calls the other operands need.
+  defp safe_negate(a, _line, _source, _hint, _state) when is_number(a), do: narrow_if_integer(-a)
 
   defp safe_negate(a, line, source, hint, state) do
     case to_number(a) do
       {:ok, na} ->
-        narrow_if_integer(-na)
+        na |> Special.neg() |> narrow_if_integer()
 
       {:error, val} ->
         raise_arith_type_error(val, line, source, hint, state)
@@ -4066,11 +4012,6 @@ defmodule Lua.VM.Executor do
 
   # ── Type-safe comparison ───────────────────────────────────────────────────
 
-  # IEEE 754 §5.11: any ordered comparison of NaN with a number is false. NaN
-  # against any other type is the same type error as any other number.
-  defp safe_compare_lt(:nan, b, _, _, _state) when is_number(b) or b == :nan, do: false
-  defp safe_compare_lt(a, :nan, _, _, _state) when is_number(a), do: false
-
   defp safe_compare_lt(a, b, line, source, state) do
     cond do
       is_number(a) and is_number(b) ->
@@ -4079,13 +4020,13 @@ defmodule Lua.VM.Executor do
       is_binary(a) and is_binary(b) ->
         a < b
 
+      is_lua_number(a) and is_lua_number(b) ->
+        Special.lt(a, b)
+
       true ->
         raise_compare_type_error(a, b, line, source, state)
     end
   end
-
-  defp safe_compare_le(:nan, b, _, _, _state) when is_number(b) or b == :nan, do: false
-  defp safe_compare_le(a, :nan, _, _, _state) when is_number(a), do: false
 
   defp safe_compare_le(a, b, line, source, state) do
     cond do
@@ -4094,6 +4035,9 @@ defmodule Lua.VM.Executor do
 
       is_binary(a) and is_binary(b) ->
         a <= b
+
+      is_lua_number(a) and is_lua_number(b) ->
+        Special.le(a, b)
 
       true ->
         raise_compare_type_error(a, b, line, source, state)
@@ -4112,7 +4056,7 @@ defmodule Lua.VM.Executor do
 
   # ── Number coercion ────────────────────────────────────────────────────────
 
-  defp to_number(v) when is_number(v), do: {:ok, v}
+  defp to_number(v) when is_lua_number(v), do: {:ok, v}
 
   defp to_number(v) when is_binary(v) do
     case Value.parse_number(v) do
@@ -4135,14 +4079,15 @@ defmodule Lua.VM.Executor do
     limit_n = coerce_for_value(limit, "'for' limit must be a number", state)
     step_n = coerce_for_value(step, "'for' step must be a number", state)
 
-    if is_float(init_n) or is_float(step_n) do
-      {init_n * 1.0, limit_n, step_n * 1.0}
-    else
+    if is_integer(init_n) and is_integer(step_n) do
+      limit_n = if is_special(limit_n), do: Special.for_int_limit(init_n, limit_n, step_n), else: limit_n
       {init_n, limit_n, step_n}
+    else
+      {Special.to_float(init_n), limit_n, Special.to_float(step_n)}
     end
   end
 
-  defp coerce_for_value(v, _msg, _state) when is_number(v), do: v
+  defp coerce_for_value(v, _msg, _state) when is_lua_number(v), do: v
 
   defp coerce_for_value(v, msg, state) when is_binary(v) do
     case Value.parse_number(v) do
@@ -4170,19 +4115,11 @@ defmodule Lua.VM.Executor do
 
   defp to_integer!(v, line, source, hint, state) when is_float(v), do: float_to_integer!(v, line, source, hint, state)
 
-  # The `:nan` sentinel stands in for an IEEE NaN float (e.g. `0/0`). Per Lua
-  # 5.3 §3.4.3 a float converts to integer for bitwise ops only when it has an
-  # exact integer value; NaN never does, so it raises like any other
-  # fractional/out-of-range float rather than as a non-number type.
-  defp to_integer!(:nan, line, source, hint, state) do
-    raise TypeError,
-      value: "number has no integer representation" <> format_target_hint(hint),
-      line: line,
-      source: source,
-      error_kind: :bitwise_on_non_integer,
-      value_type: :number,
-      state: state
-  end
+  # Per Lua 5.3 §3.4.3 a float converts to integer for bitwise ops only when it
+  # has an exact integer value. Infinities and NaN never do, so they raise like a
+  # fractional float rather than as a non-number type.
+  defp to_integer!(v, line, source, hint, state) when is_special(v),
+    do: no_integer_representation!(line, source, hint, state)
 
   defp to_integer!(v, line, source, hint, state) when is_binary(v) do
     case Value.parse_number(v) do
@@ -4202,6 +4139,9 @@ defmodule Lua.VM.Executor do
 
       n when is_float(n) ->
         float_to_integer!(n, line, source, hint, state)
+
+      _inf ->
+        no_integer_representation!(line, source, hint, state)
     end
   end
 
@@ -4225,14 +4165,18 @@ defmodule Lua.VM.Executor do
     if f == truncated * 1.0 and Numeric.signed?(truncated) do
       truncated
     else
-      raise TypeError,
-        value: "number has no integer representation" <> format_target_hint(hint),
-        line: line,
-        source: source,
-        error_kind: :bitwise_on_non_integer,
-        value_type: :number,
-        state: state
+      no_integer_representation!(line, source, hint, state)
     end
+  end
+
+  defp no_integer_representation!(line, source, hint, state) do
+    raise TypeError,
+      value: "number has no integer representation" <> format_target_hint(hint),
+      line: line,
+      source: source,
+      error_kind: :bitwise_on_non_integer,
+      value_type: :number,
+      state: state
   end
 
   # ── Lua 5.3 shift semantics ────────────────────────────────────────────────
@@ -4258,8 +4202,7 @@ defmodule Lua.VM.Executor do
 
   defp value_type(nil), do: nil
   defp value_type(v) when is_boolean(v), do: :boolean
-  defp value_type(v) when is_number(v), do: :number
-  defp value_type(:nan), do: :number
+  defp value_type(v) when is_lua_number(v), do: :number
   defp value_type(v) when is_binary(v), do: :string
   defp value_type({:tref, _}), do: :table
   defp value_type({:lua_closure, _, _}), do: :function

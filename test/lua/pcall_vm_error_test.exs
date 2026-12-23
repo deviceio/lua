@@ -6,7 +6,6 @@ defmodule Lua.PcallVMErrorTest do
   use ExUnit.Case, async: true
 
   @host_error_message "error in host function"
-  @overflow "bad argument in arithmetic expression"
 
   defmodule HostAPI do
     @moduledoc false
@@ -49,22 +48,22 @@ defmodule Lua.PcallVMErrorTest do
   end
 
   describe "pcall over an error raised by the VM" do
-    for expression <- [
-          "1e308 * 10",
-          "x * 10",
-          "x * x",
-          "10 * x",
-          "1e308 + 1e308",
-          "x + x",
-          "-1e308 - 1e308",
-          "-x - x",
-          "x / 1e-308",
-          "x // 1e-308",
-          "math.huge + math.huge"
+    for {expression, expected} <- [
+          {"1e308 * 10", :inf},
+          {"x * 10", :inf},
+          {"x * x", :inf},
+          {"10 * x", :inf},
+          {"1e308 + 1e308", :inf},
+          {"x + x", :inf},
+          {"-1e308 - 1e308", :neg_inf},
+          {"-x - x", :neg_inf},
+          {"x / 1e-308", :inf},
+          {"x // 1e-308", :inf},
+          {"math.huge + math.huge", :inf}
         ] do
-      test "#{expression} names the arithmetic" do
-        for message <- pcall_message(unquote(expression)) do
-          assert message =~ @overflow
+      test "#{expression} overflows to infinity without raising" do
+        for code <- both_engines("local x = 1e308 return pcall(function() return #{unquote(expression)} end)") do
+          assert eval!(code) == [true, unquote(expected)]
         end
       end
     end
@@ -73,6 +72,13 @@ defmodule Lua.PcallVMErrorTest do
       for code <-
             both_engines("local n = 0 for i = 1e308, 1.7e308, 1e308 do n = n + 1 end return n") do
         assert eval!(code) == [1]
+      end
+    end
+
+    test "the host sees the same message as pcall" do
+      for code <- both_engines("local x = 1 return x // 0") do
+        error = assert_raise Lua.RuntimeException, fn -> eval!(code) end
+        assert Exception.message(error) =~ "attempt to divide by zero"
       end
     end
 
@@ -91,27 +97,10 @@ defmodule Lua.PcallVMErrorTest do
         end
       end
     end
-
-    test "the host sees the same message as pcall" do
-      for code <- both_engines("local x = 1e308 return x * 10") do
-        error = assert_raise Lua.RuntimeException, fn -> eval!(code) end
-        assert Exception.message(error) =~ @overflow
-      end
-    end
   end
 
   describe "pcall over an error raised by the standard library" do
     for {expression, expected} <- [
-          {"math.log(-1)", "bad argument #1 to 'math.log'"},
-          {"math.log(0)", "bad argument #1 to 'math.log'"},
-          {"math.log(8, 1)", "bad argument #2 to 'math.log'"},
-          {"math.log(8, -2)", "bad argument #2 to 'math.log'"},
-          {"math.sqrt(-1)", "bad argument #1 to 'math.sqrt'"},
-          {"math.sqrt(-math.huge)", "bad argument #1 to 'math.sqrt'"},
-          {"math.acos(2)", "bad argument #1 to 'math.acos'"},
-          {"math.asin(2)", "bad argument #1 to 'math.asin'"},
-          {"math.exp(1000)", "bad argument #1 to 'math.exp'"},
-          {"math.deg(1e308)", "bad argument #1 to 'math.deg'"},
           {"os.difftime(1e308, -1e308)", "bad argument #1 to 'os.difftime'"},
           {"('x'):find('[')", "malformed pattern (missing ']')"},
           {"string.match('hello world', '[^]?')", "malformed pattern (missing ']')"},

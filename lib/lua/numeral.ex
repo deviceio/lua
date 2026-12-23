@@ -5,7 +5,8 @@ defmodule Lua.Numeral do
 
   A decimal integer numeral that overflows the signed 64-bit range becomes a
   float, a hexadecimal integer wraps modulo 2^64, and a float past the double
-  range becomes `1.0e308`, the VM's stand-in for infinity.
+  range becomes `:inf` (`:neg_inf` when negated), the atom the VM uses for
+  infinity.
   """
 
   import Bitwise
@@ -19,7 +20,7 @@ defmodule Lua.Numeral do
   @int64_max_decimal_digits 19
   @uint64_hex_digits 16
 
-  @huge 1.0e308
+  @huge :inf
   @infinity_bits 0x7FF0000000000000
   @double_precision 53
   @double_fraction_bits @double_precision - 1
@@ -46,7 +47,7 @@ defmodule Lua.Numeral do
   @not_a_digit 36
 
   @doc "Converts a numeral with an optional sign to a number."
-  @spec parse(binary()) :: {:ok, number()} | :error
+  @spec parse(binary()) :: {:ok, number() | :inf | :neg_inf} | :error
   def parse(<<?-, numeral::binary>>), do: parse_unsigned(numeral, :negative)
   def parse(<<?+, numeral::binary>>), do: parse_unsigned(numeral, :positive)
   def parse(numeral) when is_binary(numeral), do: parse_unsigned(numeral, :positive)
@@ -262,6 +263,7 @@ defmodule Lua.Numeral do
   defp trim_leading_zeros(digits), do: digits
 
   defp signed(value, :positive), do: value
+  defp signed(:inf, :negative), do: :neg_inf
   defp signed(value, :negative), do: -value
 
   defp wrap_int64(value) do

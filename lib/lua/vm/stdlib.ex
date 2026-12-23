@@ -6,6 +6,8 @@ defmodule Lua.VM.Stdlib do
   scope when the standard library is installed.
   """
 
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
+
   alias Lua.Numeral
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
@@ -150,7 +152,7 @@ defmodule Lua.VM.Stdlib do
   defp base_number(base) when is_binary(base), do: Value.parse_number(base) || base
   defp base_number(base), do: base
 
-  defp to_number_or_nil(value) when is_number(value), do: value
+  defp to_number_or_nil(value) when is_lua_number(value), do: value
   defp to_number_or_nil(value) when is_binary(value), do: Value.parse_number(value)
   defp to_number_or_nil(_value), do: nil
 
@@ -267,6 +269,14 @@ defmodule Lua.VM.Stdlib do
   end
 
   defp error_level([level | _]) when is_number(level), do: level
+
+  defp error_level([level | _]) when is_special(level) do
+    raise ArgumentError,
+      function_name: "error",
+      arg_num: 2,
+      details: "number has no integer representation"
+  end
+
   defp error_level(_), do: 1
 
   # §6.1 position prefix: only string messages, only when `level ~= 0`, and
@@ -508,7 +518,7 @@ defmodule Lua.VM.Stdlib do
   defp lua_select([index | _], _state) when is_integer(index),
     do: raise(ArgumentError, function_name: "select", arg_num: 1, details: "index out of range")
 
-  defp lua_select([index | args], state) when is_float(index),
+  defp lua_select([index | args], state) when is_float(index) or is_special(index),
     do: lua_select([integer_argument!(index, "select", 1) | args], state)
 
   defp lua_select([non_valid | _], _state) do
@@ -537,6 +547,13 @@ defmodule Lua.VM.Stdlib do
         arg_num: arg_num,
         details: "number has no integer representation"
     end
+  end
+
+  defp integer_argument!(value, function_name, arg_num) when is_special(value) do
+    raise ArgumentError,
+      function_name: function_name,
+      arg_num: arg_num,
+      details: "number has no integer representation"
   end
 
   defp integer_argument!(value, function_name, arg_num),

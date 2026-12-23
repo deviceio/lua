@@ -23,7 +23,7 @@ defmodule Lua.AST.Expr do
   defmodule Number do
     @moduledoc "Represents numeric literals (integers and floats)"
     defstruct [:value, :meta]
-    @type t :: %__MODULE__{value: number(), meta: Meta.t() | nil}
+    @type t :: %__MODULE__{value: number() | :inf | :neg_inf | :nan, meta: Meta.t() | nil}
   end
 
   defmodule String do

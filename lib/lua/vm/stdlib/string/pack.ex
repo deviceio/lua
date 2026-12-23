@@ -15,6 +15,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
   """
 
   import Bitwise, only: [<<<: 2, &&&: 2]
+  import Lua.VM.Special, only: [is_special: 1]
 
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
@@ -620,28 +621,23 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   # ---- float encoding/decoding -------------------------------------------
   #
-  # BEAM floats can't represent IEEE ±Infinity or NaN. The Lua VM's
-  # `safe_divide/4` uses `±1.0e308` and the `:nan` sentinel atom as
-  # stand-ins (see `Lua.VM.Executor.safe_divide/4`). For pack/unpack to
-  # round-trip these consistently — `unpack("f", pack("f", 1/0)) == 1/0`
-  # is asserted in `tpack.lua` — we detect IEEE infinity bit patterns on
-  # decode and remap them to the same stand-ins. Encoding side already
-  # works because BEAM's binary syntax silently coerces values that
-  # overflow the float width to ±Infinity bit patterns.
+  # BEAM floats can't represent IEEE ±Infinity or NaN, which are the atoms
+  # `:inf`, `:neg_inf` and `:nan` here. Binary syntax can neither build nor
+  # match them as floats, so both directions go through the bit patterns. A
+  # finite double too large for 32 bits packs as an infinity, as in C.
 
   # IEEE 754 single-precision +inf / -inf bit patterns.
   @inf_bits_32 0x7F800000
   @neg_inf_bits_32 0xFF800000
-  # Double-precision: BEAM doubles can hold values up to ~1.8e308, so
-  # `1.0e308` packs to a finite double bit pattern, not infinity. We
-  # still guard the round-trip in case future code paths produce true
-  # IEEE infinity for 64-bit floats.
   @inf_bits_64 0x7FF0000000000000
   @neg_inf_bits_64 0xFFF0000000000000
   @nan_bits_32 0x7FC00000
   @nan_bits_64 0x7FF8000000000000
 
-  # Quiet NaN: binary syntax can neither build nor match one as a float.
+  defp encode_float(:inf, 4, endian), do: encode_int(@inf_bits_32, 4, false, endian)
+  defp encode_float(:inf, 8, endian), do: encode_int(@inf_bits_64, 8, false, endian)
+  defp encode_float(:neg_inf, 4, endian), do: encode_int(@neg_inf_bits_32, 4, false, endian)
+  defp encode_float(:neg_inf, 8, endian), do: encode_int(@neg_inf_bits_64, 8, false, endian)
   defp encode_float(:nan, 4, endian), do: encode_int(@nan_bits_32, 4, false, endian)
   defp encode_float(:nan, 8, endian), do: encode_int(@nan_bits_64, 8, false, endian)
   defp encode_float(f, 4, :little), do: <<f::little-float-size(32)>>
@@ -651,8 +647,8 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   defp decode_float(bytes, 4, endian) do
     case unsigned_bits(bytes, endian) do
-      @inf_bits_32 -> 1.0e308
-      @neg_inf_bits_32 -> -1.0e308
+      @inf_bits_32 -> :inf
+      @neg_inf_bits_32 -> :neg_inf
       bits when (bits &&& @inf_bits_32) == @inf_bits_32 and (bits &&& 0x007FFFFF) != 0 -> :nan
       _ -> raw_decode_float(bytes, 4, endian)
     end
@@ -660,8 +656,8 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   defp decode_float(bytes, 8, endian) do
     case unsigned_bits(bytes, endian) do
-      @inf_bits_64 -> 1.0e308
-      @neg_inf_bits_64 -> -1.0e308
+      @inf_bits_64 -> :inf
+      @neg_inf_bits_64 -> :neg_inf
       bits when (bits &&& @inf_bits_64) == @inf_bits_64 and (bits &&& 0x000FFFFFFFFFFFFF) != 0 -> :nan
       _ -> raw_decode_float(bytes, 8, endian)
     end
@@ -687,6 +683,8 @@ defmodule Lua.VM.Stdlib.String.Pack do
     end
   end
 
+  defp to_integer(n, _) when is_special(n), do: raise_runtime("number has no integer representation")
+
   defp to_integer(s, fname) when is_binary(s) do
     case Value.parse_number(s) do
       nil -> raise_runtime("bad argument (number expected)")
@@ -696,13 +694,14 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   defp to_integer(_, fname), do: raise_runtime("bad argument to '#{fname}' (number expected)")
 
-  defp to_float(:nan, _), do: :nan
+  defp to_float(n, _) when is_special(n), do: n
   defp to_float(n, _) when is_number(n), do: n / 1
   defp to_float(_, fname), do: raise_runtime("bad argument to '#{fname}' (number expected)")
 
   defp to_string_arg(s, _) when is_binary(s), do: s
   defp to_string_arg(n, _) when is_integer(n), do: Integer.to_string(n)
   defp to_string_arg(n, _) when is_float(n), do: Float.to_string(n)
+  defp to_string_arg(n, _) when is_special(n), do: Value.to_string(n)
   defp to_string_arg(_, fname), do: raise_runtime("bad argument to '#{fname}' (string expected)")
 
   # ---- pos normalization for unpack -------------------------------------
