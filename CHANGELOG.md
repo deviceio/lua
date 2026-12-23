@@ -59,13 +59,6 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   passed in `:keep`. Using a freed table or userdata, or calling a function
   whose captured variables were freed, raises an error that names `:keep`. A value that a script drops from a closure variable is
   released at that write; the collector keeps no copy of earlier values.
-- `Lua.gc_reentrant/2` wraps a call that a host serves from inside an Elixir
-  callback, and frees what that call allocated once it returns. A caught error
-  after the call (`pcall`, `xpcall`, or the error path of `Lua.call_function/3`)
-  keeps the collector's bookkeeping, so a later minor collection does not free
-  a table or closure cell that is still in use. A host that returns
-  the state from before the call, to roll it back, is returned that state
-  uncollected.
 
 ### Changed
 - Writes to an existing table now go through `Lua.VM.State.put_table/3`, which
@@ -79,13 +72,8 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   keys and values are never cleared, and `__gc` finalizers never run.
 - Collection only runs between host calls. A single evaluation that allocates
   without bound still grows, and `collectgarbage()` inside Lua stays a no-op.
-- A host that stays inside one callback and serves calls with
-  `Lua.gc_reentrant/2` still grows: what existed before a call is only freed by
-  `Lua.gc/2` after the outer evaluation returns.
-- `Lua.gc_reentrant/2` collects on every call, with no threshold, and its cost
-  grows with the closure variables, userdata and Elixir data the state holds,
-  not only with what the call allocated. No collection has a bound on its pause,
-  and `:max_instructions` does not count the time.
+- No collection has a bound on its pause, and `:max_instructions` does not count
+  the time.
 - A `%Lua{}` that leaves a callback by `throw` can never be collected.
 
 ## [1.1.0] - 2026-12-22

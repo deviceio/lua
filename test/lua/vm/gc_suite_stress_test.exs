@@ -1,6 +1,6 @@
 defmodule Lua.VM.GCSuiteStressTest do
   @moduledoc """
-  The official Lua 5.3 suite, with a reentrant collection at every native call, the
+  The official Lua 5.3 suite, with a minor collection inside every native call, the
   collector's invariants checked at every 50th (`GC_CHECK_EVERY`), and a minor and
   a major collection at the end of each file.
   """

@@ -73,7 +73,7 @@ defmodule Lua.VM.State do
             # The write barrier reads `gc_young_from` and `gc_remembered`; only a collection reads `gc`.
             gc_young_from: 0,
             gc_remembered: %{},
-            gc: %{old_cells: %{}, userdata_from: 0, major_at: 0, fences: 0},
+            gc: %{old_cells: %{}, userdata_from: 0, major_at: 0},
             # Memoizes parsed `string.format` templates (format string ->
             # compiled segment list) so a format string reused across calls —
             # the common `for ... string.format(FMT, ...)` loop shape — is
@@ -109,7 +109,6 @@ defmodule Lua.VM.State do
           gc_remembered: %{optional(non_neg_integer()) => true},
           gc: %{
             old_cells: %{optional(reference()) => true},
-            fences: non_neg_integer(),
             userdata_from: non_neg_integer(),
             major_at: non_neg_integer()
           },
@@ -249,10 +248,9 @@ defmodule Lua.VM.State do
 
   The collector's bookkeeping (`gc_young_from`, `gc_remembered` and the
   `gc` map holding `old_cells`) describes the heap, so it travels with the
-  heap fields. `Lua.gc_reentrant/2` can collect or fence while a protected
-  call is still open; restoring any of the three from `entry` would
-  disagree with `raised.tables` and let the next minor collection free
-  objects that are still live.
+  heap fields. Restoring any of the three from `entry` could disagree with
+  `raised.tables` and let the next minor collection free objects that are
+  still live.
 
   The instruction tally `instruction_count` is also carried forward (monotonic max), not
   reset to the entry value: the work a protected call burned must still count

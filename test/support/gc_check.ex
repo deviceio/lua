@@ -1,7 +1,7 @@
 defmodule Lua.GCCheck do
   @moduledoc """
   An oracle for `Lua.VM.GC`, written without it so that it can disagree with it.
-  The only thing it asks of the collector is to run, in `stress_natives/2`.
+  It asks the collector only to run, in `collect_inside/2`.
 
     * `reachable/2` - breadth-first reachability. Its roots are every field of the
       state except the heap itself and the collector's records, so a field added
@@ -10,7 +10,12 @@ defmodule Lua.GCCheck do
     * `collected!/4` - what must hold between a state and a collection of it.
     * `canonical/3` - the reachable graph with cell references renamed, to compare
       two runs of one program.
-    * `stress_natives/2` - makes every native function call a reentrant collection.
+    * `collect_inside/2` and `stress_natives/2` - a minor collection while Lua code
+      is suspended, which the library itself never does. The suspended frames are
+      not visible to the collector, so every object that exists beforehand is first
+      made old. What the call then allocates and drops is freed with Lua frames
+      live, which puts far more weight on the write barrier than collections
+      between evaluations do.
   """
   alias Lua.VM.GC
   alias Lua.VM.State
@@ -213,7 +218,7 @@ defmodule Lua.GCCheck do
   defp sort_key(k), do: k
 
   # -- collecting at every native call ------------------------------------
-  @doc "Wraps each native function in the state's tables so that calling it is a reentrant collection."
+  @doc "Wraps each native function in the state's tables so that a minor collection runs inside every call."
   def stress_natives(%Lua{state: s} = lua, opts \\ []) do
     check = Keyword.get(opts, :check, 1)
     tables = Map.new(s.tables, fn {id, t} -> {id, %{t | data: Map.new(t.data, fn {k, v} -> {k, wrap(v, check)} end)}} end)
@@ -225,24 +230,24 @@ defmodule Lua.GCCheck do
 
   defp stressed(f, check) do
     fn args, st ->
-      fenced = GC.fence(st)
+      fenced = fence(st)
       {r, st2} = f.(args, fenced)
-      out = GC.reentrant(st2, fenced, [r])
+      out = minor_inside(st2, r)
       n = Process.get(:gc_check_n, 0)
       Process.put(:gc_check_n, n + 1)
 
       if check > 0 and rem(n, check) == 0 do
         for id <- Map.keys(fenced.tables),
             not is_map_key(out.tables, id),
-            do: raise("GC reentrant: freed table #{id} from before the fence")
+            do: raise("GC inside a call: freed table #{id} from before the call")
 
         for c <- Map.keys(fenced.upvalue_cells),
             not is_map_key(out.upvalue_cells, c),
-            do: raise("GC reentrant: freed a cell from before the fence")
+            do: raise("GC inside a call: freed a cell from before the call")
 
         for u <- Map.keys(fenced.userdata),
             not is_map_key(out.userdata, u),
-            do: raise("GC reentrant: freed userdata from before the fence")
+            do: raise("GC inside a call: freed userdata from before the call")
 
         collected!(st2, out, [r], :minor)
       end
@@ -250,4 +255,26 @@ defmodule Lua.GCCheck do
       {r, out}
     end
   end
+
+  @doc """
+  Runs `call` on `lua`, which is suspended in a native function, and then minor-collects
+  what the call allocated and left unreachable. `call` returns `{result, lua}`.
+  """
+  def collect_inside(%Lua{state: state} = lua, call) do
+    {result, %Lua{} = returned} = call.(%{lua | state: fence(state)})
+    {result, %{returned | state: minor_inside(returned.state, result)}}
+  end
+
+  # Makes every existing object old. Frees nothing.
+  defp fence(%State{gc: gc} = s) do
+    %{
+      s
+      | gc_young_from: s.table_next_id,
+        gc_remembered: %{},
+        gc: %{gc | old_cells: Map.new(s.upvalue_cells, fn {ref, _} -> {ref, true} end), userdata_from: s.userdata_next_id}
+    }
+  end
+
+  defp minor_inside(%State{entry_depth: depth} = s, keep),
+    do: %{GC.collect(%{s | entry_depth: 0}, [keep], :minor) | entry_depth: depth}
 end

@@ -268,20 +268,6 @@ defmodule Lua.VM.GCTest do
         assert held_bytes(Lua.gc(lua)) < 1_000_000
       end
     end
-
-    test "a value replaced inside gc_reentrant/2 is released" do
-      host = fn _args, lua ->
-        Lua.gc_reentrant(lua, fn lua ->
-          {:ok, results, lua} = Lua.call_function(lua, [:drop], [])
-          {results, lua}
-        end)
-      end
-
-      {_, lua} = Lua.eval!(Lua.set!(Lua.new(), [:host], host), @dropped)
-      {_, lua} = Lua.eval!(lua, "host()")
-
-      assert held_bytes(lua) < 1_000_000
-    end
   end
 
   describe "roots" do
@@ -505,164 +491,6 @@ defmodule Lua.VM.GCTest do
 
       assert {[1], _} = Lua.eval!(lua, "return holder.f()")
     end
-
-    defp serving do
-      {_, lua} =
-        Lua.new()
-        |> Lua.set!([:serve], fn _args, lua ->
-          Lua.gc_reentrant(lua, fn lua ->
-            {:ok, results, lua} = Lua.call_function(lua, [:make], [])
-            {results, lua}
-          end)
-        end)
-        |> Lua.eval!("function make() return {v = 7} end")
-
-      lua
-    end
-
-    test "the result of gc_reentrant/2" do
-      assert {[7], _} = Lua.eval!(serving(), "return serve().v")
-    end
-
-    test "userdata held by a Lua function waiting for gc_reentrant/2" do
-      lua =
-        serving()
-        |> Lua.set!([:wrap], fn _args, lua ->
-          {userdata, lua} = Lua.encode!(lua, {:userdata, :payload})
-          {[userdata], lua}
-        end)
-        |> Lua.set!([:unwrap], fn [{:udref, id}], lua -> {[Atom.to_string(lua.state.userdata[id])], lua} end)
-
-      assert {["payload"], _} = Lua.eval!(lua, "local u = wrap() serve() return unwrap(u)")
-    end
-  end
-
-  describe "gc_reentrant/2" do
-    @churn """
-    function churn()
-      local t = {}
-      for i = 1, 200 do t[i] = {i} end
-      published = {from_churn = true}
-      return #t
-    end
-    """
-
-    # `host()` reenters Lua while its caller is suspended, as a host that serves another call
-    # during a wait does, and reports the heap around the collection.
-    defp reentering(name, function) do
-      owner = self()
-
-      Lua.set!(Lua.new(), [name], fn _args, lua ->
-        {n, collected} =
-          Lua.gc_reentrant(lua, fn lua ->
-            {:ok, [n], lua} = Lua.call_function(lua, [function], [])
-            send(owner, {:before, Map.keys(lua.state.tables)})
-            {n, lua}
-          end)
-
-        send(owner, {:after, Map.keys(collected.state.tables)})
-        {[n], collected}
-      end)
-    end
-
-    test "frees what the reentrant call left and keeps the suspended caller's objects" do
-      {_, lua} = Lua.eval!(reentering(:host, :churn), @churn)
-      lua = Lua.gc(lua, mode: :major)
-
-      {[7, 200, true], lua} =
-        Lua.eval!(lua, """
-        local before = {value = 7}
-        local n = host()
-        return before.value, n, published.from_churn
-        """)
-
-      assert_received {:before, before}
-      assert_received {:after, kept}
-      assert length(before) - length(kept) >= 200
-      assert lua.state.entry_depth == 0
-
-      # Never more aggressive than a full trace of the finished state.
-      live = Map.keys(Lua.gc(lua, mode: :major).state.tables)
-      assert Enum.reject(live, &(&1 in kept or &1 >= lua.state.gc_young_from)) == []
-    end
-
-    test "nests: an inner collection keeps the middle call's objects" do
-      lua = reentering(:inner_host, :churn)
-
-      lua =
-        Lua.set!(lua, [:outer_host], fn _args, lua ->
-          Lua.gc_reentrant(lua, fn lua ->
-            {:ok, results, lua} = Lua.call_function(lua, [:middle], [])
-            {results, lua}
-          end)
-        end)
-
-      {_, lua} =
-        Lua.eval!(
-          lua,
-          @churn <>
-            """
-            function middle()
-              local mine = {value = 5}
-              local n = inner_host()
-              return mine.value + n
-            end
-            """
-        )
-
-      assert {[205, 9], _} =
-               Lua.eval!(lua, "local outer = {value = 9} local r = outer_host() return r, outer.value")
-    end
-
-    test "refuses a function that returns at another entry depth" do
-      lua =
-        Lua.set!(Lua.new(), [:host], fn _args, lua ->
-          Lua.gc_reentrant(lua, fn _lua -> {[], Lua.new()} end)
-        end)
-
-      assert_raise Lua.RuntimeException, ~r/same entry depth/, fn -> Lua.eval!(lua, "host()") end
-    end
-  end
-
-  describe "gc_reentrant/2 and :max_instructions" do
-    # How many calls a script gets served before its budget runs out.
-    defp calls_within_budget(serve) do
-      lua = Lua.new(max_instructions: 1_000)
-      {_, lua} = Lua.eval!(lua, "function work() local t = {} for i = 1, 100 do t[i] = {i} end end")
-
-      lua =
-        Lua.set!(lua, [:serve], fn _args, lua ->
-          send(self(), :served)
-          {[], serve.(lua)}
-        end)
-
-      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
-        Lua.eval!(lua, "while true do serve() end")
-      end
-
-      count_served(0)
-    end
-
-    defp count_served(n) do
-      receive do
-        :served -> count_served(n + 1)
-      after
-        0 -> n
-      end
-    end
-
-    test "calls served through it are charged to the waiting script as before" do
-      call = fn lua ->
-        {:ok, _, lua} = Lua.call_function(lua, [:work], [])
-        lua
-      end
-
-      plain = calls_within_budget(call)
-      collecting = calls_within_budget(fn lua -> elem(Lua.gc_reentrant(lua, &{[], call.(&1)}), 1) end)
-
-      assert plain > 1
-      assert collecting == plain
-    end
   end
 
   describe "a function held without :keep" do
@@ -696,108 +524,22 @@ defmodule Lua.VM.GCTest do
     end
   end
 
-  describe "gc_reentrant/2 given back an earlier state" do
-    # A host that discards the reentrant call, say on an error, hands back a state from before
-    # the fence. Collecting it would free what the suspended Lua frames hold.
-    @handlers """
-    function handle() local t = {} return 1 end
-    function bad() error('request failed') end
-    function mk(v) return function() return v end end
-    """
-
-    defp served(serve) do
-      {_, lua} = Lua.eval!(Lua.new(), @handlers)
-      lua = Lua.gc(lua, mode: :major)
-
-      Lua.set!(lua, [:serve], fn _args, outer ->
-        Lua.gc_reentrant(outer, fn inner -> serve.(outer, inner) end)
-      end)
-    end
-
-    defp rollback(outer, _inner), do: {[1], outer}
-
-    test "keeps a local table" do
-      lua = served(&rollback/2)
-      assert {[1, 7], _} = Lua.eval!(lua, "local mine = {value = 7} local s = serve() return s, mine.value")
-    end
-
-    test "keeps a local closure and what it closed over" do
-      lua = served(&rollback/2)
-      assert {[500], _} = Lua.eval!(lua, "local f = mk(500) serve() return f()")
-    end
-
-    test "keeps a table held by a pcall'd function" do
-      lua = served(&rollback/2)
-      assert {[true, 7], _} = Lua.eval!(lua, "return pcall(function() local m = {v = 7} serve() return m.v end)")
-    end
-
-    test "keeps a value being built up over several calls" do
-      lua = served(&rollback/2)
-
-      assert {[3, 1], _} =
-               Lua.eval!(lua, "local parts = {} for i = 1, 3 do parts[i] = {i} serve() end return #parts, parts[1][1]")
-    end
-
-    test "the same when the host rescues call_function!/3 and returns the outer state" do
-      lua =
-        served(fn outer, inner ->
-          try do
-            Lua.call_function!(inner, [:bad], [])
-          rescue
-            Lua.RuntimeException -> {["failed"], outer}
-          end
-        end)
-
-      assert {["failed", 100], _} = Lua.eval!(lua, "local f = mk(100) local s = serve() return s, f()")
-    end
-
-    test "a later call that returns its own state is still collected" do
-      lua =
-        served(fn outer, inner ->
-          {:ok, _, inner} = Lua.call_function(inner, [:handle], [])
-          if Process.put(:served_once, true), do: {[1], inner}, else: {[1], outer}
-        end)
-
-      {[tables], _} =
-        lua
-        |> Lua.set!([:count], fn _args, lua -> {[map_size(lua.state.tables)], lua} end)
-        |> Lua.eval!("serve() local n = count() for i = 1, 20 do serve() end return count() - n")
-
-      assert tables == 0
-    end
-
-    test "is still told apart after a major collection" do
-      earlier =
-        Enum.reduce(1..3, Lua.new(), fn _, lua ->
-          {_, lua} = Lua.gc_reentrant(lua, &{nil, &1})
-          lua
-        end)
-
-      {_, earlier} = Lua.eval!(earlier, "for i = 1, 10 do local t = {} end")
-      later = Lua.gc(earlier, mode: :major)
-
-      {_, returned} = Lua.gc_reentrant(later, fn _ -> {nil, earlier} end)
-
-      assert returned.state.tables == earlier.state.tables
-    end
-  end
-
-  describe "gc_reentrant/2 followed by a caught error" do
-    # The protected call's entry state predates the fence. Recovering from the
+  describe "a collection while Lua is suspended, followed by a caught error" do
+    # The protected call's entry state predates the collection. Recovering from the
     # error must keep the collector's bookkeeping from the raise site, or a
-    # minor collection frees objects the heap still holds live.
+    # later minor collection frees objects the heap still holds live.
     @step "function step() for i = 1, 50 do local t = {i} end return 1 end"
 
     defp serving(lua) do
       Lua.set!(lua, [:serve], fn _args, lua ->
-        Lua.gc_reentrant(lua, fn lua ->
+        Lua.GCCheck.collect_inside(lua, fn lua ->
           {:ok, results, lua} = Lua.call_function(lua, [:step], [])
           {results, lua}
         end)
       end)
     end
 
-    test "a table written into an old table before the fence survives a pcall error after it" do
+    test "a table written into an old table before the collection survives a pcall error after it" do
       {_, lua} = Lua.eval!(serving(Lua.new()), @step <> " holder = {}")
       lua = Lua.gc(lua, mode: :major)
 
@@ -851,7 +593,7 @@ defmodule Lua.VM.GCTest do
       assert {[7], _} = Lua.eval!(lua, "return holder.x.v")
     end
 
-    test "a closure cell created before the fence survives a pcall error after it" do
+    test "a closure cell created before the collection survives a pcall error after it" do
       {_, lua} = Lua.eval!(serving(Lua.new()), @step <> " holder = {}")
       lua = Lua.gc(lua, mode: :major)
 
@@ -870,7 +612,7 @@ defmodule Lua.VM.GCTest do
       assert {[7], _} = Lua.eval!(lua, "return holder.f().v")
     end
 
-    test "a closure cell survives a Lua.call_function error after the fence" do
+    test "a closure cell survives a Lua.call_function error after the collection" do
       {_, lua} =
         Lua.eval!(
           serving(Lua.new()),

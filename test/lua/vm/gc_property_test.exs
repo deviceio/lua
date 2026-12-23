@@ -132,7 +132,7 @@ defmodule Lua.VM.GCPropertyTest do
       {1, gen(all(x <- slot(), n <- num(), do: "rawset(#{x}, 'ud', mkud({v = #{n}}))"))},
       # userdata held only by a suspended local while other native calls run
       {1, gen(all(n <- num(), do: "local u = mkud({v = #{n}}) tostring(1) serve() note(unud(u))"))},
-      # a host that throws the reentrant call away and returns the state it was given,
+      # a host that throws the call away and returns the state it was given,
       # while the script holds a table and a closure of its own
       {3,
        gen(
@@ -155,7 +155,7 @@ defmodule Lua.VM.GCPropertyTest do
       # a host that keeps a table in private storage and hands it back later
       {2, gen(all(n <- num(), do: "keep_it({v = #{n}, inner = {v = #{n}}})"))},
       {2, gen(all(x <- slot(), do: "local t = give() if t then note(t.inner) rawset(#{x}, 'given', t) end"))},
-      # a host that calls a Lua function it was handed, inside gc_reentrant
+      # a host that calls a Lua function it was handed, collecting when it returns
       {2,
        gen(
          all(
@@ -187,10 +187,10 @@ defmodule Lua.VM.GCPropertyTest do
   end
 
   # -- running the same program with and without collection -----------------
-  # `stress?` also collects at every native call. Fencing that often leaves the write
+  # `stress?` also collects inside every native call. Doing that so often leaves the write
   # barrier's remembered set mostly empty, so programs run both with and without it.
   defp fresh(collect?, stress?) do
-    reentering = fn lua, call -> if collect?, do: Lua.gc_reentrant(lua, call), else: call.(lua) end
+    reentering = fn lua, call -> if collect?, do: GCCheck.collect_inside(lua, call), else: call.(lua) end
 
     call = fn function ->
       fn lua ->
@@ -204,7 +204,7 @@ defmodule Lua.VM.GCPropertyTest do
       discard: fn _args, lua ->
         reentering.(lua, fn inner ->
           {results, _thrown_away} = call.([:doomed]).(inner)
-          {results, lua}
+          {results, inner}
         end)
       end,
       callit: fn [function], lua -> reentering.(lua, call.(function)) end,
