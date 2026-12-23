@@ -954,10 +954,10 @@ defmodule Lua do
   def call_function(%__MODULE__{} = lua, name, args) do
     case finish_call(lua, resolve_and_call(lua, name, args)) do
       {:ok, results, lua} ->
-        {:ok, results, %{lua | state: collect_after_call(lua.state, [name, args, results])}}
+        {:ok, results, %{lua | state: collect_after_call(lua.state, name, args, results)}}
 
       {:error, exception, lua} ->
-        {:error, exception, %{lua | state: collect_after_call(lua.state, [name, args, exception])}}
+        {:error, exception, %{lua | state: collect_after_call(lua.state, name, args, exception)}}
     end
   end
 
@@ -1134,7 +1134,7 @@ defmodule Lua do
     # `Lua.RuntimeException` runs `Exception.message/1` (the terminal renderer)
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
     case resolve_and_call(lua, func, args) do
-      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(new_state, [func, args, ret])}}
+      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(new_state, func, args, ret)}}
       {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
       {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
@@ -1144,11 +1144,16 @@ defmodule Lua do
   # points call this, as they hand the state back: `Lua.VM.execute/2` is not one,
   # because `require` re-enters it. While Lua is running `running` is true and
   # nothing happens. `keep` is what the host is left holding from this
-  # call.
+  # call. Both arities are inlined, so that a state which does not collect pays
+  # for neither the call nor the list.
+  @compile {:inline, collect_after_call: 2, collect_after_call: 4}
   defp collect_after_call(%State{running: false, gc: %{auto?: true}} = state, keep),
     do: GC.collect(state, keep, :auto, :automatic)
 
   defp collect_after_call(%State{} = state, _keep), do: state
+
+  defp collect_after_call(%State{gc: %{auto?: false}} = state, _, _, _), do: state
+  defp collect_after_call(%State{} = state, a, b, c), do: collect_after_call(state, [a, b, c])
 
   @doc """
   Returns the underlying VM tag tuple for a display struct returned by
