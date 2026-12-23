@@ -193,6 +193,29 @@ defmodule Lua.Language.Stdlib.DebugTest do
     assert {[nil, nil, nil, "main", nil], _} = Lua.eval!(lua, code)
   end
 
+  # Reductions rather than time, and a wide margin: a walk of the whole stack
+  # costs twice the bound at this depth.
+  test "debug.getinfo of a low level does not walk the whole stack", %{lua: lua} do
+    {_, lua} =
+      Lua.eval!(lua, """
+      function at(depth, level, calls)
+        if depth > 0 then return (at(depth - 1, level, calls)) end
+        for _ = 1, calls do debug.getinfo(level) end
+      end
+      """)
+
+    reductions = fn level, calls ->
+      {:reductions, before} = Process.info(self(), :reductions)
+      Lua.eval!(lua, "at(5000, #{level}, #{calls})")
+      {:reductions, later} = Process.info(self(), :reductions)
+      later - before
+    end
+
+    for level <- 1..3 do
+      assert reductions.(level, 2000) - reductions.(level, 0) < 2000 * 200
+    end
+  end
+
   test "debug.getinfo takes a float only when it equals an integer", %{lua: lua} do
     assert {["C"], _} = Lua.eval!(lua, "return debug.getinfo(0.0).what")
 

@@ -70,12 +70,34 @@ defmodule Lua.VM.Stdlib.Debug do
   # The levels are the running function, its callers, the main chunk and then
   # the host that started it. Level 0 is `getinfo` itself. A function run by
   # `pcall` or as a callback has no frame of its own to count.
-  defp debug_getinfo([level | _], state) when is_integer(level) and (level < 0 or level > length(state.call_stack) + 2),
-    do: {[nil], state}
+  defp debug_getinfo([level | _], state) when is_integer(level) and level < 0, do: {[nil], state}
+
+  # Levels 1 and 2 exist on any stack. Above that, walk only as far as the
+  # level asks: measuring the whole stack costs its depth on every call.
+  defp debug_getinfo([level | rest], state) when is_integer(level) and level > 2 do
+    case Enum.drop(state.call_stack, level - 3) do
+      [] -> {[nil], state}
+      _frames -> frame_info([level | rest], state)
+    end
+  end
 
   defp debug_getinfo([0 | rest], state), do: debug_getinfo([{:native_func, &debug_getinfo/2} | rest], state)
 
-  defp debug_getinfo([func | rest], state) do
+  defp debug_getinfo([_ | _] = args, state), do: frame_info(args, state)
+
+  defp debug_getinfo([], state) do
+    {info_tref, state} =
+      State.alloc_table(state, %{
+        "source" => "=?",
+        "currentline" => -1,
+        "what" => "main",
+        "name" => nil
+      })
+
+    {[info_tref], state}
+  end
+
+  defp frame_info([func | rest], state) do
     _what = List.first(rest) || "flnStu"
 
     info =
@@ -113,18 +135,6 @@ defmodule Lua.VM.Stdlib.Debug do
       end
 
     {info_tref, state} = State.alloc_table(state, info)
-    {[info_tref], state}
-  end
-
-  defp debug_getinfo([], state) do
-    {info_tref, state} =
-      State.alloc_table(state, %{
-        "source" => "=?",
-        "currentline" => -1,
-        "what" => "main",
-        "name" => nil
-      })
-
     {[info_tref], state}
   end
 
