@@ -127,6 +127,14 @@ defmodule DemoWeb.MemoryLive do
   @impl true
   def handle_info({:gc_session, pid, message}, %{assigns: %{session: {pid, _}}} = socket) do
     case message do
+      # The wait for a slot is not part of the request's time.
+      :started ->
+        {:noreply, assign(socket, :requested_at, System.monotonic_time(:millisecond))}
+
+      :busy ->
+        notice = {:warning, "The site is busy running other scripts. Try again in a moment."}
+        {:noreply, socket |> assign(:busy?, false) |> assign(:notice, notice)}
+
       {:result, view} ->
         {:noreply,
          socket
@@ -338,7 +346,8 @@ defmodule DemoWeb.MemoryLive do
             limit(:retained_bytes),
             1_000_000
           )} MB between runs, {limit(:deadline_ms) / 1000} s and an instruction budget per request,
-          sessions end after {div(limit(:idle_ms), 60_000)} idle minutes. The collector runs between
+          sessions end after {div(limit(:idle_ms), 60_000)} idle minutes. At most {limit(:sessions)} sessions
+          are open and {Website.RunGate.limits().slots} scripts run at once across the site, one per visitor. The collector runs between
           evaluations only, so a long single evaluation is not collected. Counts are objects, not bytes.
         </p>
       </div>

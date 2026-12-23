@@ -5,13 +5,16 @@ defmodule DemoWeb.TourLive do
   alias Website.LuaSandbox
 
   @lua_timeout_ms 1_500
+  # A run may also wait this long for its turn.
+  @queue_ms Website.RunGate.limits().wait_ms
 
   @impl true
-  def mount(_params, _session, socket) do
+  def mount(_params, session, socket) do
     lessons = LuaSandbox.tour_lessons()
 
     socket =
       socket
+      |> assign(:visitor, session["visitor"])
       |> assign(:page_title, "Tour of Lua")
       |> assign(:lessons, lessons)
       |> assign(:lesson, hd(lessons))
@@ -99,12 +102,17 @@ defmodule DemoWeb.TourLive do
   def handle_info(:lua_timeout, socket), do: {:noreply, socket}
 
   defp start_lua_run(socket, source) do
+    visitor = socket.assigns.visitor
+
     socket
     |> cancel_lua_run()
     |> assign(:source, source)
     |> assign(:running, true)
-    |> assign(:lua_timer_ref, Process.send_after(self(), :lua_timeout, @lua_timeout_ms))
-    |> start_async(:lua_run, fn -> LuaSandbox.run(source) end)
+    |> assign(
+      :lua_timer_ref,
+      Process.send_after(self(), :lua_timeout, @lua_timeout_ms + @queue_ms)
+    )
+    |> start_async(:lua_run, fn -> LuaSandbox.run(source, visitor) end)
   end
 
   defp cancel_lua_run(socket) do

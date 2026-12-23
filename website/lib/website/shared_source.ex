@@ -19,11 +19,32 @@ defmodule Website.SharedSource do
 
   def decode(_), do: :error
 
+  # Inflated a piece at a time, so a small link cannot unpack into a large
+  # binary before its size is looked at. `inflateEnd` raises on a cut-off stream.
   defp safe_gunzip(bin) do
-    {:ok, :zlib.gunzip(bin)}
-  rescue
-    _ -> :error
-  catch
-    _, _ -> :error
+    z = :zlib.open()
+
+    try do
+      :ok = :zlib.inflateInit(z, 16 + 15)
+      result = inflate(z, :zlib.safeInflate(z, bin), [], 0)
+      with {:ok, _} <- result, do: :ok = :zlib.inflateEnd(z)
+      result
+    rescue
+      _ -> :error
+    catch
+      _, _ -> :error
+    after
+      :zlib.close(z)
+    end
+  end
+
+  defp inflate(z, {status, output}, acc, size) do
+    size = size + IO.iodata_length(output)
+
+    cond do
+      size > @max_bytes -> :error
+      status == :finished -> {:ok, IO.iodata_to_binary([acc, output])}
+      true -> inflate(z, :zlib.safeInflate(z, []), [acc, output], size)
+    end
   end
 end

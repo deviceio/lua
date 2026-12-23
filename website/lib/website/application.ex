@@ -20,6 +20,7 @@ defmodule Demo.Application do
       ] ++
         Website.GcSession.children() ++
         [
+          Website.RunGate,
           # Start to serve requests, typically the last entry
           DemoWeb.Endpoint
         ]

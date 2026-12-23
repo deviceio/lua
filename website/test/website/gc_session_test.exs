@@ -227,5 +227,33 @@ defmodule Website.GcSessionTest do
       assert byte_size(line) <= 210
       assert String.valid?(line)
     end
+
+    test "printing many large strings does not build them into one" do
+      view =
+        run(start(), """
+        local s, t = string.rep("x", 999000), {}
+        for i = 1, 300 do t[i] = s end
+        print(table.unpack(t))
+        """)
+
+      assert view.error == nil
+      assert [line] = view.output
+      assert byte_size(line) <= 210
+    end
+
+    test "only the first held tables are listed" do
+      pid = start()
+
+      GcSession.run(
+        pid,
+        "local t = {} for i = 1, 200 do t[i] = {} end return table.unpack(t)",
+        1,
+        true
+      )
+
+      assert_receive {:gc_session, ^pid, {:result, view}}, 5_000
+      assert length(view.held) == 20
+      assert Enum.all?(view.roots, &(&1.refs == Enum.uniq(&1.refs)))
+    end
   end
 end

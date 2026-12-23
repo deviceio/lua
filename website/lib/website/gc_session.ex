@@ -12,17 +12,27 @@ defmodule Website.GcSession do
   The session ends with its owner, after `idle_ms` without a request, or after
   `lifetime_ms` however busy it is.
 
+  A request waits for a slot from `Website.RunGate`. The owner is sent
+  `{:gc_session, pid, :started}` when it gets one, and `{:gc_session, pid,
+  :busy}` when it does not.
+
   This is the only module of the website that reads inside the Lua state.
   """
   use GenServer, restart: :temporary
 
   alias Lua.VM.GC
+  alias Website.BoundedText
+  alias Website.RunGate
 
   @registry __MODULE__.Registry
   @supervisor __MODULE__.Supervisor
 
+  # What the site may hold at its worst, on a machine with 1 GB and no swap:
+  # about 210 MB for the VM at rest, `sessions * retained_bytes` (320 MB) for
+  # the states kept between requests, and `Website.RunGate`'s 3 slots times
+  # `heap_words` (384 MB) for what is running. About 915 MB in all.
   @limits %{
-    sessions: 25,
+    sessions: 10,
     sessions_per_address: 3,
     # A new session is refused while the whole VM holds more than this.
     vm_bytes: 600_000_000,
@@ -48,6 +58,7 @@ defmodule Website.GcSession do
 
   @minor_after [100, 500, 1_000, 5_000, 50_000]
   @major_pause [100, 150, 200, 300, 500]
+  @max_held 20
 
   def limits, do: @limits
   def minor_after_choices, do: @minor_after
@@ -133,7 +144,7 @@ defmodule Website.GcSession do
       Process.monitor(Keyword.fetch!(opts, :owner))
       Process.send_after(self(), :expired, limits.lifetime_ms)
 
-      {:ok, new_state(opts, limits), limits.idle_ms}
+      {:ok, Map.put(new_state(opts, limits), :address, address), limits.idle_ms}
     end
   end
 
@@ -189,7 +200,7 @@ defmodule Website.GcSession do
       {:message_queue_len, waiting} = Process.info(session, :message_queue_len)
 
       if waiting < max_lines do
-        send(session, {:print, args |> Enum.map_join("\t", &text/1) |> cut(200)})
+        send(session, {:print, args |> BoundedText.join("\t", 201, &text/1) |> cut(200)})
       end
 
       []
@@ -236,6 +247,20 @@ defmodule Website.GcSession do
   end
 
   defp serve(state, fun) do
+    case RunGate.acquire(state.address) do
+      :ok ->
+        send(state.owner, {:gc_session, self(), :started})
+        reply = serve_now(state, fun)
+        RunGate.release()
+        reply
+
+      {:error, :busy} ->
+        send(state.owner, {:gc_session, self(), :busy})
+        {:noreply, state, state.limits.idle_ms}
+    end
+  end
+
+  defp serve_now(state, fun) do
     {:ok, killer} = :timer.kill_after(state.limits.kill_ms)
 
     {state, error} = fun.(%{state | events: []})
@@ -288,7 +313,8 @@ defmodule Website.GcSession do
     {:ok, %{state | history: Enum.take([point | state.history], state.limits.history)}}
   rescue
     error in [Lua.CompilerException, Lua.RuntimeException] ->
-      {:error, error |> Exception.message() |> strip_ansi() |> cut(2_000)}
+      {:error,
+       error |> Exception.message() |> BoundedText.take(4_000) |> strip_ansi() |> cut(2_000)}
 
     error ->
       {:error, "The script failed (#{inspect(error.__struct__)})."}
@@ -375,7 +401,8 @@ defmodule Website.GcSession do
 
     roots =
       Enum.map(snapshot.roots, fn root ->
-        %{name: root_name(root.name), objects: root.objects, refs: Enum.map(root.refs, name)}
+        refs = root.refs |> Enum.uniq() |> Enum.map(name)
+        %{name: root_name(root.name), objects: root.objects, refs: refs}
       end)
 
     view = %{
@@ -414,10 +441,16 @@ defmodule Website.GcSession do
   defp name({:userdata, id}, _cells), do: "u#{id}"
   defp name({:cell, ref}, cells), do: "c#{Map.get(cells, ref, 0)}"
 
+  # A script can return any number of values, so only the first tables are listed.
   defp held(state) do
-    for value <- state.held, {:tref, id} <- [Lua.unwrap(value)] do
+    state.held
+    |> Stream.map(&Lua.unwrap/1)
+    |> Stream.filter(&match?({:tref, _}, &1))
+    |> Stream.uniq()
+    |> Stream.take(@max_held)
+    |> Enum.map(fn {:tref, id} ->
       %{id: "t#{id}", alive?: is_map_key(state.lua.state.tables, id)}
-    end
+    end)
   end
 
   defp root_name(:keep), do: ":keep"
@@ -448,13 +481,15 @@ defmodule Website.GcSession do
   end
 
   # Bounded in bytes, not characters: one character can be any number of them.
-  # The result is valid UTF-8 whatever the script put in the text.
+  # The result is valid UTF-8 whatever the script put in the text, and only its
+  # start is read, however long it is.
   defp cut(text, max_bytes) do
-    text = String.replace_invalid(text)
+    head = text |> BoundedText.take(max_bytes + 4) |> String.replace_invalid()
 
-    if byte_size(text) <= max_bytes,
-      do: text,
-      else: String.replace_invalid(binary_part(text, 0, max_bytes), "") <> "…"
+    if byte_size(text) <= max_bytes + 4 and byte_size(head) <= max_bytes,
+      do: head,
+      else:
+        String.replace_invalid(binary_part(head, 0, min(byte_size(head), max_bytes)), "") <> "…"
   end
 
   defp strip_ansi(text), do: String.replace(text, ~r/\e\[[\d;]*[\x40-\x7E]/, "")

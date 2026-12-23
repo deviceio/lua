@@ -29,6 +29,7 @@ defmodule Website.LuaSandbox do
 
   alias Lua.Compiler.Prototype
   alias Website.BoundedText
+  alias Website.RunGate
 
   # Cap recursion so a runaway snippet (`local function f() return f() end`)
   # fails with a catchable "stack overflow" instead of growing the BEAM
@@ -78,6 +79,8 @@ defmodule Website.LuaSandbox do
   @doc """
   Executes a Lua snippet under a sandboxed VM, capturing `print` output,
   returned values, and any error. Returns a `t:result/0` map.
+
+  `visitor` says who is asking, for `Website.RunGate`.
   """
   @type result :: %{
           status: :ok | :error | :timeout,
@@ -88,8 +91,8 @@ defmodule Website.LuaSandbox do
           bytecode: [map()]
         }
 
-  @spec run(String.t()) :: result()
-  def run(source) when is_binary(source), do: do_run(source)
+  @spec run(String.t(), term()) :: result()
+  def run(source, visitor \\ nil) when is_binary(source), do: do_run(source, visitor)
 
   # ~64 MB per-run memory ceiling, in heap words (8 bytes/word on 64-bit).
   # include_shared_binaries makes off-heap binaries count — without it a
@@ -102,9 +105,11 @@ defmodule Website.LuaSandbox do
   # any other caller.
   @run_timeout_ms 2_000
 
-  defp do_run(source) do
+  defp do_run(source, visitor) do
     started = System.monotonic_time(:microsecond)
     parent = self()
+    visitor = visitor || parent
+    timeout_ms = @run_timeout_ms + RunGate.limits().wait_ms
 
     # Trap exits so the worker dying — whether it finishes, is killed by the
     # memory ceiling, or is torn down when this task is cancelled — arrives
@@ -121,10 +126,19 @@ defmodule Website.LuaSandbox do
           include_shared_binaries: true
         })
 
-        # Collector is linked to the worker (not us), so its normal exit
-        # never lands in our mailbox to be mistaken for a cancellation.
-        output_pid = start_output_collector()
-        send(parent, {:eval_result, eval(source, output_pid, started)})
+        result =
+          case RunGate.acquire(visitor) do
+            :ok ->
+              # Collector is linked to the worker (not us), so its normal exit
+              # never lands in our mailbox to be mistaken for a cancellation.
+              output_pid = start_output_collector()
+              eval(source, output_pid, System.monotonic_time(:microsecond))
+
+            {:error, :busy} ->
+              busy_result(started)
+          end
+
+        send(parent, {:eval_result, result})
       end)
 
     try do
@@ -159,7 +173,7 @@ defmodule Website.LuaSandbox do
           unlink_worker(worker)
           exit(reason)
       after
-        @run_timeout_ms ->
+        timeout_ms ->
           # `Process.exit/2` only *sends* the kill; the worker's exit signal
           # comes back tens of microseconds later, which is long enough to
           # land after the `after` clause below has restored `trap_exit`.
@@ -194,6 +208,17 @@ defmodule Website.LuaSandbox do
       output: "",
       returns: [],
       error: "Execution timed out after #{@run_timeout_ms}ms",
+      duration_us: System.monotonic_time(:microsecond) - started,
+      bytecode: []
+    }
+  end
+
+  defp busy_result(started) do
+    %{
+      status: :error,
+      output: "",
+      returns: [],
+      error: "The site is busy running other scripts. Try again in a moment.",
       duration_us: System.monotonic_time(:microsecond) - started,
       bytecode: []
     }
