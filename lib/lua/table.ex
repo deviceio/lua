@@ -7,6 +7,8 @@ defmodule Lua.Table do
   Elixir.
   """
 
+  import Lua.VM.Special, only: [is_lua_number: 1]
+
   @doc """
   Converts a Lua table into a list. Assumes that the
   table is correctly ordered.
@@ -137,7 +139,7 @@ defmodule Lua.Table do
     Regex.match?(regex, identifier)
   end
 
-  defp format_key(number) when is_number(number) do
+  defp format_key(number) when is_lua_number(number) do
     ["[", to_string(number), "]"]
   end
 
@@ -159,7 +161,7 @@ defmodule Lua.Table do
       true -> "true"
       false -> "false"
       nil -> nil
-      number when is_number(number) -> to_string(number)
+      number when is_lua_number(number) -> to_string(number)
       other -> inspect(other)
     end
   end

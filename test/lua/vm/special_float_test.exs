@@ -200,4 +200,49 @@ defmodule Lua.VM.SpecialFloatTest do
       end
     end
   end
+
+  describe "tables and keys" do
+    test "infinity is a legal key and NaN is refused" do
+      assert eval("(function() local t = {} t[P] = 1 t[M] = 2 return t[1/0], t[-1/0], t[N] end)()") == [1, 2, nil]
+
+      for code <- ["t[N] = 1", "rawset(t, N, 1)", "local u = {[N] = 1}"] do
+        assert "return pcall(function() local t = {} #{code} end)" |> run() |> List.first() == false
+      end
+
+      assert run("local t = {[1/0] = 'a'} local k, v = next(t) return k, v") == [:inf, "a"]
+    end
+
+    test "table.sort orders infinities as numbers" do
+      assert eval("table.unpack((function() local t = {3, P, 1.5, M, 2} table.sort(t) return t end)())") ==
+               [:neg_inf, 1.5, 2, 3, :inf]
+    end
+
+    test "table functions" do
+      assert eval("table.concat({P, M, 1})") == ["inf-inf1"]
+
+      for code <- [
+            "table.insert({}, P, 1)",
+            "table.remove({1}, P)",
+            "table.concat({}, '', P)",
+            "table.unpack({}, 1, P)",
+            "table.move({}, 1, P, 2)",
+            "select(P, 1)",
+            "utf8.char(P)",
+            "os.date('%Y', P)",
+            "error('x', P)",
+            "tonumber('10', P)",
+            "string.rep('x', N)"
+          ] do
+        assert "return pcall(function() return #{code} end)" |> run() |> Enum.at(1) =~
+                 "number has no integer representation",
+               code
+      end
+    end
+
+    test "tonumber, rawequal and os.difftime" do
+      assert eval("tonumber(P), tonumber(M), tonumber('1e999')") == [:inf, :neg_inf, :inf]
+      assert eval("rawequal(P, P), rawequal(N, N), rawequal(P, M)") == [true, false, false]
+      assert eval("os.difftime(P, 1), os.difftime(1, P), os.difftime(M)") == [:inf, :neg_inf, :neg_inf]
+    end
+  end
 end
