@@ -85,11 +85,20 @@ defmodule Lua.VM.GCAutoTest do
     end
 
     test "gc_major_pause decides when the whole heap is traced again" do
-      lua = eval(Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 1_000), "x = 1")
+      options = [gc: :auto, gc_minor_after: 1, gc_major_pause: 1_000]
+      heap = fn lua -> tables(lua) + map_size(lua.state.upvalue_cells) + map_size(lua.state.userdata) end
 
-      heap = tables(lua) + map_size(lua.state.upvalue_cells) + map_size(lua.state.userdata)
+      fresh = Lua.new(options)
+      assert fresh.state.gc.major_at == 10 * heap.(fresh)
 
-      assert lua.state.gc.major_at == 10 * heap
+      traced = fresh |> eval("kept = {{}, {}}") |> Lua.gc(mode: :major)
+      assert traced.state.gc.major_at == 10 * heap.(traced)
+    end
+
+    test "a new state does not trace the standard library after its first small call" do
+      {_, events} = GCEvents.capture(fn -> eval(Lua.new(gc: :auto), "x = {}") end)
+
+      assert events == []
     end
   end
 
@@ -139,14 +148,16 @@ defmodule Lua.VM.GCAutoTest do
       assert_received {:inside, inside}
       assert tables(inside) > tables(lua) + 100
       assert Enum.all?(events, fn {_, _, metadata} -> metadata.trigger == :automatic end)
-      assert Enum.count(events, &match?({:start, _, %{mode: :major}}, &1)) == 1
+      assert Enum.count(events, &match?({:start, _, %{mode: :minor}}, &1)) == 1
     end
 
     @tag :tmp_dir
     test "not when require re-enters the VM", %{tmp_dir: dir} do
       File.write!(Path.join(dir, "churn.lua"), "#{@garbage} return { made = true }")
 
-      lua = [sandboxed: []] |> eager() |> Lua.set!([:package, :path], Path.join(dir, "?.lua"))
+      # a major pause this long leaves one pass for each collection
+      lua = Lua.new(sandboxed: [], gc: :auto, gc_minor_after: 1, gc_major_pause: 100_000)
+      lua = Lua.set!(lua, [:package, :path], Path.join(dir, "?.lua"))
 
       {{results, lua}, events} =
         GCEvents.capture(fn ->

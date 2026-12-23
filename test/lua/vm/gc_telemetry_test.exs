@@ -88,13 +88,18 @@ defmodule Lua.VM.GCTelemetryTest do
   end
 
   test "an automatic collection says so" do
-    {_, events} = GCEvents.capture(fn -> run(Lua.new(gc: :auto), "x = 1") end)
+    lua = Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100)
+
+    {_, events} = GCEvents.capture(fn -> run(lua, "x = {}") end)
 
     assert [{:start, _, %{trigger: :automatic}}, {:stop, _, %{trigger: :automatic}}] = events
   end
 
   test "nothing read from the heap is in an event" do
-    {_, events} = GCEvents.capture(fn -> [gc: :auto] |> Lua.new() |> run("secret = 'private' #{@garbage}") end)
+    {_, events} =
+      GCEvents.capture(fn -> [gc: :auto, gc_minor_after: 1] |> Lua.new() |> run("secret = 'private' #{@garbage}") end)
+
+    assert events != []
 
     for {_, measurements, metadata} <- events do
       assert Enum.all?(Map.values(measurements), &is_integer/1)

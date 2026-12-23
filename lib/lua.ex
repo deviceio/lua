@@ -280,19 +280,17 @@ defmodule Lua do
 
     lua = template(sandboxed, exclude)
 
-    %{
-      lua
-      | debug: debug,
-        state: %{
-          lua.state
-          | max_call_depth: max_call_depth,
-            max_string_bytes: max_string_bytes,
-            max_instructions: max_instructions,
-            max_table_elements: max_table_elements,
-            max_decode_nodes: max_decode_nodes,
-            gc: %{lua.state.gc | auto?: gc_auto?, minor_after: gc_minor_after, major_pause: gc_major_pause}
-        }
+    state = %{
+      lua.state
+      | max_call_depth: max_call_depth,
+        max_string_bytes: max_string_bytes,
+        max_instructions: max_instructions,
+        max_table_elements: max_table_elements,
+        max_decode_nodes: max_decode_nodes,
+        gc: %{lua.state.gc | auto?: gc_auto?, minor_after: gc_minor_after, major_pause: gc_major_pause}
     }
+
+    %{lua | debug: debug, state: if(gc_auto?, do: GC.start_pacing(state), else: state)}
   end
 
   # A freshly built VM is a pure function of the sandbox options — the limits
@@ -1503,8 +1501,8 @@ defmodule Lua do
         and userdata have been allocated since the last collection, then
         runs a minor collection, followed by a major one once the heap
         reaches `:gc_major_pause` percent of what survived the last one
-        (see `new/1`). The first `:auto` collection on a state is always
-        major.
+        (see `new/1`). The first `:auto` collection on a `gc: :manual` state
+        is always major.
       * `:minor` - frees only unreachable objects created since the last
         collection. Older garbage waits for a major collection.
       * `:major` - traces and frees the whole heap.

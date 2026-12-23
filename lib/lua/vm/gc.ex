@@ -33,7 +33,8 @@ defmodule Lua.VM.GC do
   runs a minor collection, then a major one once the heap has reached
   `gc.major_pause` percent of what was live after the last major — 200 by
   default, the pause Lua uses. The first `:auto` collection on a state is
-  always major.
+  always major, except on one made to collect automatically (see
+  `start_pacing/1`).
 
   ## Telemetry
 
@@ -69,6 +70,19 @@ defmodule Lua.VM.GC do
 
   @type mode :: :auto | :minor | :major
   @type trigger :: :automatic | :explicit
+
+  @doc """
+  Sets the pacing of a new state that is to collect automatically.
+
+  A state that has never collected makes its first `:auto` collection a major
+  one. Here that would be a walk of the standard library after the first call,
+  repeated by every host that runs each script on the same fresh state. So the
+  first one waits for the heap to have grown, as every later one does.
+  """
+  @spec start_pacing(State.t()) :: State.t()
+  def start_pacing(%State{} = state) do
+    put_in(state.gc.major_at, next_major_at(state.gc, heap_size(state)))
+  end
 
   @doc """
   Frees the heap objects unreachable from the roots and `keep`.
@@ -235,10 +249,12 @@ defmodule Lua.VM.GC do
           state.gc
           | old_cells: cell_set(cells),
             userdata_from: state.userdata_next_id,
-            major_at: max(div(live * state.gc.major_pause, 100), live + state.gc.minor_after)
+            major_at: next_major_at(state.gc, live)
         }
     }
   end
+
+  defp next_major_at(gc, live), do: max(div(live * gc.major_pause, 100), live + gc.minor_after)
 
   defp context(state, young_from, old_cells) do
     %{
