@@ -461,31 +461,39 @@ defmodule Lua.VM.GC do
   defp snapshot_roots(state, keep, hide_below, shown) do
     {:tref, g_id} = state.g_ref
 
-    globals =
+    named =
       for {name, value} <- entries(state, {:table, g_id}),
           is_binary(name),
           direct(state, value) != [],
-          not match?({:tref, id} when id < hide_below, value),
           do: {{:global, name}, value}
+
+    # A hidden table is a root only once a script hangs something on it. Each is
+    # walked once, however many globals a script gives it to.
+    libraries = for {_name, {:tref, id} = value} <- named, id < hide_below, uniq: true, do: value
+    empty = MapSet.new(Enum.filter(libraries, &(visible_count(state, &1, hide_below) == 0)))
+
+    globals = Enum.reject(named, fn {_name, value} -> MapSet.member?(empty, value) end)
 
     held = if keep == [], do: [], else: [{:keep, keep}]
     {traced, rest} = Enum.split(held ++ globals, @snapshot_roots)
 
     roots =
       Enum.map(traced, fn {name, value} ->
-        # Hidden tables are walked, since a script can hang objects on them. The
-        # globals table is not: every root would then reach everything.
-        {tables, cells, userdata} = reached(state, value, %{g_id => true})
-
         %{
           name: name,
-          objects:
-            Enum.count(Map.keys(tables), &(&1 >= hide_below and &1 != g_id)) + map_size(cells) + map_size(userdata),
+          objects: visible_count(state, value, hide_below),
           refs: state |> direct(value) |> Enum.filter(&is_map_key(shown, &1))
         }
       end)
 
     if rest == [], do: roots, else: roots ++ [%{name: {:more, length(rest)}, objects: nil, refs: []}]
+  end
+
+  # Hidden tables are walked, since a script can hang objects on them. The
+  # globals table is not: every root would then reach everything.
+  defp visible_count(%{g_ref: {:tref, g_id}} = state, value, hide_below) do
+    {tables, cells, userdata} = reached(state, value, %{g_id => true})
+    Enum.count(Map.keys(tables), &(&1 >= hide_below and &1 != g_id)) + map_size(cells) + map_size(userdata)
   end
 
   # Drain does not enter old objects (`id < young_from` or in `old_cells`).

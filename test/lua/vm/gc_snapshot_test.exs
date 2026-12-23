@@ -104,12 +104,18 @@ defmodule Lua.VM.GCSnapshotTest do
     assert from != to
   end
 
+  test "a library table is a root once a script hangs something on it", %{lua: lua, base: base} do
+    {_, lua} = Lua.eval!(lua, "math.saved = {}")
+
+    assert [%{name: {:global, "math"}, objects: 1}] = snap(lua, base).roots
+  end
+
   test "a root's count includes what it reaches through a hidden table" do
     lua = Lua.new()
     base = lua.state.table_next_id
     {_, lua} = Lua.eval!(lua, "a = {lib = math} math.saved = {}")
 
-    assert [%{name: {:global, "a"}, objects: 2}] = snap(lua, base).roots
+    assert [%{name: {:global, "a"}, objects: 2}, %{name: {:global, "math"}, objects: 1}] = snap(lua, base).roots
   end
 
   test "a returned function still points at what it holds" do
