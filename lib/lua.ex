@@ -6,6 +6,8 @@ defmodule Lua do
              |> String.split("<!-- MDOC !-->")
              |> Enum.fetch!(1)
 
+  import Lua.VM.Special, only: [is_special: 1]
+
   alias Lua.Util
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
@@ -22,6 +24,13 @@ defmodule Lua do
   alias Lua.VM.Table
   alias Lua.VM.TypeError
   alias Lua.VM.Value
+
+  @typedoc """
+  A Lua number as the host sees it: an integer, a float, or one of the atoms
+  standing for infinity and NaN, which the BEAM cannot hold in a float. See
+  [Infinity and NaN](#module-infinity-and-nan).
+  """
+  @type lua_number :: number() | :inf | :neg_inf | :nan
 
   @external_resource external_resource
   @type t :: %__MODULE__{}
@@ -624,7 +633,7 @@ defmodule Lua do
   end
 
   def set!(%__MODULE__{} = lua, keys, func) when is_function(func, 1) or is_function(func, 2) do
-    keys = keys |> List.wrap() |> Enum.map(&to_lua_key/1)
+    keys = keys |> List.wrap() |> to_writable_path!()
     {function_name, scope} = List.pop_at(keys, -1)
 
     {wrapped, state} = wrap_callback(func, lua.state, lua.measured, function_name, scope)
@@ -636,7 +645,7 @@ defmodule Lua do
   end
 
   def set!(%__MODULE__{} = lua, keys, value) do
-    keys = keys |> List.wrap() |> Enum.map(&to_lua_key/1)
+    keys = keys |> List.wrap() |> to_writable_path!()
     value = Display.unwrap(value)
     {function_name, scope} = List.pop_at(keys, -1)
 
@@ -728,7 +737,7 @@ defmodule Lua do
   def get!(%__MODULE__{state: state} = lua, keys, opts \\ []) when is_list(keys) do
     opts = Keyword.validate!(opts, decode: true)
 
-    keys = Enum.map(keys, &to_lua_key/1)
+    keys = to_lua_path(keys)
     value = do_get_nested(state, keys)
 
     if opts[:decode] do
@@ -1156,7 +1165,7 @@ defmodule Lua do
   end
 
   defp resolve_and_call(%__MODULE__{} = lua, name, args) do
-    keys = name |> List.wrap() |> Enum.map(&to_lua_key/1)
+    keys = name |> List.wrap() |> to_lua_path()
     func = do_get_nested(lua.state, keys)
 
     if is_tuple(func) do
@@ -1353,8 +1362,15 @@ defmodule Lua do
   @doc """
   Encodes a Lua value into its internal form
 
-  The atom `:nan` encodes to Lua's NaN number (and decodes back to `:nan`), so
-  it is a number in Lua, not the string `"nan"`.
+  The atoms `:inf`, `:neg_inf` and `:nan` encode to Lua's infinity, negative
+  infinity and NaN, and decode back to the same atoms. They are numbers in Lua,
+  not the strings `"inf"` or `"nan"`, also as table keys. NaN may not be a table
+  key, so a map with a `:nan` key cannot be encoded. See
+  [Infinity and NaN](#module-infinity-and-nan).
+
+      iex> {[math_type], _lua} = Lua.call_function!(Lua.new(), [:math, :type], [:inf])
+      iex> math_type
+      "float"
 
       <!-- Old Luerl implementation returned specific tref IDs: {encoded, _} = Lua.encode!(Lua.new(), %{a: 1}); encoded => {:tref, 14} -->
 
@@ -1371,8 +1387,8 @@ defmodule Lua do
     {nil, lua}
   end
 
-  def encode!(%__MODULE__{} = lua, :nan) do
-    {:nan, lua}
+  def encode!(%__MODULE__{} = lua, special) when is_special(special) do
+    {special, lua}
   end
 
   def encode!(%__MODULE__{} = lua, value) when is_atom(value) and not is_boolean(value) do
@@ -1547,7 +1563,7 @@ defmodule Lua do
             wrap_function(module, name, arities, with_state?)
           end
 
-        set!(lua, List.wrap(scope) ++ [name], func)
+        set!(lua, List.wrap(scope) ++ [to_string(name)], func)
       end)
 
     Lua.API.install(lua, module, scope, opts[:data])
@@ -2085,7 +2101,23 @@ defmodule Lua do
   defp callback_label([], function_name), do: "#{function_name}()"
   defp callback_label(scope, function_name), do: "#{Enum.join(scope, ".")}.#{function_name}()"
 
+  # The first element of a path is always a global's name. Below it, :inf,
+  # :neg_inf and :nan are numbers. No table holds a NaN key, so reading one
+  # finds nothing and only writing it is refused.
+  @compile {:inline, to_writable_path!: 1}
+  defp to_writable_path!(keys) do
+    path = to_lua_path(keys)
+    if :lists.member(:nan, path), do: raise(Lua.RuntimeException, "table index is NaN")
+    path
+  end
+
+  defp to_lua_path([]), do: []
+  defp to_lua_path([root | keys]), do: [to_name(root) | Enum.map(keys, &to_lua_key/1)]
+
+  defp to_name(name) when is_atom(name), do: Atom.to_string(name)
+  defp to_name(name), do: name
+
+  defp to_lua_key(key) when key in [:inf, :neg_inf, :nan], do: key
   defp to_lua_key(key) when is_atom(key), do: Atom.to_string(key)
-  defp to_lua_key(key) when is_binary(key), do: key
   defp to_lua_key(key), do: key
 end

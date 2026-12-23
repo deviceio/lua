@@ -23,6 +23,7 @@ defmodule Lua.VM.Stdlib.Utf8 do
   @behaviour Lua.VM.Stdlib.Library
 
   import Bitwise
+  import Lua.VM.Special, only: [is_special: 1]
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Limits
@@ -417,6 +418,13 @@ defmodule Lua.VM.Stdlib.Utf8 do
         arg_num: arg,
         details: "number has no integer representation"
     end
+  end
+
+  defp check_integer(v, fn_name, arg) when is_special(v) do
+    raise ArgumentError,
+      function_name: fn_name,
+      arg_num: arg,
+      details: "number has no integer representation"
   end
 
   defp check_integer(v, fn_name, arg) do

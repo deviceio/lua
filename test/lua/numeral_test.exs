@@ -36,20 +36,20 @@ defmodule Lua.NumeralTest do
       assert Numeral.parse("0x1p-1075") === {:ok, 0.0}
       assert Numeral.parse("0x0.fffffffffffff8p-1022") === {:ok, 2.2250738585072014e-308}
       assert Numeral.parse("0x1.fffffffffffffp1023") === {:ok, 1.7976931348623157e308}
-      assert Numeral.parse("0x1.fffffffffffff8p1023") === {:ok, 1.0e308}
+      assert Numeral.parse("0x1.fffffffffffff8p1023") === {:ok, :inf}
     end
 
-    test "an exponent of any size gives the infinity stand-in or zero" do
+    test "an exponent of any size gives infinity or zero" do
       huge_exponent = String.duplicate("9", 50_000)
 
-      assert Numeral.parse("1e99999") === {:ok, 1.0e308}
-      assert Numeral.parse("-1e99999") === {:ok, -1.0e308}
-      assert Numeral.parse("1.5e309") === {:ok, 1.0e308}
-      assert Numeral.parse("1e" <> huge_exponent) === {:ok, 1.0e308}
+      assert Numeral.parse("1e99999") === {:ok, :inf}
+      assert Numeral.parse("-1e99999") === {:ok, :neg_inf}
+      assert Numeral.parse("1.5e309") === {:ok, :inf}
+      assert Numeral.parse("1e" <> huge_exponent) === {:ok, :inf}
       assert Numeral.parse("1e-99999") === {:ok, 0.0}
       assert Numeral.parse("1e-" <> huge_exponent) === {:ok, 0.0}
       assert Numeral.parse("0e" <> huge_exponent) === {:ok, 0.0}
-      assert Numeral.parse("0x1p" <> huge_exponent) === {:ok, 1.0e308}
+      assert Numeral.parse("0x1p" <> huge_exponent) === {:ok, :inf}
       assert Numeral.parse("0x.1p-99999") === {:ok, 0.0}
     end
 

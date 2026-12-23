@@ -50,7 +50,7 @@ defmodule Lua.NumeralScalingTest do
 
   defp assert_returns_number(lua, code) do
     assert {[number], _lua} = Lua.eval!(lua, code)
-    assert is_number(number)
+    assert is_number(number) or number == :inf
   end
 
   # Each attempt keeps the fastest of alternating small and large runs, so a

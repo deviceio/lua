@@ -24,6 +24,8 @@ defmodule Lua.VM.Stdlib.Os do
 
   @behaviour Lua.VM.Stdlib.Library
 
+  import Lua.VM.Special, only: [is_special: 1]
+
   alias Lua.VM.ArgumentError
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
@@ -72,6 +74,10 @@ defmodule Lua.VM.Stdlib.Os do
     {[difference(t2, t1)], state}
   end
 
+  # PUC-Lua reads both times as integers, so infinity and NaN are refused.
+  defp os_difftime([t2 | _], _state) when is_special(t2), do: not_a_time!(1)
+  defp os_difftime([_, t1 | _], _state) when is_special(t1), do: not_a_time!(2)
+
   defp os_difftime([t2 | _], state) when is_number(t2) do
     {[t2 / 1], state}
   end
@@ -82,6 +88,13 @@ defmodule Lua.VM.Stdlib.Os do
 
   defp os_difftime([], _state) do
     raise ArgumentError.value_expected("os.difftime", 1)
+  end
+
+  defp not_a_time!(arg_num) do
+    raise ArgumentError,
+      function_name: "os.difftime",
+      arg_num: arg_num,
+      details: "number has no integer representation"
   end
 
   # A float difference past the float range has no BEAM representation.
@@ -153,8 +166,14 @@ defmodule Lua.VM.Stdlib.Os do
 
     time =
       case rest do
-        [t | _] when is_number(t) -> trunc(t)
-        _ -> System.os_time(:second)
+        [t | _] when is_number(t) ->
+          trunc(t)
+
+        [t | _] when is_special(t) ->
+          raise ArgumentError, function_name: "os.date", arg_num: 2, details: "number has no integer representation"
+
+        _ ->
+          System.os_time(:second)
       end
 
     dt = to_datetime(time, utc?)
@@ -241,7 +260,7 @@ defmodule Lua.VM.Stdlib.Os do
   defp field_integer(n, _key) when is_integer(n), do: n
 
   # A float converts only when it is integral and within the 64-bit range;
-  # NaN (`:nan`) and the huge values standing in for infinity do not.
+  # infinities and NaN do not.
   defp field_integer(n, key) when is_float(n) do
     if n == Float.floor(n) and n >= -9.223372036854776e18 and n < 9.223372036854776e18 do
       trunc(n)
@@ -249,6 +268,8 @@ defmodule Lua.VM.Stdlib.Os do
       not_an_integer!(key)
     end
   end
+
+  defp field_integer(n, key) when is_special(n), do: not_an_integer!(key)
 
   defp field_integer(str, key) when is_binary(str) do
     case Value.parse_number(str) do

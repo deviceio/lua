@@ -469,7 +469,10 @@ defmodule Lua.AST.PrettyPrinter do
   # around, so a node it read is printed that way and keeps its shape. A node
   # built in code, which has no position, reads better as a negation. The
   # smallest integer has no positive literal to negate, so it is always
-  # hexadecimal. Floats are never NaN or infinite on the BEAM.
+  # hexadecimal. The float atoms have no literal: `1e9999` reads back as `:inf`.
+  defp format_number(%Expr.Number{value: :inf}), do: "1e9999"
+  defp format_number(%Expr.Number{value: :neg_inf}), do: "-1e9999"
+  defp format_number(%Expr.Number{value: :nan}), do: "(0/0)"
   defp format_number(%Expr.Number{value: n, meta: %Meta{start: %{}}}) when is_integer(n) and n < 0, do: format_hex(n)
   defp format_number(%Expr.Number{value: @min_integer}), do: format_hex(@min_integer)
   defp format_number(%Expr.Number{value: n}) when is_integer(n), do: Integer.to_string(n)

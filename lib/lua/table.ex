@@ -7,6 +7,8 @@ defmodule Lua.Table do
   Elixir.
   """
 
+  import Lua.VM.Special, only: [is_lua_number: 1]
+
   @doc """
   Converts a Lua table into a list. Assumes that the
   table is correctly ordered.
@@ -38,7 +40,7 @@ defmodule Lua.Table do
 
     sorter =
       if Keyword.fetch!(opts, :sort) do
-        &List.keysort(&1, 0)
+        &Enum.sort_by(&1, fn {key, _} -> sort_rank(key) end)
       else
         &Function.identity/1
       end
@@ -47,6 +49,12 @@ defmodule Lua.Table do
     |> sorter.()
     |> Enum.map(fn {_, v} -> v end)
   end
+
+  # Term order puts the atoms standing for infinity above every number.
+  defp sort_rank(:neg_inf), do: {0, 0}
+  defp sort_rank(number) when is_number(number), do: {1, number}
+  defp sort_rank(:inf), do: {2, 0}
+  defp sort_rank(key), do: {3, key}
 
   @doc """
   Converts a Lua table into a map
@@ -137,8 +145,8 @@ defmodule Lua.Table do
     Regex.match?(regex, identifier)
   end
 
-  defp format_key(number) when is_number(number) do
-    ["[", to_string(number), "]"]
+  defp format_key(number) when is_lua_number(number) do
+    ["[", format_number(number), "]"]
   end
 
   defp format_key(key) do
@@ -151,6 +159,12 @@ defmodule Lua.Table do
     end
   end
 
+  # Lua has no names for these, so write expressions that evaluate to them.
+  defp format_number(:inf), do: "1e9999"
+  defp format_number(:neg_inf), do: "-1e9999"
+  defp format_number(:nan), do: "(0/0)"
+  defp format_number(number), do: to_string(number)
+
   defp format_value(key, value, formatter) do
     case formatter.(key, value) do
       list when is_list(list) -> "{#{print_table(list, formatter)}}"
@@ -159,7 +173,7 @@ defmodule Lua.Table do
       true -> "true"
       false -> "false"
       nil -> nil
-      number when is_number(number) -> to_string(number)
+      number when is_lua_number(number) -> format_number(number)
       other -> inspect(other)
     end
   end
