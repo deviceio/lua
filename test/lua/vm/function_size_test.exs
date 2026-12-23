@@ -373,6 +373,36 @@ defmodule Lua.VM.FunctionSizeTest do
     assert eval!(lua, "return open() == open(), open() == host") == [true, true]
   end
 
+  test "a refusal that stops short charges only what was looked at" do
+    data = 0 |> List.duplicate(20_000) |> List.to_tuple()
+
+    make = fn _args, lua ->
+      {function, lua} = Lua.encode!(lua, fn [i] -> [elem(data, i)] end)
+      {[function], lua}
+    end
+
+    lua = [max_function_terms: 16_000, max_instructions: 10_000] |> Lua.new() |> Lua.set!([:make], make)
+
+    assert eval!(lua, "for i = 1, 20 do pcall(make) end return true") == [true]
+  end
+
+  test "a function made without limits counts as large in a state that has them" do
+    unlimited = Lua.new(max_shared_function_words: :infinity, max_function_terms: :infinity)
+    data = Enum.to_list(1..20_000)
+    {unmeasured, _} = Lua.encode!(unlimited, fn _ -> [length(data)] end)
+
+    lua = [max_instructions: 100_000] |> Lua.new() |> Lua.set!([:data], unmeasured)
+
+    lua =
+      Lua.set!(lua, [:both], fn [f, g], lua ->
+        {function, lua} = Lua.encode!(lua, fn _ -> [f, g] end)
+        {[function], lua}
+      end)
+
+    assert_raise Lua.RuntimeException, ~r/:max_shared_function_words/, fn -> eval!(lua, "return both(data, data)") end
+    assert eval!(lua, "return type(both(data, print))") == ["function"]
+  end
+
   describe "tostring of a function" do
     # Each closes over the state the ones before are set on, so the last holds
     # the first along 2^21 paths.

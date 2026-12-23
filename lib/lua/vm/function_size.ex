@@ -85,7 +85,7 @@ defmodule Lua.VM.FunctionSize do
     {:env, env} = Function.info(fun, :env)
 
     case measured(fun, env) do
-      {size, _excess} -> size > 0 and size <= @quick_to_hash
+      {size, _excess} -> size <= @quick_to_hash
       nil -> false
     end
   end
@@ -94,16 +94,19 @@ defmodule Lua.VM.FunctionSize do
   @spec excess(t()) :: non_neg_integer()
   def excess({@tag, _size, excess, _parts}), do: excess
 
-  @doc "The record of a function that was not measured."
+  @doc """
+  The record of a function that was not measured. Its size is unknown, so it
+  counts as the most there can be: a state with limits may be handed it too.
+  """
   @spec unmeasured() :: t()
-  def unmeasured, do: {@tag, 0, 0, []}
+  def unmeasured, do: {@tag, @most, 0, []}
 
   @doc """
   The record of a host's function that passes a limit: its size, or the most
   there can be when it was not all looked at, and no `excess`.
   """
   @spec over_limit(t() | :too_large) :: t()
-  def over_limit(:too_large), do: {@tag, @most, 0, []}
+  def over_limit(:too_large), do: unmeasured()
   def over_limit({@tag, size, _excess, parts}), do: {@tag, size, 0, parts}
 
   @doc """
@@ -138,8 +141,8 @@ defmodule Lua.VM.FunctionSize do
 
       nil ->
         case walk([term], left, 0, 0, 0, 0) do
-          :too_large ->
-            {:too_large, walked + left}
+          {:too_large, after_term, pending} ->
+            {:too_large, walked + left - max(after_term, 0) + pending}
 
           {after_term, words, total, largest, excess} ->
             terms = left - after_term
@@ -177,7 +180,9 @@ defmodule Lua.VM.FunctionSize do
 
   defp find([], _term), do: nil
 
-  defp walk(_stack, left, _words, _total, _largest, _excess) when left < 0, do: :too_large
+  # A walk that gives up says what was left and how much it had unpacked and not
+  # yet looked at, which is work too.
+  defp walk(stack, left, _words, _total, _largest, _excess) when left < 0, do: {:too_large, left, length(stack)}
   defp walk([], left, words, total, largest, excess), do: {left, words, total, largest, excess}
 
   defp walk([fun | stack], left, words, total, largest, excess) when is_function(fun) do
@@ -197,8 +202,8 @@ defmodule Lua.VM.FunctionSize do
   end
 
   # A tuple or map too wide for what is left is refused before it is unpacked.
-  defp walk([tuple | _stack], left, _words, _total, _largest, _excess) when is_tuple(tuple) and tuple_size(tuple) > left,
-    do: :too_large
+  defp walk([tuple | _] = stack, left, _words, _total, _largest, _excess)
+       when is_tuple(tuple) and tuple_size(tuple) > left, do: {:too_large, left, length(stack)}
 
   defp walk([tuple | stack], left, words, total, largest, excess) when is_tuple(tuple) do
     stack = Tuple.to_list(tuple) ++ stack
@@ -213,8 +218,8 @@ defmodule Lua.VM.FunctionSize do
       walk([fields | stack], left - 1, words, total, largest, excess)
     else
       case walk([fields], left - 1, 0, 0, 0, 0) do
-        :too_large ->
-          :too_large
+        {:too_large, left, pending} ->
+          {:too_large, left, pending + length(stack)}
 
         {left, inner_words, inner_total, _largest, _excess} ->
           walk(stack, left, words + inner_words + inner_total, total, largest, excess)
@@ -222,8 +227,8 @@ defmodule Lua.VM.FunctionSize do
     end
   end
 
-  defp walk([map | _stack], left, _words, _total, _largest, _excess) when is_map(map) and map_size(map) > left,
-    do: :too_large
+  defp walk([map | _] = stack, left, _words, _total, _largest, _excess) when is_map(map) and map_size(map) > left,
+    do: {:too_large, left, length(stack)}
 
   defp walk([map | stack], left, words, total, largest, excess) when is_map(map) do
     stack = :maps.fold(fn key, value, stack -> [key, value | stack] end, stack, map)
