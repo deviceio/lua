@@ -448,3 +448,19 @@ tr.is-hovered .lua-row-line {
   font-weight: 600;
 }
 
+
+/* The memory page's heap colors. The text ones are darker on the light theme. */
+:root {
+  --gc-old: #7f9cf5;
+  --gc-young: #f6b73c;
+  --gc-dead: #ff6b7a;
+  --gc-old-text: #3b55b8;
+  --gc-young-text: #8a5a00;
+  --gc-dead-text: #b3202f;
+}
+
+[data-theme="dark"] {
+  --gc-old-text: #9db3ff;
+  --gc-young-text: #f6b73c;
+  --gc-dead-text: #ff8a96;
+}

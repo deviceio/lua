@@ -461,14 +461,14 @@ const ShareSnippet = {
   mounted() {
     this.el.addEventListener("click", async (e) => {
       e.preventDefault()
-      const textarea = document.getElementById("lua-source")
+      const textarea = document.getElementById(this.el.dataset.shareSource || "lua-source")
       if (!textarea) return
       const label = this.el.querySelector("[data-share-label]")
       const original = label ? label.textContent : null
       try {
         const encoded = await gzipBase64Url(textarea.value || "")
         const url = new URL(window.location.href)
-        url.pathname = "/playground"
+        url.pathname = this.el.dataset.sharePath || "/playground"
         url.search = "?source=" + encoded
         const shareUrl = url.toString()
         if (navigator.clipboard && window.isSecureContext) {

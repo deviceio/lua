@@ -13,7 +13,10 @@
     <%!-- Primary SEO --%>
     <meta
       name="description"
-      content="An Elixir-native Lua 5.3 VM for embedding untrusted code: AI agent tools, user-supplied formulas, per-tenant plugins. Zero NIFs, zero shelling out, every opcode auditable."
+      content={
+        assigns[:page_description] ||
+          "An Elixir-native Lua 5.3 VM for embedding untrusted code: AI agent tools, user-supplied formulas, per-tenant plugins. Zero NIFs, zero shelling out, every opcode auditable."
+      }
     />
     <meta name="theme-color" content="#0d0d12" />
 
@@ -29,7 +32,10 @@
     />
     <meta
       property="og:description"
-      content="Embed untrusted Lua in your Elixir app: AI agent tools, user formulas, per-tenant plugins. Pure BEAM, sandboxed by default, zero NIFs."
+      content={
+        assigns[:page_description] ||
+          "Embed untrusted Lua in your Elixir app: AI agent tools, user formulas, per-tenant plugins. Pure BEAM, sandboxed by default, zero NIFs."
+      }
     />
     <meta property="og:image" content={url(~p"/images/og.png")} />
     <meta property="og:image:type" content="image/png" />
@@ -52,7 +58,10 @@
     />
     <meta
       name="twitter:description"
-      content="Embed untrusted Lua in your Elixir app: AI agent tools, user formulas, per-tenant plugins. Pure BEAM, sandboxed by default, zero NIFs."
+      content={
+        assigns[:page_description] ||
+          "Embed untrusted Lua in your Elixir app: AI agent tools, user formulas, per-tenant plugins. Pure BEAM, sandboxed by default, zero NIFs."
+      }
     />
     <meta name="twitter:image" content={url(~p"/images/og.png")} />
     <meta

@@ -3,8 +3,8 @@ defmodule DemoWeb.PlaygroundLive do
 
   import DemoWeb.BytecodeComponents
   alias Website.LuaSandbox
+  alias Website.SharedSource
 
-  @max_shared_bytes 20_000
   @lua_timeout_ms 1_500
 
   @impl true
@@ -58,7 +58,7 @@ defmodule DemoWeb.PlaygroundLive do
         end
 
       Map.has_key?(params, "source") ->
-        case decode_shared_source(params["source"]) do
+        case SharedSource.decode(params["source"]) do
           {:ok, source} ->
             {:noreply,
              socket
@@ -80,26 +80,6 @@ defmodule DemoWeb.PlaygroundLive do
       true ->
         {:noreply, push_patch(socket, to: ~p"/playground/#{default_example_id()}", replace: true)}
     end
-  end
-
-  defp decode_shared_source(encoded) when is_binary(encoded) do
-    with {:ok, gzipped} <- Base.url_decode64(encoded, padding: false),
-         {:ok, source} <- safe_gunzip(gzipped),
-         true <- byte_size(source) <= @max_shared_bytes do
-      {:ok, source}
-    else
-      _ -> :error
-    end
-  end
-
-  defp decode_shared_source(_), do: :error
-
-  defp safe_gunzip(bin) do
-    {:ok, :zlib.gunzip(bin)}
-  rescue
-    _ -> :error
-  catch
-    _, _ -> :error
   end
 
   @impl true
