@@ -164,8 +164,10 @@ defmodule GCMutants do
   end
 
   defp copy_project do
-    copy = Path.join(System.tmp_dir!(), "gc_mutants_#{System.unique_integer([:positive])}")
-    File.mkdir_p!(copy)
+    # Shards run side by side, each in its own OS process. mkdir! refuses a
+    # directory that already exists, so none can share or delete another's.
+    copy = Path.join(System.tmp_dir!(), "gc_mutants_#{System.pid()}_#{System.os_time()}")
+    File.mkdir!(copy)
 
     for entry <- ~w(.formatter.exs mix.exs mix.lock README.md guides config lib priv tasks test deps _build),
         File.exists?(entry) do
