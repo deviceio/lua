@@ -9,8 +9,9 @@ is allowed to *consume*":
    script can call (filesystem, OS, module loading, …).
 2. **Resource limits** — bounds on a single script's allocations and
    recursion, enforced inside the VM.
-3. **Host-level isolation** — wall-clock time and total memory, which the
-   VM cannot enforce on its own and which are *your* responsibility.
+3. **Host-level isolation** — hard limits on wall-clock time and total
+   memory, which the VM cannot enforce on its own and which are *your*
+   responsibility.
 
 This guide covers all three.
 
