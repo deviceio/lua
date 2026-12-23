@@ -43,10 +43,16 @@ defmodule Website.LuaSandbox do
   # refusal deterministic. See the moduledoc for why the order matters.
   @lua_max_string_bytes 16 * 1024 * 1024
 
+  # What a listing may hold. A page keeps it for as long as it is open, and
+  # every instruction becomes a table row, so it is far smaller than what a
+  # script within the source limit compiles to.
+  @max_listed_blocks 50
+  @max_listed_instructions 500
+
   # What one run may hand back as text: its printed output, and separately
-  # its returned values.
+  # its returned values. The page keeps both for as long as it is open.
   @max_output_lines 5_000
-  @max_output_bytes 1_000_000
+  @max_output_bytes 100_000
 
   @doc """
   Returns the version of the `:lua` package this site is built against,
@@ -405,12 +411,24 @@ defmodule Website.LuaSandbox do
         instructions: [
           %{pc: 0, line: nil, op: :load_env, args: [0], pretty: "load_env r0"},
           ...
-        ]
+        ],
+        omitted: 0
       }
+
+  The listing stops after #{@max_listed_instructions} instructions in all and #{@max_listed_blocks} blocks. `omitted` is
+  how many of a block's instructions were left out.
   """
   def disassemble(%Prototype{} = proto) do
     {blocks, _} = walk_proto(proto, "main chunk", 0, [])
-    Enum.reverse(blocks)
+
+    blocks
+    |> Enum.reverse()
+    |> Enum.take(@max_listed_blocks)
+    |> Enum.map_reduce(@max_listed_instructions, fn block, budget ->
+      {kept, dropped} = Enum.split(block.instructions, budget)
+      {%{block | instructions: kept, omitted: length(dropped)}, budget - length(kept)}
+    end)
+    |> elem(0)
   end
 
   defp walk_proto(%Prototype{} = proto, name, next_index, acc) do
@@ -438,7 +456,8 @@ defmodule Website.LuaSandbox do
       upvalue_count: length(proto.upvalue_descriptors),
       source: proto.source,
       lines: proto.lines,
-      instructions: instrs
+      instructions: instrs,
+      omitted: 0
     }
 
     acc = [block | acc]
