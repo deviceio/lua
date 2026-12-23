@@ -539,7 +539,7 @@ defmodule Lua.VM.Executor do
 
   @doc false
   @spec dispatcher_coerce_numeric_for_controls(term(), term(), term(), State.t()) ::
-          {number(), number(), number()}
+          {Lua.lua_number(), Lua.lua_number(), Lua.lua_number()}
   def dispatcher_coerce_numeric_for_controls(init, limit, step, state) do
     coerce_numeric_for_controls(init, limit, step, state)
   end

@@ -1522,6 +1522,8 @@ defmodule Lua.VM.Stdlib.String do
   defp string_packsize([other | _], _state), do: raise_string_expected(1, "packsize", other)
   defp string_packsize([], _state), do: raise_arg_expected(1, "packsize")
 
+  @spec no_integer_representation!(String.t()) :: no_return()
+  @spec no_integer_representation!(String.t(), pos_integer() | nil) :: no_return()
   defp no_integer_representation!(function_name, arg_num \\ nil) do
     opts = [function_name: function_name, details: "number has no integer representation"]
     raise ArgumentError, if(arg_num, do: [arg_num: arg_num] ++ opts, else: opts)
