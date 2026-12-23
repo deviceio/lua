@@ -1579,7 +1579,7 @@ defmodule Lua.Parser do
   end
 
   defp convert_lexer_error({:decimal_escape_too_large, pos, near}, _code) do
-    Error.new(:invalid_syntax, "decimal escape too large near '#{near}'", pos,
+    Error.new(:invalid_syntax, "decimal escape too large near '#{escape_invalid(near, "")}'", pos,
       suggestion: "A decimal escape \\ddd must be between \\0 and \\255."
     )
   end
@@ -1608,6 +1608,14 @@ defmodule Lua.Parser do
   defp convert_lexer_error(other, _code) do
     Error.new(:lexer_error, "Lexer error: #{inspect(other)}", nil)
   end
+
+  # Quoted source text can hold any bytes, but a message has to be valid
+  # UTF-8: each byte that is not part of a character is written as `\ddd`.
+  defp escape_invalid(<<char::utf8, rest::binary>>, acc), do: escape_invalid(rest, <<acc::binary, char::utf8>>)
+
+  defp escape_invalid(<<byte, rest::binary>>, acc), do: escape_invalid(rest, <<acc::binary, ?\\, "#{byte}">>)
+
+  defp escape_invalid(<<>>, acc), do: acc
 
   defp codepoint_hex(cp) do
     cp |> Integer.to_string(16) |> String.upcase() |> String.pad_leading(4, "0")

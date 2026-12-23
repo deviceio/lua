@@ -57,10 +57,8 @@ defmodule Lua.AST.PrettyPrinter do
   end
 
   # Block
-  defp do_print(%Block{stmts: stmts}, level, indent_size) do
-    stmts
-    |> Enum.map_join("\n", &do_print(&1, level, indent_size))
-    |> Kernel.<>("\n")
+  defp do_print(%Block{} = block, level, indent_size) do
+    print_block_body(block, level, indent_size)
   end
 
   # Expressions
@@ -134,28 +132,28 @@ defmodule Lua.AST.PrettyPrinter do
   end
 
   defp do_print(%Expr.Call{func: func, args: args}, level, indent_size) do
-    func_str = do_print(func, level, indent_size)
+    func_str = print_prefix(func, level, indent_size)
     args_str = Enum.map_join(args, ", ", &do_print(&1, level, indent_size))
 
     "#{func_str}(#{args_str})"
   end
 
   defp do_print(%Expr.MethodCall{object: obj, method: method, args: args}, level, indent_size) do
-    obj_str = do_print(obj, level, indent_size)
+    obj_str = print_prefix(obj, level, indent_size)
     args_str = Enum.map_join(args, ", ", &do_print(&1, level, indent_size))
 
     "#{obj_str}:#{method}(#{args_str})"
   end
 
   defp do_print(%Expr.Index{table: table, key: key}, level, indent_size) do
-    table_str = do_print(table, level, indent_size)
+    table_str = print_prefix(table, level, indent_size)
     key_str = do_print(key, level, indent_size)
 
     "#{table_str}[#{key_str}]"
   end
 
   defp do_print(%Expr.Property{table: table, field: field}, level, indent_size) do
-    table_str = do_print(table, level, indent_size)
+    table_str = print_prefix(table, level, indent_size)
     "#{table_str}.#{field}"
   end
 
@@ -357,10 +355,50 @@ defmodule Lua.AST.PrettyPrinter do
     String.duplicate(" ", level * indent_size)
   end
 
-  defp print_block_body(%Block{stmts: stmts}, level, indent_size) do
-    stmts
-    |> Enum.map_join("\n", &do_print(&1, level, indent_size))
-    |> Kernel.<>("\n")
+  defp print_block_body(%Block{stmts: []}, _level, _indent_size), do: "\n"
+
+  defp print_block_body(%Block{stmts: [first | rest]}, level, indent_size) do
+    following = Enum.map(rest, &print_following_stmt(&1, level, indent_size))
+
+    Enum.join([do_print(first, level, indent_size) | following], "\n") <> "\n"
+  end
+
+  # A statement that opens with "(" would otherwise be read as a call on the
+  # expression that ends the statement before it. The ";" goes ahead of any
+  # leading comments, which the parser drops if a ";" follows them.
+  defp print_following_stmt(stmt, level, indent_size) do
+    printed = do_print(stmt, level, indent_size)
+
+    if opens_with_paren?(stmt) do
+      "#{indent(level, indent_size)};\n#{printed}"
+    else
+      printed
+    end
+  end
+
+  defp opens_with_paren?(%Statement.CallStmt{call: call}), do: opens_with_paren?(call)
+  defp opens_with_paren?(%Statement.Assign{targets: [target | _]}), do: opens_with_paren?(target)
+  defp opens_with_paren?(%Expr.Call{func: func}), do: prefix_opens_with_paren?(func)
+  defp opens_with_paren?(%Expr.MethodCall{object: object}), do: prefix_opens_with_paren?(object)
+  defp opens_with_paren?(%Expr.Index{table: table}), do: prefix_opens_with_paren?(table)
+  defp opens_with_paren?(%Expr.Property{table: table}), do: prefix_opens_with_paren?(table)
+  defp opens_with_paren?(_node), do: false
+
+  defp prefix_opens_with_paren?(%Expr.Paren{}), do: true
+  defp prefix_opens_with_paren?(expr), do: not prefix_expression?(expr) or opens_with_paren?(expr)
+
+  # Lua 5.3 §3.4.10: calls, indexing and method calls apply only to a name or
+  # a parenthesised expression, and to what those suffixes produce.
+  defp prefix_expression?(%struct{}) do
+    struct in [Expr.Var, Expr.Paren, Expr.Call, Expr.MethodCall, Expr.Index, Expr.Property]
+  end
+
+  defp print_prefix(expr, level, indent_size) do
+    if prefix_expression?(expr) do
+      do_print(expr, level, indent_size)
+    else
+      "(#{do_print(expr, level, indent_size)})"
+    end
   end
 
   # Add parentheses when needed for operator precedence
