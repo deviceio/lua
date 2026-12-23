@@ -383,15 +383,20 @@ defmodule Lua.VM.GCTest do
     # filed under, so these two get one key and one mark.
     test "functions filed under one key are each traced" do
       {[a, b], lua} = Lua.eval!(Lua.new(), "return {v = 1}, {v = 2}", decode: false)
-      hold = fn kind, deep -> fn -> {kind, deep} end end
-      one = hold.(:same, [[[Lua.unwrap(a)]]])
-      two = hold.(:same, [[[Lua.unwrap(b)]]])
-      assert GC.function_mark(one) == GC.function_mark(two)
+      hold = fn x, y -> fn -> {x, y} end end
+      deep_a = [[[Lua.unwrap(a)]]]
+      deep_b = [[[Lua.unwrap(b)]]]
 
-      lua = Lua.put_private(lua, :funs, [one, two])
+      # Each pair has one capture in common, in one order and then the other, so
+      # that whichever comes first the second capture still has to be looked at.
+      for [one, two] <- [
+            [hold.(:same, deep_a), hold.(:same, deep_b)],
+            [hold.(deep_a, :same), hold.(deep_b, :same)]
+          ],
+          mode <- [:minor, :major] do
+        assert GC.function_mark(one) == GC.function_mark(two)
+        collected = lua |> Lua.put_private(:funs, [one, two]) |> Lua.gc(mode: mode)
 
-      for mode <- [:minor, :major] do
-        collected = Lua.gc(lua, mode: mode)
         assert Lua.decode!(collected, a) == [{"v", 1}]
         assert Lua.decode!(collected, b) == [{"v", 2}]
       end
