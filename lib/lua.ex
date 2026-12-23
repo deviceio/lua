@@ -1466,9 +1466,23 @@ defmodule Lua do
   A long-lived state that keeps running code grows without bound unless it
   is collected. `Lua.new(gc: :auto)` collects between evaluations for you;
   this is the manual lever, for a state left at `:manual` or for choosing
-  when a collection happens. Calling it after every evaluation is cheap: by
-  default it does nothing until enough new objects have been allocated, and
-  then usually traces only the objects created since the previous collection.
+  when a collection happens.
+
+  ## What it costs
+
+  Called in the default `:auto` mode, it does nothing until enough new objects
+  have been allocated. When it does collect, the cost is not only that of the
+  new objects: every live closure variable is scanned, and so is the whole of
+  each older table written since the previous collection. With a large live
+  heap that can make a short call many times slower. In one measurement, with
+  300,000 live closures and a call making 1,000 temporary tables, a call went
+  from 0.15 ms to 20 ms under `gc: :auto`. To collect less often, raise
+  `:gc_minor_after` and `:gc_major_pause` (see `new/1`).
+
+  A collection also needs memory for a second copy of its bookkeeping, so a
+  `:max_heap_size` limit on the process has to leave room for it. In the same
+  measurements a state of about 35 MB needed a limit of about 232 MB with
+  collection and 150 MB without.
 
   ## What you can rely on
 
@@ -1496,7 +1510,9 @@ defmodule Lua do
        `string.gmatch` iterator just reports no more matches. Do not count on
        an error to find a lost reference.
     4. Older copies of a state keep working: a collection leaves the state it
-       was given as it was.
+       was given as it was. A reference, though, means something only with the
+       state it came from, or one derived from that state. Used with an older
+       state it can silently read as another value.
     5. A callback must return the state it was given, or one derived from it.
        Returning one kept from an earlier callback or call is not supported
        and is not checked: it may raise, or silently give the script a
