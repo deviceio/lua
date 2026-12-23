@@ -8,8 +8,13 @@ defmodule Lua.Compiler.LabelIndex do
   once and asks the index instead.
   """
 
-  @typedoc "Labels grouped by name and lexical block path, ordered by position."
-  @opaque t :: %{{binary(), list()} => tuple()}
+  @typedoc """
+  Label name to a trie over the lexical block paths that declare it. A node
+  holds the labels of one block under `:labels`, ordered by position, and one
+  child node per nested block id.
+  """
+  @opaque t :: %{optional(binary()) => node_t()}
+  @typep node_t :: %{optional(:labels) => tuple(), optional(non_neg_integer()) => map()}
 
   @doc """
   Index `labels`, a list of `{name, block_path, position, value}` in ascending
@@ -19,11 +24,14 @@ defmodule Lua.Compiler.LabelIndex do
   def new(labels) do
     labels
     |> Enum.group_by(
-      fn {name, block_path, _position, _value} -> {name, block_path} end,
+      fn {name, block_path, _position, _value} -> [name | block_path] end,
       fn {_name, _block_path, position, value} -> {position, value} end
     )
-    |> Map.new(fn {key, entries} -> {key, List.to_tuple(entries)} end)
+    |> Enum.reduce(%{}, fn {path, entries}, index -> put_block(index, path, List.to_tuple(entries)) end)
   end
+
+  defp put_block(node, [], entries), do: Map.put(node, :labels, entries)
+  defp put_block(node, [key | path], entries), do: Map.put(node, key, put_block(Map.get(node, key, %{}), path, entries))
 
   @doc """
   The visible label called `name` nearest after position `from`, else the
@@ -36,23 +44,35 @@ defmodule Lua.Compiler.LabelIndex do
   """
   @spec nearest(t(), binary(), list(), non_neg_integer()) :: {:ok, non_neg_integer(), term()} | :error
   def nearest(index, name, goto_path, from) do
-    {later, earlier} =
-      Enum.reduce(0..length(goto_path), {nil, nil}, fn depth, {later, earlier} ->
-        case Map.fetch(index, {name, Enum.take(goto_path, depth)}) do
-          {:ok, entries} ->
-            split = first_after(entries, from, 0, tuple_size(entries))
-            {closest_later(later, entries, split), closest_earlier(earlier, entries, split)}
-
-          :error ->
-            {later, earlier}
-        end
-      end)
-
-    case later || earlier do
-      {position, value} -> {:ok, position, value}
-      nil -> :error
+    case Map.fetch(index, name) do
+      {:ok, node} -> walk(node, goto_path, from, nil, nil)
+      :error -> :error
     end
   end
+
+  # Follows the goto's path down the trie, so one lookup costs the depth the
+  # label's declarations reach along it, not a key per prefix of the path.
+  defp walk(node, path, from, later, earlier) do
+    {later, earlier} =
+      case node do
+        %{labels: entries} ->
+          split = first_after(entries, from, 0, tuple_size(entries))
+          {closest_later(later, entries, split), closest_earlier(earlier, entries, split)}
+
+        _ ->
+          {later, earlier}
+      end
+
+    with [block | rest] <- path,
+         %{^block => child} <- node do
+      walk(child, rest, from, later, earlier)
+    else
+      _ -> found(later || earlier)
+    end
+  end
+
+  defp found({position, value}), do: {:ok, position, value}
+  defp found(nil), do: :error
 
   # Binary search for the index of the first entry positioned after `from`.
   defp first_after(_entries, _from, low, low), do: low
