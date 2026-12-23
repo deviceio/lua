@@ -24,11 +24,17 @@ defmodule Lua.RuntimeException do
       host-side API errors that don't originate from a Lua value
     * `:value`       — the raised Lua value (per §6.1), as `pcall`/`xpcall`
       would hand it back; `nil` when there is no Lua-side value
-    * `:state`       — `nil` on an exception the library raises or returns: the
-      VM state never leaves it
+    * `:state`       — `nil` on an exception the library raises or returns
     * `:line`        — line number where the error was raised
     * `:source`      — source name (filename or the default `<eval>`)
     * `:call_stack`  — list of Lua frames at failure
+
+  An exception that leaves the outermost call holds no VM state. Inside a host
+  function, an exception from a nested call that failed still holds that call's
+  heap in a hidden field, so that the script can go on with its writes.
+  `inspect/1` does not print it, but sending the exception to another process,
+  from a `Task` or to an error tracker for example, copies the whole heap. From
+  inside a host function, pass on `Exception.message/1` or `to_map/2` instead.
   """
   alias Lua.Util
   alias Lua.VM.ArgumentError
