@@ -2579,6 +2579,9 @@ defmodule Lua.VM.Dispatcher do
   # stack holds at most one frame per level of depth.
   @max_compared_depth 64
 
+  # `Lua.VM.State.deadline_stride/0`, repeated to avoid a compile-time dependency.
+  @deadline_stride 256
+
   @compile {:inline, sync: 3, sync: 4}
   defp sync(
          %{call_depth: call_depth, call_stack: recorded_stack, instruction_count: recorded} = state,
@@ -2616,13 +2619,23 @@ defmodule Lua.VM.Dispatcher do
     :maps.filter(fn reg, _cell -> reg < threshold end, open_upvalues)
   end
 
-  defp tick(%{max_instructions: :infinity}, instruction_count, _call_stack, _call_depth), do: instruction_count
+  defp tick(%{max_instructions: :infinity, deadline: :infinity}, instruction_count, _call_stack, _call_depth),
+    do: instruction_count
 
-  # Under a finite budget the common case stays inline: the struct tally is
-  # not ahead of the loop-carried one and the new tally is still under the
-  # limit, so there is no raise to build a state for.
-  defp tick(%{max_instructions: max, instruction_count: recorded}, instruction_count, _call_stack, _call_depth)
-       when recorded <= instruction_count and instruction_count + 1 < max, do: instruction_count + 1
+  # Under a finite budget or a deadline the common case stays inline: the struct
+  # tally is not ahead of the loop-carried one, the new tally is still under the
+  # limit (`:infinity` sorts above any integer) and no clock read is due, so
+  # there is no raise to build a state for.
+  defp tick(
+         %{max_instructions: max, deadline: deadline, instruction_count: recorded},
+         instruction_count,
+         _call_stack,
+         _call_depth
+       )
+       when recorded <= instruction_count and instruction_count + 1 < max and
+              (deadline == :infinity or
+                 (is_integer(deadline) and rem(instruction_count, @deadline_stride) != @deadline_stride - 1)),
+       do: instruction_count + 1
 
   defp tick(state, instruction_count, call_stack, call_depth) do
     State.tick!(sync(state, call_stack, call_depth), instruction_count)

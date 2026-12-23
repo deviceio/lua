@@ -212,6 +212,8 @@ defmodule Lua.VM.Executor do
   # every bad-argument check threading state into its raise. Innermost
   # annotation wins — see `annotate_frame_state/2`.
   def call_function_uncharged({:native_func, fun}, args, state) do
+    state = check_deadline(state)
+
     case fun.(args, state) do
       {results, %State{} = new_state} when is_list(results) ->
         {results, new_state}
@@ -224,8 +226,11 @@ defmodule Lua.VM.Executor do
   end
 
   # No release on raise: the trapping pcall restores `call_depth` from its entry state.
-  defp charge_and_call(function, args, %State{max_instructions: :infinity, max_call_depth: :infinity} = state),
-    do: call_function_uncharged(function, args, state)
+  defp charge_and_call(
+         function,
+         args,
+         %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
+       ), do: call_function_uncharged(function, args, state)
 
   defp charge_and_call(function, args, %State{call_depth: depth} = state) do
     {results, new_state} = call_function_uncharged(function, args, State.charge_call!(state))
@@ -1539,7 +1544,7 @@ defmodule Lua.VM.Executor do
         # Carry the tally into the native callback so a callback that
         # re-enters Lua (pcall, a sort comparator, a gsub function) keeps
         # accumulating against the same budget instead of restarting it.
-        state = stamp_tally(state, instruction_count)
+        state = state |> stamp_tally(instruction_count) |> check_deadline()
 
         {results, state} =
           try do
@@ -3057,13 +3062,25 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  # Under a finite budget the tick also stamps the tally into the struct, so
-  # work charged behind a bridge is folded back in (see `State.tick!/2`).
-  @compile {:inline, tick: 2, stamp_tally: 2}
-  defp tick(%State{max_instructions: :infinity} = state, instruction_count), do: {state, instruction_count}
+  # Run before every native function, so none starts once the deadline has
+  # passed. Inlined so a state with no deadline pays no call for it.
+  @compile {:inline, check_deadline: 1}
+  defp check_deadline(%State{deadline: :infinity} = state), do: state
+  defp check_deadline(state), do: State.check_deadline!(state)
 
-  defp tick(%State{max_instructions: max, instruction_count: recorded} = state, instruction_count)
-       when recorded <= instruction_count and instruction_count + 1 < max do
+  # `Lua.VM.State.deadline_stride/0`, repeated to avoid a compile-time dependency.
+  @deadline_stride 256
+
+  # Under a finite budget or a deadline the tick also stamps the tally into the
+  # struct, so work charged behind a bridge is folded back in (see `State.tick!/2`).
+  @compile {:inline, tick: 2, stamp_tally: 2}
+  defp tick(%State{max_instructions: :infinity, deadline: :infinity} = state, instruction_count),
+    do: {state, instruction_count}
+
+  defp tick(%State{max_instructions: max, deadline: deadline, instruction_count: recorded} = state, instruction_count)
+       when recorded <= instruction_count and instruction_count + 1 < max and
+              (deadline == :infinity or
+                 (is_integer(deadline) and rem(instruction_count, @deadline_stride) != @deadline_stride - 1)) do
     instruction_count = instruction_count + 1
     {%{state | instruction_count: instruction_count}, instruction_count}
   end
@@ -3301,6 +3318,7 @@ defmodule Lua.VM.Executor do
   defp call_value({:native_func, fun}, args, proto, state, line, _hops) do
     # Same source-position bridge as the `:call` opcode's native dispatch.
     # Used by `for` loop iteration when the iterator is native.
+    state = check_deadline(state)
     prev_pos = Process.get(@position_key, @unset)
     set_position(line, proto.source)
 
