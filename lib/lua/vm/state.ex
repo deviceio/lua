@@ -108,7 +108,7 @@ defmodule Lua.VM.State do
           gc_young_from: non_neg_integer(),
           gc_remembered: %{optional(non_neg_integer()) => true},
           gc: %{
-            old_cells: %{optional(reference()) => term()},
+            old_cells: %{optional(reference()) => true},
             userdata_from: non_neg_integer(),
             major_at: non_neg_integer()
           },

@@ -245,6 +245,43 @@ defmodule Lua.VM.GCTest do
     end
   end
 
+  describe "memory held by dropped values" do
+    @dropped """
+    local big = string.rep("x", 5000000)
+    function drop() big = nil end
+    function peek() return big end
+    """
+
+    # Bytes, not object counts: the term encoding copies every binary the state still reaches.
+    defp held_bytes(%Lua{state: state}), do: byte_size(:erlang.term_to_binary(state))
+
+    for mode <- [:minor, :major] do
+      test "a closure variable set to nil after a #{mode} collection releases its old value" do
+        {_, lua} = Lua.eval!(Lua.new(), @dropped)
+        lua = Lua.gc(lua, mode: unquote(mode))
+        assert held_bytes(lua) > 5_000_000
+
+        {_, lua} = Lua.eval!(lua, "drop()")
+        assert held_bytes(lua) < 1_000_000
+        assert held_bytes(Lua.gc(lua)) < 1_000_000
+      end
+    end
+
+    test "a value replaced inside gc_reentrant/2 is released" do
+      host = fn _args, lua ->
+        Lua.gc_reentrant(lua, fn lua ->
+          {:ok, results, lua} = Lua.call_function(lua, [:drop], [])
+          {results, lua}
+        end)
+      end
+
+      {_, lua} = Lua.eval!(Lua.set!(Lua.new(), [:host], host), @dropped)
+      {_, lua} = Lua.eval!(lua, "host()")
+
+      assert held_bytes(lua) < 1_000_000
+    end
+  end
+
   describe "roots" do
     test "a Lua.set! callback keeps the tables it captured alive" do
       {[t], lua} = Lua.eval!(Lua.new(), "return {x = 1}", decode: false)

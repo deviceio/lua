@@ -102,7 +102,7 @@ defmodule Lua.VM.GC do
       state
       | gc_young_from: state.table_next_id,
         gc_remembered: %{},
-        gc: %{gc | old_cells: state.upvalue_cells, userdata_from: state.userdata_next_id}
+        gc: %{gc | old_cells: cell_set(state.upvalue_cells), userdata_from: state.userdata_next_id}
     }
   end
 
@@ -125,6 +125,10 @@ defmodule Lua.VM.GC do
       (map_size(state.upvalue_cells) - map_size(gc.old_cells)) +
       (state.userdata_next_id - gc.userdata_from)
   end
+
+  # `old_cells` records only which cells are old. Keeping their values as well would
+  # hold each one until the next collection, after the script had dropped it.
+  defp cell_set(cells), do: :maps.map(fn _ref, _value -> true end, cells)
 
   defp heap_size(state), do: map_size(state.tables) + map_size(state.upvalue_cells) + map_size(state.userdata)
 
@@ -164,7 +168,7 @@ defmodule Lua.VM.GC do
         userdata: Map.drop(state.userdata, dead_userdata),
         gc_young_from: state.table_next_id,
         gc_remembered: %{},
-        gc: %{gc | old_cells: Map.merge(gc.old_cells, cells), userdata_from: state.userdata_next_id}
+        gc: %{gc | old_cells: Map.merge(gc.old_cells, cell_set(cells)), userdata_from: state.userdata_next_id}
     }
   end
 
@@ -180,7 +184,7 @@ defmodule Lua.VM.GC do
         gc_young_from: state.table_next_id,
         gc_remembered: %{},
         gc: %{
-          old_cells: cells,
+          old_cells: cell_set(cells),
           userdata_from: state.userdata_next_id,
           major_at: max(2 * live, live + @minor_after)
         }
