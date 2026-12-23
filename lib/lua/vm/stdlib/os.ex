@@ -24,12 +24,11 @@ defmodule Lua.VM.Stdlib.Os do
 
   @behaviour Lua.VM.Stdlib.Library
 
-  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
+  import Lua.VM.Special, only: [is_special: 1]
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
-  alias Lua.VM.Special
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Util
   alias Lua.VM.Value
@@ -75,12 +74,12 @@ defmodule Lua.VM.Stdlib.Os do
     {[difference(t2, t1)], state}
   end
 
-  defp os_difftime([t2, t1 | _], state) when is_lua_number(t2) and is_lua_number(t1) do
-    {[Special.sub(Special.to_float(t2), Special.to_float(t1))], state}
-  end
+  # PUC-Lua reads both times as integers, so infinity and NaN are refused.
+  defp os_difftime([t2 | _], _state) when is_special(t2), do: not_a_time!(1)
+  defp os_difftime([_, t1 | _], _state) when is_special(t1), do: not_a_time!(2)
 
-  defp os_difftime([t2 | _], state) when is_lua_number(t2) do
-    {[Special.to_float(t2)], state}
+  defp os_difftime([t2 | _], state) when is_number(t2) do
+    {[t2 / 1], state}
   end
 
   defp os_difftime([t2 | _], _state) do
@@ -92,6 +91,13 @@ defmodule Lua.VM.Stdlib.Os do
   end
 
   # A float difference past the float range has no BEAM representation.
+  defp not_a_time!(arg_num) do
+    raise ArgumentError,
+      function_name: "os.difftime",
+      arg_num: arg_num,
+      details: "number has no integer representation"
+  end
+
   defp difference(t2, t1) do
     (t2 - t1) / 1
   rescue

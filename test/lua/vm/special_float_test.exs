@@ -229,6 +229,8 @@ defmodule Lua.VM.SpecialFloatTest do
             "select(P, 1)",
             "utf8.char(P)",
             "os.date('%Y', P)",
+            "os.difftime(P, 1)",
+            "os.difftime(1, N)",
             "error('x', P)",
             "tonumber('10', P)",
             "string.rep('x', N)"
@@ -239,10 +241,9 @@ defmodule Lua.VM.SpecialFloatTest do
       end
     end
 
-    test "tonumber, rawequal and os.difftime" do
+    test "tonumber and rawequal" do
       assert eval("tonumber(P), tonumber(M), tonumber('1e999')") == [:inf, :neg_inf, :inf]
       assert eval("rawequal(P, P), rawequal(N, N), rawequal(P, M)") == [true, false, false]
-      assert eval("os.difftime(P, 1), os.difftime(1, P), os.difftime(M)") == [:inf, :neg_inf, :neg_inf]
     end
   end
 

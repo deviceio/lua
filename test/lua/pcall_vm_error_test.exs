@@ -101,6 +101,7 @@ defmodule Lua.PcallVMErrorTest do
 
   describe "pcall over an error raised by the standard library" do
     for {expression, expected} <- [
+          {"os.difftime(1e308, -1e308)", "bad argument #1 to 'os.difftime'"},
           {"('x'):find('[')", "malformed pattern (missing ']')"},
           {"string.match('hello world', '[^]?')", "malformed pattern (missing ']')"},
           {"string.gmatch('a', '[')()", "malformed pattern (missing ']')"},
