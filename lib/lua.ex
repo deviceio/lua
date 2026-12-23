@@ -1599,12 +1599,17 @@ defmodule Lua do
   def gc(%__MODULE__{state: state} = lua, opts \\ []) do
     opts = Keyword.validate!(opts, keep: [], mode: :auto)
     mode = Keyword.fetch!(opts, :mode)
+    keep = Keyword.fetch!(opts, :keep)
+
+    if not is_list(keep) do
+      raise ArgumentError, ":keep must be a list, got: #{inspect(keep)}"
+    end
 
     if mode not in [:auto, :minor, :major] do
       raise ArgumentError, ":mode must be :auto, :minor or :major, got: #{inspect(mode)}"
     end
 
-    %{lua | state: GC.collect(state, Keyword.fetch!(opts, :keep), mode)}
+    %{lua | state: GC.collect(state, keep, mode)}
   end
 
   # Note: These functions are called from load_api and always go through set!/3's

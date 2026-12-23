@@ -462,6 +462,12 @@ defmodule Lua.VM.GCTest do
     assert Lua.decode!(lua, t) == [{"answer", 42}]
   end
 
+  test "rejects a :keep that is not a list" do
+    {[t], lua} = Lua.eval!(Lua.new(), "return {}", decode: false)
+
+    assert_raise ArgumentError, ~r/:keep must be a list/, fn -> Lua.gc(lua, keep: t) end
+  end
+
   describe "refuses to run while Lua frames are active" do
     # A script sees only the generic text of a host exception, and a collection that
     # wrongly runs can make the script fail for another reason. So the callback reports
