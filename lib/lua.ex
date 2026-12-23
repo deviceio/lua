@@ -607,7 +607,7 @@ defmodule Lua do
   end
 
   def set!(%__MODULE__{} = lua, keys, func) when is_function(func, 1) or is_function(func, 2) do
-    keys = keys |> List.wrap() |> to_lua_path()
+    keys = keys |> List.wrap() |> to_writable_path!()
     {function_name, scope} = List.pop_at(keys, -1)
 
     wrapped = wrap_callback(func, function_name, scope)
@@ -619,7 +619,7 @@ defmodule Lua do
   end
 
   def set!(%__MODULE__{} = lua, keys, value) do
-    keys = keys |> List.wrap() |> to_lua_path()
+    keys = keys |> List.wrap() |> to_writable_path!()
     value = Display.unwrap(value)
     {function_name, scope} = List.pop_at(keys, -1)
 
@@ -2028,16 +2028,23 @@ defmodule Lua do
   defp callback_label([], function_name), do: "#{function_name}()"
   defp callback_label(scope, function_name), do: "#{Enum.join(scope, ".")}.#{function_name}()"
 
-  # The first element of a path is always a global's name. Below it, :inf and
-  # :neg_inf are numbers and NaN is no key at all, as in encode!/2.
+  # The first element of a path is always a global's name. Below it, :inf,
+  # :neg_inf and :nan are numbers. No table holds a NaN key, so reading one
+  # finds nothing and only writing it is refused.
+  @compile {:inline, to_writable_path!: 1}
+  defp to_writable_path!(keys) do
+    path = to_lua_path(keys)
+    if :lists.member(:nan, path), do: raise(Lua.RuntimeException, "table index is NaN")
+    path
+  end
+
   defp to_lua_path([]), do: []
   defp to_lua_path([root | keys]), do: [to_name(root) | Enum.map(keys, &to_lua_key/1)]
 
   defp to_name(name) when is_atom(name), do: Atom.to_string(name)
   defp to_name(name), do: name
 
-  defp to_lua_key(key) when key in [:inf, :neg_inf], do: key
-  defp to_lua_key(:nan), do: raise(Lua.RuntimeException, "table index is NaN")
+  defp to_lua_key(key) when key in [:inf, :neg_inf, :nan], do: key
   defp to_lua_key(key) when is_atom(key), do: Atom.to_string(key)
   defp to_lua_key(key), do: key
 end

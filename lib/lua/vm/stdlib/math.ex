@@ -149,8 +149,16 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.atan(y [, x])
-  defp math_atan([y], state) when is_lua_number(y) do
+  defp math_atan([y], state) when is_number(y) do
+    {[:math.atan(y / 1)], state}
+  end
+
+  defp math_atan([y], state) when is_special(y) do
     {[atan(y, 1)], state}
+  end
+
+  defp math_atan([y, x], state) when is_number(y) and is_number(x) do
+    {[:math.atan2(y / 1, x / 1)], state}
   end
 
   defp math_atan([y, x], state) when is_lua_number(y) and is_lua_number(x) do
@@ -201,8 +209,12 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.cos(x)
-  defp math_cos([x], state) when is_lua_number(x) do
-    {[trig(&:math.cos/1, x)], state}
+  defp math_cos([x], state) when is_number(x) do
+    {[:math.cos(x / 1)], state}
+  end
+
+  defp math_cos([x], state) when is_special(x) do
+    {[:nan], state}
   end
 
   defp math_cos([x | _], _state) do
@@ -539,8 +551,12 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.sin(x)
-  defp math_sin([x], state) when is_lua_number(x) do
-    {[trig(&:math.sin/1, x)], state}
+  defp math_sin([x], state) when is_number(x) do
+    {[:math.sin(x / 1)], state}
+  end
+
+  defp math_sin([x], state) when is_special(x) do
+    {[:nan], state}
   end
 
   defp math_sin([x | _], _state) do
@@ -573,8 +589,12 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # math.tan(x)
-  defp math_tan([x], state) when is_lua_number(x) do
-    {[trig(&:math.tan/1, x)], state}
+  defp math_tan([x], state) when is_number(x) do
+    {[:math.tan(x / 1)], state}
+  end
+
+  defp math_tan([x], state) when is_special(x) do
+    {[:nan], state}
   end
 
   defp math_tan([x | _], _state) do
@@ -727,11 +747,8 @@ defmodule Lua.VM.Stdlib.Math do
   defp asin(x) when is_number(x) and x >= -1 and x <= 1, do: :math.asin(x / 1)
   defp asin(_), do: :nan
 
-  defp trig(fun, x) when is_number(x), do: fun.(x / 1)
-  defp trig(_fun, _x), do: :nan
-
-  # `atan2`, where an infinity counts as a unit step along its axis.
-  defp atan(y, x) when is_number(y) and is_number(x), do: :math.atan2(y / 1, x / 1)
+  # `atan2` with at least one special operand, where an infinity counts as a
+  # unit step along its axis.
   defp atan(y, x) when y === :nan or x === :nan, do: :nan
 
   defp atan(y, x) when is_special(y) and is_special(x), do: :math.atan2(unit(y), unit(x))
@@ -743,30 +760,30 @@ defmodule Lua.VM.Stdlib.Math do
   defp unit(:inf), do: 1.0
   defp unit(:neg_inf), do: -1.0
 
-  defp exp(:neg_inf), do: 0.0
-  defp exp(x) when is_special(x), do: x
-
-  defp exp(x) do
+  defp exp(x) when is_number(x) do
     :math.exp(x / 1)
   rescue
     ArithmeticError -> :inf
   end
 
+  defp exp(:neg_inf), do: 0.0
+  defp exp(x), do: x
+
   defp sqrt(:inf), do: :inf
   defp sqrt(x) when is_number(x) and x >= 0, do: :math.sqrt(x / 1)
   defp sqrt(_), do: :nan
 
+  defp ln(x) when is_number(x) and x > 0, do: :math.log(x / 1)
   defp ln(:inf), do: :inf
   defp ln(x) when is_special(x), do: :nan
   defp ln(x) when x == 0, do: :neg_inf
-  defp ln(x) when x < 0, do: :nan
-  defp ln(x), do: :math.log(x / 1)
+  defp ln(_), do: :nan
 
   # C `fmod`: the remainder keeps the sign of the dividend.
+  defp float_fmod(x, y) when is_number(x) and is_number(y) and y != 0, do: :math.fmod(x / 1, y / 1)
   defp float_fmod(x, y) when x === :nan or y === :nan or x === :inf or x === :neg_inf, do: :nan
   defp float_fmod(x, y) when is_special(y), do: x * 1.0
-  defp float_fmod(_x, y) when y == 0, do: :nan
-  defp float_fmod(x, y), do: :math.fmod(x / 1, y / 1)
+  defp float_fmod(_x, _zero), do: :nan
 
   defp no_integer_representation!(function_name, arg_num) do
     raise ArgumentError,

@@ -26,6 +26,7 @@ defmodule Lua.VM.SpecialFloatTest do
           {"P * -2, M * M, P * -0.5, P / -2, P / -0.0", [:neg_inf, :inf, :neg_inf, :neg_inf, :neg_inf]},
           {"1 / P, -1 / P, 1 / M, -(0.0) / P", [0.0, -0.0, -0.0, -0.0]},
           {"-P, -M, -N", [:neg_inf, :inf, :nan]},
+          {"-(1 - 1), -(0.0), -(-0.0), -(math.mininteger)", [0, -0.0, 0.0, -9_223_372_036_854_775_808]},
           {"N + 1, N * 0, 1 - N, N / N, N // 1, N % 1, N ^ 2", List.duplicate(:nan, 7)},
           {"1e308 * 10, -1e308 * 10, 1e308 + 1e308, -1e308 - 1e308", [:inf, :neg_inf, :inf, :neg_inf]},
           {"1e308 / 0.1, -1e308 / 0.1, 1e308 // 0.1", [:inf, :neg_inf, :inf]},
@@ -325,6 +326,33 @@ defmodule Lua.VM.SpecialFloatTest do
     test "a NaN path element raises below the global name" do
       assert_raise Lua.RuntimeException, ~r/table index is NaN/, fn -> Lua.set!(Lua.new(), [:t, :nan], 1) end
       assert Lua.get!(Lua.set!(Lua.new(), [:nan], 1), [:nan]) == 1
+    end
+
+    test "reading a path with a NaN key finds nothing, as a Lua read does" do
+      lua = Lua.set!(Lua.new(), [:t], %{"nan" => 1})
+
+      assert Lua.get!(lua, [:t, :nan]) == nil
+      assert Lua.get!(lua, [:math, :nan]) == nil
+      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:math, :nan], [])
+      assert_raise Lua.RuntimeException, ~r/invalid index/, fn -> Lua.get!(lua, [:t, :nan, :x]) end
+    end
+
+    test "writing a path with a NaN key raises, a function included" do
+      for value <- [1, fn args -> args end] do
+        assert_raise Lua.RuntimeException, ~r/table index is NaN/, fn -> Lua.set!(Lua.new(), [:t, :nan], value) end
+      end
+
+      assert_raise Lua.RuntimeException, ~r/table index is NaN/, fn -> Lua.sandbox(Lua.new(), [:math, :nan]) end
+    end
+
+    test "a failed assert writes the number, not the atom" do
+      for {expression, text} <- [{"1/0", "inf"}, {"-1/0", "-inf"}, {"0/0", "nan"}] do
+        error = assert_raise Lua.RuntimeException, fn -> Lua.eval!("assert(false, #{expression})") end
+
+        assert Exception.message(error) =~ "assertion failed: #{text} "
+        assert Lua.format_exception(error) =~ "assertion failed: #{text}"
+        refute Lua.format_exception(error) =~ ":#{text}"
+      end
     end
 
     test "as_string writes expressions that evaluate back to the numbers" do

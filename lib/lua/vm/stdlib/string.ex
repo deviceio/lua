@@ -696,6 +696,9 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   # C printf pads an infinity or a NaN with spaces, whatever the `0` flag says.
+  @compile {:inline, width_flags: 2}
+  defp width_flags(flags, arg) when is_number(arg), do: flags
+
   defp width_flags(flags, arg) when (flags &&& @flag_zero) != 0 do
     if is_special(numeric_argument(arg)), do: flags &&& bnot(@flag_zero), else: flags
   end

@@ -90,7 +90,6 @@ defmodule Lua.VM.Stdlib.Os do
     raise ArgumentError.value_expected("os.difftime", 1)
   end
 
-  # A float difference past the float range has no BEAM representation.
   defp not_a_time!(arg_num) do
     raise ArgumentError,
       function_name: "os.difftime",
@@ -98,6 +97,7 @@ defmodule Lua.VM.Stdlib.Os do
       details: "number has no integer representation"
   end
 
+  # A float difference past the float range has no BEAM representation.
   defp difference(t2, t1) do
     (t2 - t1) / 1
   rescue

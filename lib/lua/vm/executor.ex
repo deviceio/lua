@@ -3982,6 +3982,9 @@ defmodule Lua.VM.Executor do
     Special.pow(na, nb)
   end
 
+  # An ordinary number is negated here, without the calls the other operands need.
+  defp safe_negate(a, _line, _source, _hint, _state) when is_number(a), do: narrow_if_integer(-a)
+
   defp safe_negate(a, line, source, hint, state) do
     case to_number(a) do
       {:ok, na} ->
