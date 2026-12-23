@@ -232,13 +232,6 @@
   ],
   "pm.lua" => [
     %{
-      lines: 236..237,
-      category: :unimplemented,
-      reason:
-        "pattern backreferences %0 and %1 inside a capture body should raise 'invalid capture index' (pattern-engine gap, not gsub replacement validation)",
-      issue: 257
-    },
-    %{
       lines: 277..277,
       category: :unimplemented,
       reason: "gsub table replacement keyed on a multi-char capture not yet implemented",
@@ -254,18 +247,6 @@
       lines: 283..283,
       category: :unimplemented,
       reason: "gsub replacement via a table __index metamethod not yet implemented",
-      issue: 257
-    },
-    %{
-      lines: 312..339,
-      category: :unimplemented,
-      reason: "%f frontier pattern not yet implemented",
-      issue: 257
-    },
-    %{
-      lines: 341..358,
-      category: :unimplemented,
-      reason: "malformed-pattern error reporting (unfinished capture, %b, %f, trailing %) not yet implemented",
       issue: 257
     }
   ],

@@ -10,7 +10,11 @@ defmodule Lua.VM.Stdlib.Pattern do
   - Sets: [abc], [^abc], [%a%d]
   - Captures: (pattern), %1-%9 backreferences
   - Balanced: %bxy
+  - Frontier: %f[set]
   - Escape: % + non-alphanumeric = literal
+
+  A malformed pattern is an error only once the matcher reaches the fault, as
+  in PUC-Lua: `find("a", "b%")` returns no match.
 
   Functions taking a VM state charge matcher steps to its `:max_instructions`
   budget. Captures per match and backtracking depth are capped as in PUC-Lua.
@@ -82,9 +86,16 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   defp find_from(subject, pos, last_start, pattern, fuel) do
     case match_pattern(subject, pos, pattern, fuel) do
-      {:match, end_pos, captures, fuel} -> {{pos + 1, end_pos, captures}, fuel}
-      fuel when is_fuel_left(fuel) -> find_from(subject, pos + 1, last_start, pattern, fuel)
-      stop -> {:nomatch, stop}
+      {:match, end_pos, captures, fuel} ->
+        if :unfinished in captures,
+          do: {:nomatch, "unfinished capture"},
+          else: {{pos + 1, end_pos, captures}, fuel}
+
+      fuel when is_fuel_left(fuel) ->
+        find_from(subject, pos + 1, last_start, pattern, fuel)
+
+      stop ->
+        {:nomatch, stop}
     end
   end
 
@@ -187,9 +198,13 @@ defmodule Lua.VM.Stdlib.Pattern do
             captures
           end
 
-        # Advance at least 1 to prevent infinite loop on empty match
-        next_pos = if end_pos == pos, do: pos + 1, else: end_pos
-        {:match, result, next_pos, end_pos, fuel}
+        if :unfinished in captures do
+          {:done, "unfinished capture"}
+        else
+          # Advance at least 1 to prevent infinite loop on empty match
+          next_pos = if end_pos == pos, do: pos + 1, else: end_pos
+          {:match, result, next_pos, end_pos, fuel}
+        end
 
       fuel when is_fuel_left(fuel) ->
         gmatch_step(subject, pos + 1, len, pattern, lastmatch, fuel)
@@ -228,7 +243,8 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   When `repl` is a function it must have arity 2 — `(args, state) -> {result, state}`
   — so callbacks that mutate Lua state (upvalues, tables) thread their
-  changes back out. String and table replacements are state-pass-through.
+  changes back out. A table replacement is `{:lookup, function}`,
+  called with the first capture only. String and table replacements are state-pass-through.
 
   The matcher and a function replacement charge the same instruction budget.
   """
@@ -399,8 +415,16 @@ defmodule Lua.VM.Stdlib.Pattern do
     end
   end
 
+  # A table replacement is keyed by the first capture alone, so the others are
+  # not read and may be left open.
+  defp apply_replacement({:lookup, lookup}, whole_match, captures, size, state, fuel) do
+    apply_replacement(lookup, whole_match, Enum.take(captures, 1), size, state, fuel)
+  end
+
   # A callback runs Lua on the same tally: lend it the fuel, take back the rest.
   defp apply_replacement(repl, whole_match, captures, size, state, fuel) when is_function(repl, 2) do
+    if :unfinished in captures, do: raise(RuntimeError, value: "unfinished capture", state: state)
+
     args = if captures == [], do: [whole_match], else: captures
     {result, state} = repl.(args, store_fuel(state, fuel))
 
@@ -488,6 +512,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   # already a binary. Coerce to a binary so iodata-flattening downstream
   # doesn't reinterpret integers as raw bytes.
   defp capture_to_binary(value) when is_binary(value), do: value
+  defp capture_to_binary(:unfinished), do: raise(RuntimeError, value: "unfinished capture")
   defp capture_to_binary(value) when is_integer(value), do: Integer.to_string(value)
   defp capture_to_binary(value), do: to_string(value)
 
@@ -527,18 +552,30 @@ defmodule Lua.VM.Stdlib.Pattern do
     compile_elements(rest, [:capture_end | acc])
   end
 
+  # A fault ends the compiled pattern: the matcher raises it on arrival, and
+  # nothing after it can be reached.
   defp compile_elements(pattern, acc) do
-    {elem, rest} = compile_one_element(pattern)
-
-    # Check for quantifier
-    case rest do
-      "*" <> rest2 -> compile_elements(rest2, [{:greedy_star, elem} | acc])
-      "+" <> rest2 -> compile_elements(rest2, [{:greedy_plus, elem} | acc])
-      "-" <> rest2 -> compile_elements(rest2, [{:lazy_star, elem} | acc])
-      "?" <> rest2 -> compile_elements(rest2, [{:optional, elem} | acc])
-      _ -> compile_elements(rest, [elem | acc])
+    case compile_one_element(pattern) do
+      {{:error, _message} = fault, _rest} -> Enum.reverse([fault | acc])
+      {elem, rest} -> compile_quantifier(elem, rest, acc)
     end
   end
+
+  # Only an item that matches one byte takes a quantifier; after `%b`, `%f` or a
+  # back-reference, `* + - ?` are ordinary characters.
+  defp compile_quantifier({:balanced, _, _} = elem, rest, acc) do
+    compile_elements(rest, [elem | acc])
+  end
+
+  defp compile_quantifier({kind, _} = elem, rest, acc) when kind in [:backref, :frontier] do
+    compile_elements(rest, [elem | acc])
+  end
+
+  defp compile_quantifier(elem, "*" <> rest, acc), do: compile_elements(rest, [{:greedy_star, elem} | acc])
+  defp compile_quantifier(elem, "+" <> rest, acc), do: compile_elements(rest, [{:greedy_plus, elem} | acc])
+  defp compile_quantifier(elem, "-" <> rest, acc), do: compile_elements(rest, [{:lazy_star, elem} | acc])
+  defp compile_quantifier(elem, "?" <> rest, acc), do: compile_elements(rest, [{:optional, elem} | acc])
+  defp compile_quantifier(elem, rest, acc), do: compile_elements(rest, [elem | acc])
 
   defp compile_one_element("." <> rest), do: {:any, rest}
 
@@ -548,16 +585,21 @@ defmodule Lua.VM.Stdlib.Pattern do
         # Balanced match %bxy
         case rest do
           <<x, y, rest2::binary>> -> {{:balanced, x, y}, rest2}
-          _ -> malformed!("missing arguments to '%b'")
+          _ -> {malformed("missing arguments to '%b'"), ""}
         end
 
-      c in ?1..?9 ->
+      c == ?f ->
+        compile_frontier(rest)
+
+      c in ?0..?9 ->
         {{:backref, c - ?0}, rest}
 
       true ->
         {{:class, c}, rest}
     end
   end
+
+  defp compile_one_element("%"), do: {malformed("ends with '%'"), ""}
 
   defp compile_one_element("[" <> rest) do
     {negated, rest} =
@@ -566,14 +608,29 @@ defmodule Lua.VM.Stdlib.Pattern do
         _ -> {false, rest}
       end
 
-    {set_elements, rest} = compile_set(rest, [])
-    {bitmap, classes} = set_membership(set_elements)
-    {{:set, negated, bitmap, classes}, rest}
+    case set_length(rest, 0) do
+      :error ->
+        {malformed("missing ']'"), ""}
+
+      length ->
+        <<members::binary-size(^length), "]", rest::binary>> = rest
+        {bitmap, classes} = set_membership(set_members(members, []))
+        {{:set, negated, bitmap, classes}, rest}
+    end
   end
 
   defp compile_one_element(<<c, rest::binary>>) do
     {{:literal, c}, rest}
   end
+
+  defp compile_frontier("[" <> _ = pattern) do
+    case compile_one_element(pattern) do
+      {{:error, _message}, _rest} = fault -> fault
+      {set, rest} -> {{:frontier, set}, rest}
+    end
+  end
+
+  defp compile_frontier(_pattern), do: {{:error, "missing '[' after '%f' in pattern"}, ""}
 
   # Letters `match_char_class/2` treats as classes; `%` before any other byte
   # is that byte.
@@ -603,29 +660,34 @@ defmodule Lua.VM.Stdlib.Pattern do
     {<<mask::little-size(256)>>, classes}
   end
 
-  # The subject of the error is the script's pattern, so it is a Lua error.
-  defp malformed!(reason) do
-    raise RuntimeError, value: "malformed pattern (#{reason})"
+  defp malformed(reason), do: {:error, "malformed pattern (#{reason})"}
+
+  # As in PUC-Lua, find where the set closes first, then read its members. The
+  # first member is never the closing bracket, and `%` takes the byte after it.
+  defp set_length(set, length) do
+    with {size, rest} <- skip_set_member(set) do
+      case rest do
+        "]" <> _ -> length + size
+        _ -> set_length(rest, length + size)
+      end
+    end
   end
 
-  defp compile_set("", _acc), do: malformed!("missing ']'")
-  defp compile_set("%", _acc), do: malformed!("ends with '%'")
+  defp skip_set_member("%" <> <<_, rest::binary>>), do: {2, rest}
+  defp skip_set_member("%"), do: :error
+  defp skip_set_member(<<_, rest::binary>>), do: {1, rest}
+  defp skip_set_member(""), do: :error
 
-  defp compile_set("]" <> rest, acc) when acc != [] do
-    {Enum.reverse(acc), rest}
-  end
+  defp set_members("", acc), do: Enum.reverse(acc)
 
-  defp compile_set("%" <> <<c, rest::binary>>, acc) do
-    compile_set(rest, [{:class, c} | acc])
-  end
+  defp set_members("%" <> <<c, rest::binary>>, acc), do: set_members(rest, [{:class, c} | acc])
 
-  defp compile_set(<<c1, "-", c2, rest::binary>>, acc) when c2 != ?] do
-    compile_set(rest, [{:range, c1, c2} | acc])
-  end
+  # Only after a range ending in `%`: it reads the closing bracket, as PUC does.
+  defp set_members("%", acc), do: set_members("", [{:class, ?]} | acc])
 
-  defp compile_set(<<c, rest::binary>>, acc) do
-    compile_set(rest, [{:literal, c} | acc])
-  end
+  defp set_members(<<c1, "-", c2, rest::binary>>, acc), do: set_members(rest, [{:range, c1, c2} | acc])
+
+  defp set_members(<<c, rest::binary>>, acc), do: set_members(rest, [{:literal, c} | acc])
 
   # --- Pattern Matcher ---
 
@@ -633,8 +695,8 @@ defmodule Lua.VM.Stdlib.Pattern do
   #
   # Returns `{:match, end_pos, captures, fuel}`, or the fuel on failure: a
   # non-negative fuel is no match; a negative one (budget spent) or a binary
-  # (structural limit) is a stop value callers return untouched. Each call
-  # costs one step; backtracking calls also spend one level of `depth`.
+  # (an error message for the script) is a stop value callers return untouched.
+  # Each call costs one step; backtracking calls also spend one level of `depth`.
   #
   # Capture model:
   #   `captures` is a list in OPENING order. Each entry is `{:open, start_pos}`
@@ -733,11 +795,11 @@ defmodule Lua.VM.Stdlib.Pattern do
     end
   end
 
-  # Backref — references a previously-closed capture by 1-based index.
-  # Open captures and out-of-range references fail to match. One step per
-  # byte compared.
+  # Backref — references a previously-closed capture by 1-based index. A
+  # position capture never matches. One step per byte compared.
   defp match_elements(subject, pos, [{:backref, n} | rest], cstack, captures, fuel, depth) do
-    case Enum.at(captures, n - 1) do
+    # `%0` names no capture, and `Enum.at/2` would read -1 from the end.
+    case n > 0 && Enum.at(captures, n - 1) do
       {:done, captured} when is_binary(captured) ->
         cap_len = byte_size(captured)
 
@@ -748,10 +810,28 @@ defmodule Lua.VM.Stdlib.Pattern do
           fuel - cap_len
         end
 
-      _ ->
+      {:done, position} when is_integer(position) ->
         fuel
+
+      _missing_or_open ->
+        "invalid capture index %#{n}"
     end
   end
+
+  # Frontier: the byte before `pos` is outside the set and the byte at `pos` is
+  # in it. Either end of the subject reads as "\0".
+  defp match_elements(subject, pos, [{:frontier, set} | rest], cstack, captures, fuel, depth) do
+    previous = if pos == 0, do: 0, else: :binary.at(subject, pos - 1)
+    current = if pos == byte_size(subject), do: 0, else: :binary.at(subject, pos)
+
+    if not in_set?(previous, set) and in_set?(current, set) do
+      match_elements(subject, pos, rest, cstack, captures, fuel - 1, depth)
+    else
+      fuel
+    end
+  end
+
+  defp match_elements(_subject, _pos, [{:error, message} | _rest], _cstack, _captures, _fuel, _depth), do: message
 
   # Balanced match %bxy. One step per byte scanned.
   defp match_elements(subject, pos, [{:balanced, open, close} | rest], cstack, captures, fuel, depth) do
@@ -853,8 +933,11 @@ defmodule Lua.VM.Stdlib.Pattern do
     match_char_class(ch, c)
   end
 
-  defp match_class(subject, pos, {:set, negated, bitmap, classes}) do
-    ch = :binary.at(subject, pos)
+  defp match_class(subject, pos, {:set, _negated, _bitmap, _classes} = set) do
+    in_set?(:binary.at(subject, pos), set)
+  end
+
+  defp in_set?(ch, {:set, negated, bitmap, classes}) do
     matched = (:binary.at(bitmap, ch >>> 3) >>> (ch &&& 7) &&& 1) == 1 or in_classes?(ch, classes)
     matched != negated
   end
@@ -905,19 +988,13 @@ defmodule Lua.VM.Stdlib.Pattern do
   # Escaped literal (non-alphanumeric after %)
   defp match_char_class(ch, literal), do: ch == literal
 
-  # Strip the {:done, value} wrappers in opening order. Any remaining
-  # {:open, _} entries indicate an unclosed capture, which is a pattern
-  # validity issue — fail closed by returning [].
+  # Strip the {:done, value} wrappers in opening order. A capture still open at
+  # the end of the pattern is `:unfinished`, an error for whoever reads it.
   defp finalize_captures(captures) do
-    captures
-    |> Enum.reduce_while([], fn
-      {:done, value}, acc -> {:cont, [value | acc]}
-      {:open, _}, _acc -> {:halt, :unclosed}
+    Enum.map(captures, fn
+      {:done, value} -> value
+      {:open, _} -> :unfinished
     end)
-    |> case do
-      :unclosed -> []
-      acc -> Enum.reverse(acc)
-    end
   end
 
   # --- Step budget ---

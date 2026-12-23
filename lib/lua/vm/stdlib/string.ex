@@ -1323,11 +1323,12 @@ defmodule Lua.VM.Stdlib.String do
         match?({:tref, _}, repl) ->
           # Table replacement: look up match in table. Reads only — table
           # reads don't mutate state, so we pass it through unchanged.
-          fn [match | _], st ->
-            table = State.get_table(st, repl)
-            value = Lua.VM.Table.get(table, match) || match
-            {value, st}
-          end
+          {:lookup,
+           fn [match], st ->
+             table = State.get_table(st, repl)
+             value = Lua.VM.Table.get(table, match) || match
+             {value, st}
+           end}
 
         match?({:lua_closure, _, _}, repl) or match?({:compiled_closure, _, _}, repl) or match?({:native_func, _}, repl) ->
           fn args, st ->
