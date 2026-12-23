@@ -1,15 +1,11 @@
 defmodule Lua.VM.RequireRetryTest do
   use ExUnit.Case, async: true
 
-  setup do
-    tmp_dir =
-      Path.join(System.tmp_dir!(), "lua_require_retry_test_#{System.pid()}_#{System.unique_integer([:positive])}")
+  @moduletag :tmp_dir
 
-    File.mkdir_p!(tmp_dir)
-    on_exit(fn -> File.rm_rf!(tmp_dir) end)
-
+  setup %{tmp_dir: tmp_dir} do
     lua = [exclude: [[:package], [:require]]] |> Lua.new() |> Lua.set_lua_paths([Path.join(tmp_dir, "?.lua")])
-    %{tmp_dir: tmp_dir, lua: lua}
+    %{lua: lua}
   end
 
   # Loads `m` twice, and returns whether each attempt succeeded, the second
