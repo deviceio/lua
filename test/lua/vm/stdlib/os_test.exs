@@ -1,5 +1,6 @@
 defmodule Lua.VM.Stdlib.OsTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   # Regression coverage for Lua 5.3 suite: all.lua line 57
   # (`local initclock = os.clock()`), which raised
@@ -28,6 +29,19 @@ defmodule Lua.VM.Stdlib.OsTest do
     test "os.date rejects a time past the representable range" do
       assert {[false, "time result cannot be represented in this installation"], _} =
                Lua.eval!(~S[return pcall(os.date, "%Y", 2^60)])
+    end
+
+    test "os.date covers the same range of times on every Elixir version" do
+      first = -377_705_116_800
+      last = 253_402_300_799
+
+      assert {["-9999-01-01 00:00:00", "9999-12-31 23:59:59"], _} =
+               Lua.eval!(~s[return os.date("!%Y-%m-%d %H:%M:%S", #{first}), os.date("!%Y-%m-%d %H:%M:%S", #{last})])
+
+      for outside <- [first - 1, last + 1] do
+        assert {[false, "time result cannot be represented in this installation"], _} =
+                 Lua.eval!(~s[return pcall(os.date, "%Y", #{outside})])
+      end
     end
 
     test "os.time_ms returns the current epoch in milliseconds" do
@@ -163,8 +177,25 @@ defmodule Lua.VM.Stdlib.OsTest do
       assert normalize("year=2026, month=1, day=1, hour=0, min=0, sec=60") == {2026, 1, 1, 0, 1, 0}
     end
 
-    test "years past 9999 are computed, not rejected" do
+    # Elixir's calendar stops at year 9999 before 1.17, so these pin values
+    # that must not depend on it.
+    test "years outside -9999..9999 are computed, not rejected" do
       assert time_of("year=9999, month=13, day=1, hour=0") == 253_402_300_800
+      assert time_of("year=10000, month=3, day=1, hour=0") == 253_407_484_800
+      assert time_of("year=100000, month=3, day=1, hour=0") == 3_093_533_164_800
+      assert time_of("year=-10000, month=1, day=1, hour=0") == -377_736_739_200
+      assert time_of("year=-10000, month=3, day=1, hour=0") == -377_731_555_200
+      assert time_of("year=2^31 - 1 + 1900, month=1, day=1, hour=0") == 67_768_036_160_140_800
+      assert time_of("year=-2^31 + 1900, month=1, day=1, hour=0") == -67_768_040_609_740_800
+    end
+
+    property "agrees with Elixir's calendar for every year it covers" do
+      check all(year <- integer(-9999..9999), month <- integer(1..12), max_runs: 500) do
+        date = Date.new!(year, month, 1)
+        expected = Date.diff(date, ~D[1970-01-01]) * 86_400
+
+        assert time_of("year=#{year}, month=#{month}, day=1, hour=0") == expected
+      end
     end
 
     for field <- ~w(year month day hour min sec) do

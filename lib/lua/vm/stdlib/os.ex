@@ -268,10 +268,26 @@ defmodule Lua.VM.Stdlib.Os do
   # remaining fields as a signed offset in seconds.
   defp date_fields_to_epoch(%{year: y, month: mo, day: d, hour: h, minute: mi, second: s}) do
     months = y * 12 + (mo - 1)
-    first_of_month = Date.new!(Integer.floor_div(months, 12), Integer.mod(months, 12) + 1, 1)
-    base = first_of_month |> DateTime.new!(~T[00:00:00], "Etc/UTC") |> DateTime.to_unix(:second)
+    first_of_month = days_from_epoch(Integer.floor_div(months, 12), Integer.mod(months, 12) + 1)
 
-    base + (d - 1) * 86_400 + h * 3_600 + mi * 60 + s
+    (first_of_month + d - 1) * 86_400 + h * 3_600 + mi * 60 + s
+  end
+
+  # Days from 1970-01-01 to the first of a month, in the proleptic Gregorian
+  # calendar, for any integer year. Elixir's `Date` stops at year 9999 before
+  # 1.17, so it cannot be used here.
+  #
+  # Howard Hinnant's `days_from_civil`: the year is taken to start on March 1,
+  # which puts the leap day at its end, and every 400 years hold 146 097 days.
+  # 719 468 is the day number of 1970-01-01 counted from 0000-03-01.
+  defp days_from_epoch(year, month) do
+    year = if month <= 2, do: year - 1, else: year
+    era = Integer.floor_div(year, 400)
+    year_of_era = year - era * 400
+    day_of_year = div(153 * Integer.mod(month - 3, 12) + 2, 5)
+    day_of_era = year_of_era * 365 + div(year_of_era, 4) - div(year_of_era, 100) + day_of_year
+
+    era * 146_097 + day_of_era - 719_468
   end
 
   defp strip_utc_flag("!" <> rest), do: {rest, true}
