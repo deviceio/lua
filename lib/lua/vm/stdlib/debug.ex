@@ -239,8 +239,14 @@ defmodule Lua.VM.Stdlib.Debug do
   # function `f`, or nil when `up` is out of range or `f` is not a Lua closure.
   defp debug_getupvalue([closure, n | _], state) when is_number(n) do
     case upvalue_slot(closure, n) do
-      {:ok, name, cell} -> {[name, Map.get(state.upvalue_cells, cell)], state}
-      :error -> {[nil], state}
+      {:ok, name, cell} ->
+        case state.upvalue_cells do
+          %{^cell => value} -> {[name, value], state}
+          _ -> State.dangling_cell!(state)
+        end
+
+      :error ->
+        {[nil], state}
     end
   end
 

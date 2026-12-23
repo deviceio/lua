@@ -52,6 +52,8 @@ defmodule Lua.VM.State do
             # A host callback re-entering Lua sees it and keeps charging the
             # running evaluation's budget; a call made with it `false` is a
             # new top-level evaluation and starts from a fresh budget.
+            # `Lua.VM.GC` refuses to collect while it is `true`. `call_stack`
+            # cannot serve instead: some native callbacks see it empty.
             running: false,
             metatables: %{},
             upvalue_cells: %{},
@@ -67,6 +69,19 @@ defmodule Lua.VM.State do
             # require globals to be a real Lua table so `_ENV` reassignment
             # can redirect global access.
             g_ref: nil,
+            # The collector's bookkeeping, in one field so that a state which never
+            # collects copies one word for it. The write barrier reads `young_from`
+            # and `remembered`.
+            gc: %{
+              young_from: 0,
+              remembered: %{},
+              auto?: false,
+              minor_after: 1_000,
+              major_pause: 200,
+              old_cells: %{},
+              userdata_from: 0,
+              major_at: 0
+            },
             # Memoizes parsed `string.format` templates (format string ->
             # compiled segment list) so a format string reused across calls —
             # the common `for ... string.format(FMT, ...)` loop shape — is
@@ -97,6 +112,16 @@ defmodule Lua.VM.State do
           private: map(),
           multi_return_count: non_neg_integer(),
           g_ref: nil | {:tref, non_neg_integer()},
+          gc: %{
+            young_from: non_neg_integer(),
+            remembered: %{optional(non_neg_integer()) => true},
+            auto?: boolean(),
+            minor_after: pos_integer(),
+            major_pause: pos_integer(),
+            old_cells: %{optional(reference()) => true},
+            userdata_from: non_neg_integer(),
+            major_at: non_neg_integer()
+          },
           format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil
         }
@@ -225,10 +250,16 @@ defmodule Lua.VM.State do
 
   | kept from `raised` (heap)              | restored from `entry` (control) |
   |----------------------------------------|---------------------------------|
-  | `tables`, `table_next_id`              | `call_stack`, `call_depth`      |
+  | `tables`, `table_next_id`              | `call_stack`, `call_depth`        |
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           |                                 |
+  | `gc`                                   |                                 |
+
+  The collector's bookkeeping in `gc` (`young_from`, `remembered` and
+  `old_cells`) describes the heap, so it travels with the heap fields.
+  Restoring any of it from `entry` could disagree with `raised.tables` and let
+  the next minor collection free objects that are still live.
 
   The instruction tally `instruction_count` is also carried forward (monotonic max), not
   reset to the entry value: the work a protected call burned must still count
@@ -256,6 +287,7 @@ defmodule Lua.VM.State do
         metatables: raised.metatables,
         upvalue_cells: raised.upvalue_cells,
         private: raised.private,
+        gc: raised.gc,
         rand_state: raised.rand_state,
         instruction_count: max(entry.instruction_count, raised.instruction_count)
     }
@@ -342,7 +374,24 @@ defmodule Lua.VM.State do
   """
   @spec get_table(t(), {:tref, non_neg_integer()}) :: Table.t()
   def get_table(state, {:tref, id}) do
-    Map.fetch!(state.tables, id)
+    fetch_table!(state, id)
+  end
+
+  @doc """
+  The table with `id`, raising if a collection has freed it.
+
+  Every read of `state.tables` by id goes through a match that raises through
+  `dangling_table!/1`: the default `KeyError` would print the whole heap.
+  """
+  @spec fetch_table!(t(), non_neg_integer()) :: Table.t()
+  # Inlined so that `get_table/2` and `update_table/3`, on the path of every
+  # table constructor and host lookup, do not pay for a call.
+  @compile {:inline, fetch_table!: 2, put_table: 3}
+  def fetch_table!(%__MODULE__{tables: tables} = state, id) do
+    case tables do
+      %{^id => table} -> table
+      _ -> dangling_table!(state)
+    end
   end
 
   @doc """
@@ -350,7 +399,70 @@ defmodule Lua.VM.State do
   """
   @spec update_table(t(), {:tref, non_neg_integer()}, (Table.t() -> Table.t())) :: t()
   def update_table(state, {:tref, id}, fun) do
-    %{state | tables: Map.update!(state.tables, id, fun)}
+    put_table(state, id, fun.(fetch_table!(state, id)))
+  end
+
+  @doc """
+  Stores `table` under `id`, recording the write for `Lua.VM.GC`.
+
+  Every write to an existing table must go through here (or
+  `update_table/3`): a minor collection traces young objects only from
+  the tables this barrier remembers, so a write that bypasses it can let
+  a live young table be freed. Writes to young tables, and repeat writes
+  to an already remembered one, resolve in a function-head guard.
+  """
+  @spec put_table(t(), non_neg_integer(), Table.t()) :: t()
+  def put_table(%__MODULE__{gc: %{young_from: young_from}} = state, id, table) when id >= young_from do
+    %{state | tables: :maps.put(id, table, state.tables)}
+  end
+
+  def put_table(%__MODULE__{gc: %{remembered: remembered}} = state, id, table) when is_map_key(remembered, id) do
+    %{state | tables: :maps.put(id, table, state.tables)}
+  end
+
+  def put_table(%__MODULE__{} = state, id, table) do
+    %{
+      state
+      | tables: :maps.put(id, table, state.tables),
+        gc: %{state.gc | remembered: :maps.put(id, true, state.gc.remembered)}
+    }
+  end
+
+  @doc """
+  Raises for a closure variable that is not in the heap.
+
+  A collection removes one that only the host could still reach: the function
+  was held by the host alone, so nothing marked what it closed over. A function
+  taken from another state has none here either.
+  """
+  @spec dangling_cell!(t()) :: no_return()
+  def dangling_cell!(%__MODULE__{} = state), do: dangling!(state, "a function whose captured variables are")
+
+  @doc """
+  Raises for a table reference with no table in the heap. See `dangling_cell!/1`.
+  """
+  @spec dangling_table!(t()) :: no_return()
+  def dangling_table!(%__MODULE__{} = state), do: dangling!(state, "a table that is")
+
+  # The message must hold however the value went missing, and must say nothing
+  # about what the heap holds: a host logs it.
+  defp dangling!(state, what) do
+    raise RuntimeError,
+      value:
+        "cannot use #{what} not in this Lua state: a collection frees what the script cannot reach " <>
+          "(to keep a value held outside the state, store it in a global or pass it in Lua.gc/2's :keep)",
+      state: state
+  end
+
+  @doc """
+  Removes an upvalue cell that nothing will read again.
+
+  The only way to drop a cell outside `Lua.VM.GC`: the collector reads every
+  cell it has promoted, so a promoted one must leave its records too.
+  """
+  @spec delete_cell(t(), reference()) :: t()
+  def delete_cell(%__MODULE__{upvalue_cells: cells, gc: gc} = state, ref) do
+    %{state | upvalue_cells: Map.delete(cells, ref), gc: %{gc | old_cells: Map.delete(gc.old_cells, ref)}}
   end
 
   @doc """
@@ -377,7 +489,10 @@ defmodule Lua.VM.State do
   """
   @spec get_userdata(t(), {:udref, non_neg_integer()}) :: term()
   def get_userdata(state, {:udref, id}) do
-    Map.fetch!(state.userdata, id)
+    case state.userdata do
+      %{^id => value} -> value
+      _ -> dangling!(state, "userdata that is")
+    end
   end
 
   @doc """

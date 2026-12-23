@@ -10,4 +10,5 @@ Application.put_env(:elixir, :ansi_enabled, false)
 #
 # `:lua53` runs the Lua 5.3 official suite — slow and noisy (the suite files
 # print() heavily). It is opt-in: `mix test --include lua53` (or `--only`).
-ExUnit.start(exclude: [:slow, :differential, :lua53])
+# `:gc_long` is the long run of the collector's property test.
+ExUnit.start(exclude: [:slow, :differential, :lua53, :gc_long])

@@ -1268,8 +1268,11 @@ defmodule Lua.VM.Stdlib.String do
   # string.gmatch(s, pattern) - returns iterator function
   defp string_gmatch([s, pattern | _], state) when is_binary(s) and is_binary(pattern) do
     {iterator, state} = Pattern.gmatch_start(pattern, state)
+
+    # A cell and not a private value: private values are collector roots, so an
+    # abandoned iterator would never be freed.
     iterator_key = make_ref()
-    state = State.put_private(state, iterator_key, iterator)
+    state = %{state | upvalue_cells: Map.put(state.upvalue_cells, iterator_key, iterator)}
 
     iter_func = {:native_func, fn _args, call_state -> gmatch_advance(s, iterator_key, call_state) end}
 
@@ -1288,12 +1291,15 @@ defmodule Lua.VM.Stdlib.String do
   # An exhausted iterator's state is dropped, so a loop over many `gmatch`
   # calls does not grow the state with each one. A missing entry therefore
   # means there is nothing left to match.
-  defp gmatch_advance(s, iterator_key, %State{private: private} = state) do
-    case private do
+  defp gmatch_advance(s, iterator_key, %State{upvalue_cells: cells} = state) do
+    case cells do
       %{^iterator_key => iterator} ->
         case Pattern.gmatch_next(s, iterator, state) do
-          {nil, _iterator, state} -> {[nil], State.delete_private(state, iterator_key)}
-          {result, iterator, state} -> {result, State.put_private(state, iterator_key, iterator)}
+          {nil, _iterator, state} ->
+            {[nil], State.delete_cell(state, iterator_key)}
+
+          {result, iterator, state} ->
+            {result, %{state | upvalue_cells: Map.put(state.upvalue_cells, iterator_key, iterator)}}
         end
 
       _ ->
