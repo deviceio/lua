@@ -8,9 +8,11 @@ defmodule Website.RunGate do
   most one of them.
 
   A run that finds no slot free waits up to `:wait_ms`. A slot that frees goes
-  to the visitor who has gone longest without one: first those who have had
-  none, in the order they came, then the rest, least recently served first. So
-  a visitor whose runs keep the slots busy goes behind everyone else each time.
+  to the visitor who has gone longest without one, so a visitor whose runs keep
+  the slots busy goes behind the others each time. A visitor with no turn on
+  record counts as last served `:fresh_credit` turns before they asked: ahead
+  of anyone served since then, but not ahead of everyone, or a stream of new
+  addresses would hold off every returning visitor for good.
 
   At most `:max_waiting_per_key` runs of one visitor wait at once, and at most
   `:max_waiting` visitors. When that many are waiting, a newcomer who is ahead
@@ -36,6 +38,7 @@ defmodule Website.RunGate do
     # Many times what one run may last (2 s), so that a visitor behind several
     # busy ones is served and not turned away.
     wait_ms: 15_000,
+    fresh_credit: 12,
     # How many visitors' last turns are kept, for the order of service.
     max_remembered: 10_000,
     admit_bytes: 600_000_000,
@@ -88,6 +91,7 @@ defmodule Website.RunGate do
       timer = Process.send_after(self(), {:give_up, ref}, state.wait_ms)
 
       waiter = %{
+        arrived: state.turn,
         from: from,
         pid: pid,
         ref: ref,
@@ -171,10 +175,10 @@ defmodule Website.RunGate do
         {:ok, state}
 
       true ->
-        last = keys |> Enum.reverse() |> Enum.max_by(&last_turn(state, &1))
+        last = waiting |> Enum.reverse() |> Enum.max_by(&last_turn(state, &1))
 
-        if last_turn(state, key) < last_turn(state, last) do
-          {gone, waiting} = Enum.split_with(waiting, &(&1.key == last))
+        if last_turn(state, %{key: key, arrived: state.turn}) < last_turn(state, last) do
+          {gone, waiting} = Enum.split_with(waiting, &(&1.key == last.key))
           Enum.each(gone, &turn_away/1)
           {:ok, %{state | waiting: waiting}}
         else
@@ -183,7 +187,9 @@ defmodule Website.RunGate do
     end
   end
 
-  defp last_turn(state, key), do: Map.get(state.served, key, 0)
+  # The turn on which the waiter's visitor was last served, or counts as served.
+  defp last_turn(state, waiter),
+    do: Map.get(state.served, waiter.key, waiter.arrived - state.fresh_credit)
 
   defp served(state, key) do
     turn = state.turn + 1
@@ -230,7 +236,7 @@ defmodule Website.RunGate do
           not MapSet.member?(held, waiter.key) and
             (waiter.kind != :session or sessions < state.session_slots)
         end)
-        |> Enum.min_by(&last_turn(state, &1.key), fn -> nil end)
+        |> Enum.min_by(&last_turn(state, &1), fn -> nil end)
       end
 
     case next do

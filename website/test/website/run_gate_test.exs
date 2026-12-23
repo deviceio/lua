@@ -194,6 +194,26 @@ defmodule Website.RunGateTest do
     refute_received {:acquired, ^again, _}
   end
 
+  test "newcomers who arrive one after another do not hold off a returning visitor" do
+    gate = gate(slots: 1, wait_ms: 5_000, fresh_credit: 1)
+
+    for key <- [:victim, :b, :c] do
+      pid = hold(gate, key)
+      assert acquired(pid) == :ok
+      finish(pid)
+    end
+
+    running = hold(gate, :x)
+    assert acquired(running) == :ok
+
+    newcomer = queue(gate, :new, 1)
+    victim = queue(gate, :victim, 2)
+
+    finish(running)
+    assert acquired(victim) == :ok
+    refute_received {:acquired, ^newcomer, _}
+  end
+
   test "when the queue is full, a newcomer takes the place of one served more recently" do
     gate = gate(slots: 1, max_waiting: 2, wait_ms: 5_000)
 
