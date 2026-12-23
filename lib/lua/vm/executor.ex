@@ -434,7 +434,7 @@ defmodule Lua.VM.Executor do
     # Fast path mirrors the interpreter's `:get_field` clause: skip the
     # full `index_value` pipeline when the table has the key and either
     # has no metatable, or the key is present at the data layer.
-    table = :erlang.map_get(id, state.tables)
+    table = table_value(state, id)
 
     case :erlang.map_get(:data, table) do
       %{^name => value} ->
@@ -500,7 +500,7 @@ defmodule Lua.VM.Executor do
     try_unary_metamethod("__len", value, state, fn ->
       case value do
         {:tref, id} ->
-          table = Map.fetch!(state.tables, id)
+          table = State.fetch_table!(state, id)
           Table.length(table)
 
         v when is_binary(v) ->
@@ -980,7 +980,7 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     cell_ref = elem(upvalues, index)
-    value = :maps.get(cell_ref, state.upvalue_cells, nil)
+    value = cell_value(state, cell_ref)
     regs = put_elem(regs, dest, value)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
@@ -1024,7 +1024,7 @@ defmodule Lua.VM.Executor do
     value =
       case :maps.get(reg, state.open_upvalues, nil) do
         nil -> elem(regs, reg)
-        cell_ref -> :maps.get(cell_ref, state.upvalue_cells, nil)
+        cell_ref -> cell_value(state, cell_ref)
       end
 
     regs = put_elem(regs, dest, value)
@@ -2642,7 +2642,7 @@ defmodule Lua.VM.Executor do
       try_length(value, state, fn ->
         case value do
           {:tref, id} ->
-            table = Map.fetch!(state.tables, id)
+            table = State.fetch_table!(state, id)
             Table.length(table)
 
           v when is_binary(v) ->
@@ -2697,7 +2697,7 @@ defmodule Lua.VM.Executor do
     case table_val do
       {:tref, id} when is_integer(key) and key >= 1 ->
         # Split-storage fast path: dense positive integers live in the array.
-        table = :erlang.map_get(id, state.tables)
+        table = table_value(state, id)
 
         case Table.get(table, key) do
           nil ->
@@ -2719,7 +2719,7 @@ defmodule Lua.VM.Executor do
 
       {:tref, id} when is_integer(key) or is_binary(key) ->
         # Non-positive integer / string key: read straight from the hash map.
-        table = :erlang.map_get(id, state.tables)
+        table = table_value(state, id)
 
         case :erlang.map_get(:data, table) do
           %{^key => value} ->
@@ -2790,7 +2790,7 @@ defmodule Lua.VM.Executor do
 
     case table_val do
       {:tref, id} ->
-        table = :erlang.map_get(id, state.tables)
+        table = table_value(state, id)
 
         # Fast path: table value present and (in the metatable check) no
         # metatable, so __index dispatch is irrelevant. `name` is always a
@@ -2841,11 +2841,11 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     cell_ref = elem(upvalues, index)
-    table_val = :maps.get(cell_ref, state.upvalue_cells, nil)
+    table_val = cell_value(state, cell_ref)
 
     case table_val do
       {:tref, id} ->
-        table = :erlang.map_get(id, state.tables)
+        table = table_value(state, id)
 
         case :erlang.map_get(:data, table) do
           %{^name => value} ->
@@ -2888,7 +2888,7 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     cell_ref = elem(upvalues, index)
-    table_val = :maps.get(cell_ref, state.upvalue_cells, nil)
+    table_val = cell_value(state, cell_ref)
 
     case table_val do
       {:tref, _} ->
@@ -3031,6 +3031,25 @@ defmodule Lua.VM.Executor do
 
   # Under a finite budget the tick also stamps the tally into the struct, so
   # work charged behind a bridge is folded back in (see `State.tick!/2`).
+  @compile {:inline, table_value: 2}
+  defp table_value(%{tables: tables} = state, id) do
+    case tables do
+      %{^id => table} -> table
+      _ -> State.dangling_table!(state)
+    end
+  end
+
+  @compile {:inline, cell_value: 2}
+  # A missing cell was freed by a collection. Reading it as nil would let a script
+  # take another branch without a word, so it raises. The match costs nothing extra
+  # when the cell is there.
+  defp cell_value(%{upvalue_cells: cells} = state, cell_ref) do
+    case cells do
+      %{^cell_ref => value} -> value
+      _ -> State.dangling_cell!(state)
+    end
+  end
+
   @compile {:inline, tick: 2, stamp_tally: 2}
   defp tick(%State{max_instructions: :infinity} = state, instruction_count), do: {state, instruction_count}
 
@@ -3364,7 +3383,7 @@ defmodule Lua.VM.Executor do
   # ── Metamethod support ─────────────────────────────────────────────────────
 
   defp get_metatable({:tref, id}, state) do
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
     table.metatable
   end
 
@@ -3384,7 +3403,7 @@ defmodule Lua.VM.Executor do
         raise_index_type_error(value, line, source, name_hint, state)
 
       {:tref, mt_id} ->
-        mt = Map.fetch!(state.tables, mt_id)
+        mt = State.fetch_table!(state, mt_id)
 
         case Map.get(mt.data, "__index") do
           nil ->
@@ -3500,7 +3519,7 @@ defmodule Lua.VM.Executor do
       raise RuntimeError, value: "'__index' chain too long; possible loop", state: state
     end
 
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
 
     case Table.get(table, key) do
       nil ->
@@ -3509,7 +3528,7 @@ defmodule Lua.VM.Executor do
             {nil, state}
 
           {:tref, mt_id} ->
-            mt = Map.fetch!(state.tables, mt_id)
+            mt = State.fetch_table!(state, mt_id)
 
             case Map.get(mt.data, "__index") do
               nil ->
@@ -3565,7 +3584,7 @@ defmodule Lua.VM.Executor do
       raise RuntimeError, value: "'__newindex' chain too long; possible loop", state: state
     end
 
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
     # Only a raw store (no `__newindex` takes the write) rejects a nil or NaN key.
     table_newindex_raw(table, id, key, value, state, depth)
   end
@@ -3586,7 +3605,7 @@ defmodule Lua.VM.Executor do
           updated = put_checked(table, key, value, state)
           State.put_table(state, id, updated)
         else
-          mt = Map.fetch!(state.tables, mt_id)
+          mt = State.fetch_table!(state, mt_id)
 
           case Map.get(mt.data, "__newindex") do
             nil ->
@@ -3623,7 +3642,7 @@ defmodule Lua.VM.Executor do
     {raw, state} =
       try_unary_metamethod("__len", tref, state, fn ->
         {:tref, id} = tref
-        table = Map.fetch!(state.tables, id)
+        table = State.fetch_table!(state, id)
         Table.length(table)
       end)
 
@@ -3687,7 +3706,7 @@ defmodule Lua.VM.Executor do
   defp lookup_metamethod(value, name, state) do
     case get_metatable(value, state) do
       nil -> nil
-      {:tref, mt_id} -> Map.get(Map.fetch!(state.tables, mt_id).data, name)
+      {:tref, mt_id} -> Map.get(State.fetch_table!(state, mt_id).data, name)
     end
   end
 
@@ -4180,7 +4199,7 @@ defmodule Lua.VM.Executor do
   # environment lives in upvalue slot 0 when present (a chunk loaded via
   # `load(..., env)`), otherwise default to the global table `_G`.
   defp load_env_value(upvalues, state) when tuple_size(upvalues) > 0 do
-    :maps.get(elem(upvalues, 0), state.upvalue_cells, nil)
+    cell_value(state, elem(upvalues, 0))
   end
 
   defp load_env_value(_upvalues, state), do: State.g_ref(state)

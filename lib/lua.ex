@@ -434,6 +434,8 @@ defmodule Lua do
 
     state = do_set_nested(lua.state, keys, wrapped)
     %{lua | state: state}
+  rescue
+    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
   end
 
   def set!(%__MODULE__{} = lua, keys, value) do
@@ -450,6 +452,8 @@ defmodule Lua do
 
     state = do_set_nested(state, keys, encoded)
     %{lua | state: state}
+  rescue
+    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
   end
 
   # Sets a value at a nested key path, auto-allocating intermediate tables
@@ -524,7 +528,7 @@ defmodule Lua do
   * `:decode` - (default `true`) - By default, values are decoded
   """
   @spec get!(t(), [atom() | String.t()], keyword()) :: term()
-  def get!(%__MODULE__{state: state}, keys, opts \\ []) when is_list(keys) do
+  def get!(%__MODULE__{state: state} = lua, keys, opts \\ []) when is_list(keys) do
     opts = Keyword.validate!(opts, decode: true)
 
     keys = Enum.map(keys, &to_lua_key/1)
@@ -535,6 +539,8 @@ defmodule Lua do
     else
       value
     end
+  rescue
+    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
   end
 
   defp do_get_nested(state, [key]) do
@@ -948,6 +954,9 @@ defmodule Lua do
       error = Executor.call_type_error(func, call_target_hint(name), lua.state)
       {:error, error, lua.state}
     end
+  rescue
+    # A table on the way to the name was freed by a collection.
+    e in [RuntimeError] -> {:error, e, lua.state}
   end
 
   # Derives a `format_target_hint/1` tag from the name passed to
@@ -1190,9 +1199,9 @@ defmodule Lua do
   def decode!(%__MODULE__{state: state}, value) do
     value |> unwrap_encoded!() |> Value.decode(state)
   rescue
-    _e in [ArgumentError, KeyError] ->
+    e in [ArgumentError, KeyError, RuntimeError] ->
       reraise Lua.RuntimeException,
-              ArgumentError.exception("Failed to decode #{inspect(value)}"),
+              ArgumentError.exception("Failed to decode #{inspect(value)}" <> decode_reason(e)),
               __STACKTRACE__
   end
 
@@ -1211,11 +1220,18 @@ defmodule Lua do
   def decode_list!(%__MODULE__{state: state}, list) when is_list(list) do
     list |> Enum.map(&unwrap_encoded!/1) |> Value.decode_list(state)
   rescue
-    _e in [ArgumentError, KeyError] ->
+    e in [ArgumentError, KeyError, RuntimeError] ->
       reraise Lua.RuntimeException,
-              ArgumentError.exception("Failed to decode #{inspect(undecodable_element(list, state))}"),
+              ArgumentError.exception(
+                "Failed to decode #{inspect(undecodable_element(list, state))}" <> decode_reason(e)
+              ),
               __STACKTRACE__
   end
+
+  # A freed value's error says what happened and nothing about the heap. The
+  # others can carry host data in their message, so they are left out.
+  defp decode_reason(%RuntimeError{value: value}), do: ": " <> value
+  defp decode_reason(_), do: ""
 
   # The element that fails when decoded on its own, so the error names it
   # instead of printing the whole list. Falls back to the list if none does.
@@ -1225,7 +1241,7 @@ defmodule Lua do
     element |> unwrap_encoded!() |> Value.decode(state)
     false
   rescue
-    _e in [ArgumentError, KeyError] -> true
+    _e in [ArgumentError, KeyError, RuntimeError] -> true
     _e in Lua.RuntimeException -> false
   end
 
@@ -1363,22 +1379,49 @@ defmodule Lua do
   evaluations. Calling it after every evaluation is cheap: by default it
   does nothing until enough new objects have been allocated, and then
   usually traces only the objects created since the previous collection.
-  See `Lua.VM.GC` for the pacing rules.
 
   Anything reachable from globals, metatables, private storage, Elixir
-  callbacks or `:keep` survives. A table or function reference held only by Elixir code is
-  **not** a root and may dangle afterwards — pass it in `:keep`, or store
-  it in a global first.
+  callbacks or `:keep` survives. A `%Lua{}` that a callback captured is not
+  looked into, though: a reference read out of it is not protected, like any
+  other held only in Elixir. A table or function reference held only
+  by Elixir code is **not** a root and may dangle afterwards — pass it in
+  `:keep`, or store it in a global first. Using a freed table or userdata
+  raises, and so does calling a function whose captured variables were freed
+  (or reading one with `debug.getupvalue`). A `string.gmatch`
+  iterator is the exception: held without `:keep`, it reports that it has
+  no more matches.
+
+  Weak tables are not supported: a table whose metatable sets `__mode` is
+  traced as a strong table, so its entries are never cleared. A `__gc`
+  metamethod is never called, even when its table is freed. Lua code cannot
+  trigger a collection either, since `collectgarbage()` stays a no-op. It
+  also differs from the 5.3 manual: `"count"` returns `0.0, 0` whatever the
+  heap holds, `"step"` returns `0` rather than a boolean, `"isrunning"` is
+  `true` even after `"stop"`, and an unknown option is accepted rather than
+  raising an error.
 
   Must be called between evaluations, not from inside an Elixir callback
-  that Lua is running.
+  that Lua is running. A `%Lua{}` that leaves a callback by `throw`, or by
+  any route other than the callback returning, still counts as running and
+  can never be collected; go on with the state you had before the call.
+
+  A collection runs in the calling process and nothing bounds how long it
+  takes. A major one grows with the live heap, and `:max_instructions` does
+  not count it. Elixir data in private storage, or captured by callbacks, is
+  walked by every collection.
 
   ## Options
 
     * `:keep` - (default `[]`) extra values to treat as roots.
-    * `:mode` - (default `:auto`) `:auto` paces itself; `:minor` collects
-      only the objects created since the last collection; `:major` traces
-      the whole heap.
+    * `:mode` - (default `:auto`) one of:
+      * `:auto` - does nothing until 1,000 tables, closure cells and
+        userdata have been allocated since the last collection, then runs
+        a minor collection, followed by a major one if the heap has doubled
+        since the last major collection. The first `:auto` collection on a
+        state is always major.
+      * `:minor` - frees only unreachable objects created since the last
+        collection. Older garbage waits for a major collection.
+      * `:major` - traces and frees the whole heap.
 
         iex> lua = Lua.new()
         iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
@@ -1395,6 +1438,57 @@ defmodule Lua do
     end
 
     %{lua | state: GC.collect(state, Keyword.fetch!(opts, :keep), mode)}
+  end
+
+  @doc """
+  Runs `fun` as a reentrant call on `lua`, then frees what it allocated and left unreachable.
+
+  `Lua.gc/2` cannot run while Lua code is running. A host that serves
+  another call while Lua waits in an Elixir callback would otherwise keep
+  every reentrant call's garbage until the outer evaluation returns. Wrap
+  each reentrant call in this function instead: it fences the heap, calls
+  `fun` with the fenced state, and runs a minor collection that frees only
+  objects allocated during `fun`. Objects the suspended frames hold
+  predate the fence and survive.
+
+  `fun` returns `{result, lua}`, and its state must be back at the entry
+  depth it was given, with every frame it started returned. Values in
+  `result` are kept, as are globals, private values and anything reachable
+  from them.
+
+  Anything that existed before the call also survives, even if the call made
+  it garbage. A host that stays inside one callback and serves call after call
+  therefore still grows: a script that replaces a table on each call leaves
+  every replaced one behind until a major `Lua.gc/2` after the outer
+  evaluation returns.
+
+  There is no threshold, unlike `Lua.gc/2` in `:auto` mode: every call
+  collects. The cost grows with what the call allocated and wrote to, and also
+  with the number of closure variables, the userdata and the Elixir data in
+  private storage and callbacks, however little the call did. Nothing bounds
+  the pause, and `:max_instructions` does not count it.
+
+  A host that discards the call, say after an error, may return the `lua` it
+  was given in place of the one the call produced. Nothing is freed then: what
+  the call allocated went with the state that was thrown away. Do not return
+  the thrown-away call's result with it: a table reference in that result can
+  later name a different table, since the discarded ids are handed out again.
+  That is true without the collector too.
+
+      iex> lua = Lua.set!(Lua.new(), [:serve], fn _args, lua ->
+      ...>   Lua.gc_reentrant(lua, fn lua ->
+      ...>     {:ok, results, lua} = Lua.call_function(lua, [:handle], [])
+      ...>     {results, lua}
+      ...>   end)
+      ...> end)
+      iex> {_, lua} = Lua.eval!(lua, "function handle() local t = {} for i = 1, 10 do t[i] = {} end return #t end")
+      iex> {[10], _} = Lua.eval!(lua, "return serve()")
+  """
+  @spec gc_reentrant(t(), (t() -> {result, t()})) :: {result, t()} when result: term()
+  def gc_reentrant(%__MODULE__{state: state} = lua, fun) when is_function(fun, 1) do
+    fenced = GC.fence(state)
+    {result, %__MODULE__{} = lua} = fun.(%{lua | state: fenced})
+    {result, %{lua | state: GC.reentrant(lua.state, fenced, [result])}}
   end
 
   # Note: These functions are called from load_api and always go through set!/3's

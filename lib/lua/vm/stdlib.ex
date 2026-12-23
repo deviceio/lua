@@ -343,7 +343,7 @@ defmodule Lua.VM.Stdlib do
 
   # rawget(table, key) — get without metamethods
   defp lua_rawget([{:tref, id}, key | _], state) do
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
     {[Table.get(table, key)], state}
   end
 
@@ -377,7 +377,7 @@ defmodule Lua.VM.Stdlib do
   # implementation silently returned 0 for non-table, non-string
   # values, which broke `pcall(rawlen, ...)` patterns in events.lua.
   defp lua_rawlen([{:tref, id} | _], state) do
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
     {[Table.length(table)], state}
   end
 
@@ -411,7 +411,7 @@ defmodule Lua.VM.Stdlib do
   # loops that nil out their keys mid-traversal complete cleanly.
   defp lua_next([{:tref, id} | rest], state) do
     key = List.first(rest)
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
 
     # Eagerly flush any deferred-append `order_tail` and build the O(1)
     # iteration memo so subsequent instruction_count are index lookups rather than
@@ -651,7 +651,7 @@ defmodule Lua.VM.Stdlib do
 
     case table.metatable do
       {:tref, mt_id} ->
-        mt = Map.fetch!(state.tables, mt_id)
+        mt = State.fetch_table!(state, mt_id)
 
         if Map.has_key?(mt.data, "__metatable") do
           raise RuntimeError, value: "cannot change a protected metatable"
@@ -704,7 +704,7 @@ defmodule Lua.VM.Stdlib do
         {[nil], state}
 
       {:tref, mt_id} = mt_ref ->
-        mt = Map.fetch!(state.tables, mt_id)
+        mt = State.fetch_table!(state, mt_id)
 
         # If metatable has __metatable field, return that instead
         case Map.get(mt.data, "__metatable") do
@@ -759,11 +759,11 @@ defmodule Lua.VM.Stdlib do
   defp lua_require([modname | _], state) when is_binary(modname) do
     # Get package table
     {:tref, pkg_id} = State.get_global(state, "package")
-    package = Map.fetch!(state.tables, pkg_id)
+    package = State.fetch_table!(state, pkg_id)
 
     # Get package.loaded table
     {:tref, loaded_id} = Map.fetch!(package.data, "loaded")
-    loaded_table = Map.fetch!(state.tables, loaded_id)
+    loaded_table = State.fetch_table!(state, loaded_id)
 
     # Check if already loaded
     case Map.get(loaded_table.data, modname) do
@@ -803,7 +803,7 @@ defmodule Lua.VM.Stdlib do
   defp lookup_preload(modname, package, state) do
     case Map.get(package.data, "preload") do
       {:tref, preload_id} ->
-        preload_table = Map.fetch!(state.tables, preload_id)
+        preload_table = State.fetch_table!(state, preload_id)
 
         case Map.get(preload_table.data, modname) do
           nil -> :not_found
@@ -898,7 +898,7 @@ defmodule Lua.VM.Stdlib do
   # Get the package.loaded table reference
   defp get_package_loaded_ref(state) do
     with {:tref, pkg_id} <- State.get_global(state, "package"),
-         package = Map.fetch!(state.tables, pkg_id),
+         package = State.fetch_table!(state, pkg_id),
          {:tref, _loaded_id} = loaded_ref <- Map.fetch!(package.data, "loaded") do
       loaded_ref
     end
@@ -922,11 +922,11 @@ defmodule Lua.VM.Stdlib do
   defp value_to_string_with_mt(value, state) do
     case value do
       {:tref, id} ->
-        table = Map.fetch!(state.tables, id)
+        table = State.fetch_table!(state, id)
 
         case table.metatable do
           {:tref, mt_id} ->
-            mt = Map.fetch!(state.tables, mt_id)
+            mt = State.fetch_table!(state, mt_id)
 
             case Map.get(mt.data, "__tostring") do
               nil ->
@@ -973,7 +973,7 @@ defmodule Lua.VM.Stdlib do
   defp install_unpack_alias(state) do
     case State.get_global(state, "table") do
       {:tref, id} ->
-        table = Map.fetch!(state.tables, id)
+        table = State.fetch_table!(state, id)
 
         case Map.get(table.data, "unpack") do
           nil -> state

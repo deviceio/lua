@@ -44,6 +44,14 @@ defmodule Lua.VM.GC do
   an Elixir callback that Lua is running. This is also why in-Lua
   `collectgarbage("collect")` stays a no-op.
 
+  `reentrant/3` is the one exception. A host that serves another call
+  while Lua waits in a callback runs that call on the suspended state.
+  The suspended frames can only hold objects that existed before the call
+  began, so `fence/1` first promotes every object to the old generation.
+  Once the reentrant call returns to the fenced entry depth, a minor
+  collection frees only what that call allocated and left unreachable;
+  everything older is assumed live.
+
   ## Roots
 
   `_G`, the type metatables, every private value, any open upvalue cells,
@@ -74,7 +82,7 @@ defmodule Lua.VM.GC do
 
   def collect(%State{} = state, keep, :auto) do
     if young_count(state) < @minor_after do
-      state
+      maybe_major(state, keep)
     else
       state |> minor(keep) |> maybe_major(keep)
     end
@@ -83,11 +91,65 @@ defmodule Lua.VM.GC do
   def collect(%State{} = state, keep, :minor), do: minor(state, keep)
   def collect(%State{} = state, keep, :major), do: major(state, keep)
 
+  @doc """
+  Promotes every object to the old generation, so that a later minor
+  collection traces and frees only objects allocated after this point.
+  Frees nothing, so it is safe while Lua code is running.
+  """
+  @spec fence(State.t()) :: State.t()
+  def fence(%State{gc: gc} = state) do
+    %{
+      state
+      | gc_young_from: state.table_next_id,
+        gc_remembered: %{},
+        gc: %{
+          gc
+          | old_cells: promoted_cells(gc.old_cells, state.upvalue_cells),
+            userdata_from: state.userdata_next_id,
+            fences: gc.fences + 1
+        }
+    }
+  end
+
+  @doc """
+  Minor-collects `state` after a reentrant call made on `fenced` returns.
+
+  `state` must be back at `fenced`'s entry depth: every frame the call
+  started has returned, and the frames suspended at the fence held only
+  objects that existed before it.
+
+  A `state` from before the fence, say one a host kept to roll the call back,
+  has not marked those objects as old, so collecting it would free them. It
+  has seen fewer fences than `fenced`, and is returned as it is.
+  """
+  @spec reentrant(State.t(), State.t(), [term()]) :: State.t()
+  def reentrant(
+        %State{entry_depth: depth, gc: %{fences: returned}} = state,
+        %State{entry_depth: depth, gc: %{fences: fenced}},
+        _keep
+      )
+      when returned < fenced, do: state
+
+  def reentrant(%State{entry_depth: depth} = state, %State{entry_depth: depth}, keep), do: minor(state, keep)
+
+  def reentrant(%State{}, %State{}, _keep) do
+    raise ArgumentError, "a reentrant call must return its state at the same entry depth it started from"
+  end
+
   defp young_count(%State{gc: gc} = state) do
     state.table_next_id - state.gc_young_from +
       (map_size(state.upvalue_cells) - map_size(gc.old_cells)) +
       (state.userdata_next_id - gc.userdata_from)
   end
+
+  # `old_cells` records only which cells are old. Keeping their values as well would
+  # hold each one until the next collection, after the script had dropped it.
+  # Every recorded cell exists, so records of the same size are the same cells.
+  # Reusing them spares a fence a pass over every cell when none is new.
+  defp promoted_cells(old, cells) when map_size(old) == map_size(cells), do: old
+  defp promoted_cells(_old, cells), do: cell_set(cells)
+
+  defp cell_set(cells), do: :maps.map(fn _ref, _value -> true end, cells)
 
   defp heap_size(state), do: map_size(state.tables) + map_size(state.upvalue_cells) + map_size(state.userdata)
 
@@ -105,7 +167,7 @@ defmodule Lua.VM.GC do
 
     old_cell_values = for {ref, _} <- gc.old_cells, do: Map.fetch!(state.upvalue_cells, ref)
 
-    {tables, cells, _userdata} =
+    {tables, cells, userdata} =
       drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}})
 
     dead_tables =
@@ -117,13 +179,17 @@ defmodule Lua.VM.GC do
           not is_map_key(cells, ref),
           do: ref
 
+    dead_userdata =
+      for {id, _} <- state.userdata, id >= gc.userdata_from, not is_map_key(userdata, id), do: id
+
     %{
       state
       | tables: Map.drop(state.tables, dead_tables),
         upvalue_cells: Map.drop(state.upvalue_cells, dead_cells),
+        userdata: Map.drop(state.userdata, dead_userdata),
         gc_young_from: state.table_next_id,
         gc_remembered: %{},
-        gc: %{gc | old_cells: Map.merge(gc.old_cells, cells), userdata_from: state.userdata_next_id}
+        gc: %{gc | old_cells: Map.merge(gc.old_cells, cell_set(cells)), userdata_from: state.userdata_next_id}
     }
   end
 
@@ -139,9 +205,10 @@ defmodule Lua.VM.GC do
         gc_young_from: state.table_next_id,
         gc_remembered: %{},
         gc: %{
-          old_cells: cells,
-          userdata_from: state.userdata_next_id,
-          major_at: max(2 * live, live + @minor_after)
+          state.gc
+          | old_cells: cell_set(cells),
+            userdata_from: state.userdata_next_id,
+            major_at: max(2 * live, live + @minor_after)
         }
     }
   end

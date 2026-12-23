@@ -225,7 +225,7 @@ defmodule Lua.VM.Stdlib.Table do
     # Read each element. Empty range (i > j) yields "". Plain tables (no
     # metatable) read directly from `data`, skipping the __index dispatch;
     # tables with a metatable keep the Executor path so __index is observed.
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
 
     # Refuse an oversized range before allocating the result list.
     if i <= j, do: Limits.check_range_count!(j - i + 1, state.max_table_elements, "table.concat")
@@ -309,7 +309,7 @@ defmodule Lua.VM.Stdlib.Table do
     end
 
     state = Limits.charge!(state, sort_comparisons(len))
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
 
     if table.metatable == nil do
       sort_plain(id, table, len, comp, state)
@@ -348,7 +348,7 @@ defmodule Lua.VM.Stdlib.Table do
 
     # Re-fetch in case the comparator mutated the table; without a
     # comparator the table is unchanged and this is the same struct.
-    table = Map.fetch!(state.tables, id)
+    table = State.fetch_table!(state, id)
 
     # Sort only reorders the values under keys 1..len; every other key
     # (string fields, sparse integers > len, etc.) must survive untouched,
