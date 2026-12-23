@@ -56,7 +56,8 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
   `:auto` mode does nothing until enough objects have been allocated. Roots
   are `_G`, metatables, private values and `:keep`; a table or function
   reference held only by Elixir code may dangle after a collection unless it is
-  passed in `:keep`. A value that a script drops from a closure variable is
+  passed in `:keep`. Calling a function whose captured variables were freed
+  raises an error that names `:keep`. A value that a script drops from a closure variable is
   released at that write; the collector keeps no copy of earlier values.
 - `Lua.gc_reentrant/2` wraps a call that a host serves from inside an Elixir
   callback, and frees what that call allocated once it returns. A caught error

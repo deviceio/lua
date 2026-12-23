@@ -1367,7 +1367,10 @@ defmodule Lua do
   Anything reachable from globals, metatables, private storage, Elixir
   callbacks or `:keep` survives. A table or function reference held only
   by Elixir code is **not** a root and may dangle afterwards — pass it in
-  `:keep`, or store it in a global first.
+  `:keep`, or store it in a global first. Using a freed table raises, and so
+  does calling a function whose captured variables were freed. A `string.gmatch`
+  iterator is the exception: held without `:keep`, it reports that it has
+  no more matches.
 
   Weak tables are not supported: a table whose metatable sets `__mode` is
   traced as a strong table, so its entries are never cleared. A `__gc`

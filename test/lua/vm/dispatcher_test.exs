@@ -27,6 +27,7 @@ defmodule Lua.VM.DispatcherTest do
   alias Lua.VM
   alias Lua.VM.Dispatcher
   alias Lua.VM.Numeric
+  alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Stdlib
   alias Lua.VM.TypeError
@@ -973,15 +974,10 @@ defmodule Lua.VM.DispatcherTest do
       assert results == [42]
     end
 
-    test ":get_upvalue returns nil for a dangling cell (parity with interpreter)" do
-      # Pins the contract that the dispatcher's :get_upvalue mirrors the
-      # interpreter's Map.get/2 semantics for a missing cell: nil, not a
-      # :badkey raise. Compiled closures should never carry stale refs
-      # in practice, but if one ever does, both executors have to
-      # diverge identically.
+    test ":get_upvalue raises for a dangling cell, as the interpreter does" do
+      # Both executors have to fail the same way for a cell that is gone.
       #
-      # Built by hand because the compiler will not produce a stale ref
-      # — this asserts the dispatcher's *shape*, not a reachable bug.
+      # Built by hand, so that only the opcode under test runs.
       proto = %Prototype{
         instructions: [
           {:get_upvalue, 0, 0},
@@ -1003,8 +999,13 @@ defmodule Lua.VM.DispatcherTest do
       upvalues = {dangling}
       state = State.new()
 
-      {results, _state} = Dispatcher.execute(proto, [], upvalues, state)
-      assert results == [nil]
+      assert_raise RuntimeError, ~r/:keep/, fn ->
+        Dispatcher.execute(proto, [], upvalues, state)
+      end
+
+      assert_raise RuntimeError, ~r/:keep/, fn ->
+        Lua.VM.Executor.execute(proto.instructions, {nil}, upvalues, proto, state)
+      end
     end
   end
 

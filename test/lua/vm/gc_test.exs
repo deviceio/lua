@@ -532,6 +532,37 @@ defmodule Lua.VM.GCTest do
     end
   end
 
+  describe "a function held without :keep" do
+    # The collector frees the variables such a function closed over. Calling it has to
+    # fail, or `if limit and x > limit` quietly takes the other branch.
+    defp freed(script) do
+      {[function], lua} = Lua.eval!(Lua.new(sandboxed: []), script, decode: false)
+      {function, Lua.gc(lua, mode: :major)}
+    end
+
+    for {name, script} <- [
+          {"reads a captured local", "local limit = 100 return function(x) return x > (limit or 1000) end"},
+          {"calls a method on a captured table", "local t = {} return function() return t.name end"},
+          {"writes a field of a captured table", "local t = {} return function() t.name = 1 end"},
+          {"reads a global in a loaded chunk",
+           "local f = load('return function() return x end', 'c', 't', {x = 1}) return f()"}
+        ] do
+      test "raises an error naming :keep when it #{name}" do
+        {function, lua} = freed(unquote(script))
+
+        assert_raise Lua.RuntimeException, ~r/freed by Lua\.gc.*:keep/s, fn ->
+          Lua.call_function!(lua, function, [500])
+        end
+      end
+    end
+
+    test "works when it was passed in :keep" do
+      {[function], lua} = Lua.eval!(Lua.new(), "local n = 41 return function() return n + 1 end", decode: false)
+
+      assert {[42], _} = Lua.call_function!(Lua.gc(lua, mode: :major, keep: [function]), function, [])
+    end
+  end
+
   describe "gc_reentrant/2 given back an earlier state" do
     # A host that discards the reentrant call, say on an error, hands back a state from before
     # the fence. Collecting it would free what the suspended Lua frames hold.

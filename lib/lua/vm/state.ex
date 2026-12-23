@@ -423,6 +423,21 @@ defmodule Lua.VM.State do
   end
 
   @doc """
+  Raises for a closure variable that is no longer in the heap.
+
+  Only a collection removes one a function can still name: the function was
+  held by the host alone, so nothing marked what it closed over.
+  """
+  @spec dangling_cell!(t()) :: no_return()
+  def dangling_cell!(%__MODULE__{} = state) do
+    raise RuntimeError,
+      value:
+        "cannot use a function whose captured variables were freed by Lua.gc/2 " <>
+          "(pass functions held outside the state in :keep)",
+      state: state
+  end
+
+  @doc """
   Removes an upvalue cell that nothing will read again.
 
   The only way to drop a cell outside `Lua.VM.GC`: the collector reads every

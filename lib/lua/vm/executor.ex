@@ -980,7 +980,7 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     cell_ref = elem(upvalues, index)
-    value = :maps.get(cell_ref, state.upvalue_cells, nil)
+    value = cell_value(state, cell_ref)
     regs = put_elem(regs, dest, value)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
@@ -1024,7 +1024,7 @@ defmodule Lua.VM.Executor do
     value =
       case :maps.get(reg, state.open_upvalues, nil) do
         nil -> elem(regs, reg)
-        cell_ref -> :maps.get(cell_ref, state.upvalue_cells, nil)
+        cell_ref -> cell_value(state, cell_ref)
       end
 
     regs = put_elem(regs, dest, value)
@@ -2841,7 +2841,7 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     cell_ref = elem(upvalues, index)
-    table_val = :maps.get(cell_ref, state.upvalue_cells, nil)
+    table_val = cell_value(state, cell_ref)
 
     case table_val do
       {:tref, id} ->
@@ -2888,7 +2888,7 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     cell_ref = elem(upvalues, index)
-    table_val = :maps.get(cell_ref, state.upvalue_cells, nil)
+    table_val = cell_value(state, cell_ref)
 
     case table_val do
       {:tref, _} ->
@@ -3031,6 +3031,17 @@ defmodule Lua.VM.Executor do
 
   # Under a finite budget the tick also stamps the tally into the struct, so
   # work charged behind a bridge is folded back in (see `State.tick!/2`).
+  @compile {:inline, cell_value: 2}
+  # A missing cell was freed by a collection. Reading it as nil would let a script
+  # take another branch without a word, so it raises. The match costs nothing extra
+  # when the cell is there.
+  defp cell_value(%{upvalue_cells: cells} = state, cell_ref) do
+    case cells do
+      %{^cell_ref => value} -> value
+      _ -> State.dangling_cell!(state)
+    end
+  end
+
   @compile {:inline, tick: 2, stamp_tally: 2}
   defp tick(%State{max_instructions: :infinity} = state, instruction_count), do: {state, instruction_count}
 
@@ -4180,7 +4191,7 @@ defmodule Lua.VM.Executor do
   # environment lives in upvalue slot 0 when present (a chunk loaded via
   # `load(..., env)`), otherwise default to the global table `_G`.
   defp load_env_value(upvalues, state) when tuple_size(upvalues) > 0 do
-    :maps.get(elem(upvalues, 0), state.upvalue_cells, nil)
+    cell_value(state, elem(upvalues, 0))
   end
 
   defp load_env_value(_upvalues, state), do: State.g_ref(state)
