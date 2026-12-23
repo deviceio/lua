@@ -422,22 +422,36 @@ Lua.eval!(kept_state, next_script)  # kept from a callback: no fresh budget
 
 ## Limiting wall-clock time and total memory
 
-Two limits still live outside the VM: real elapsed time and the host
-process's total memory. `:max_instructions` bounds work rather than
-seconds, and the VM does **not** cap the host process's memory — a script
-can still accumulate memory in ways the per-operation guards don't catch
-(for example, growing a table in a loop). These limits have to be enforced
-by the BEAM, around the call.
+For most scripts, `Lua.set_deadline/2` with an instruction budget is enough. Both
+stop a loop that never ends, in the calling process, with an ordinary Lua error:
+
+```elixir
+lua = Lua.new(max_instructions: 10_000_000) |> Lua.set_deadline(1_000)
+
+{:error, message} =
+  try do
+    Lua.eval!(lua, "while true do end")
+  rescue
+    error in Lua.RuntimeException -> {:error, Exception.message(error)}
+  end
+```
+
+The deadline is soft: Lua looks at the clock between steps, so one long pattern
+match or one slow Elixir function runs to its end first. Set it before each
+evaluation, since time that is up stays up.
+
+Neither limits the memory of the host process. A script can still accumulate
+memory in ways the per-operation guards don't catch (for example, growing a
+table in a loop). A hard limit on time, and any limit on total memory, have to be
+enforced by the BEAM, around the call.
 
 A state you keep and run many scripts on also holds on to everything they
 allocated. `Lua.new(gc: :auto)` frees what is no longer reachable between calls
 (see `Lua.new/1` for the rule about references your Elixir code holds). It does
 not limit memory inside a single evaluation, so it replaces none of the above.
 
-Run untrusted scripts in a **separate, monitored process** with both a
-timeout and a heap ceiling. The key is to keep the wall-clock timeout and
-the memory kill on **separate `receive` arms** so the two failure modes
-stay distinguishable:
+For those hard limits, run the script in a **separate, monitored process** with
+a timeout and a heap ceiling:
 
 ```elixir
 defmodule SafeLua do
@@ -446,15 +460,10 @@ defmodule SafeLua do
   @timeout_ms 1_000
 
   def run(lua, source) do
-    parent = self()
-
-    # Trap exits so the worker dying — whether it finishes, is killed by
-    # the memory ceiling, or we tear it down on timeout — arrives as a
-    # message instead of crashing the caller. Restore the flag afterwards.
-    prev_trap = Process.flag(:trap_exit, true)
-
-    worker =
-      spawn_link(fn ->
+    # Monitored, not linked: however the worker ends, the caller gets one
+    # message and is never killed with it.
+    {worker, ref} =
+      spawn_monitor(fn ->
         # CRITICAL: include_shared_binaries: true. Without it, max_heap_size
         # counts only the process heap, NOT off-heap reference-counted
         # binaries (>64 bytes) — so a binary bomb would slip past the limit.
@@ -466,47 +475,48 @@ defmodule SafeLua do
           include_shared_binaries: true
         })
 
-        send(parent, {:result, Lua.eval!(lua, source)})
+        # Without a link, the worker outlives a caller that is killed. This
+        # stops a loop that is then left on its own.
+        lua = Lua.set_deadline(lua, 2 * @timeout_ms)
+
+        {result, _lua} = Lua.eval!(lua, source)
+        exit({:ok, result})
       end)
 
-    try do
-      receive do
-        {:result, {result, _lua}} ->
-          {:ok, result}
+    receive do
+      {:DOWN, ^ref, :process, ^worker, {:ok, result}} ->
+        {:ok, result}
 
-        # Worker hit the memory ceiling: max_heap_size kills it with
-        # `:killed`, the only abnormal exit we attribute to the limit.
-        {:EXIT, ^worker, :killed} ->
-          {:error, :memory_limit}
+      # Worker hit the memory ceiling: max_heap_size kills it with
+      # `:killed`, the only exit we attribute to the limit.
+      {:DOWN, ^ref, :process, ^worker, :killed} ->
+        {:error, :memory_limit}
 
-        # Any other abnormal worker exit is an unrelated crash.
-        {:EXIT, ^worker, reason} ->
-          {:error, reason}
-      after
-        @timeout_ms ->
-          Process.exit(worker, :kill)
-          {:error, :timeout}
-      end
+      # Anything else is an error in the script, as `{exception, stacktrace}`.
+      {:DOWN, ^ref, :process, ^worker, reason} ->
+        {:error, reason}
     after
-      Process.flag(:trap_exit, prev_trap)
+      @timeout_ms ->
+        # Also drops a message that arrived in the meantime.
+        Process.demonitor(ref, [:flush])
+        Process.exit(worker, :kill)
+        {:error, :timeout}
     end
   end
 end
 ```
 
-Two details make this robust:
+Three details make this robust:
 
-* **Separate `receive` arms for timeout and `:killed`.** A wall-clock
-  timeout fires the `after` clause and reports `:timeout`; a memory kill
-  arrives as `{:EXIT, worker, :killed}` and reports `:memory_limit`. The
-  tempting `Task.yield(task, @timeout_ms) || Task.shutdown(task,
-  :brutal_kill)` shape collapses the two: `brutal_kill` on a timeout also
-  exits the worker with `:killed`, so a CPU-bound infinite loop would be
-  mislabeled a memory limit.
-* **`trap_exit` + `spawn_link`** turns the worker's exit into a message
-  the caller can match on, instead of letting the kill propagate and
-  crash the caller. Restoring the previous `trap_exit` flag in the
-  `after` block leaves the caller's state untouched.
+* **A timeout and a memory kill stay apart.** A timeout runs the `after`
+  clause and reports `:timeout`; a memory kill arrives as `:killed` and
+  reports `:memory_limit`. The tempting `Task.yield(task, @timeout_ms) ||
+  Task.shutdown(task, :brutal_kill)` shape collapses the two: `brutal_kill`
+  on a timeout also exits the worker with `:killed`, so a CPU-bound infinite
+  loop would be mislabeled a memory limit.
+* **`spawn_monitor`, not `spawn_link`.** With a link, killing the worker also
+  sends an exit signal to the caller. Trapping exits only helps for as long as
+  the trap is set, and the signal can arrive after it is removed.
 * **`include_shared_binaries: true`** is what makes the memory ceiling
   actually work for the binary-allocation attacks. Large Lua strings
   become off-heap BEAM binaries; without this flag they are not counted
