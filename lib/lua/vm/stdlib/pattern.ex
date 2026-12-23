@@ -21,11 +21,13 @@ defmodule Lua.VM.Stdlib.Pattern do
   """
 
   import Bitwise
+  import Lua.VM.Special, only: [is_special: 1]
 
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Util
+  alias Lua.VM.Value
 
   # A matcher step and a byte of the result are each one unit of work.
   @steps_per_instruction Limits.work_per_instruction()
@@ -445,7 +447,7 @@ defmodule Lua.VM.Stdlib.Pattern do
       case result do
         result when is_binary(result) -> result
         result when is_number(result) -> to_string(result)
-        :nan -> "nan"
+        result when is_special(result) -> Value.to_string(result)
         false -> whole_match
         nil -> whole_match
         other -> raise_invalid_replacement(other, state)

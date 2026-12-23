@@ -42,6 +42,11 @@ defmodule Lua.VM.Limits do
   # consumer walking the expanded result.
   @max_decode_nodes 5_000_000
 
+  # A hash of a million words takes a few milliseconds.
+  @max_shared_function_words 1_000_000
+
+  @max_function_terms 4_000_000
+
   @doc "The string-size ceiling, in bytes."
   @spec max_string_bytes() :: pos_integer()
   def max_string_bytes, do: @max_string_bytes
@@ -49,6 +54,14 @@ defmodule Lua.VM.Limits do
   @doc "The default element-count ceiling (`:max_table_elements`)."
   @spec max_element_count() :: pos_integer()
   def max_element_count, do: @max_element_count
+
+  @doc "The default ceiling on what a function captures twice over (`:max_shared_function_words`)."
+  @spec max_shared_function_words() :: pos_integer()
+  def max_shared_function_words, do: @max_shared_function_words
+
+  @doc "The default ceiling on the terms a function captures (`:max_function_terms`)."
+  @spec max_function_terms() :: pos_integer()
+  def max_function_terms, do: @max_function_terms
 
   @doc "Units of native work charged as one instruction."
   @spec work_per_instruction() :: pos_integer()

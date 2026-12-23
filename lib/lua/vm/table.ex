@@ -386,15 +386,10 @@ defmodule Lua.VM.Table do
   """
   @spec normalize_key(term()) :: term()
   def normalize_key(key) when is_float(key) do
-    cond do
-      key != key ->
-        key
-
-      key == trunc(key) and key >= -9_223_372_036_854_775_808.0 and key <= 9_223_372_036_854_775_807.0 ->
-        trunc(key)
-
-      true ->
-        key
+    if key == trunc(key) and key >= -9_223_372_036_854_775_808.0 and key <= 9_223_372_036_854_775_807.0 do
+      trunc(key)
+    else
+      key
     end
   end
 
@@ -405,7 +400,7 @@ defmodule Lua.VM.Table do
   """
   @spec invalid_key?(term()) :: boolean()
   def invalid_key?(nil), do: true
-  def invalid_key?(key) when is_float(key) and key != key, do: true
+  def invalid_key?(:nan), do: true
   def invalid_key?(_), do: false
 
   @doc """

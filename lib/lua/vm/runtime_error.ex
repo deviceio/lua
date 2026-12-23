@@ -14,6 +14,8 @@ defmodule Lua.VM.RuntimeError do
   # raise site reachable from a Lua execution inherits the correct attribution
   # automatically.
 
+  import Lua.VM.Special, only: [is_lua_number: 1]
+
   alias Lua.VM.ErrorFormatter
   alias Lua.VM.Value
 
@@ -89,7 +91,7 @@ defmodule Lua.VM.RuntimeError do
   # Lua value (table, function, boolean, nil, userdata) becomes the message
   # "(error object is a TYPE value)" rather than leaking an internal term.
   defp stringify(v) when is_binary(v), do: v
-  defp stringify(v) when is_integer(v) or is_float(v), do: Value.to_string(v)
+  defp stringify(v) when is_lua_number(v), do: Value.to_string(v)
 
   defp stringify(value) do
     "(error object is a #{Value.type_name(value)} value)"

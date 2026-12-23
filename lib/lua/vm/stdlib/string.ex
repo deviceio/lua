@@ -29,6 +29,7 @@ defmodule Lua.VM.Stdlib.String do
   @behaviour Lua.VM.Stdlib.Library
 
   import Bitwise
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
@@ -203,7 +204,7 @@ defmodule Lua.VM.Stdlib.String do
         integer
 
       other ->
-        if is_number(numeric_argument(other)) do
+        if is_lua_number(numeric_argument(other)) do
           raise ArgumentError,
             function_name: function_name,
             arg_num: arg_num,
@@ -242,7 +243,7 @@ defmodule Lua.VM.Stdlib.String do
 
   defp string_rep([str, n | rest], state) when is_binary(str) and is_binary(n) do
     case numeric_argument(n) do
-      number when is_number(number) ->
+      number when is_lua_number(number) ->
         string_rep([str, number | rest], state)
 
       _other ->
@@ -266,6 +267,13 @@ defmodule Lua.VM.Stdlib.String do
         arg_num: 2,
         details: "number has no integer representation"
     end
+  end
+
+  defp string_rep([str, n | _], _state) when is_binary(str) and is_special(n) do
+    raise ArgumentError,
+      function_name: "string.rep",
+      arg_num: 2,
+      details: "number has no integer representation"
   end
 
   defp string_rep([str, n | _], _state) when is_binary(str) do
@@ -294,7 +302,7 @@ defmodule Lua.VM.Stdlib.String do
   defp do_string_rep(str, n, rest, state) do
     sep =
       case Enum.at(rest, 0, "") do
-        number when is_number(number) -> Value.to_string(number)
+        number when is_lua_number(number) -> Value.to_string(number)
         other -> other
       end
 
@@ -401,6 +409,7 @@ defmodule Lua.VM.Stdlib.String do
       |> Enum.with_index(1)
       |> Enum.find_value(fn {arg, idx} ->
         cond do
+          is_special(numeric_argument(arg)) -> {:error, idx, "number has no integer representation"}
           not is_integer(arg) -> {:error, idx, "number expected"}
           arg < 0 or arg > 255 -> {:error, idx, "value out of range"}
           true -> nil
@@ -422,11 +431,11 @@ defmodule Lua.VM.Stdlib.String do
           arg_num: arg_num,
           expected: "number"
 
-      {:error, arg_num, "value out of range"} ->
+      {:error, arg_num, details} ->
         raise ArgumentError,
           function_name: "string.char",
           arg_num: arg_num,
-          details: "value out of range"
+          details: details
 
       str ->
         {[str], state}
@@ -683,8 +692,18 @@ defmodule Lua.VM.Stdlib.String do
     specifier
     |> convert_raw(arg, precision, flags, width)
     |> apply_sign_flag(flags, specifier)
-    |> apply_width_flags(flags, width)
+    |> apply_width_flags(width_flags(flags, arg), width)
   end
+
+  # C printf pads an infinity or a NaN with spaces, whatever the `0` flag says.
+  @compile {:inline, width_flags: 2}
+  defp width_flags(flags, arg) when is_number(arg), do: flags
+
+  defp width_flags(flags, arg) when (flags &&& @flag_zero) != 0 do
+    if is_special(numeric_argument(arg)), do: flags &&& bnot(@flag_zero), else: flags
+  end
+
+  defp width_flags(flags, _arg), do: flags
 
   # Render the raw (un-padded, un-signed) conversion for a specifier. Shared by
   # the full parse path above and the bare-specifier fast path in
@@ -693,7 +712,7 @@ defmodule Lua.VM.Stdlib.String do
   defp convert_raw(specifier, arg, precision, flags, width) when is_binary(arg) and specifier in ~c"diuxXoc" do
     case to_integer_argument(arg) do
       integer when is_integer(integer) -> convert_raw(specifier, integer, precision, flags, width)
-      _other -> convert_number(specifier, arg, precision, flags, width)
+      _other -> convert_number(specifier, special_or_self(arg), precision, flags, width)
     end
   end
 
@@ -702,6 +721,14 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   defp convert_raw(specifier, arg, precision, flags, width), do: convert_number(specifier, arg, precision, flags, width)
+
+  # `'1e999'` is a number with no integer representation, not a non-number.
+  defp special_or_self(arg) do
+    case numeric_argument(arg) do
+      special when is_special(special) -> special
+      _other -> arg
+    end
+  end
 
   defp convert_number(specifier, arg, precision, flags, width) do
     case specifier do
@@ -746,6 +773,8 @@ defmodule Lua.VM.Stdlib.String do
   defp format_spec_integer(val) when is_integer(val), do: Integer.to_string(val)
   defp format_spec_integer(val) when is_float(val), do: Integer.to_string(trunc(val))
 
+  defp format_spec_integer(val) when is_special(val), do: no_integer_representation!("string.format")
+
   defp format_spec_integer(_) do
     raise ArgumentError, function_name: "string.format", expected: "number"
   end
@@ -757,12 +786,14 @@ defmodule Lua.VM.Stdlib.String do
 
   defp format_spec_unsigned(val) when is_float(val), do: format_spec_unsigned(trunc(val))
 
+  defp format_spec_unsigned(val) when is_special(val), do: no_integer_representation!("string.format")
+
   defp format_spec_unsigned(_) do
     raise ArgumentError, function_name: "string.format", expected: "number"
   end
 
-  # 0/0 surfaces as the :nan atom in this VM; C Lua prints "nan".
-  defp format_spec_float(:nan, _precision), do: "nan"
+  # C printf writes the infinities and NaN as words.
+  defp format_spec_float(val, _precision) when is_special(val), do: special_string(val, :lower)
 
   defp format_spec_float(val, precision) when is_number(val) do
     float_val = val / 1
@@ -773,10 +804,10 @@ defmodule Lua.VM.Stdlib.String do
     raise ArgumentError, function_name: "string.format", expected: "number"
   end
 
-  # C printf/PUC-Lua case the NaN text by the conversion: "nan" for the
-  # lowercase specifiers (%e/%g/%a/%f) and "NAN" for the uppercase ones.
-  defp nan_string(:upper), do: "NAN"
-  defp nan_string(_), do: "nan"
+  # C printf/PUC-Lua case these words by the conversion: "inf" and "nan" for the
+  # lowercase specifiers (%e/%g/%a/%f) and "INF" and "NAN" for the uppercase ones.
+  defp special_string(val, :lower), do: Value.to_string(val)
+  defp special_string(val, :upper), do: String.upcase(Value.to_string(val))
 
   # Format a finite float to exactly `precision` fixed decimal places,
   # matching C printf/PUC-Lua %f (round-half-to-even, sign preserved).
@@ -878,8 +909,7 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  # 0/0 surfaces as :nan; C printf/PUC-Lua print "nan"/"NAN" by letter case.
-  defp format_spec_scientific(:nan, _precision, case_style), do: nan_string(case_style)
+  defp format_spec_scientific(val, _precision, case_style) when is_special(val), do: special_string(val, case_style)
 
   defp format_spec_scientific(val, precision, case_style) when is_number(val) do
     str = format_scientific_str(val / 1, precision)
@@ -922,7 +952,7 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp format_spec_general(:nan, _precision, case_style), do: nan_string(case_style)
+  defp format_spec_general(val, _precision, case_style) when is_special(val), do: special_string(val, case_style)
 
   defp format_spec_general(val, precision, case_style) when is_number(val) do
     float_val = val / 1
@@ -987,6 +1017,8 @@ defmodule Lua.VM.Stdlib.String do
 
   defp format_spec_hex(val, case_style) when is_float(val), do: format_spec_hex(trunc(val), case_style)
 
+  defp format_spec_hex(val, _) when is_special(val), do: no_integer_representation!("string.format")
+
   defp format_spec_hex(_, _) do
     raise ArgumentError, function_name: "string.format", expected: "number"
   end
@@ -997,6 +1029,8 @@ defmodule Lua.VM.Stdlib.String do
 
   defp format_spec_octal(val) when is_integer(val), do: Integer.to_string(as_unsigned64(val), 8)
   defp format_spec_octal(val) when is_float(val), do: format_spec_octal(trunc(val))
+
+  defp format_spec_octal(val) when is_special(val), do: no_integer_representation!("string.format")
 
   defp format_spec_octal(_) do
     raise ArgumentError, function_name: "string.format", expected: "number"
@@ -1017,7 +1051,7 @@ defmodule Lua.VM.Stdlib.String do
       details: "precision not supported for %a"
   end
 
-  defp format_spec_hexfloat(:nan, _precision, case_style), do: nan_string(case_style)
+  defp format_spec_hexfloat(val, _precision, case_style) when is_special(val), do: special_string(val, case_style)
 
   defp format_spec_hexfloat(arg, _precision, case_style) when is_number(arg) do
     str = float_to_hexfloat(arg / 1)
@@ -1053,6 +1087,8 @@ defmodule Lua.VM.Stdlib.String do
 
   defp format_char(val) when is_integer(val) and val >= 0 and val <= 255, do: <<val>>
 
+  defp format_char(val) when is_special(val), do: no_integer_representation!("string.format")
+
   defp format_char(_) do
     raise ArgumentError,
       function_name: "string.format",
@@ -1077,6 +1113,9 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   defp format_quoted(val) when is_float(val), do: quote_float(val)
+  # No numeral spells these, so PUC-Lua writes expressions that evaluate to them.
+  defp format_quoted(:inf), do: "1e9999"
+  defp format_quoted(:neg_inf), do: "-1e9999"
   defp format_quoted(:nan), do: "(0/0)"
   defp format_quoted(nil), do: "nil"
   defp format_quoted(true), do: "true"
@@ -1174,9 +1213,10 @@ defmodule Lua.VM.Stdlib.String do
   defp plain_text?(<<_, rest::binary>>), do: plain_text?(rest)
   defp plain_text?(<<>>), do: true
 
-  defp init_argument(init) do
+  defp init_argument(init, function_name) do
     case numeric_argument(init) do
       number when is_number(number) -> trunc(number)
+      number when is_special(number) -> no_integer_representation!(function_name, 3)
       _other -> 1
     end
   end
@@ -1186,7 +1226,7 @@ defmodule Lua.VM.Stdlib.String do
     init = Enum.at(rest, 0, 1)
     plain = Enum.at(rest, 1, false)
 
-    init = init_argument(init)
+    init = init_argument(init, "string.find")
 
     # A position past the end finds nothing, and the pattern is never read.
     if init > byte_size(s) + 1 do
@@ -1248,7 +1288,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.match(s, pattern [, init])
   defp string_match([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
-    init = init_argument(Enum.at(rest, 0, 1))
+    init = init_argument(Enum.at(rest, 0, 1), "string.match")
 
     case Pattern.match(s, pattern, init, state) do
       {{:match, captures}, state} -> {captures, state}
@@ -1310,6 +1350,7 @@ defmodule Lua.VM.Stdlib.String do
   # string.gsub(s, pattern, repl [, n])
   defp string_gsub([s, pattern, repl | rest], state) when is_binary(s) and is_binary(pattern) do
     max_n = numeric_argument(Enum.at(rest, 0))
+    if is_special(max_n), do: no_integer_representation!("string.gsub", 4)
     max_n = if is_number(max_n), do: trunc(max_n)
 
     # Determine stateful replacement: either a binary (literal pattern repl)
@@ -1321,7 +1362,7 @@ defmodule Lua.VM.Stdlib.String do
           repl
 
         # A number is a replacement string, written as `tostring` writes it.
-        is_number(repl) or repl == :nan ->
+        is_lua_number(repl) ->
           Value.to_string(repl)
 
         match?({:tref, _}, repl) ->
@@ -1460,6 +1501,7 @@ defmodule Lua.VM.Stdlib.String do
         [] -> 1
         [p | _] when is_integer(p) -> p
         [p | _] when is_float(p) -> trunc(p)
+        [p | _] when is_special(p) -> no_integer_representation!("string.unpack", 3)
         _ -> raise ArgumentError, function_name: "string.unpack", arg_num: 3, expected: "number"
       end
 
@@ -1482,4 +1524,11 @@ defmodule Lua.VM.Stdlib.String do
 
   defp string_packsize([other | _], _state), do: raise_string_expected(1, "packsize", other)
   defp string_packsize([], _state), do: raise_arg_expected(1, "packsize")
+
+  @spec no_integer_representation!(String.t()) :: no_return()
+  @spec no_integer_representation!(String.t(), pos_integer() | nil) :: no_return()
+  defp no_integer_representation!(function_name, arg_num \\ nil) do
+    opts = [function_name: function_name, details: "number has no integer representation"]
+    raise ArgumentError, if(arg_num, do: [arg_num: arg_num] ++ opts, else: opts)
+  end
 end

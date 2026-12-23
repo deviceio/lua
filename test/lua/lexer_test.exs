@@ -145,9 +145,9 @@ defmodule Lua.LexerTest do
     defp digits(digit, count), do: String.duplicate(digit, count)
 
     test "a decimal integer literal of any length becomes a float instead of raising" do
-      assert number!(digits("9", 200_000)) === 1.0e308
+      assert number!(digits("9", 200_000)) === :inf
       assert {:ok, %Lua.Chunk{}} = Lua.parse_chunk("return " <> digits("9", 200_000))
-      assert {[1.0e308], _} = Lua.eval!(Lua.new(), "return " <> digits("9", 200_000))
+      assert {[:inf], _} = Lua.eval!(Lua.new(), "return " <> digits("9", 200_000))
     end
 
     test "a hexadecimal integer literal of any length wraps modulo 2^64" do
@@ -155,15 +155,15 @@ defmodule Lua.LexerTest do
       assert number!("0x" <> digits("f", 2_000_000)) === -1
     end
 
-    test "huge exponents and mantissas give the infinity stand-in or zero" do
-      assert number!("1e99999") === 1.0e308
-      assert number!("1e" <> digits("9", 50_000)) === 1.0e308
+    test "huge exponents and mantissas give infinity or zero" do
+      assert number!("1e99999") === :inf
+      assert number!("1e" <> digits("9", 50_000)) === :inf
       assert number!("1e-99999") === 0.0
-      assert number!(digits("9", 200_000) <> ".5") === 1.0e308
+      assert number!(digits("9", 200_000) <> ".5") === :inf
       assert number!("1." <> digits("9", 200_000)) === 2.0
-      assert number!("0x1p99999") === 1.0e308
+      assert number!("0x1p99999") === :inf
       assert number!("0x.1p-99999") === 0.0
-      assert number!("0x" <> digits("f", 200_000) <> ".0") === 1.0e308
+      assert number!("0x" <> digits("f", 200_000) <> ".0") === :inf
       assert number!("0x1." <> digits("f", 200_000)) === 2.0
     end
   end

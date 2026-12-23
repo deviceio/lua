@@ -26,6 +26,8 @@ defmodule Lua.VM.Stdlib.Debug do
 
   @behaviour Lua.VM.Stdlib.Library
 
+  import Lua.VM.Special, only: [is_special: 1]
+
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
   alias Lua.VM.Limits
@@ -65,7 +67,7 @@ defmodule Lua.VM.Stdlib.Debug do
 
   # debug.getinfo(f [, what]) — returns table with function info, or nil for a
   # level outside the stack. A level is an integer, or a float equal to one.
-  defp debug_getinfo([level | rest], state) when is_float(level) or level == :nan do
+  defp debug_getinfo([level | rest], state) when is_float(level) or is_special(level) do
     # The first float past the integer range is 2^63.
     if is_float(level) and level >= -9_223_372_036_854_775_808.0 and level < 9_223_372_036_854_775_808.0 and
          trunc(level) == level do
@@ -286,6 +288,10 @@ defmodule Lua.VM.Stdlib.Debug do
 
   # debug.getupvalue(f, up) — returns the name and value of the up-th upvalue of
   # function `f`, or nil when `up` is out of range or `f` is not a Lua closure.
+  defp debug_getupvalue([_, n | _], _state) when is_special(n) do
+    raise ArgumentError, function_name: "debug.getupvalue", arg_num: 2, details: "number has no integer representation"
+  end
+
   defp debug_getupvalue([closure, n | _], state) when is_number(n) do
     case upvalue_slot(closure, n) do
       {:ok, name, cell} ->
@@ -303,6 +309,10 @@ defmodule Lua.VM.Stdlib.Debug do
 
   # debug.setupvalue(f, up, value) — assigns `value` to the up-th upvalue of
   # function `f`, returning its name (or nil when out of range / not a closure).
+  defp debug_setupvalue([_, n | _], _state) when is_special(n) do
+    raise ArgumentError, function_name: "debug.setupvalue", arg_num: 2, details: "number has no integer representation"
+  end
+
   defp debug_setupvalue([closure, n | rest], state) when is_number(n) do
     value = List.first(rest)
 

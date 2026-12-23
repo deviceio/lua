@@ -7,7 +7,11 @@ defmodule Lua.VM.Value do
   the executor and stdlib.
   """
 
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
+
   alias Lua.Numeral
+  alias Lua.VM.FunctionSize
+  alias Lua.VM.GC
   alias Lua.VM.Limits
   alias Lua.VM.State
   alias Lua.VM.Table
@@ -20,7 +24,7 @@ defmodule Lua.VM.Value do
   def type_name(v) when is_boolean(v), do: "boolean"
   def type_name(v) when is_integer(v), do: "number"
   def type_name(v) when is_float(v), do: "number"
-  def type_name(:nan), do: "number"
+  def type_name(v) when is_special(v), do: "number"
   def type_name(v) when is_binary(v), do: "string"
   def type_name({:tref, _}), do: "table"
   def type_name({:lua_closure, _, _}), do: "function"
@@ -57,6 +61,8 @@ defmodule Lua.VM.Value do
     end
   end
 
+  def to_string(:inf), do: "inf"
+  def to_string(:neg_inf), do: "-inf"
   def to_string(:nan), do: "nan"
   def to_string(v) when is_binary(v), do: v
 
@@ -68,7 +74,15 @@ defmodule Lua.VM.Value do
   # deterministic pseudo-address from the term itself.
   def to_string({:lua_closure, _, _} = f), do: "function: 0x#{address(:erlang.phash2(f))}"
   def to_string({:compiled_closure, _, _} = f), do: "function: 0x#{address(:erlang.phash2(f))}"
-  def to_string({:native_func, _} = f), do: "function: builtin: 0x#{address(:erlang.phash2(f))}"
+  # An Elixir function can hold the same captured term along more paths than a
+  # hash could ever walk. One measured as small is hashed whole. Any other gets
+  # its address from a bounded outline, which two large functions that differ
+  # only deep inside can share.
+  def to_string({:native_func, fun} = f) do
+    id = if FunctionSize.quick_to_hash?(fun), do: :erlang.phash2(f), else: GC.function_mark(fun)
+    "function: builtin: 0x#{address(id)}"
+  end
+
   def to_string(other), do: inspect(other)
 
   defp address(id), do: String.pad_leading(Integer.to_string(id, 16), 14, "0")
@@ -77,7 +91,7 @@ defmodule Lua.VM.Value do
   Converts a string to a number the way Lua 5.3 coerces strings, ignoring
   surrounding whitespace. Returns `nil` if the string is not a numeral.
   """
-  @spec parse_number(String.t()) :: number() | nil
+  @spec parse_number(String.t()) :: number() | :inf | :neg_inf | nil
   def parse_number(str) do
     case Numeral.parse(String.trim(str)) do
       {:ok, number} -> number
@@ -106,16 +120,16 @@ defmodule Lua.VM.Value do
 
   Returns `{encoded_value, state}` since encoding maps and lists allocates tables.
   """
-  @spec encode(term(), State.t(), (fun() -> term())) :: {term(), State.t()}
-  def encode(value, state, fun_wrapper \\ &default_fun_wrapper/1)
+  @spec encode(term(), State.t(), (fun(), State.t() -> {term(), State.t()})) :: {term(), State.t()}
+  def encode(value, state, fun_wrapper \\ &default_fun_wrapper/2)
   def encode(nil, state, _fun_wrapper), do: {nil, state}
   def encode(value, state, _fun_wrapper) when is_boolean(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_number(value), do: {value, state}
-  def encode(:nan, state, _fun_wrapper), do: {:nan, state}
+  def encode(v, state, _fun_wrapper) when is_special(v), do: {v, state}
   def encode(value, state, _fun_wrapper) when is_binary(value), do: {value, state}
   def encode(value, state, _fun_wrapper) when is_atom(value), do: {Atom.to_string(value), state}
 
-  def encode(fun, state, fun_wrapper) when is_function(fun, 1) or is_function(fun, 2), do: {fun_wrapper.(fun), state}
+  def encode(fun, state, fun_wrapper) when is_function(fun, 1) or is_function(fun, 2), do: fun_wrapper.(fun, state)
 
   def encode({:userdata, value}, state, _fun_wrapper) do
     State.alloc_userdata(state, value)
@@ -199,10 +213,10 @@ defmodule Lua.VM.Value do
   # Default function wrapper, preserving the raw-state calling convention for
   # low-level callers. `Lua.set!/3` and `Lua.encode!/2` inject their own
   # wrapper so callbacks receive the public `t:Lua.t/0` instead.
-  defp default_fun_wrapper(fun) when is_function(fun, 2), do: {:native_func, fun}
+  defp default_fun_wrapper(fun, state) when is_function(fun, 2), do: {{:native_func, fun}, state}
 
-  defp default_fun_wrapper(fun) when is_function(fun, 1) do
-    {:native_func, fn args, st -> {List.wrap(fun.(args)), st} end}
+  defp default_fun_wrapper(fun, state) when is_function(fun, 1) do
+    {{:native_func, fn args, st -> {List.wrap(fun.(args)), st} end}, state}
   end
 
   @doc """
@@ -221,9 +235,11 @@ defmodule Lua.VM.Value do
     {Enum.reverse(reversed), state}
   end
 
-  # Atom keys become Lua strings, except `true`/`false`: those are Lua
-  # booleans, and a boolean key must stay a boolean key.
-  defp table_key(key) when is_boolean(key), do: key
+  # Atom keys become Lua strings, except `true`/`false`, which stay booleans,
+  # and the atoms standing for numbers below.
+  # `:inf` and `:neg_inf` are numbers, not names, and NaN may not be a key.
+  defp table_key(key) when is_boolean(key) or key in [:inf, :neg_inf], do: key
+  defp table_key(:nan), do: raise(Lua.RuntimeException, "cannot encode a table with a NaN key: table index is NaN")
   defp table_key(key) when is_atom(key), do: Atom.to_string(key)
   defp table_key(key), do: key
 
@@ -235,7 +251,7 @@ defmodule Lua.VM.Value do
   # or number key: the common shape `decode/2` returns for a Lua table (boolean
   # and table keys decode to other shapes and are not matched). The empty
   # list is already handled by `keyword_list?/1`, so this never matches `[]`.
-  defp decoded_pair_list?([{k, _v} | rest]) when is_binary(k) or is_number(k), do: decoded_pair_list?(rest)
+  defp decoded_pair_list?([{k, _v} | rest]) when is_binary(k) or is_lua_number(k), do: decoded_pair_list?(rest)
 
   defp decoded_pair_list?([]), do: true
   defp decoded_pair_list?(_), do: false

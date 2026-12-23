@@ -219,7 +219,7 @@ defmodule Lua.Language.Stdlib.DebugTest do
   test "debug.getinfo takes a float only when it equals an integer", %{lua: lua} do
     assert {["C"], _} = Lua.eval!(lua, "return debug.getinfo(0.0).what")
 
-    for level <- ["1e300", "-1e300", "1.5", "2^63"] do
+    for level <- ["1e300", "-1e300", "1.5", "2^63", "math.huge", "-math.huge", "0/0"] do
       code = "return select(2, pcall(debug.getinfo, #{level}))"
 
       assert {[message], _} = Lua.eval!(lua, code)
