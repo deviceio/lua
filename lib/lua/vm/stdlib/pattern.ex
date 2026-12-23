@@ -243,7 +243,8 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   When `repl` is a function it must have arity 2 — `(args, state) -> {result, state}`
   — so callbacks that mutate Lua state (upvalues, tables) thread their
-  changes back out. String and table replacements are state-pass-through.
+  changes back out. A table replacement is `{:lookup, function}`,
+  called with the first capture only. String and table replacements are state-pass-through.
 
   The matcher and a function replacement charge the same instruction budget.
   """
@@ -412,6 +413,12 @@ defmodule Lua.VM.Stdlib.Pattern do
         check_result_size!(size + IO.iodata_length(expansion), state)
         {IO.iodata_to_binary(expansion), state, fuel}
     end
+  end
+
+  # A table replacement is keyed by the first capture alone, so the others are
+  # not read and may be left open.
+  defp apply_replacement({:lookup, lookup}, whole_match, captures, size, state, fuel) do
+    apply_replacement(lookup, whole_match, Enum.take(captures, 1), size, state, fuel)
   end
 
   # A callback runs Lua on the same tally: lend it the fuel, take back the rest.

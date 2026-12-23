@@ -79,6 +79,8 @@ defmodule Lua.VM.Stdlib.PatternConformanceTest do
   ]
 
   errors = [
+    {~S'string.gsub("a", "(a", {a="X"})', "unfinished capture"},
+    {~S'string.gsub("a", "(a)(", function() end)', "unfinished capture"},
     {~S'string.find("a", "%f")', "missing '[' after '%f' in pattern"},
     {~S'string.find("a", "%fa")', "missing '[' after '%f' in pattern"},
     {~S'string.find("a", "%f[a")', "malformed pattern (missing ']')"},
@@ -144,6 +146,9 @@ defmodule Lua.VM.Stdlib.PatternConformanceTest do
     {~S'string.gsub("abc", "(a", "x")', ["xbc", 1]},
     {~S'string.gsub("abc", "(a", "<%0>")', ["<a>bc", 1]},
     {~S'string.gsub("abc", "(a)(b", "<%1>")', ["<a>c", 1]},
+    # a table replacement reads the first capture only
+    {~S'string.gsub("a", "(a)(", {a="X"})', ["X", 1]},
+    {~S'string.gsub("abc", "(a)(b)(", {a="X"})', ["Xc", 1]},
     # a position capture never matches as a back-reference
     {~S'string.find("aa", "()a%1")', [nil]}
   ]
