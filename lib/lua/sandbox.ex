@@ -370,7 +370,7 @@ defmodule Lua.Sandbox do
 
     Enum.filter(@names, fn name ->
       case sandbox.functions[name] do
-        :allow -> not (MapSet.member?(reachable, installed(start.state, name)) and works?(name, lua.state))
+        :allow -> not (is_map_key(reachable, installed(start.state, name)) and works?(name, lua.state))
         :remove -> installed(lua.state, name) != nil
         :block -> false
       end
@@ -400,22 +400,22 @@ defmodule Lua.Sandbox do
   defp works?("require", state), do: match?({:tref, _}, state |> State.get_global("package") |> field(state, "loaded"))
   defp works?(_name, _state), do: true
 
-  # Every value a script can get to, from the globals and from a string.
-  defp reachable(state), do: walk([State.g_ref(state) | Map.values(state.metatables)], MapSet.new(), state)
+  # Every value a script can get to, from the globals and from a string, as map keys.
+  defp reachable(state), do: walk([State.g_ref(state) | Map.values(state.metatables)], %{}, state)
 
   defp walk([], seen, _state), do: seen
 
   defp walk([value | rest], seen, state) do
     cond do
-      MapSet.member?(seen, value) ->
+      is_map_key(seen, value) ->
         walk(rest, seen, state)
 
       match?({:tref, _}, value) ->
         table = State.get_table(state, value)
-        walk([table.metatable | Map.values(Table.to_map(table))] ++ rest, MapSet.put(seen, value), state)
+        walk([table.metatable | Map.values(Table.to_map(table))] ++ rest, Map.put(seen, value, true), state)
 
       true ->
-        walk(rest, MapSet.put(seen, value), state)
+        walk(rest, Map.put(seen, value, true), state)
     end
   end
 
