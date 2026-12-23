@@ -21,6 +21,7 @@ defmodule Lua.AST.PrettyPrinter do
   alias Lua.AST.Block
   alias Lua.AST.Chunk
   alias Lua.AST.Expr
+  alias Lua.AST.Meta
   alias Lua.AST.Statement
 
   @type ast_node ::
@@ -32,6 +33,8 @@ defmodule Lua.AST.PrettyPrinter do
   @type opts :: [
           indent: pos_integer()
         ]
+
+  @min_integer -0x8000_0000_0000_0000
 
   @statements [
     Statement.Assign,
@@ -85,7 +88,7 @@ defmodule Lua.AST.PrettyPrinter do
   defp do_print(%Expr.Bool{value: true}, _level, _indent_size), do: "true"
   defp do_print(%Expr.Bool{value: false}, _level, _indent_size), do: "false"
 
-  defp do_print(%Expr.Number{value: n}, _level, _indent_size), do: format_number(n)
+  defp do_print(%Expr.Number{} = number, _level, _indent_size), do: format_number(number)
 
   defp do_print(%Expr.String{value: s}, _level, _indent_size), do: "\"#{escape_string(s, [])}\""
 
@@ -427,6 +430,8 @@ defmodule Lua.AST.PrettyPrinter do
 
   # -2^3 is -(2^3), so (-2)^3 needs its parentheses
   defp needs_parens?(%Expr.UnOp{}, :pow, _position), do: true
+  # A number printed with a minus sign binds like a negation.
+  defp needs_parens?(%Expr.Number{} = number, :pow, _position), do: String.starts_with?(format_number(number), "-")
   defp needs_parens?(_expr, _parent_op, _position), do: false
 
   defp needs_parens_same_prec?(op, position) do
@@ -460,22 +465,17 @@ defmodule Lua.AST.PrettyPrinter do
   defp join_unop("-", "-" <> _ = operand), do: "- " <> operand
   defp join_unop(op, operand), do: op <> operand
 
-  # A negative number only comes from a hexadecimal literal that wraps around
-  # (or from a hand-built AST), and only the same notation reads back as one.
-  defp format_number(n) when is_integer(n) and n < 0 do
-    <<bits::unsigned-64>> = <<n::signed-64>>
-    "0x" <> Integer.to_string(bits, 16)
-  end
+  # The parser gets a negative integer only from a hexadecimal literal that wraps
+  # around, so a node it read is printed that way and keeps its shape. A node
+  # built in code, which has no position, reads better as a negation. The
+  # smallest integer has no positive literal to negate, so it is always
+  # hexadecimal. Floats are never NaN or infinite on the BEAM.
+  defp format_number(%Expr.Number{value: n, meta: %Meta{start: %{}}}) when is_integer(n) and n < 0, do: format_hex(n)
+  defp format_number(%Expr.Number{value: @min_integer}), do: format_hex(@min_integer)
+  defp format_number(%Expr.Number{value: n}) when is_integer(n), do: Integer.to_string(n)
+  defp format_number(%Expr.Number{value: n}), do: Float.to_string(n)
 
-  defp format_number(n) when is_integer(n), do: Integer.to_string(n)
-
-  # There is no negative float literal; parentheses keep `^` from splitting it.
-  defp format_number(n) do
-    case Float.to_string(n) do
-      "-" <> _ = negative -> "(#{negative})"
-      positive -> positive
-    end
-  end
+  defp format_hex(n), do: "0x" <> Integer.to_string(n + 0x1_0000_0000_0000_0000, 16)
 
   # Control bytes and bytes that are not UTF-8 are written as three-digit
   # decimal escapes, so that a digit following one is not read as part of it.

@@ -4,6 +4,11 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
   and expression kind, every operator pairing, every literal, and the comments
   the AST keeps. Positions are the only thing allowed to differ.
 
+  One normalisation applies: a negative number node built in code, without a
+  position, prints as a negation, so it compares equal to the negation of its
+  positive literal. A node the parser made round-trips exactly, as does the
+  smallest integer, which has no positive literal.
+
   The generators build trees of the shape the parser produces. Parentheses, for
   instance, are a node only around a call or `...`, where they change meaning.
   """
@@ -23,6 +28,8 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
   @binops [:or, :and, :lt, :gt, :le, :ge, :ne, :eq, :bor, :bxor, :band, :shl, :shr] ++
             [:concat, :add, :sub, :mul, :div, :floordiv, :mod, :pow]
   @unops [:not, :neg, :len, :bnot]
+  @min_integer -0x8000_0000_0000_0000
+  @position %{line: 1, column: 1, byte_offset: 0}
   @keywords ~w(and break do else elseif end false for function goto if in local nil not or repeat return then true until while)
 
   # Drops positions and ids, keeping each comment's type and text.
@@ -32,15 +39,26 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     {leading, trailing}
   end
 
-  defp normalize(%module{} = struct) do
-    fields = struct |> Map.from_struct() |> Map.new(fn {k, v} -> {k, normalize_field(k, v)} end)
-    {module, fields}
+  defp normalize(%Expr.Number{value: value, meta: meta} = number)
+       when (is_integer(value) and value < 0 and value != @min_integer) or (is_float(value) and value < 0) or
+              value === -0.0 do
+    case meta do
+      %Meta{start: %{}} -> normalize_struct(number)
+      _built -> normalize(%Expr.UnOp{op: :neg, operand: %{number | value: -value}})
+    end
   end
+
+  defp normalize(%_{} = struct), do: normalize_struct(struct)
 
   defp normalize(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, normalize(v)} end)
   defp normalize(list) when is_list(list), do: Enum.map(list, &normalize/1)
   defp normalize(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> normalize() |> List.to_tuple()
   defp normalize(other), do: other
+
+  defp normalize_struct(%module{} = struct) do
+    fields = struct |> Map.from_struct() |> Map.new(fn {k, v} -> {k, normalize_field(k, v)} end)
+    {module, fields}
+  end
 
   defp normalize_field(:meta, nil), do: {[], nil}
   defp normalize_field(_key, value), do: normalize(value)
@@ -60,6 +78,9 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
   defp binop(op, left, right), do: %Expr.BinOp{op: op, left: left, right: right}
   defp unop(op, operand), do: %Expr.UnOp{op: op, operand: operand}
   defp number(value), do: %Expr.Number{value: value}
+  # A negative integer as the parser makes it, from a literal that wraps around.
+  defp read_number(value), do: %Expr.Number{value: value, meta: %Meta{start: @position}}
+  defp print_return(expr), do: PrettyPrinter.print(chunk([return_stmt([expr])]))
 
   defp assert_expression_round_trip(expr), do: assert_round_trip(chunk([return_stmt([expr])]))
 
@@ -85,16 +106,48 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     end
 
     test "numbers that are not plain decimal literals" do
-      for value <- [-1, -9_223_372_036_854_775_808, 9_223_372_036_854_775_807, 1.0e308, 5.0e-324, 1.0e22] do
-        assert_expression_round_trip(number(value))
-        assert_expression_round_trip(binop(:pow, number(value), number(2)))
-        assert_expression_round_trip(unop(:neg, number(value)))
+      values = [-1, -42, -1.5, -0.0, @min_integer, 9_223_372_036_854_775_807, 1.0e308, 5.0e-324, 1.0e22]
+
+      for value <- values, node <- [number(value)] ++ if(is_integer(value), do: [read_number(value)], else: []) do
+        assert_expression_round_trip(node)
+        assert_expression_round_trip(unop(:neg, node))
+
+        for op <- @binops do
+          assert_expression_round_trip(binop(op, node, var("a")))
+          assert_expression_round_trip(binop(op, var("a"), node))
+        end
+      end
+    end
+  end
+
+  describe "negative numbers" do
+    for {name, expr, expected} <- [
+          {"an integer", quote(do: number(-42)), "-42"},
+          {"a float", quote(do: number(-1.5)), "-1.5"},
+          {"negative zero", quote(do: number(-0.0)), "-0.0"},
+          {"the smallest integer", quote(do: number(@min_integer)), "0x8000000000000000"},
+          {"a base of ^", quote(do: binop(:pow, number(-42), number(2))), "(-42) ^ 2"},
+          {"an exponent", quote(do: binop(:pow, number(2), number(-1.5))), "2 ^ (-1.5)"},
+          {"after a minus", quote(do: binop(:sub, var("a"), number(-42))), "a - -42"},
+          {"under a negation", quote(do: unop(:neg, number(-42))), "- -42"},
+          {"beside ..", quote(do: binop(:concat, number(-1), number(-2))), "-1 .. -2"},
+          {"indexed", quote(do: %Expr.Property{table: number(-42), field: "x"}), "(-42).x"},
+          {"read from source", quote(do: read_number(-42)), "0xFFFFFFFFFFFFFFD6"}
+        ] do
+      test "prints #{name}" do
+        assert print_return(unquote(expr)) == "return #{unquote(expected)}\n"
       end
     end
 
-    test "a negative float, which no literal produces, keeps its value" do
-      code = PrettyPrinter.print(chunk([return_stmt([binop(:pow, number(-2.0), number(2))])]))
-      assert {[4.0], _} = Lua.eval!(Lua.new(), code)
+    test "keep their values when run" do
+      for {expr, expected} <- [
+            {binop(:pow, number(-2.0), number(2)), 4.0},
+            {binop(:sub, number(1), number(-42)), 43},
+            {unop(:neg, number(-42)), 42},
+            {number(@min_integer), @min_integer}
+          ] do
+        assert {[^expected], _} = Lua.eval!(Lua.new(), print_return(expr))
+      end
     end
   end
 
@@ -224,13 +277,13 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
   end
 
   defp integer_value do
-    one_of([non_negative_integer(), member_of([9_223_372_036_854_775_807, -1, -9_223_372_036_854_775_808])])
+    one_of([non_negative_integer(), member_of([9_223_372_036_854_775_807, -1, -42, @min_integer]), integer()])
   end
 
   defp float_value do
     one_of([
-      member_of([0.0, 0.5, 1.0, 100.0, 2.5e15, 1.0e22, 1.0e-7, 1.0e308, 5.0e-324]),
-      map(float(min: 0.0), &abs/1)
+      member_of([0.0, -0.0, -1.5, 0.5, 1.0, 100.0, 2.5e15, 1.0e22, -1.0e22, 1.0e-7, 1.0e308, 5.0e-324]),
+      float()
     ])
   end
 
@@ -241,7 +294,7 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     pick(kinds, fn
       :nil_lit -> constant(%Expr.Nil{})
       :bool -> map(boolean(), &%Expr.Bool{value: &1})
-      :integer -> map(integer_value(), &number/1)
+      :integer -> one_of([map(integer_value(), &number/1), map(integer(@min_integer..-1), &read_number/1)])
       :float -> map(float_value(), &number/1)
       :string -> map(bytes(), &%Expr.String{value: &1})
       :var -> map(name(), &var/1)
@@ -376,7 +429,7 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     end)
   end
 
-  defp on_one_line(%Meta{metadata: metadata} = meta) do
+  defp on_one_line(%Meta{metadata: %{leading_comments: _} = metadata} = meta) do
     fit = fn %{text: text} -> %{type: :multi, text: String.replace(text, ["\r", "\n"], " ")} end
 
     %{
