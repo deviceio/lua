@@ -194,9 +194,8 @@ jobs:
           run_test = fn test_file ->
             path = Path.join("test/lua53_tests", test_file)
             source = File.read!(path)
-            lua = Lua.new(exclude: [[:package], [:require], [:load], [:loadstring], [:loadfile], [:dofile]])
-            test_dir = Path.dirname(path)
-            lua = Lua.set_lua_paths(lua, [Path.join(test_dir, "?.lua")])
+            sandbox = Lua.Sandbox.require_from(Path.dirname(path)) |> Lua.Sandbox.allow(["load", "dofile"])
+            lua = Lua.new(sandbox: sandbox)
 
             task = Task.async(fn ->
               try do

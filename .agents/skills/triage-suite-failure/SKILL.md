@@ -50,8 +50,8 @@ Use this exact pattern (write to `/tmp/triage_<file>.exs`):
 ```elixir
 path = "test/lua53_tests/<file>.lua"
 source = File.read!(path)
-lua = Lua.new(exclude: [[:package], [:require], [:load], [:loadstring], [:loadfile], [:dofile]])
-lua = Lua.set_lua_paths(lua, [Path.join(Path.dirname(path), "?.lua")])
+sandbox = Lua.Sandbox.require_from(Path.dirname(path)) |> Lua.Sandbox.allow(["load", "dofile"])
+lua = Lua.new(sandbox: sandbox)
 
 try do
   {_, _} = Lua.eval!(lua, source)

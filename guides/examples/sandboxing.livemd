@@ -4,14 +4,14 @@
 
 ```elixir
 Mix.install([
-  {:lua, "~> 1.1.0"}
+  {:lua, "~> 1.2.0"}
 ])
 ```
 
 ## The default sandbox
 
 `Lua.new/0` sandboxes a curated list of functions (`os.execute`, `os.exit`,
-`os.getenv`, `require`, `loadfile`, ...). Calling a sandboxed function
+`os.getenv`, `require`, `load`, ...). Calling a sandboxed function
 raises, which `pcall` turns into a `false, message` pair so the script can
 recover in-band.
 
@@ -30,11 +30,13 @@ recover in-band.
 
 ## Allowing specific operations
 
-`Lua.new(exclude: [...])` lifts the sandbox for specific paths while keeping
-everything else locked down. Here we allow `os.getenv` only.
+`Lua.Sandbox` changes what a script can call. Name a function the way a script
+spells it. Here we allow `os.getenv` and keep everything else locked down.
 
 ```elixir
-allowed = Lua.new(exclude: [[:os, :getenv]])
+alias Lua.Sandbox
+
+allowed = Lua.new(sandbox: Sandbox.allow("os.getenv"))
 
 {[kind], _lua} = Lua.eval!(allowed, ~S[return type(os.getenv("HOME"))])
 kind
@@ -61,11 +63,67 @@ exec_ok?
 false
 ```
 
-## Replacing or disabling the sandbox
+## Blocking and removing
 
-`Lua.new(sandboxed: [...])` replaces the whole sandbox list, and
-`Lua.new(sandboxed: [])` disables sandboxing entirely. Reach for these only
-when you fully trust the script you are running.
+`block` makes a function raise, and `remove` makes it `nil`. An atom names a
+whole library, and steps chain, so the last one that names a function wins.
+
+```elixir
+sandbox =
+  Sandbox.block(:os)
+  |> Sandbox.allow(["os.time", "os.date"])
+  |> Sandbox.remove("string.rep")
+
+{[time, setlocale_ok?, rep], _lua} =
+  Lua.eval!(Lua.new(sandbox: sandbox), ~S[return type(os.time()), pcall(os.setlocale), string.rep])
+
+{time, setlocale_ok?, rep}
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+{"number", false, nil}
+```
+
+A name that does not exist raises, so a typo cannot leave a function open.
+
+```elixir
+try do
+  Sandbox.block("os.gettenv")
+rescue
+  error in ArgumentError -> Exception.message(error)
+end
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+"no function named \"os.gettenv\" in the Lua standard library. Did you mean \"os.getenv\"?"
+```
+
+## Starting from nothing, or from everything
+
+`Sandbox.only/1` allows what you name and nothing else.
+
+```elixir
+{[upper, print_ok?], _lua} =
+  Lua.eval!(
+    Lua.new(sandbox: Sandbox.only([:string, "pcall"])),
+    ~S[return ("abc"):upper(), (pcall(print))]
+  )
+
+{upper, print_ok?}
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+{"ABC", false}
+```
+
+`Sandbox.trusted/0` disables sandboxing entirely. Reach for it only when you
+fully trust the script you are running.
 
 ## Bounding CPU work
 

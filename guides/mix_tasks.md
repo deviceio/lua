@@ -42,7 +42,7 @@ $ echo $?
 
 The task runs in your default Mix environment. Calls to `require`,
 `io.*`, `file.*`, most of `os.*`, and a few others are sandboxed by
-default — see `Lua.new/1`'s `:sandboxed` option.
+default — see `Lua.Sandbox`.
 
 ## Contributor-only tasks
 

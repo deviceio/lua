@@ -263,7 +263,7 @@ iex> message =~ "sandboxed"
 true
 ```
 
-Capability sandboxing (`:sandboxed`, `:exclude`, `Lua.sandbox/2`),
+Capability sandboxing (`Lua.Sandbox`, `Lua.sandbox/2`),
 recursion limits (`:max_call_depth`), the built-in allocation guards, and
 the host-level pattern for bounding CPU time and total memory are all
 covered in the [Security and sandboxing](guides/sandboxing.md) guide.

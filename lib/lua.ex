@@ -34,7 +34,7 @@ defmodule Lua do
   # `gc_auto?` repeats `state.gc.auto?`, so that the host entry points of a state
   # which does not collect can tell from this small struct and skip the look into
   # the VM state on every call. Whatever puts a state in a new `%Lua{}` sets it.
-  defstruct [:state, debug: false, gc_auto?: false, sandbox: nil]
+  defstruct [:state, debug: false, gc_auto?: false]
 
   # Read once here, not on every `new/1`.
   @default_max_string_bytes Limits.max_string_bytes()
@@ -88,44 +88,41 @@ defmodule Lua do
   end
 
   @doc """
-  Initializes a Lua VM sandbox
+  Creates a Lua state with the standard library installed
 
       iex> Lua.new()
 
-  By default, the following Lua functions are sandboxed.
+  A script can call the functions that `Lua.Sandbox.default/0` allows. The other
+  ones are sandboxed: they raise when called. `:sandbox` takes another selection,
+  built with `Lua.Sandbox`:
 
-  #{Enum.map_join(@default_sandbox, "\n", fn func -> "* `#{inspect(func)}`" end)}
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.allow("os.getenv"))
+      iex> {[kind], _lua} = Lua.eval!(lua, ~S[return type(os.getenv("HOME"))])
+      iex> kind
+      "string"
 
-  Allowing `require` gives a script no access to files until the host names them
-  with `set_lua_paths/2`, and then only to modules under those patterns.
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.block("string.rep"))
+      iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(string.rep, 'x', 3)")
+      iex> message
+      "Lua runtime error: string.rep(_, _) is sandboxed"
 
-  To disable, use the `sandboxed` option, passing an empty list
+  Sandboxed by default are:
 
-      iex> Lua.new(sandboxed: [])
-
-  Alternatively, you can pass your own list of functions to sandbox. This is equivalent to calling
-  `Lua.sandbox/2`.
-
-      iex> Lua.new(sandboxed: [[:os, :exit]])
+  #{Enum.map_join(@default_sandbox, ", ", fn path -> "`#{Enum.join(path, ".")}`" end)}.
 
   Of the `debug` library only `debug.traceback` and `debug.getinfo` are left
   callable. The others can read and replace what a host's functions captured,
-  and get past a `__metatable` lock. To allow one, name it in `:exclude`:
+  and get past a `__metatable` lock.
 
-      iex> lua = Lua.new(exclude: [[:debug, :getupvalue]])
-      iex> {[name], _lua} = Lua.eval!(lua, "local x = 1 local function f() return x end return (debug.getupvalue(f, 1))")
-      iex> name
-      "x"
-
-  `:exclude` removes entries of the sandbox list, path for path, so
-  `exclude: [[:debug]]` allows nothing: name each function.
+  Allowing `require` gives a script no access to files until the host names the
+  directories, with `Lua.Sandbox.require_from/2` or `set_lua_paths/2`, and then
+  only to modules in those.
 
   ## Options
   * `:sandbox` - a `Lua.Sandbox`, which says which standard-library functions scripts have,
-    e.g. `sandbox: Lua.Sandbox.allow("os.getenv")`. Cannot be combined with the next two, which
-    say the same in an older way.
-  * `:sandboxed` - list of paths to be sandboxed, e.g. `sandboxed: [[:require], [:os, :exit]]`
-  * `:exclude` - list of paths to exclude from the sandbox, e.g. `exclude: [[:require], [:package]]`
+    e.g. `sandbox: Lua.Sandbox.allow("os.getenv")`. The default is `Lua.Sandbox.default()`.
+  * `:sandboxed` and `:exclude` - the older form of `:sandbox`, see
+    [below](#new/1-the-older-form-sandboxed-and-exclude).
   * `:debug` - (default `false`) when `true`, internal Lua VM frames are preserved in stack traces
     instead of being pruned. Useful when debugging library bugs.
   * `:max_call_depth` - (default `:infinity`) caps the depth of nested function calls. When a
@@ -327,6 +324,29 @@ defmodule Lua do
   (`set!/3` a global, or `put_private/3`). The `:keep` option of `gc/2` covers
   only the collection it is passed to, so it does not protect a reference from
   the next automatic one.
+
+  ## The older form: `:sandboxed` and `:exclude`
+
+  These two options came before `Lua.Sandbox`. They still work in every 1.x
+  release and behave as they always did, but new code should use `:sandbox`. They
+  cannot be combined with it.
+
+  Both take lists of paths, such as `[:os, :exit]`. `:sandboxed` replaces the whole
+  default list, so everything not in it is allowed, `load`, `require` and
+  `os.getenv` included. `:exclude` removes entries from the list, path for path, so
+  `exclude: [[:debug]]` allows nothing: name each function.
+
+      iex> lua = Lua.new(exclude: [[:os, :getenv]])
+      iex> Lua.Sandbox.of(lua) == Lua.Sandbox.allow("os.getenv")
+      true
+
+  | Older form | With `Lua.Sandbox` |
+  | --- | --- |
+  | `exclude: [[:os, :getenv]]` | `sandbox: Sandbox.allow("os.getenv")` |
+  | `exclude: [[:require], [:package]]`, then `set_lua_paths/2` | `sandbox: Sandbox.require_from("priv/lua")` |
+  | `sandboxed: []` | `sandbox: Sandbox.trusted()` |
+  | `sandboxed: [[:os, :exit]]` | `sandbox: Sandbox.block(Sandbox.trusted(), "os.exit")` |
+  | the default list and `[:string, :rep]` | `sandbox: Sandbox.block("string.rep")` |
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
@@ -394,7 +414,7 @@ defmodule Lua do
   defp template(sandboxed, exclude), do: sandbox_all(sandboxed, exclude)
 
   defp sandbox_all(sandboxed, exclude) do
-    lua = %__MODULE__{state: base_state(), sandbox: {:trusted, []}}
+    lua = %__MODULE__{state: base_state()}
 
     sandboxed
     |> Enum.reject(fn path -> path in exclude end)
@@ -418,7 +438,7 @@ defmodule Lua do
         true -> apply_changes(template(@default_sandbox, []), Sandbox.changes(default, sandbox))
       end
 
-    lua = %{lua | sandbox: {sandbox, []}}
+    lua = %{lua | state: %{lua.state | sandbox: {sandbox, []}}}
 
     case sandbox.require_paths do
       [] -> lua
@@ -560,9 +580,13 @@ defmodule Lua do
   Sandboxes the given path, swapping out the implementation with
   a function that raises when called
 
-      iex> lua = Lua.new(sandboxed: [])
-      iex> Lua.sandbox(lua, [:os, :exit])
+      iex> lua = Lua.sandbox(Lua.new(), [:string, :rep])
+      iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(string.rep, 'x', 3)")
+      iex> message
+      "Lua runtime error: string.rep(_, _) is sandboxed"
 
+  This is for a state you already have, and for a function of your own that you
+  set with `set!/3`. To choose what a new state allows, use `Lua.Sandbox`.
   """
   @spec sandbox(t(), [atom() | String.t()]) :: t()
   def sandbox(lua, path) do
@@ -573,24 +597,23 @@ defmodule Lua do
       end)
 
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
-    case lua.sandbox do
-      nil -> lua
-      {sandbox, paths} -> %{lua | sandbox: {sandbox, [path | paths]}}
-    end
+    {started_as, paths} = lua.state.sandbox
+    %{lua | state: %{lua.state | sandbox: {started_as, [path | paths]}}}
   end
 
   @doc """
   Sets the path patterns that the VM will look in when requiring Lua scripts. For example,
   if you store Lua files in your application's priv directory:
 
-      iex> lua = Lua.new(exclude: [[:package], [:require]])
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.allow("require"))
       iex> lua = Lua.set_lua_paths(lua, ["myapp/priv/lua/?.lua", "myapp/lua/?/init.lua"])
       iex> {[path], _lua} = Lua.eval!(lua, "return package.path")
       iex> path
       "myapp/priv/lua/?.lua;myapp/lua/?/init.lua"
 
   Now you can use the [Lua require](https://www.lua.org/pil/8.1.html) function to import
-  these scripts
+  these scripts. `Lua.Sandbox.require_from/2` allows `require` and sets the
+  patterns in one step, when the state is made.
 
   ## What a script can reach
 
@@ -612,11 +635,8 @@ defmodule Lua do
   directory.
 
   > #### Warning {: .warning}
-  > In order to use `Lua.set_lua_paths/2`, the following functions cannot be sandboxed:
-  > * `[:package]`
-  > * `[:require]`
-  >
-  > By default these are sandboxed, see the `:exclude` option in `Lua.new/1` to allow them.
+  > `Lua.set_lua_paths/2` raises when `require` is sandboxed, as it is by default.
+  > Make the state with `Lua.Sandbox.allow("require")` or `Lua.Sandbox.require_from/2`.
   """
   @spec set_lua_paths(t(), [String.t()] | String.t()) :: t()
   def set_lua_paths(%__MODULE__{} = lua, paths) when is_list(paths) do

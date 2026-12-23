@@ -2,6 +2,7 @@ defmodule Lua.SandboxTest do
   use ExUnit.Case, async: true
 
   alias Lua.Sandbox
+  alias Lua.VM.State
 
   doctest Sandbox
 
@@ -41,6 +42,32 @@ defmodule Lua.SandboxTest do
 
   defp values(list), do: Enum.map(list, &elem(&1, 1))
 
+  # Every function value anywhere in a state, also in tables that no global
+  # leads to. A function a sandbox closed must not be among them.
+  defp functions_in(lua) do
+    for {_id, table} <- lua.state.tables, {_key, {:native_func, _} = function} <- table.data, uniq: true, do: function
+  end
+
+  # The functions the standard library installs, by the name a script uses.
+  defp installed do
+    state = Lua.new(sandboxed: []).state
+
+    for name <- Sandbox.allowed(Sandbox.trusted()), into: %{} do
+      value =
+        case String.split(name, ".") do
+          [name] -> State.get_global(state, name)
+          [library, name] -> State.get_table(state, State.get_global(state, library)).data[name]
+        end
+
+      {name, value}
+    end
+  end
+
+  # A state without the record of what its sandbox is.
+  defp heap(lua), do: %{lua.state | sandbox: nil}
+
+  defp all_names, do: Map.keys(Sandbox.default().functions)
+
   defp new(sandbox), do: Lua.new(sandbox: sandbox)
 
   defp eval(sandbox, code) do
@@ -51,12 +78,12 @@ defmodule Lua.SandboxTest do
   describe "the starting points" do
     test "default/0 is what Lua.new/0 does, entry for entry" do
       assert survey(new(Sandbox.default())) == survey(Lua.new())
-      assert new(Sandbox.default()).state == Lua.new().state
+      assert heap(new(Sandbox.default())) == heap(Lua.new())
       assert Sandbox.of(Lua.new()) == Sandbox.default()
     end
 
     test "trusted/0 is what an empty :sandboxed list does" do
-      assert new(Sandbox.trusted()).state == Lua.new(sandboxed: []).state
+      assert heap(new(Sandbox.trusted())) == heap(Lua.new(sandboxed: []))
       assert Sandbox.of(Lua.new(sandboxed: [])) == Sandbox.trusted()
     end
 
@@ -65,6 +92,19 @@ defmodule Lua.SandboxTest do
 
       # `unpack` is `table.unpack` under a second name.
       assert Sandbox.allowed(Sandbox.trusted()) == Enum.sort(installed -- ["unpack"])
+    end
+
+    test "every function the standard library holds in any table is known" do
+      # Unlike the survey, this also finds one that no global leads to.
+      assert MapSet.new(functions_in(Lua.new(sandboxed: []))) == MapSet.new(Map.values(installed()))
+    end
+
+    test "the default is a list of its own, and opens nothing a script could reach outside with" do
+      closed = ~w(debug.getlocal debug.getmetatable debug.getupvalue debug.gethook debug.sethook debug.setlocal
+          debug.setmetatable debug.setupvalue debug.upvalueid dofile load os.exit os.getenv os.tmpname require)
+
+      assert Sandbox.allowed(Sandbox.trusted()) -- Sandbox.allowed(Sandbox.default()) == Enum.sort(closed)
+      assert length(Sandbox.allowed(Sandbox.default())) == 79
     end
 
     test "a state reports what its scripts can do" do
@@ -80,6 +120,134 @@ defmodule Lua.SandboxTest do
       for name <- ["print", "pairs", "string.rep", "math.abs", "unpack"] do
         assert_raise Lua.RuntimeException, ~r/is sandboxed/, fn -> eval(Sandbox.none(), "#{name}('x')") end
       end
+    end
+  end
+
+  describe "a sandbox opens what it was asked to and nothing else" do
+    # What each call may add to the sandbox it starts from.
+    for {call, opened} <- [
+          {quote(do: Sandbox.allow("os.getenv")), ["os.getenv"]},
+          {quote(do: Sandbox.allow("require")), ["require"]},
+          {quote(do: Sandbox.allow("load")), ["load"]},
+          {quote(do: Sandbox.allow(:debug)),
+           ~w(debug.gethook debug.getlocal debug.getmetatable debug.getupvalue debug.sethook debug.setlocal
+              debug.setmetatable debug.setupvalue debug.upvalueid)},
+          {quote(do: Sandbox.allow(:os)), ~w(os.exit os.getenv os.tmpname)},
+          {quote(do: Sandbox.require_from("priv/lua")), ["require"]},
+          {quote(do: Sandbox.block("os.time")), []},
+          {quote(do: Sandbox.remove(:string)), []}
+        ] do
+      test "#{Macro.to_string(call)}" do
+        sandbox = unquote(call)
+        assert Sandbox.allowed(sandbox) -- Sandbox.allowed(Sandbox.default()) == unquote(opened)
+      end
+    end
+
+    test "only/1, for each set and each function alone" do
+      for {set, names} <- Sandbox.sets(), set != :io do
+        assert Sandbox.allowed(Sandbox.only(set)) == Sandbox.allowed(Sandbox.trusted()) -- (all_names() -- names)
+      end
+
+      for name <- Sandbox.allowed(Sandbox.trusted()), do: assert(Sandbox.allowed(Sandbox.only(name)) == [name])
+    end
+
+    test "whatever allow/2 accepts is allowed afterwards" do
+      for names <- [:os, :debug, :base, "unpack", "package", ["os.time", [:math]]] do
+        assert names |> Sandbox.only() |> Sandbox.allowed?(names)
+      end
+
+      assert Sandbox.allowed?(Sandbox.trusted(), :os)
+      refute Sandbox.allowed?(Sandbox.trusted(), :io)
+      refute Sandbox.allowed?(Sandbox.trusted(), ["os.time", "os.execute"])
+    end
+
+    test "a closed function is nowhere in the state, so no script can get it back" do
+      installed = installed()
+
+      sandboxes =
+        for name <- Map.keys(installed), change <- [&Sandbox.block/2, &Sandbox.remove/2] do
+          change.(Sandbox.trusted(), name)
+        end
+
+      sets = for {set, _} <- Sandbox.sets(), set != :io, do: Sandbox.only(set)
+
+      for sandbox <- [Sandbox.default(), Sandbox.none(), Sandbox.allow("require")] ++ sets ++ sandboxes do
+        present = sandbox |> new() |> functions_in() |> MapSet.new()
+
+        found = for {name, function} <- installed, MapSet.member?(present, function), do: name
+        assert Enum.sort(found) == Sandbox.allowed(sandbox)
+      end
+    end
+  end
+
+  describe "a script cannot undo it" do
+    # `require` and `debug` are open here, which gives a script the most to try.
+    @attempts """
+    local found = {}
+    local function try(how, f)
+      local ok, value = pcall(f)
+      if ok and type(value) == "function" then found[#found + 1] = how end
+    end
+    local string_table = getmetatable("").__index
+
+    try("global", function() return os.getenv end)
+    try("_G", function() return _G.os.getenv end)
+    try("rawget", function() return rawget(os, "getenv") end)
+    try("_G._G", function() return _G._G["os"]["getenv"] end)
+    try("load", function() return load("return os.getenv")() end)
+    try("load with an environment", function() return load("return getenv", "x", "t", os)() end)
+    try("package.loaded", function() return package.loaded.os.getenv end)
+    try("package.loaded._G", function() return package.loaded._G.os.getenv end)
+    try("require", function() return require("os").getenv end)
+    try("clearing package.loaded", function()
+      package.loaded.os = nil
+      return require("os").getenv
+    end)
+    try("metatable of os", function() return getmetatable(os).__index.getenv end)
+    try("debug.getmetatable", function() return debug.getmetatable(os).__index.getenv end)
+    try("a metatable on os", function()
+      setmetatable(os, {__index = function(_, key) return package.loaded[key] end})
+      return os.getenv
+    end)
+    try("clearing the global", function()
+      os = nil
+      return os.getenv
+    end)
+    try("the string methods", function() return ("x").rep end)
+    try("the string metatable", function() return string_table.rep end)
+    try("debug.getmetatable of a string", function() return debug.getmetatable("").__index.rep end)
+    return table.concat(found, ", ")
+    """
+
+    test "for a removed function" do
+      sandbox = Sandbox.remove(Sandbox.trusted(), ["os.getenv", "string.rep"])
+      assert [""] = eval(sandbox, @attempts)
+    end
+
+    test "for a removed library" do
+      sandbox = Sandbox.remove(Sandbox.trusted(), [:os, "string.rep"])
+      assert [""] = eval(sandbox, @attempts)
+      assert [nil] = eval(sandbox, ~S[return (next(require("os")))])
+    end
+
+    test "for a blocked function, which stays the one that raises" do
+      for path <- [
+            "os.getenv",
+            "_G.os.getenv",
+            ~S|require("os").getenv|,
+            ~S|package.loaded.os.getenv|,
+            ~S|load("return os.getenv")()|
+          ] do
+        assert_raise Lua.RuntimeException, ~r/os.getenv\(_\) is sandboxed/, fn ->
+          eval(Sandbox.block(Sandbox.trusted(), "os.getenv"), ~s|return #{path}("HOME")|)
+        end
+      end
+    end
+
+    test "and what one script overwrites, the next state still has" do
+      sandbox = Sandbox.remove("os.exit")
+      assert ["mine"] = eval(sandbox, ~S|os.exit = function() return "mine" end return os.exit()|)
+      assert [nil] = eval(sandbox, "return os.exit")
     end
   end
 
@@ -137,6 +305,63 @@ defmodule Lua.SandboxTest do
       assert Sandbox.allowed(Sandbox.require_from(dir)) -- Sandbox.allowed(Sandbox.default()) == ["require"]
     end
 
+    test "a name cannot leave the directory, and a script cannot add one", %{tmp_dir: dir} do
+      File.write!(Path.join(dir, "secret.lua"), ~s|return "secret"|)
+      inside = Path.join(dir, "sub")
+      absolute = dir |> Path.join("secret") |> Path.absname()
+
+      names = [
+        "../secret",
+        "..secret",
+        "...secret",
+        ".secret",
+        "secret.",
+        "",
+        "..",
+        "sub..secret",
+        "..\\secret",
+        "/secret",
+        "../secret.lua\0",
+        "secret\0",
+        absolute,
+        String.replace(absolute, "/", ".")
+      ]
+
+      for name <- ["secret" | names] do
+        lua = Lua.set!(new(Sandbox.require_from(inside)), [:name], name)
+
+        assert {[false, "none"], _lua} =
+                 Lua.eval!(lua, """
+                 package.path = "#{dir}/?.lua;?.lua;?"
+                 package.cpath = package.path
+                 local ok, result = pcall(require, name)
+                 if result == "secret" then return ok, result end
+                 package = {loaded = {}, preload = {}, path = "#{dir}/?.lua"}
+                 ok, result = pcall(require, name)
+                 return ok, result == "secret" and result or "none"
+                 """)
+      end
+    end
+
+    test "a directory that would be read as several patterns is refused", %{tmp_dir: dir} do
+      for path <- [dir <> ";" <> dir, "a;?.lua", "a\0b", "", nil, :priv, ~c"priv", 1] do
+        assert_raise ArgumentError, ~r/require_from/, fn -> Sandbox.require_from([path]) end
+      end
+
+      assert_raise ArgumentError, ~r/at least one directory/, fn -> Sandbox.require_from([]) end
+    end
+
+    test "a later call replaces the directories", %{tmp_dir: dir} do
+      sandbox = dir |> Sandbox.require_from() |> Sandbox.require_from(Path.join(dir, "sub"))
+      assert ["inner"] = eval(sandbox, ~S[return require("inner")])
+      assert [false] = eval(sandbox, ~S[return (pcall(require, "greet"))])
+    end
+
+    test "modules run in the same sandbox", %{tmp_dir: dir} do
+      File.write!(Path.join(dir, "env.lua"), ~s|return (pcall(os.getenv, "HOME"))|)
+      assert [false] = eval(Sandbox.require_from(dir), ~S[return require("env")])
+    end
+
     test "blocking it again forgets the directory", %{tmp_dir: dir} do
       assert dir |> Sandbox.require_from() |> Sandbox.block("require") == Sandbox.default()
     end
@@ -144,6 +369,58 @@ defmodule Lua.SandboxTest do
     test "allowing the name alone works with Lua.set_lua_paths/2", %{tmp_dir: dir} do
       lua = "require" |> Sandbox.allow() |> new() |> Lua.set_lua_paths(Path.join(dir, "?.lua"))
       assert {["hello"], _lua} = Lua.eval!(lua, ~S[return require("greet")])
+    end
+  end
+
+  describe "every function that takes names raises for" do
+    for {label, call} <- [
+          only: quote(do: &Sandbox.only/1),
+          allow: quote(do: &Sandbox.allow/1),
+          block: quote(do: &Sandbox.block/1),
+          remove: quote(do: &Sandbox.remove/1),
+          allowed?: quote(do: &Sandbox.allowed?(Sandbox.default(), &1))
+        ] do
+      test "#{label}" do
+        call = unquote(call)
+
+        for {names, message} <- [
+              {"os.gettenv", ~s|Did you mean "os.getenv"?|},
+              {:strng, "Did you mean :string?"},
+              {["os.time", [:maths]], "Did you mean :math?"},
+              {"string", "Did you mean :string?"},
+              {:print, ~s|Did you mean "print"?|},
+              {"", "The sets are"},
+              {nil, "The sets are"},
+              # Real Lua has these, and this library has nothing under the name.
+              {"string.dump", "no function named"},
+              {"coroutine.create", "no function named"},
+              {"math.pi", "no function named"},
+              {"_G", "no function named"},
+              {42, "expected a function such as"},
+              {%{}, "expected a function such as"},
+              {{:os, :time}, "expected a function such as"},
+              {~c"os.time", "expected a function such as"}
+            ] do
+          assert Exception.message(assert_raise(ArgumentError, fn -> call.(names) end)) =~ message
+        end
+      end
+    end
+
+    test "something else in the place of the sandbox" do
+      for call <- [
+            fn -> Sandbox.allow("os.time", "os.date") end,
+            fn -> Sandbox.block("os.time", "os.date") end,
+            fn -> Sandbox.remove("os.time", "os.date") end,
+            fn -> Sandbox.require_from("priv/a", "priv/b") end,
+            fn -> Sandbox.allowed?("os.time", "os.date") end,
+            fn -> Sandbox.allowed(Lua.new()) end,
+            fn -> Sandbox.blocked(nil) end,
+            fn -> Sandbox.removed([]) end
+          ] do
+        assert_raise ArgumentError, ~r/expected a Lua.Sandbox as the first argument/, call
+      end
+
+      assert_raise ArgumentError, ~r/expected a Lua state/, fn -> Sandbox.of(Sandbox.default()) end
     end
   end
 
@@ -202,6 +479,51 @@ defmodule Lua.SandboxTest do
       lua = Lua.new() |> Lua.set!([:mine, :f], fn _ -> [1] end) |> Lua.sandbox([:mine, :f]) |> Lua.sandbox([:os, :time])
       assert Sandbox.of(lua) == Sandbox.block("os.time")
     end
+  end
+
+  describe "of/1 inside a host function" do
+    setup do
+      test = self()
+      report = fn _args, lua -> {[send(test, Sandbox.of(lua)) && true], lua} end
+      %{report: report}
+    end
+
+    test "gives the sandbox of the running state", %{report: report} do
+      sandbox = Sandbox.only([:base, "os.time"])
+      sandbox |> new() |> Lua.set!([:report], report) |> Lua.eval!("return report()")
+      assert_received ^sandbox
+    end
+
+    test "keeps what a host function blocks, also when it raises next", %{report: report} do
+      lock = fn _args, lua -> {[], Lua.sandbox(lua, [:os, :time])} end
+      lock_and_fail = fn _args, lua -> {:error, "no", Lua.sandbox(lua, [:os, :date])} end
+
+      {_, lua} =
+        Lua.new()
+        |> Lua.set!([:report], report)
+        |> Lua.set!([:lock], lock)
+        |> Lua.set!([:lock_and_fail], lock_and_fail)
+        |> Lua.eval!("lock() pcall(lock_and_fail) report()")
+
+      blocked = Sandbox.block(["os.time", "os.date"])
+      assert_received ^blocked
+      assert Sandbox.of(lua) == blocked
+      assert {_open, functions} = survey(lua)
+      assert "os.time" in functions and "os.date" in functions
+    end
+  end
+
+  test "of/1 counts a library as open while there is a second way to it" do
+    for {lua, way} <- [
+          {Lua.sandbox(Lua.new(), [:string]), ~S|("x"):rep(2)|},
+          {Lua.sandbox(new(Sandbox.allow("require")), [:os]), ~S|require("os").time()|}
+        ] do
+      assert {[_value], _lua} = Lua.eval!(lua, "return #{way}")
+    end
+
+    assert Lua.new() |> Lua.sandbox([:string]) |> Sandbox.of() == Sandbox.default()
+    assert "require" |> Sandbox.allow() |> new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.allow("require")
+    assert Lua.new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.block(:os)
   end
 
   test "a host API may use a blocked name" do

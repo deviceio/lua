@@ -491,7 +491,8 @@ diff -u "$SCRATCH/behavior-old.txt" "$SCRATCH/behavior-new.txt"
 Probes run in the default sandbox, so `load`, `io` and `os.execute` raise
 "sandboxed"; use `string`/`table`/`math`/`pcall` forms (for a parse claim,
 call a function that raises at parse time via `Lua.parse_chunk/1` in a short
-`mix run -e`, or use `Lua.new(sandboxed: [])` in a variant of the script).
+`mix run -e`, or use `Lua.new(sandbox: Lua.Sandbox.trusted())` in a variant of
+the script; a baseline older than `Lua.Sandbox` needs `Lua.new(sandboxed: [])`).
 Some probes hit unbounded loops by design when no `:max_instructions` is set;
 the harness's 10 s timeout reports `TIMEOUT`, and a timeout in both trees is
 not a difference.

@@ -16,19 +16,16 @@ This guide covers all three.
 
 ## Capability sandboxing
 
-### The default deny-list
+### The default
 
-`Lua.new/1` installs a sandbox by default. A sandboxed path is replaced
-with a function that raises when called, so the script can still *refer*
-to it but cannot *use* it. The defaults block the dangerous corners of
-the standard library:
+`Lua.new/0` sandboxes the dangerous corners of the standard library. A
+sandboxed function raises when called, so the script can still *refer* to it
+but cannot *use* it:
 
-* **Filesystem / IO** — the whole `io` table (`io.open`, `io.read`,
-  `io.write`, `io.lines`, `io.popen`, …) and `file`
+* **Filesystem / IO** — the whole `io` library
 * **Operating system** — `os.execute`, `os.exit`, `os.getenv`,
   `os.remove`, `os.rename`, `os.tmpname`
-* **Code loading** — `package`, `require`, `load`, `loadfile`,
-  `loadstring`, `dofile`
+* **Code loading** — `require` and `package`, `load`, `dofile`
 * **Introspection** — every `debug` function except `debug.traceback` and
   `debug.getinfo`
 
@@ -44,36 +41,42 @@ message =~ "sandboxed"
 #=> true
 ```
 
-### Adding to the sandbox
+### Choosing what a script can call
 
-Pass `:sandboxed` to replace the default list with your own set of paths.
-This is an *allow-by-default* model: anything not listed stays callable.
-
-```elixir
-# Block string.rep specifically, on top of nothing else
-lua = Lua.new(sandboxed: [[:string, :rep]])
-```
-
-### Removing from the sandbox
-
-If you want the defaults *minus* a few entries, use `:exclude` to punch
-holes in the default deny-list rather than re-listing everything.
+`Lua.Sandbox` builds another selection. Name a function the way a script
+spells it, or a whole library as an atom:
 
 ```elixir
-# Keep all the defaults, but allow `require`
-lua = Lua.new(exclude: [[:require], [:package]])
+alias Lua.Sandbox
+
+# The default, and one function more
+Lua.new(sandbox: Sandbox.allow("os.getenv"))
+
+# The default, and one function less
+Lua.new(sandbox: Sandbox.block("string.rep"))
+
+# Dates and times, and nothing else of os
+Lua.new(sandbox: Sandbox.block(:os) |> Sandbox.allow(["os.time", "os.date", "os.clock"]))
+
+# These libraries only
+Lua.new(sandbox: Sandbox.only([:base, :string, :table, :math]))
+
+# Everything, for scripts you trust like your own code
+Lua.new(sandbox: Sandbox.trusted())
 ```
 
-`:exclude` matches the entries of the deny-list path for path. A library that
-is listed one function at a time, such as `debug` or `io`, is opened one
-function at a time: `exclude: [[:debug]]` allows nothing.
+| Verb | What a script finds |
+| :--- | :------------------ |
+| `allow` | the function works |
+| `block` | the function is there, and raises `"... is sandboxed"` when called |
+| `remove` | `nil`, as if Lua never had the function |
 
-To disable capability sandboxing entirely (for trusted code only), pass
-an empty list:
+`block` tells the author of a script why a call failed. `remove` is for scripts
+that test for a function before they use it.
 
-```elixir
-lua = Lua.new(sandboxed: [])
-```
+A name that does not exist raises `ArgumentError`, so a typo cannot leave a
+function open. `Lua.Sandbox.allowed?/2` answers what a sandbox allows, and
+`Lua.Sandbox.of/1` gives the sandbox of a state you already have.
 
 ### Which files `require` can read
 
@@ -98,20 +101,19 @@ Every file a pattern can match is one a script can run, and a parse error in it
 quotes its lines back to the script. Point the patterns at directories that hold
 only the modules you mean to share, and that nothing untrusted can write to.
 
-The other loaders are governed by the sandbox list on their own: excluding
-`require` does not allow `load`, `loadfile`, `dofile` or any `io` or `os`
-function.
+`require_from` opens `require` and nothing else: `load`, `dofile` and the `io` and
+`os` functions keep their own setting.
 
 ### Sandboxing a single path
 
-`Lua.sandbox/2` sandboxes one path on an existing VM, which is handy when
-building a configuration up in stages:
+`Lua.sandbox/2` sandboxes one path of a state you already have. It also takes the
+path of a function you added yourself, which `Lua.Sandbox` does not know:
 
 ```elixir
 lua =
-  Lua.new(sandboxed: [])
-  |> Lua.sandbox([:os, :exit])
-  |> Lua.sandbox([:os, :execute])
+  Lua.new()
+  |> Lua.set!([:mail, :send], fn [to, body] -> [MyApp.Mail.send(to, body)] end)
+  |> Lua.sandbox([:mail, :send])
 ```
 
 ### The `debug` library
@@ -123,22 +125,54 @@ variables a function captured, including its `_ENV`, and with
 locked with `__metatable`. So the default sandbox leaves only
 `debug.traceback` and `debug.getinfo`.
 
-A host whose own scripts need one of the others names it:
+A host whose own scripts need one of the others names it, or opens them all
+with `Lua.Sandbox.allow(:debug)`:
 
 ```elixir
-lua = Lua.new(exclude: [[:debug, :getmetatable], [:debug, :setmetatable]])
+lua = Lua.new(sandbox: Lua.Sandbox.allow(["debug.getmetatable", "debug.setmetatable"]))
 ```
 
 Give these only to scripts you trust with everything in the state.
 
-A `:sandboxed` list of your own replaces the default, so it closes only the
-`debug` functions you write in it.
+### The older form, still supported in 1.x
+
+Before `Lua.Sandbox`, `Lua.new/1` took two lists of paths. Both options still
+work and behave as they always did. New code should use `:sandbox`, which cannot
+be combined with them.
+
+| Older form | With `Lua.Sandbox` |
+| :--------- | :----------------- |
+| `exclude: [[:os, :getenv]]` | `sandbox: Sandbox.allow("os.getenv")` |
+| `exclude: [[:require], [:package]]`, then `Lua.set_lua_paths/2` | `sandbox: Sandbox.require_from("priv/lua")` |
+| `sandboxed: []` | `sandbox: Sandbox.trusted()` |
+| `sandboxed: [[:os, :exit]]` | `sandbox: Sandbox.block(Sandbox.trusted(), "os.exit")` |
+| the default list and `[:string, :rep]` | `sandbox: Sandbox.block("string.rep")` |
+
+> #### `:sandboxed` replaces the default list {: .warning}
+> `sandboxed: [[:string, :rep]]` closes `string.rep` and opens everything else,
+> `load`, `require`, `os.getenv` and the `debug` library included. If you meant
+> the default and one function less, use `Sandbox.block("string.rep")`.
+
+`:exclude` removes entries of the default list, path for path. A library that is
+listed one function at a time, such as `debug`, is opened one function at a
+time: `exclude: [[:debug]]` allows nothing.
 
 ## What the sandbox does not protect
 
-The sandbox decides which functions a script can call. It does not wall off the
-Lua code you run in the same state from the script you run after it: the two
-share tables, and your functions run on the values the script passes them.
+`allow`, `block` and `remove` decide which standard-library functions a script
+can call. What they close stays closed: a script finds no other way to the
+function through `_G`, `package.loaded`, `require` or a metatable. They leave
+three things to you:
+
+* **Functions you add.** What you set with `Lua.set!/3` or `deflua` always works,
+  also under a name the sandbox blocks. Each one can do what your code in it does.
+* **Work and memory.** Even `Sandbox.only(:string)` can loop or build large
+  strings. The limits in the rest of this guide are for that.
+* **Lua code in the same state.** The sandbox does not wall off the Lua code you
+  run in a state from the script you run after it: the two share tables, and
+  your functions run on the values the script passes them.
+
+The last one is easy to get wrong in two ways.
 
 **A read-only proxy can be written over.** `rawset` puts a key on the proxy
 itself, where it is found before `__index` is asked:
