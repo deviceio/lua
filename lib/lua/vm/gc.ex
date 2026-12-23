@@ -56,14 +56,14 @@ defmodule Lua.VM.GC do
 
   ## Roots
 
-  `_G`, the type metatables, every private value, any open upvalue cells,
-  and the `keep` values the caller passes. A userdata payload is traced
-  when its userdata is reached. Elixir functions are traced through their
-  captured environment, so a native function or `Lua.set!/3` callback keeps
-  the tables it captured alive; each function is
-  entered once, however many others share it. A captured `%Lua{}` or `%Lua.VM.State{}` is
-  a stale snapshot and is not traced. References held only in Elixir terms
-  outside the state are not roots: after a sweep they may dangle.
+  `_G`, the type metatables, private storage (keys and values), any open
+  upvalue cells, and the `keep` values the caller passes. A userdata payload
+  is traced when its userdata is reached. Elixir functions are traced through
+  their captured environment, so a native function or `Lua.set!/3` callback
+  keeps the tables it captured alive; each function is entered once, however
+  many others share it. A captured `%Lua{}` or `%Lua.VM.State{}` is a stale
+  snapshot and is not traced. References held only in Elixir terms outside the
+  state are not roots: after a sweep they may dangle.
   """
 
   alias Lua.VM.State
@@ -277,7 +277,7 @@ defmodule Lua.VM.GC do
     [
       state.g_ref,
       Map.values(state.metatables),
-      Map.values(state.private),
+      state.private,
       Map.values(state.open_upvalues),
       keep
     ]

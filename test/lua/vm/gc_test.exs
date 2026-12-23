@@ -538,6 +538,15 @@ defmodule Lua.VM.GCTest do
       assert Lua.decode!(lua, Lua.get_private!(lua, :kept)) == [{"v", 1}]
     end
 
+    test "a table that is part of a private storage key" do
+      {[t], lua} = Lua.eval!(Lua.new(), "return {v = 1}", decode: false)
+      lua = Lua.put_private(lua, {:owner, Lua.unwrap(t)}, "alice")
+
+      for mode <- [:minor, :major] do
+        assert lua |> Lua.gc(mode: mode) |> Lua.decode!(t) == [{"v", 1}]
+      end
+    end
+
     test "the metatable of a table with an array part" do
       {_, lua} = Lua.eval!(Lua.new(), "t = setmetatable({1, 2, 3}, {__index = {v = 1}})")
       lua = Lua.gc(lua, mode: :major)
