@@ -5,12 +5,20 @@ defmodule DemoWeb.MemoryLiveTest do
 
   alias Website.GcExamples
 
+  # The site's time limits are for its own machine, and a slow one would reach
+  # them first.
+  @unhurried [deadline_ms: 30_000, kill_ms: 60_000]
+
   setup do
+    limit_sessions([])
     on_exit(fn -> Application.delete_env(:website, :gc_session_limits) end)
   end
 
+  defp limit_sessions(limits),
+    do: Application.put_env(:website, :gc_session_limits, @unhurried ++ limits)
+
   # The session answers with a message, so wait until the page has taken it.
-  defp settle(view, tries \\ 500) do
+  defp settle(view, tries \\ 1_000) do
     html = render(view)
 
     cond do
@@ -141,7 +149,7 @@ defmodule DemoWeb.MemoryLiveTest do
   end
 
   test "says why a session was reset", %{conn: conn} do
-    Application.put_env(:website, :gc_session_limits, heap_words: 400_000)
+    limit_sessions(heap_words: 400_000)
     {:ok, view, _} = live(conn, ~p"/memory")
 
     html = run(view, "t = {} for i = 1, 100000 do t[i] = {} end")
@@ -151,7 +159,7 @@ defmodule DemoWeb.MemoryLiveTest do
   end
 
   test "says when every session is taken", %{conn: conn} do
-    Application.put_env(:website, :gc_session_limits, vm_bytes: 1)
+    limit_sessions(vm_bytes: 1)
     {:ok, view, _} = live(conn, ~p"/memory")
 
     assert run(view, "a = 1") =~ "Every session is in use"

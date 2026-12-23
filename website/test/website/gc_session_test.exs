@@ -4,7 +4,13 @@ defmodule Website.GcSessionTest do
   alias Website.GcExamples
   alias Website.GcSession
 
+  # The site's time limits are for its own machine, and a slow one would reach
+  # them first. A test about a time limit passes its own.
+  @unhurried [deadline_ms: 30_000, kill_ms: 60_000]
+
   defp start(opts \\ []) do
+    opts = Keyword.update(opts, :limits, @unhurried, &Keyword.merge(@unhurried, &1))
+
     {:ok, pid} =
       GcSession.start(Keyword.put_new(opts, :address, "test-#{System.unique_integer()}"))
 
@@ -155,10 +161,13 @@ defmodule Website.GcSessionTest do
     end
 
     test "an idle session ends" do
-      pid = start(limits: [idle_ms: 20])
+      pid = start()
+      # Shortened only now: a session with a short limit from the start can end
+      # before its first request arrives.
+      :sys.replace_state(pid, &put_in(&1.limits.idle_ms, 20))
       run(pid, "a = 1")
 
-      assert_receive {:gc_session, ^pid, {:ended, :idle}}, 1_000
+      assert_receive {:gc_session, ^pid, {:ended, :idle}}
     end
 
     test "a session does not outlive its owner" do
@@ -178,7 +187,7 @@ defmodule Website.GcSessionTest do
       _ = :sys.get_state(pid)
       Process.exit(owner, :kill)
 
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
     end
 
     test "one address may hold only so many sessions" do

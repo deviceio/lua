@@ -31,7 +31,7 @@ defmodule Website.RunGateTest do
   end
 
   defp acquired(pid) do
-    assert_receive {:acquired, ^pid, result}, 1_000
+    assert_receive {:acquired, ^pid, result}
     result
   end
 
@@ -42,37 +42,35 @@ defmodule Website.RunGateTest do
     assert acquired(hold(gate, :b)) == :ok
     assert acquired(hold(gate, :c)) == {:error, :busy}
 
-    send(first, :release)
-    assert_receive {:released, ^first, _}
+    finish(first)
     assert acquired(hold(gate, :d)) == :ok
   end
 
   test "a waiting run gets the slot of one that ends" do
-    gate = gate(slots: 1, wait_ms: 1_000)
+    gate = gate(slots: 1, wait_ms: 5_000)
     first = hold(gate, :a)
     assert acquired(first) == :ok
-    second = hold(gate, :b)
-    refute_receive {:acquired, ^second, _}, 30
+    second = queue(gate, :b, 1)
 
     Process.exit(first, :kill)
     assert acquired(second) == :ok
   end
 
   test "one visitor holds at most one slot, and others pass them by" do
-    gate = gate(slots: 3)
+    gate = gate(slots: 3, wait_ms: 5_000)
     assert acquired(hold(gate, :a)) == :ok
-    again = hold(gate, :a)
+    queue(gate, :a, 1)
     assert acquired(hold(gate, :b)) == :ok
-    assert acquired(again) == {:error, :busy}
+    assert waiting(gate, 1) == [:a]
   end
 
   test "one visitor has only so many runs waiting, and leaves room for others" do
-    gate = gate(slots: 2, max_waiting: 4, max_waiting_per_key: 2, wait_ms: 1_000)
+    gate = gate(slots: 2, max_waiting: 4, max_waiting_per_key: 2, wait_ms: 5_000)
     first = hold(gate, :a)
     assert acquired(first) == :ok
 
-    waiting = [hold(gate, :a), hold(gate, :a)]
-    Enum.each(waiting, fn pid -> refute_receive {:acquired, ^pid, _}, 20 end)
+    queue(gate, :a, 1)
+    queue(gate, :a, 2)
     for _ <- 1..3, do: assert(acquired(hold(gate, :a)) == {:error, :busy})
 
     assert acquired(hold(gate, :b)) == :ok
@@ -98,7 +96,7 @@ defmodule Website.RunGateTest do
     gate =
       gate(
         slots: 1,
-        wait_ms: 200,
+        wait_ms: 5_000,
         admit_bytes: 100,
         kill_bytes: 1_000,
         check_ms: 5,
@@ -107,13 +105,17 @@ defmodule Website.RunGateTest do
 
     first = hold(gate, :a)
     assert acquired(first) == :ok
-    second = hold(gate, :b)
-    refute_receive {:acquired, ^second, _}, 20
+    second = queue(gate, :b, 1)
 
     :atomics.put(memory, 1, 101)
-    send(first, :release)
-    assert_receive {:released, ^first, _}
-    assert acquired(second) == {:error, :busy}
+    finish(first)
+    # The slot is free, and the gate has answered `release`, so it has had its
+    # chance to hand the slot on.
+    assert waiting(gate, 1) == [:b]
+    refute_received {:acquired, ^second, _}
+
+    :atomics.put(memory, 1, 0)
+    assert acquired(second) == :ok
   end
 
   test "the largest run is killed when the VM grows past the threshold" do
@@ -134,11 +136,11 @@ defmodule Website.RunGateTest do
     ref = Process.monitor(large)
 
     :atomics.put(memory, 1, 101)
-    assert_receive {:DOWN, ^ref, :process, ^large, :killed}, 1_000
+    assert_receive {:DOWN, ^ref, :process, ^large, :killed}
   end
 
   # Waits until the gate has this many runs waiting.
-  defp waiting(gate, count, tries \\ 200) do
+  defp waiting(gate, count, tries \\ 1_000) do
     case :sys.get_state(gate).waiting do
       list when length(list) == count -> Enum.map(list, & &1.key)
       _ when tries > 0 -> waiting(gate, count, tries - 1, Process.sleep(5))
