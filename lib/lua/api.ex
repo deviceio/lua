@@ -115,7 +115,11 @@ defmodule Lua.API do
 
   A returned keyword list raises: encode it with `Lua.encode!/2` to say that it
   is a table. So does a value which cannot be encoded, such as a tuple or a
-  struct without a `Lua.Encoder` implementation.
+  struct without a `Lua.Encoder` implementation, and a map with such a term as
+  a key.
+
+  A table or function which is already a Lua value, such as an argument, can be
+  returned on its own, as in `[table, "ok"]`. Inside a map or list it raises.
 
   Arguments are not converted. A table passed to your function arrives as a
   reference, which `Lua.decode!/2` turns into Elixir data:
@@ -129,11 +133,16 @@ defmodule Lua.API do
   Call `runtime_exception!/1` or return `{:error, reason}` to give `pcall` a
   readable error. Other exceptions reach `pcall` as `"error in host function"`.
 
+  The `reason` is encoded like a returned value, so a map arrives as a table,
+  an atom as a string, and a struct as its `Lua.Encoder` implementation says.
+  A reason which cannot be encoded reaches `pcall` as
+  `"error in host function"`. The host finds the reason as you returned it on
+  `exception.original.value`.
+
   > #### Warning {: .warning}
   >
-  > The `reason` in `{:error, reason}` is handed to the script as is, and
-  > `tostring` prints it. Do not put private host values in it, such as a
-  > changeset, a database error or a struct holding credentials. The message
+  > A script can read and print what you put in a `reason`. Do not put private
+  > host values in it, such as a password in a string or a map. The message
   > given to `runtime_exception!/1` reaches the script the same way.
   """
 

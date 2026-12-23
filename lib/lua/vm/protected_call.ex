@@ -33,6 +33,9 @@ defmodule Lua.VM.ProtectedCall do
   # built by hand, and a fixed bound keeps unwinding linear in the callback depth.
   @original_depth 4
 
+  # What a script gets for a host failure whose own message it may not see.
+  def host_error_message, do: @host_error_message
+
   def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
 
   defp caught_value(%module{} = vm_error, true) when module in @vm_errors, do: error_value(vm_error)

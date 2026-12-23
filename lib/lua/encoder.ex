@@ -3,11 +3,20 @@ defprotocol Lua.Encoder do
   Says what a struct looks like to Lua.
 
   `to_lua/1` turns a struct into a value that `Lua.encode!/2` accepts. It is
-  used wherever a host value goes into the VM: by `Lua.encode!/2` and
-  `Lua.set!/3`, and for the values returned by `deflua` functions and by
-  functions set with `Lua.set!/3`. The protocol is consulted for structs
-  only, at any depth: `[%User{}]` and `%{"owner" => %User{}}` use it too.
-  Other values keep their fixed encoding, described in `Lua.encode!/2`.
+  used wherever a host value goes into the VM:
+
+    * `Lua.encode!/2`, `Lua.encode_list!/2` and `Lua.set!/3`
+    * the values returned by `deflua` functions and by functions set with
+      `Lua.set!/3`
+    * the `reason` of `{:error, reason}` from such a function
+    * the arguments of `Lua.call_function/3` and `Lua.call_function!/3`
+
+  The one way past it is `{:userdata, term}`, which keeps `term` as it is. A
+  script cannot read or print what userdata holds.
+
+  The protocol is consulted for structs only, at any depth: `[%User{}]` and
+  `%{"owner" => %User{}}` use it too. Other values keep their fixed encoding,
+  described in `Lua.encode!/2`.
 
   A struct without an implementation raises. There is deliberately no default
   that hands every field to a script.
@@ -40,18 +49,30 @@ defprotocol Lua.Encoder do
 
   `to_lua/1` returns any value that `Lua.encode!/2` accepts: `nil`, booleans,
   numbers, `:inf`, `:neg_inf`, `:nan`, strings and other atoms, maps and
-  lists of such values, `{:userdata, term}`, functions, or a value that is
-  already encoded, such as a table reference. It may return other structs,
-  which are encoded in turn, up to a fixed depth.
+  lists of such values, `{:userdata, term}`, or functions. It may also return
+  a value which is already encoded, such as a table reference, on its own and
+  not inside a map or list. It may return other structs, which are encoded in
+  turn, up to a fixed depth.
+
+  `to_lua/1` must have no side effects, and may run more than once for one
+  value: a return which holds a function is encoded twice.
 
   `to_lua/1` does not receive the Lua state. A value which has to be built
   with the state can be encoded before it is returned.
 
   Functions returned here are encoded as callbacks, as in `Lua.encode!/2`.
 
-  A struct used as a map key is not passed to this protocol. It is refused in
-  what a `deflua` or host function returns and in what `to_lua/1` returns, so
-  use strings or numbers as keys.
+  An exception raised here reaches the host, and a `throw` is turned into one.
+
+  The `:max_table_elements` and `:max_string_bytes` limits and the instruction
+  budget of `Lua.new/1` do not apply to what `to_lua/1` builds, and a deadline
+  is checked only once it has returned. Bound the size of what you expose.
+
+  ## Keys
+
+  A map key must be a string, a number, a boolean or an atom. A key is not
+  passed to this protocol: a struct, a tuple, a list or a map used as a key
+  raises, as does any other term Lua has no value for.
 
   ## Built-in implementations
 

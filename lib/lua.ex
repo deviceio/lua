@@ -1159,6 +1159,17 @@ defmodule Lua do
       iex> ret
       42
 
+  ## Arguments
+
+  Arguments are encoded as `Lua.encode!/2` encodes them: a map becomes a table,
+  and a struct what its `Lua.Encoder` implementation says. Values which are
+  already encoded, such as table references, are passed as they are.
+
+      iex> {[ref], lua} = Lua.eval!(Lua.new(), "return function(t) return t.name end", decode: false)
+      iex> {:ok, [name], _lua} = Lua.call_function(lua, ref, [%{name: "Ada"}])
+      iex> name
+      "Ada"
+
   ## Errors
 
   When the function raises, `call_function/3` returns `{:error, exception,
@@ -1250,13 +1261,13 @@ defmodule Lua do
     resolve_and_call(lua, ref, args)
   end
 
-  defp resolve_and_call(%__MODULE__{state: state}, func, args) when is_tuple(func) do
-    do_call_function(func, args, state)
+  defp resolve_and_call(%__MODULE__{} = lua, func, args) when is_tuple(func) do
+    do_call_function(func, args, lua)
   end
 
   defp resolve_and_call(%__MODULE__{} = lua, name, args) when is_function(name) do
     {ref, lua} = encode!(lua, name)
-    do_call_function(ref, args, lua.state)
+    do_call_function(ref, args, lua)
   end
 
   defp resolve_and_call(%__MODULE__{} = lua, name, args) do
@@ -1264,7 +1275,7 @@ defmodule Lua do
     func = do_get_nested(lua.state, keys)
 
     if is_tuple(func) do
-      do_call_function(func, args, lua.state)
+      do_call_function(func, args, lua)
     else
       # Report the *name that was looked up* — not the resolved `nil` — and
       # reuse the VM's `attempt to call a <type> value (<namewhat> '<name>')`
@@ -1289,9 +1300,9 @@ defmodule Lua do
     end
   end
 
-  defp do_call_function({:native_func, _} = native, args, state), do: charge_and_call(native, args, state)
-  defp do_call_function({:lua_closure, _, _} = closure, args, state), do: charge_and_call(closure, args, state)
-  defp do_call_function({:compiled_closure, _, _} = closure, args, state), do: charge_and_call(closure, args, state)
+  defp do_call_function({:native_func, _} = native, args, lua), do: encode_and_call(native, args, lua)
+  defp do_call_function({:lua_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
+  defp do_call_function({:compiled_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
 
   # A resolved tuple that isn't one of the callable shapes above — e.g. a
   # table or userdata reference. No name is available at this layer, so the
@@ -1303,7 +1314,7 @@ defmodule Lua do
   # `call_function/3` is a by-name function-call entry point, not a general
   # value-application path, so callable tables are out of scope (and the prior
   # implementation errored on them too).
-  defp do_call_function(other, _args, state) do
+  defp do_call_function(other, _args, %__MODULE__{state: state}) do
     {:error, Executor.call_type_error(other, nil, state), state}
   end
 
@@ -2017,13 +2028,14 @@ defmodule Lua do
               )
 
       {:error, reason} ->
-        raise RuntimeError, value: reason
+        raise_reason!(reason, lua, nil, function_name, module.scope())
 
       {:error, reason, %Lua{} = returned_lua} ->
-        raise RuntimeError, value: reason, state: returned_lua.state
+        raise_reason!(reason, returned_lua, returned_lua.state, function_name, module.scope())
 
-      # `wrap_callback/5` encodes what is returned here.
-      {data, %Lua{} = returned_lua} ->
+      # `wrap_callback/5` encodes what is returned here. `{:userdata, term}` is
+      # one value, even when the term is a `%Lua{}`.
+      {data, %Lua{} = returned_lua} when data != :userdata ->
         {data, returned_lua}
 
       data ->
@@ -2094,17 +2106,19 @@ defmodule Lua do
          try do
            case func.(args, lua) do
              {:error, reason, %__MODULE__{} = returned_lua} ->
-               raise RuntimeError, value: reason, state: returned_lua.state
+               raise_reason!(reason, returned_lua, returned_lua.state, function_name, scope)
 
-             {value, %__MODULE__{} = lua} ->
+             {value, %__MODULE__{} = lua} when value != :userdata ->
                value = List.wrap(value)
 
-               {value, returned} =
-                 if Util.list_encoded?(value),
-                   do: {value, lua.state},
-                   else: encode_returns(value, lua.state, lua.measured, function_name, scope)
-
-               {value, %{returned | callback_mark: state.callback_mark}}
+               # Built directly on the common path: an extra tuple here shows in
+               # a loop of calls.
+               if Util.list_encoded?(value) do
+                 {value, %{lua.state | callback_mark: state.callback_mark}}
+               else
+                 {value, returned} = encode_returns(value, lua.state, lua.measured, function_name, scope)
+                 {value, %{returned | callback_mark: state.callback_mark}}
+               end
 
              value ->
                value = List.wrap(value)
@@ -2197,14 +2211,16 @@ defmodule Lua do
   end
 
   # Measuring a function is charged to the state, which an encoding error would
-  # lose with it, and `pcall` would then refund the work. So when there is a
-  # function, encode everything once without measuring first.
+  # lose with it, and `pcall` would then refund the work. So encode once without
+  # measuring, marking the state if there is a function. If there is one,
+  # everything else has now encoded, and a second pass measures it.
   defp encode_measured(values, state, fun_wrapper) do
-    encode_values(values, state, fn _fun, _state -> throw(:function_returned) end)
-  catch
-    :function_returned ->
-      _ = encode_values(values, state, fn _fun, state -> {nil, state} end)
-      encode_values(values, state, fun_wrapper)
+    marker = fn _fun, state -> {nil, %{state | callback_mark: :function_returned}} end
+
+    case encode_values(values, state, marker) do
+      {_values, %{callback_mark: :function_returned}} -> encode_values(values, state, fun_wrapper)
+      encoded -> encoded
+    end
   end
 
   defp encode_values(values, state, fun_wrapper) do
@@ -2213,7 +2229,7 @@ defmodule Lua do
 
       if Util.encoded?(unwrapped),
         do: {unwrapped, state},
-        else: Value.encode_return(unwrapped, state, fun_wrapper)
+        else: Value.encode(unwrapped, state, fun_wrapper)
     end)
   end
 
@@ -2233,7 +2249,58 @@ defmodule Lua do
   end
 
   defp encode_reason(%Lua.RuntimeException{original: reason}) when is_binary(reason), do: reason
-  defp encode_reason(%Lua.RuntimeException{original: original}), do: Exception.message(original)
+
+  defp encode_reason(%Lua.RuntimeException{original: original}) when is_exception(original),
+    do: Exception.message(original)
+
+  defp encode_reason(%Lua.RuntimeException{} = exception), do: Exception.message(exception)
+
+  # The reason of `{:error, reason}` is the error value. The script gets it
+  # encoded, and `:value` of the exception has that too, while the reason as it
+  # was returned stays on the wrapped error. A reason which cannot be encoded
+  # reaches the script as the message used for any host failure.
+  defp raise_reason!(reason, %__MODULE__{} = lua, kept, function_name, scope) do
+    if Util.encoded?(reason) do
+      raise RuntimeError, value: reason, state: kept
+    else
+      {seen, state} = encode_error_value(reason, lua, function_name, scope)
+      raise RuntimeError, value: reason, lua_value: seen, state: state
+    end
+  end
+
+  defp encode_error_value(reason, %__MODULE__{state: state, measured: hint}, function_name, scope) do
+    {[seen], state} = encode_returns([reason], state, hint, function_name, scope)
+    {seen, state}
+  rescue
+    e in [Lua.RuntimeException] ->
+      if is_map_key(e, :__lua_tally__), do: reraise(e, __STACKTRACE__)
+      {ProtectedCall.host_error_message(), state}
+  end
+
+  # Arguments from the host are encoded like returned values. Those of a call
+  # made from inside a callback are usually Lua values already.
+  defp encode_and_call(function, args, %__MODULE__{state: state, measured: hint}) do
+    if Util.list_encoded?(args) do
+      charge_and_call(function, args, state)
+    else
+      case encode_arguments(args, state, hint) do
+        {:ok, args, state} -> charge_and_call(function, args, state)
+        {:error, exception} -> {:error, exception, state}
+      end
+    end
+  end
+
+  defp encode_arguments(args, state, hint) do
+    {args, state} = encode_measured(args, state, &wrap_callback(&1, &2, hint, :anonymous, []))
+    {:ok, args, state}
+  rescue
+    e in [Lua.RuntimeException] ->
+      {:error, e}
+
+    _e in [ArgumentError, FunctionClauseError] ->
+      # The arguments are host data, so the message leaves them out.
+      {:error, Lua.RuntimeException.exception(ArgumentError.exception("cannot encode the arguments into Lua values"))}
+  end
 
   # A host exception like the one above, so `pcall` does not see the advice. The
   # message leaves the returned value out: a table-shaped value is the one most
@@ -2256,6 +2323,7 @@ defmodule Lua do
   defp to_writable_path!(keys) do
     path = to_lua_path(keys)
     if :lists.member(:nan, path), do: raise(Lua.RuntimeException, "table index is NaN")
+    if not Util.list_encoded?(path), do: path |> Enum.find(&(not Util.encoded?(&1))) |> Value.raise_key!()
     path
   end
 

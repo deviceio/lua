@@ -6,9 +6,11 @@ defmodule Lua.EncoderTest do
   alias Lua.Test.Encoder.Broken
   alias Lua.Test.Encoder.Loop
   alias Lua.Test.Encoder.Money
+  alias Lua.Test.Encoder.Raises
   alias Lua.Test.Encoder.Secret
   alias Lua.Test.Encoder.User
   alias Lua.Test.Encoder.Wrapper
+  alias Lua.VM.Display
   alias Lua.VM.Limits
   alias Lua.VM.State
   alias Lua.VM.Value
@@ -321,6 +323,261 @@ defmodule Lua.EncoderTest do
     end
   end
 
+  describe "every way a host value enters the VM" do
+    @secret %User{id: 1, name: "Ada", password_hash: "hunter2"}
+
+    # What a script can read of a value by walking and printing it.
+    @dump """
+    function dump(v)
+      if type(v) ~= "table" then return tostring(v) end
+      local out = ""
+      for k, x in pairs(v) do out = out .. tostring(k) .. "=" .. dump(x) .. ";" end
+      return out
+    end
+    """
+
+    defmodule Failing do
+      @moduledoc false
+      use Lua.API, scope: "failing"
+
+      deflua fail(), state do
+        {:error, Lua.get_private!(state, :reason)}
+      end
+
+      deflua fail_with_state(), state do
+        {:error, Lua.get_private!(state, :reason), Lua.set!(state, [:seen], true)}
+      end
+    end
+
+    defp with_dump(lua) do
+      {_, lua} = Lua.eval!(lua, @dump)
+      lua
+    end
+
+    defp failing(reason) do
+      Lua.new()
+      |> Lua.load_api(Failing)
+      |> Lua.put_private(:reason, reason)
+      |> Lua.set!([:set_fail], fn _, state -> {:error, reason, state} end)
+      |> with_dump()
+    end
+
+    for function <- ["failing.fail", "failing.fail_with_state", "set_fail"] do
+      test "the reason of {:error, reason} from #{function} is encoded" do
+        for reason <- [@secret, %{user: @secret}, [@secret], {:userdata, @secret}] do
+          assert {[false, seen], _} =
+                   reason
+                   |> failing()
+                   |> Lua.eval!("local ok, e = pcall(#{unquote(function)}) return ok, dump(e)")
+
+          refute seen =~ "hunter2"
+        end
+
+        lua = failing(%{user: @secret})
+
+        assert {["table", "Ada", nil], _} =
+                 Lua.eval!(
+                   lua,
+                   "local _, e = pcall(#{unquote(function)}) return type(e), e.user.name, e.user.password_hash"
+                 )
+
+        assert {["string", "not_found"], _} =
+                 :not_found
+                 |> failing()
+                 |> Lua.eval!("local _, e = pcall(#{unquote(function)}) return type(e), e")
+      end
+
+      test "the host still gets the reason of #{function} as it was returned" do
+        reason = %{user: @secret}
+        error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(failing(reason), "#{unquote(function)}()") end
+
+        assert error.original.value == reason
+        assert {:tref, _} = error.value
+      end
+
+      test "a reason of #{function} which cannot be encoded is hidden from the script" do
+        for reason <- [%Secret{}, {:bad, "hunter2"}, %{at: {1, "hunter2"}}, self()] do
+          lua = failing(reason)
+
+          assert {[false, "error in host function"], _} = Lua.eval!(lua, "return pcall(#{unquote(function)})")
+
+          error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, "#{unquote(function)}()") end
+
+          assert error.original.value == reason
+        end
+      end
+    end
+
+    test "Lua.call_function/3 returns the encoded reason with its state" do
+      assert {:error, error, lua} = Lua.call_function(failing(%{user: "Ada"}), [:failing, :fail], [])
+      assert Lua.decode!(lua, error.value) == [{"user", "Ada"}]
+    end
+
+    test "arguments of Lua.call_function!/3 and call_function/3 are encoded" do
+      lua = with_dump(Lua.new())
+
+      for argument <- [@secret, %{user: @secret}, [@secret], {:userdata, @secret}] do
+        assert {[seen], _} = Lua.call_function!(lua, "dump", [argument])
+        refute seen =~ "hunter2"
+
+        assert {:ok, [^seen | _], _} = Lua.call_function(lua, "tostring", [seen])
+      end
+
+      {[field], lua} = Lua.eval!(lua, "return function(u) return u.name end", decode: false)
+
+      assert {["Ada"], _} = Lua.call_function!(lua, field, [@secret])
+      assert {["ok"], _} = Lua.call_function!(lua, "tostring", [:ok])
+      assert {["function"], _} = Lua.call_function!(lua, "type", [fn args -> args end])
+    end
+
+    test "arguments which cannot be encoded are refused" do
+      for argument <- [%Secret{}, {:token, "hunter2"}, self(), %{%User{} => "hunter2"}] do
+        assert {:error, %Lua.RuntimeException{} = error, _} = Lua.call_function(Lua.new(), "tostring", [argument])
+        refute Exception.message(error) =~ "hunter2"
+
+        error = assert_raise Lua.RuntimeException, fn -> Lua.call_function!(Lua.new(), "tostring", [argument]) end
+        refute Exception.message(error) =~ "hunter2"
+      end
+    end
+
+    test "a script cannot print what userdata holds" do
+      lua = with_dump(Lua.set!(Lua.new(), [:u], {:userdata, @secret}))
+
+      assert {[seen, formatted], _} = Lua.eval!(lua, "return tostring(u), string.format('%s', u)")
+      refute seen =~ "hunter2"
+      refute formatted =~ "hunter2"
+    end
+
+    test "a struct or tuple as a table key is refused on every path" do
+      for key <- [%Secret{}, {:token, "hunter2"}, {:userdata, "hunter2"}, ["hunter2"], %{t: "hunter2"}, self()],
+          value <- [%{key => 1}, %{a: [%{key => 1}]}] do
+        for enter <- [
+              fn -> Lua.encode!(Lua.new(), value) end,
+              fn -> Lua.encode_list!(Lua.new(), [value]) end,
+              fn -> Lua.set!(Lua.new(), [:t], value) end,
+              fn -> Lua.call_function!(Lua.new(), "next", [value]) end,
+              fn -> Lua.eval!(Lua.set!(Lua.new(), [:f], fn _ -> [value] end), "return f()") end
+            ] do
+          error = assert_raise Lua.RuntimeException, enter
+          assert Exception.message(error) =~ ~r/as a table key: use a string or a number/
+          refute Exception.message(error) =~ "hunter2"
+        end
+      end
+
+      error = assert_raise Lua.RuntimeException, fn -> Lua.set!(Lua.new(), [:t, %Secret{}], 1) end
+      refute Exception.message(error) =~ "hunter2"
+    end
+
+    test "a reference nested in a map or list is refused with advice which works" do
+      {[table, function], lua} = Lua.eval!(Lua.new(), "return {7}, print", decode: false)
+      {userdata, lua} = Lua.encode!(lua, {:userdata, 1})
+
+      for reference <- [table, function, userdata, Display.unwrap(table)],
+          value <- [%{inner: reference}, [reference], [reference, reference]] do
+        error = assert_raise Lua.RuntimeException, fn -> Lua.encode!(lua, %Wrapper{value: value}) end
+        assert Exception.message(error) =~ "nested inside a map or list"
+        assert Exception.message(error) =~ "Lua.Table.deep_cast(Lua.decode!(lua, ref))"
+      end
+
+      assert {_, _} = Lua.encode!(lua, %{inner: Lua.Table.deep_cast(Lua.decode!(lua, table))})
+    end
+
+    test "{:userdata, %Lua{}} is returned as userdata" do
+      lua =
+        Lua.set!(Lua.new(), [:f], fn _, state -> {:userdata, state} end)
+
+      assert {["userdata"], _} = Lua.eval!(lua, "return type(f())")
+    end
+  end
+
+  describe "failures inside to_lua/1" do
+    defmodule Raising do
+      @moduledoc false
+      use Lua.API, scope: "raising"
+
+      deflua value(), state do
+        %Raises{how: Lua.get_private!(state, :how)}
+      end
+    end
+
+    for {name, how, message} <- [
+          {"Lua.API.runtime_exception!/1's shape",
+           {:raise, Lua.RuntimeException, scope: [], function: "f", message: "nope"}, "f() failed, nope"},
+          {"a string", {:raise, Lua.RuntimeException, "nope"}, "nope"},
+          {"a Lua error", {:raise, Lua.RuntimeException, {:lua_error, "nope", nil}}, "nope"},
+          {"a wrapped TypeError", {:wrap, Lua.VM.TypeError, value: "nope"}, "nope"},
+          {"a wrapped RuntimeError", {:wrap, Lua.VM.RuntimeError, value: "nope"}, "nope"},
+          {"a wrapped ArgumentError", {:wrap, Lua.VM.ArgumentError, function_name: "f", details: "nope"}, "nope"},
+          {"a wrapped AssertionError", {:wrap, Lua.VM.AssertionError, value: "nope"}, "nope"},
+          {"a wrapped InternalError", {:wrap, Lua.VM.InternalError, value: "nope"}, "nope"},
+          {"a wrapped host exception", {:wrap, KeyError, key: :nope, term: %{}}, "nope"},
+          {"a host exception", {:raise, KeyError, key: :nope, term: %{}}, "nope"},
+          {"a throw", {:throw, "nope"}, "its Lua.Encoder threw"}
+        ] do
+      test "#{name} keeps its message and pcall catches it" do
+        how = unquote(Macro.escape(how))
+        lua = Lua.new() |> Lua.load_api(Raising) |> Lua.put_private(:how, how)
+
+        error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, "return raising.value()") end
+        assert Exception.message(error) =~ unquote(message)
+
+        assert {[false, _], _} = Lua.eval!(lua, "return pcall(raising.value)")
+      end
+    end
+
+    test "a tuple, pid, reference or port names the struct" do
+      for {value, kind} <- [{{"hunter2"}, "a tuple"}, {self(), "a pid"}, {make_ref(), "a reference"}] do
+        error = assert_raise Lua.RuntimeException, fn -> Lua.encode!(Lua.new(), %Wrapper{value: value}) end
+
+        assert Exception.message(error) =~ "Lua.Test.Encoder.Wrapper struct into a Lua value"
+        assert Exception.message(error) =~ "returned #{kind}"
+        refute Exception.message(error) =~ "hunter2"
+      end
+    end
+
+    test "to_lua/1 runs at most twice for each struct returned" do
+      test = self()
+      struct = %Raises{how: {:report, test}}
+
+      for {values, expected} <- [{[struct, struct], 2}, {[struct, %{f: fn _ -> [] end}, struct], 4}] do
+        lua = Lua.set!(Lua.new(), [:f], fn _ -> values end)
+        Lua.eval!(lua, "f()")
+
+        for _ <- 1..expected, do: assert_received(:to_lua)
+        refute_received :to_lua
+      end
+    end
+  end
+
+  describe "what a refused return leaves behind" do
+    # An error which lost the measuring charge would let `pcall` refund it.
+    test "a function too large to measure stays charged" do
+      big = Enum.to_list(1..1000)
+      lua = Lua.new(max_function_terms: 500, max_instructions: 2000)
+      lua = Lua.set!(lua, [:f], fn _ -> %{g: fn _ -> big end} end)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+        Lua.eval!(lua, "for _ = 1, 500 do pcall(f) end")
+      end
+    end
+
+    test "Lua.encode!/2 refusing a struct inside a callback is hidden from the script" do
+      lua = Lua.set!(Lua.new(), [:f], fn _, state -> Lua.encode!(state, %Secret{}) end)
+
+      assert {[false, "error in host function"], _} = Lua.eval!(lua, "return pcall(f)")
+    end
+
+    test "a table from decode: false may be returned on its own" do
+      lua =
+        Lua.set!(Lua.new(), [:f], fn _, state ->
+          {[table], state} = Lua.eval!(state, "return {7}", decode: false)
+          {table, state}
+        end)
+
+      assert {[7], _} = Lua.eval!(lua, "return f()[1]")
+    end
+  end
+
   describe "values Lua.encode!/2 accepted before" do
     defp scalar do
       one_of([
@@ -334,7 +591,7 @@ defmodule Lua.EncoderTest do
       ])
     end
 
-    defp key, do: one_of([integer(), string(:printable), atom(:alphanumeric), boolean(), tuple({integer()})])
+    defp key, do: one_of([integer(), string(:printable), atom(:alphanumeric), boolean()])
 
     defp any_term do
       tree(scalar(), fn child ->

@@ -53,6 +53,24 @@ defmodule Lua.Test.Encoder do
     end
   end
 
+  defmodule Raises do
+    @moduledoc false
+    defstruct [:how]
+
+    defimpl Lua.Encoder do
+      def to_lua(%{how: {:raise, module, argument}}), do: raise(module, argument)
+
+      def to_lua(%{how: {:wrap, module, argument}}), do: raise(Lua.RuntimeException, module.exception(argument))
+
+      def to_lua(%{how: {:throw, value}}), do: throw(value)
+
+      def to_lua(%{how: {:report, pid}}) do
+        send(pid, :to_lua)
+        "reported"
+      end
+    end
+  end
+
   defmodule Secret do
     @moduledoc false
     defstruct password_hash: "hunter2"

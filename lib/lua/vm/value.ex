@@ -127,13 +127,7 @@ defmodule Lua.VM.Value do
   @spec encode(term(), State.t(), (fun(), State.t() -> {term(), State.t()})) :: {term(), State.t()}
   def encode(value, state, fun_wrapper \\ &default_fun_wrapper/2), do: do_encode(value, state, fun_wrapper, 0)
 
-  # A function's return value. It starts at depth 1, so that it is held to the
-  # same map keys as what `Lua.Encoder` produces.
-  @doc false
-  def encode_return(value, state, fun_wrapper), do: do_encode(value, state, fun_wrapper, 1)
-
-  # `depth` is 0 for data the host hands to `encode/3`, and counts up with each
-  # `Lua.Encoder` expansion above the value.
+  # `depth` counts the `Lua.Encoder` expansions above the value.
   defp do_encode(nil, state, _fun_wrapper, _depth), do: {nil, state}
   defp do_encode(value, state, _fun_wrapper, _depth) when is_boolean(value), do: {value, state}
   defp do_encode(value, state, _fun_wrapper, _depth) when is_number(value), do: {value, state}
@@ -148,35 +142,41 @@ defmodule Lua.VM.Value do
     State.alloc_userdata(state, value)
   end
 
-  # `decode/2` leaves a bare `{:tref, id}` wherever a table contains itself,
-  # so a decoded cyclic value can carry one back in here. The id only means
-  # anything against the state it was decoded from; passing it through live
-  # would let a caller forge a reference into unrelated VM state.
-  defp do_encode({:tref, _} = ref, _state, _fun_wrapper, _depth) do
-    raise Lua.RuntimeException,
-          "cannot encode #{inspect(ref)} into a Lua value. This reference marks a " <>
-            "cyclic table that decoding left in place rather than walking forever. " <>
-            "Evaluate with `decode: false` to get a table reference that round-trips " <>
-            "back into the VM."
-  end
+  # A reference reaches this only from inside a map or list: callers pass one
+  # that stands alone straight through. An id does not say which state it came
+  # from, so a nested one is refused. `decode/2` also leaves a bare
+  # `{:tref, id}` wherever a table contains itself.
+  defp do_encode({:tref, _} = ref, _state, _fun_wrapper, _depth), do: raise_nested_reference!(inspect(ref))
+  defp do_encode({:udref, _} = ref, _state, _fun_wrapper, _depth), do: raise_nested_reference!(inspect(ref))
+  defp do_encode({:native_func, _}, _state, _fun_wrapper, _depth), do: raise_nested_reference!("a function")
+  defp do_encode({:lua_closure, _, _}, _state, _fun_wrapper, _depth), do: raise_nested_reference!("a function")
+  defp do_encode({:compiled_closure, _, _}, _state, _fun_wrapper, _depth), do: raise_nested_reference!("a function")
 
   # Structs are maps, so without this clause a bare `%MyStruct{}` would encode
   # to a Lua table carrying every field and a `"__struct__"` key.
+  # A reference as `decode: false` hands it out is a struct around the reference.
+  defp do_encode(%display{} = wrapped, state, fun_wrapper, depth)
+       when display in [Display.Table, Display.Userdata, Display.Closure, Display.NativeFunc] do
+    do_encode(Display.unwrap(wrapped), state, fun_wrapper, depth)
+  end
+
   defp do_encode(%module{} = struct, state, fun_wrapper, depth) do
     encoder = Lua.Encoder.impl_for(struct) || raise_no_encoder!(module)
     if depth >= Limits.max_encoder_depth(), do: raise_encoder_depth!(module)
 
     result = Display.unwrap(call_encoder(encoder, struct))
 
-    if Util.encoded?(result),
-      do: {result, state},
-      else: do_encode(result, state, fun_wrapper, depth + 1)
+    cond do
+      Util.encoded?(result) -> {result, state}
+      opaque?(result) -> raise_opaque_result!(module, result)
+      true -> do_encode(result, state, fun_wrapper, depth + 1)
+    end
   end
 
   defp do_encode(map, state, fun_wrapper, depth) when is_map(map) do
     {data, state} =
       Enum.reduce(map, {%{}, state}, fn {k, v}, {data, state} ->
-        key = table_key(k, depth)
+        key = encode_key(k)
         {encoded_v, state} = do_encode(v, state, fun_wrapper, depth)
         {Map.put(data, key, encoded_v), state}
       end)
@@ -186,10 +186,15 @@ defmodule Lua.VM.Value do
 
   defp do_encode(list, state, fun_wrapper, depth) when is_list(list) do
     cond do
+      # `[table, table]` has the shape of a keyword list, and would turn into a
+      # table keyed "tref" with the ids for values.
+      reference = Enum.find(list, &reference_pair?/1) ->
+        raise_nested_reference!(inspect(reference))
+
       keyword_list?(list) ->
         {data, state} =
           Enum.reduce(list, {%{}, state}, fn {k, v}, {data, state} ->
-            key = table_key(k, depth)
+            key = encode_key(k)
             {encoded_v, state} = do_encode(v, state, fun_wrapper, depth)
             {Map.put(data, key, encoded_v), state}
           end)
@@ -227,10 +232,46 @@ defmodule Lua.VM.Value do
   # An `ArgumentError` or `FunctionClauseError` from an implementation is its
   # own bug. Wrapped here, `Lua.encode!/2` does not report it as a value it
   # could not encode.
-  defp call_encoder(encoder, struct) do
+  defp call_encoder(encoder, %module{} = struct) do
     encoder.to_lua(struct)
   rescue
     e in [ArgumentError, FunctionClauseError] -> reraise Lua.RuntimeException, e, __STACKTRACE__
+  catch
+    # Left alone, it would pass through `pcall` and out of the evaluation. The
+    # thrown value may hold host data, so the message leaves it out.
+    :throw, _value ->
+      reraise Lua.RuntimeException,
+              ArgumentError.exception("cannot encode #{inspect(module)} struct into a Lua value: its Lua.Encoder threw"),
+              __STACKTRACE__
+  end
+
+  defp opaque?({:userdata, _}), do: false
+  defp opaque?(term), do: is_tuple(term) or is_pid(term) or is_reference(term) or is_port(term)
+
+  defp raise_opaque_result!(module, result) do
+    kind =
+      cond do
+        is_tuple(result) -> "a tuple"
+        is_pid(result) -> "a pid"
+        is_reference(result) -> "a reference"
+        true -> "a port"
+      end
+
+    raise Lua.RuntimeException,
+          ArgumentError.exception(
+            "cannot encode #{inspect(module)} struct into a Lua value: its Lua.Encoder returned #{kind}"
+          )
+  end
+
+  defp raise_nested_reference!(what) do
+    raise Lua.RuntimeException,
+          "cannot encode #{what} nested inside a map or list. A value already in Lua form " <>
+            "(a table, function or userdata reference) passes only on its own, such as one of " <>
+            "a function's return values, because it does not say which Lua state it belongs to. " <>
+            "Pass it on its own, or copy it: `Lua.Table.deep_cast(Lua.decode!(lua, ref))` " <>
+            "gives a plain map or list. A `{:tref, id}` also marks a cyclic table that decoding " <>
+            "left in place rather than walking forever: evaluate with `decode: false` to keep " <>
+            "a reference to the whole table."
   end
 
   # Host exceptions, so `pcall` does not see them. They name the struct's module
@@ -279,25 +320,22 @@ defmodule Lua.VM.Value do
     {Enum.reverse(reversed), state}
   end
 
-  # Above depth 0 a key has to be a Lua value already. A struct or tuple left in
-  # a table as it is shows all its fields to a script that calls `tostring` on it.
-  defp table_key(key, 0), do: table_key(key)
+  # A key has to be a Lua value once atoms are named. A struct or tuple left in
+  # a table as it is would show all its fields to a script calling `tostring` on
+  # it. Atom keys become Lua strings, except `true`/`false`, which stay booleans,
+  # and the atoms standing for numbers. NaN may not be a key.
+  defp encode_key(key) when is_boolean(key) or key in [:inf, :neg_inf], do: key
+  defp encode_key(:nan), do: raise(Lua.RuntimeException, "cannot encode a table with a NaN key: table index is NaN")
+  defp encode_key(key) when is_atom(key), do: Atom.to_string(key)
 
-  defp table_key(key, _depth) do
-    key = table_key(key)
+  defp encode_key(key) do
+    key = Display.unwrap(key)
     if Util.encoded?(key), do: key, else: raise_key!(key)
   end
 
-  # Atom keys become Lua strings, except `true`/`false`, which stay booleans,
-  # and the atoms standing for numbers below.
-  # `:inf` and `:neg_inf` are numbers, not names, and NaN may not be a key.
-  defp table_key(key) when is_boolean(key) or key in [:inf, :neg_inf], do: key
-  defp table_key(:nan), do: raise(Lua.RuntimeException, "cannot encode a table with a NaN key: table index is NaN")
-  defp table_key(key) when is_atom(key), do: Atom.to_string(key)
-  defp table_key(key), do: key
-
   # Leaves the key itself out, which may hold host data.
-  defp raise_key!(key) do
+  @doc false
+  def raise_key!(key) do
     kind =
       case key do
         %module{} -> "a #{inspect(module)} struct"
@@ -307,6 +345,10 @@ defmodule Lua.VM.Value do
     raise Lua.RuntimeException,
           ArgumentError.exception("cannot encode #{kind} as a table key: use a string or a number")
   end
+
+  defp reference_pair?({tag, id}) when tag in [:tref, :udref], do: is_integer(id)
+  defp reference_pair?({:native_func, fun}), do: is_function(fun)
+  defp reference_pair?(_), do: false
 
   defp keyword_list?([{k, _v} | rest]) when is_atom(k), do: keyword_list?(rest)
   defp keyword_list?([]), do: true
