@@ -2118,9 +2118,8 @@ defmodule Lua.VM.Dispatcher do
 
       # ── Concatenation ─────────────────────────────────────────────
       #
-      # Fast paths inline binary-binary and number/binary mixed forms;
-      # anything else (table with `__concat`, etc.) bridges to the
-      # interpreter for metamethod fidelity.
+      # Two strings are joined inline. Every other pair bridges to the
+      # interpreter, which coerces numbers and dispatches `__concat`.
 
       {@op_concatenate, dest, a, b} ->
         left = :erlang.element(a + 1, regs)
