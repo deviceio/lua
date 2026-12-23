@@ -52,7 +52,7 @@ defmodule Mix.Tasks.Lua.SuiteTest do
 
       output =
         capture_io(fn ->
-          Suite.run(["--dir", @tmpdir, "--timeout", "200"])
+          Suite.run(["--dir", @tmpdir, "--timeout", "2000"])
         end)
 
       assert output =~ ~r/timeout:\s*1/

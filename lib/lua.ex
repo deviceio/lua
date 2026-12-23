@@ -1398,21 +1398,19 @@ defmodule Lua do
     end
   end
 
+  # Tags of the two-element tuples that are already encoded values, so a list
+  # starting with one is a list of return values and not a list of pairs.
+  @encoded_pair_tags [:tref, :udref, :native_func]
+
   defp execute_function(module, function_name, args, lua) do
     case apply(module, function_name, args) do
       # Table-like keyword list
-      [{_, _} | _rest] ->
-        raise Lua.RuntimeException,
-          function: function_name,
-          scope: module.scope(),
-          message: "keyword lists must be explicitly encoded to tables using Lua.encode!/2"
+      [{tag, _} | _rest] when tag not in @encoded_pair_tags ->
+        raise_unencoded_table!("keyword lists", function_name, module.scope())
 
       # Map
       map when is_map(map) ->
-        raise Lua.RuntimeException,
-          function: function_name,
-          scope: module.scope(),
-          message: "maps must be explicitly encoded to tables using Lua.encode!/2"
+        raise_unencoded_table!("maps", function_name, module.scope())
 
       {:error, reason} ->
         raise RuntimeError, value: reason
@@ -1494,6 +1492,17 @@ defmodule Lua do
 
       raise Lua.RuntimeException, unencoded_return
     end
+  end
+
+  # A host exception like the one above, so `pcall` does not see the advice. The
+  # message leaves the returned value out: a table-shaped value is the one most
+  # likely to carry host data into a log.
+  defp raise_unencoded_table!(shape, function_name, scope) do
+    raise Lua.RuntimeException,
+          ArgumentError.exception(
+            "#{callback_label(scope, function_name)} failed, " <>
+              "#{shape} must be explicitly encoded to tables using Lua.encode!/2"
+          )
   end
 
   defp callback_label([], function_name), do: "#{function_name}()"
