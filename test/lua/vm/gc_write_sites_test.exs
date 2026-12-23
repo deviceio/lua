@@ -17,6 +17,9 @@ defmodule Lua.VM.GCWriteSitesTest do
   # itself and is not scanned.
   #
   #   * put_table is the barrier.
+  #   * store_table, in the executor and the dispatcher, is put_table's first
+  #     clause inlined: a young table needs no record. It sends every other
+  #     write to put_table.
   #   * alloc_table and alloc_userdata only add an object with a new id, which is
   #     young by definition.
   #   * unwind_to carries the heap and the collector's records out of a failed call
@@ -28,7 +31,13 @@ defmodule Lua.VM.GCWriteSitesTest do
   # `upvalue_cells` is not listed: a minor collection treats every old cell as a
   # root, so a write to a cell needs no barrier.
   @allowed %{
-    tables: [{"lua/vm/state.ex", :put_table}, {"lua/vm/state.ex", :alloc_table}, {"lua/vm/state.ex", :unwind_to}],
+    tables: [
+      {"lua/vm/state.ex", :put_table},
+      {"lua/vm/state.ex", :alloc_table},
+      {"lua/vm/state.ex", :unwind_to},
+      {"lua/vm/executor.ex", :store_table},
+      {"lua/vm/dispatcher.ex", :store_table}
+    ],
     userdata: [{"lua/vm/state.ex", :alloc_userdata}, {"lua/vm/state.ex", :unwind_to}],
     gc_remembered: [{"lua/vm/state.ex", :put_table}, {"lua/vm/state.ex", :unwind_to}],
     gc_young_from: [{"lua/vm/state.ex", :unwind_to}],

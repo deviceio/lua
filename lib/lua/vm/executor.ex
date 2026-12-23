@@ -500,7 +500,7 @@ defmodule Lua.VM.Executor do
     try_unary_metamethod("__len", value, state, fn ->
       case value do
         {:tref, id} ->
-          table = State.fetch_table!(state, id)
+          table = table_value(state, id)
           Table.length(table)
 
         v when is_binary(v) ->
@@ -2642,7 +2642,7 @@ defmodule Lua.VM.Executor do
       try_length(value, state, fn ->
         case value do
           {:tref, id} ->
-            table = State.fetch_table!(state, id)
+            table = table_value(state, id)
             Table.length(table)
 
           v when is_binary(v) ->
@@ -3039,6 +3039,15 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  # `State.put_table/3` without the call when the write barrier has nothing to
+  # record, which is every write on a state that was never collected. Anything
+  # else goes through the barrier.
+  @compile {:inline, store_table: 3}
+  defp store_table(%{gc_young_from: young_from, tables: tables} = state, id, table) when id >= young_from,
+    do: %{state | tables: :maps.put(id, table, tables)}
+
+  defp store_table(state, id, table), do: State.put_table(state, id, table)
+
   @compile {:inline, cell_value: 2}
   # A missing cell was freed by a collection. Reading it as nil would let a script
   # take another branch without a word, so it raises. The match costs nothing extra
@@ -3383,7 +3392,7 @@ defmodule Lua.VM.Executor do
   # ── Metamethod support ─────────────────────────────────────────────────────
 
   defp get_metatable({:tref, id}, state) do
-    table = State.fetch_table!(state, id)
+    table = table_value(state, id)
     table.metatable
   end
 
@@ -3403,7 +3412,7 @@ defmodule Lua.VM.Executor do
         raise_index_type_error(value, line, source, name_hint, state)
 
       {:tref, mt_id} ->
-        mt = State.fetch_table!(state, mt_id)
+        mt = table_value(state, mt_id)
 
         case Map.get(mt.data, "__index") do
           nil ->
@@ -3519,7 +3528,7 @@ defmodule Lua.VM.Executor do
       raise RuntimeError, value: "'__index' chain too long; possible loop", state: state
     end
 
-    table = State.fetch_table!(state, id)
+    table = table_value(state, id)
 
     case Table.get(table, key) do
       nil ->
@@ -3528,7 +3537,7 @@ defmodule Lua.VM.Executor do
             {nil, state}
 
           {:tref, mt_id} ->
-            mt = State.fetch_table!(state, mt_id)
+            mt = table_value(state, mt_id)
 
             case Map.get(mt.data, "__index") do
               nil ->
@@ -3584,7 +3593,7 @@ defmodule Lua.VM.Executor do
       raise RuntimeError, value: "'__newindex' chain too long; possible loop", state: state
     end
 
-    table = State.fetch_table!(state, id)
+    table = table_value(state, id)
     # Only a raw store (no `__newindex` takes the write) rejects a nil or NaN key.
     table_newindex_raw(table, id, key, value, state, depth)
   end
@@ -3598,19 +3607,19 @@ defmodule Lua.VM.Executor do
     case table.metatable do
       nil ->
         updated = put_checked(table, key, value, state)
-        State.put_table(state, id, updated)
+        store_table(state, id, updated)
 
       {:tref, mt_id} ->
         if Table.has_key?(table, key) do
           updated = put_checked(table, key, value, state)
-          State.put_table(state, id, updated)
+          store_table(state, id, updated)
         else
-          mt = State.fetch_table!(state, mt_id)
+          mt = table_value(state, mt_id)
 
           case Map.get(mt.data, "__newindex") do
             nil ->
               updated = put_checked(table, key, value, state)
-              State.put_table(state, id, updated)
+              store_table(state, id, updated)
 
             {:tref, _} = newindex_table ->
               table_newindex(newindex_table, key, value, state, depth + 1)
@@ -3642,7 +3651,7 @@ defmodule Lua.VM.Executor do
     {raw, state} =
       try_unary_metamethod("__len", tref, state, fn ->
         {:tref, id} = tref
-        table = State.fetch_table!(state, id)
+        table = table_value(state, id)
         Table.length(table)
       end)
 
@@ -3706,7 +3715,7 @@ defmodule Lua.VM.Executor do
   defp lookup_metamethod(value, name, state) do
     case get_metatable(value, state) do
       nil -> nil
-      {:tref, mt_id} -> Map.get(State.fetch_table!(state, mt_id).data, name)
+      {:tref, mt_id} -> Map.get(table_value(state, mt_id).data, name)
     end
   end
 

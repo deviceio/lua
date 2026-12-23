@@ -408,7 +408,7 @@ defmodule Lua.VM.Dispatcher do
             state =
               case :erlang.map_get(:metatable, table) do
                 nil ->
-                  State.put_table(state, id, Table.put(table, name, value))
+                  store_table(state, id, Table.put(table, name, value))
 
                 _ ->
                   Executor.dispatcher_set_field(
@@ -1630,7 +1630,7 @@ defmodule Lua.VM.Dispatcher do
             state =
               case :erlang.map_get(:metatable, table) do
                 nil ->
-                  State.put_table(state, id, Table.put(table, name, value))
+                  store_table(state, id, Table.put(table, name, value))
 
                 _ ->
                   Executor.dispatcher_set_field(
@@ -2859,6 +2859,15 @@ defmodule Lua.VM.Dispatcher do
       _ -> State.dangling_table!(sync(state, cs, cd, instruction_count))
     end
   end
+
+  # `State.put_table/3` without the call when the write barrier has nothing to
+  # record, which is every write on a state that was never collected. Anything
+  # else goes through the barrier.
+  @compile {:inline, store_table: 3}
+  defp store_table(%{gc_young_from: young_from, tables: tables} = state, id, table) when id >= young_from,
+    do: %{state | tables: :maps.put(id, table, tables)}
+
+  defp store_table(state, id, table), do: State.put_table(state, id, table)
 
   @compile {:inline, regs_size: 1}
   defp regs_size(%{max_registers: max_registers, param_count: param_count}) do
