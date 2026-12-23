@@ -264,6 +264,28 @@ defmodule Lua.NestedErrorValueTest do
         assert_kept_does_not_replace(opts, fn e -> fn _ -> raise e end end)
       end
 
+      test "a nested eval!/2 error kept from an earlier call does not roll this state back", %{opts: opts} do
+        callback = fn _, lua ->
+          case Process.get(:kept_eval) do
+            nil ->
+              try do
+                lua |> Lua.set!([:fail], &call_g/2) |> Lua.eval!("who = 'kept' fail()")
+              rescue
+                e -> Process.put(:kept_eval, e)
+              end
+
+              []
+
+            kept ->
+              raise kept
+          end
+        end
+
+        {_, lua} = Lua.eval!(lua(opts, callback), "cb() who = 'this' mine = {1}")
+
+        assert {[false, "this", 1], _} = Lua.eval!(lua, "local ok = pcall(cb) return ok, who, mine[1]")
+      end
+
       test "a call on another Lua state does not replace this one", %{opts: opts} do
         {_, other} = Lua.eval!(Lua.new(opts), "function g() error({other = true}) end")
         callback = fn _, _lua -> Lua.call_function!(other, [:g], []) end
