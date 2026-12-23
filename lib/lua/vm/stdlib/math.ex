@@ -28,7 +28,7 @@ defmodule Lua.VM.Stdlib.Math do
   - `math.tan(x)` - Returns the tangent of x (in radians)
   - `math.tointeger(x)` - Converts x to an integer, or nil if not possible
   - `math.type(x)` - Returns "integer", "float", or nil
-  - `math.huge` - A value larger than any other numeric value
+  - `math.huge` - Infinity, the atom `:inf`
   - `math.maxinteger` - Maximum value for an integer
   - `math.mininteger` - Minimum value for an integer
   """
@@ -619,7 +619,7 @@ defmodule Lua.VM.Stdlib.Math do
   end
 
   # A float converts to an integer only when it is integral and fits the signed
-  # 64-bit range (the `1.0e308` `math.huge` stand-in does not).
+  # 64-bit range.
   defp float_to_integer_or_nil(f) do
     if Float.floor(f) == f do
       truncated = trunc(f)
