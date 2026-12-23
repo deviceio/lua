@@ -50,6 +50,15 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
       assert {:ok, ["a"]} = eval(budgeted(), early)
     end
 
+    test "a frontier that matches is charged" do
+      # Each start position walks the whole chain of frontiers before "b" fails.
+      code = ~S|return pcall(string.find, string.rep("a ", 1000), string.rep("%f[a]", 1000) .. "b")|
+
+      assert {:ok, [false, message]} = eval(Lua.new(max_instructions: 30_000), code)
+      assert message =~ "instruction budget exceeded"
+      assert {:ok, [true, nil]} = eval(Lua.new(max_instructions: 100_000), code)
+    end
+
     test "charges accumulate across calls" do
       code = ~S"""
       local n = 0

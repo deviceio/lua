@@ -111,6 +111,7 @@ defmodule Lua.VM.Stdlib.PatternConformanceTest do
     {~S'string.find("a", "%1")', "invalid capture index %1"},
     {~S'string.find("a", "%2")', "invalid capture index %2"},
     {~S'string.find("aa", "(a)%2")', "invalid capture index %2"},
+    {~S'string.find("aa", "(a)%0")', "invalid capture index %0"},
     {~S'string.find("aa", "(a%1)")', "invalid capture index %1"},
     {~S'string.match("a", "%f", 2)', "missing '[' after '%f' in pattern"},
     {~S'string.gsub("a", "%", "x")', "malformed pattern (ends with '%')"}
