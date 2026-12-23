@@ -280,7 +280,9 @@ nothing, so a host can set up a callback over as much data as it needs.
 `:max_shared_function_words` still applies: a callback can wrap a script's
 functions into a `%Lua{}` other than the one it was handed, one that nothing is
 running on. So a host that itself stacks layers between evaluations, each
-`Lua.set!/3` capturing the function before it twice, is refused too.
+`Lua.set!/3` capturing the function before it twice, is refused too. A function
+capturing more than `:max_function_terms` terms is not measured while nothing
+runs, so neither limit refuses it.
 
 Both options take a positive integer or `:infinity`:
 

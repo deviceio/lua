@@ -2001,7 +2001,8 @@ defmodule Lua do
   # While Lua is running the script decides how often this happens, so the walk
   # is charged and stops with the budget, and a function too large to measure is
   # refused. While nothing runs it is the host's own to make, unless it shares too
-  # much: a callback may be wrapping into another `%Lua{}` for a script.
+  # much: a callback may be wrapping into another `%Lua{}` for a script. A walk
+  # that gives up cannot tell how much it shares, and is let through.
   defp measure_callback!(
          _func,
          %State{max_shared_function_words: :infinity, max_function_terms: :infinity} = state,

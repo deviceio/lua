@@ -29,8 +29,9 @@ defmodule Lua.VM.FunctionSize do
   # A callback made while nothing is running is the host's own, so however large it
   # is, it is made. One past `:max_function_terms` is left unmeasured, so a script
   # can have it captured once, and a second capture counts all of it. The limit on
-  # `excess` holds there too: a callback may wrap into a `%Lua{}` nothing runs on,
-  # at a script's asking.
+  # `excess` holds there too, for what can be measured: a callback may wrap into a
+  # `%Lua{}` nothing runs on, at a script's asking. Past `:max_function_terms` it
+  # cannot be, as walking it whole may never end.
   #
   # The measurement does not enter wrapped functions, which carry their own. It
   # visits everything else by every path, as a hash would.
