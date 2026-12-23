@@ -182,7 +182,7 @@ defmodule DemoWeb.Snippets do
   {result, _lua} = Lua.eval!(lua, agent_script)
   """
 
-  @tvlabs_remote_api """
+  @remote_api """
   defmodule RemoteAPI do
     use Lua.API
 
@@ -208,5 +208,5 @@ defmodule DemoWeb.Snippets do
   def hero, do: @hero
   def embed, do: @embed
   def agent_tool, do: @agent_tool
-  def tvlabs_remote_api, do: @tvlabs_remote_api
+  def remote_api, do: @remote_api
 end

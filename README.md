@@ -6,8 +6,8 @@
 
 [![Hex.pm](https://img.shields.io/hexpm/v/lua.svg)](https://hex.pm/packages/lua)
 [![Documentation](https://img.shields.io/badge/documentation-gray)](https://hexdocs.pm/lua)
-[![CI](https://github.com/tv-labs/lua/actions/workflows/ci.yml/badge.svg)](https://github.com/tv-labs/lua/actions/workflows/ci.yml)
-[![License](https://img.shields.io/hexpm/l/lua.svg)](https://github.com/tv-labs/lua/blob/main/LICENSE)
+[![CI](https://github.com/deviceio/lua/actions/workflows/ci.yml/badge.svg)](https://github.com/deviceio/lua/actions/workflows/ci.yml)
+[![License](https://img.shields.io/hexpm/l/lua.svg)](https://github.com/deviceio/lua/blob/main/LICENSE)
 
 <!-- MDOC !-->
 
@@ -203,28 +203,28 @@ deliberate non-goal rather than a missing feature:
 
 For the live Lua 5.3 official test-suite pass count and the rationale behind
 each deferral, see the
-[`ROADMAP.md`](https://github.com/tv-labs/lua/blob/main/ROADMAP.md).
+[`ROADMAP.md`](https://github.com/deviceio/lua/blob/main/ROADMAP.md).
 
 ## Examples
 
 End-to-end, runnable [Livebook](https://livebook.dev) notebooks live in
-[`guides/examples/`](https://github.com/tv-labs/lua/tree/main/guides/examples).
+[`guides/examples/`](https://github.com/deviceio/lua/tree/main/guides/examples).
 Open any of them in Livebook, or read them rendered under **Examples** on
 [HexDocs](https://hexdocs.pm/lua):
 
-- [`quickstart.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/quickstart.livemd) — eval some Lua and get the result.
-- [`userdata.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/userdata.livemd) — pass an Elixir struct as userdata and call methods on it from Lua.
-- [`custom_stdlib.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/custom_stdlib.livemd) — add an Elixir-defined function to the state and call it from Lua.
-- [`sandboxing.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/sandboxing.livemd) — the default sandbox plus allowing specific `os.*` ops explicitly.
-- [`chunks.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/chunks.livemd) — compile once, eval many times.
-- [`error_handling.livemd`](https://github.com/tv-labs/lua/blob/main/guides/examples/error_handling.livemd) — `pcall`, structured exception fields, source/line attribution.
+- [`quickstart.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/quickstart.livemd) — eval some Lua and get the result.
+- [`userdata.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/userdata.livemd) — pass an Elixir struct as userdata and call methods on it from Lua.
+- [`custom_stdlib.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/custom_stdlib.livemd) — add an Elixir-defined function to the state and call it from Lua.
+- [`sandboxing.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/sandboxing.livemd) — the default sandbox plus allowing specific `os.*` ops explicitly.
+- [`chunks.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/chunks.livemd) — compile once, eval many times.
+- [`error_handling.livemd`](https://github.com/deviceio/lua/blob/main/guides/examples/error_handling.livemd) — `pcall`, structured exception fields, source/line attribution.
 
 ## Documentation
 
 - Full API reference on [HexDocs](https://hexdocs.pm/lua).
 - The [Working with Lua](guides/working-with-lua.livemd) guide is a Livebook
   walkthrough of the embedding patterns.
-- The [`~LUA` sigil and Mix tasks](https://github.com/tv-labs/lua/blob/main/guides/mix_tasks.md)
+- The [`~LUA` sigil and Mix tasks](https://github.com/deviceio/lua/blob/main/guides/mix_tasks.md)
   guide covers compile-time validation and tooling.
 - The [Security and sandboxing](guides/sandboxing.md) guide covers the sandbox,
   allocation guards, recursion limits, and bounding CPU and memory.
@@ -270,4 +270,4 @@ informed many decisions in the new VM, and we benchmark against it.
 ## License
 
 Released under the Apache-2.0 license. See
-[`LICENSE`](https://github.com/tv-labs/lua/blob/main/LICENSE).
+[`LICENSE`](https://github.com/deviceio/lua/blob/main/LICENSE).

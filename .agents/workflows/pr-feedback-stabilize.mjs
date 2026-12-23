@@ -27,7 +27,7 @@ const PRS = [
 // the sibling triage-implement-review workflow).
 // ---------------------------------------------------------------------------
 const CONV = `
-REPO: tv-labs/lua — an embedded Lua 5.3 VM written in Elixir. The canonical
+REPO: deviceio/lua — an embedded Lua 5.3 VM written in Elixir. The canonical
 checkout is /Users/dave/code/tvlabs/lua. Use the gh CLI (authenticated as
 davydog187) for all GitHub operations.
 
@@ -140,8 +140,8 @@ function addressAgent(pr, round, priorFindings) {
       ? `FETCH CURRENT FEEDBACK (round 1). Get every UNRESOLVED review thread plus
 top-level PR review/comment bodies. Thread resolution is NOT in 'gh pr view --json';
 use the GraphQL API:
-  gh api graphql -f query='query($o:String!,$r:String!,$p:Int!){repository(owner:$o,name:$r){pullRequest(number:$p){reviewThreads(first:100){nodes{isResolved isOutdated path line comments(first:20){nodes{author{login} body}}}}}}}' -f o=tv-labs -f r=lua -F p=${pr.num}
-  gh pr view ${pr.num} --repo tv-labs/lua --json reviews,comments
+  gh api graphql -f query='query($o:String!,$r:String!,$p:Int!){repository(owner:$o,name:$r){pullRequest(number:$p){reviewThreads(first:100){nodes{isResolved isOutdated path line comments(first:20){nodes{author{login} body}}}}}}}' -f o=deviceio -f r=lua -F p=${pr.num}
+  gh pr view ${pr.num} --repo deviceio/lua --json reviews,comments
 Act ONLY on threads where isResolved is false, plus substantive review/comment
 bodies. Ignore bot chatter and already-resolved threads. If there is NO actionable
 feedback, make no changes: set noFeedback true, pushed false, and return.`
@@ -200,8 +200,8 @@ The address step just pushed to this branch, so review the CURRENT remote state.
 
 PR #${pr.num} "${pr.title}" — branch ${pr.branch}. Review round ${round}.
 Read the latest diff and metadata:
-  gh pr view ${pr.num} --repo tv-labs/lua
-  gh pr diff ${pr.num} --repo tv-labs/lua
+  gh pr view ${pr.num} --repo deviceio/lua
+  gh pr diff ${pr.num} --repo deviceio/lua
 You may read full files under /Users/dave/code/tvlabs/lua for surrounding context,
 but the pushed branch may be AHEAD of that working copy — trust 'gh pr diff'.
 
@@ -221,7 +221,7 @@ Review for:
 
 Post a concise review to the PR (clearly mark it as an automated round-${round}
 review):
-  gh pr comment ${pr.num} --repo tv-labs/lua --body "<your review markdown>"
+  gh pr comment ${pr.num} --repo deviceio/lua --body "<your review markdown>"
 
 Then return the structured findings. Include ONLY real, actionable findings. If the
 PR is clean, return an empty findings array with a positive overallVerdict — that

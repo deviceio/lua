@@ -43,6 +43,21 @@ defmodule DemoWeb.PageControllerTest do
     end
   end
 
+  describe "Device.io branding" do
+    test "home and about show both logo variants and the new name", %{conn: conn} do
+      home = conn |> get(~p"/") |> html_response(200)
+      about = conn |> get(~p"/about") |> html_response(200)
+
+      assert home =~ ~p"/images/device-io-logo-light.svg"
+      assert home =~ ~p"/images/device-io-logo-dark.svg"
+      assert home =~ ~s(href="https://device.io")
+
+      assert about =~ "(then TV Labs)"
+      refute home =~ "TV Labs"
+      assert length(String.split(about, "TV Labs")) == 2
+    end
+  end
+
   describe "recorded results" do
     test "every row resolves against every recorded version" do
       for row <- Benchmarks.rows(), version <- Benchmarks.versions() do

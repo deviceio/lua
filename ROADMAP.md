@@ -91,7 +91,7 @@ public API stability. Cutting an `rc` first leaves room to catch
 regressions before locking 1.0 final.
 
 Per-PR plans live in [`.agents/plans/A*.md`](.agents/plans). Issues track them
-under the [`0.5.0` milestone](https://github.com/tv-labs/lua/milestone/1).
+under the [`0.5.0` milestone](https://github.com/deviceio/lua/milestone/1).
 
 ### High-leverage fixes (one bug → many files)
 

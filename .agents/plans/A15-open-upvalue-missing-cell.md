@@ -189,7 +189,7 @@ flip them to ready.
 
 ## What changed
 
-PR: https://github.com/tv-labs/lua/pull/196
+PR: https://github.com/deviceio/lua/pull/196
 
 Files touched:
 

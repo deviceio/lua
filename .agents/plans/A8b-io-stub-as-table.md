@@ -120,7 +120,7 @@ This re-scopes A8a's first follow-up: the events.lua failure isn't an
 
 ## What changed
 
-PR: [#210](https://github.com/tv-labs/lua/pull/210)
+PR: [#210](https://github.com/deviceio/lua/pull/210)
 
 Files touched:
 

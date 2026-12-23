@@ -12,7 +12,7 @@ export const meta = {
 // Shared repo conventions every agent must honor (from .agents/skills/*).
 // ---------------------------------------------------------------------------
 const CONV = `
-REPO: tv-labs/lua — an embedded Lua 5.3 VM written in Elixir. Working dir is a
+REPO: deviceio/lua — an embedded Lua 5.3 VM written in Elixir. Working dir is a
 git worktree off 'main'. Use the gh CLI (authenticated as davydog187).
 
 WORKTREE ISOLATION (CRITICAL): you run in an ISOLATED git worktree under
@@ -266,7 +266,7 @@ const results = await pipeline(
 
 You are implementing a fix for ONE GitHub issue end-to-end, then opening a PR.
 
-Issue: #${issue.num}. Read it first: \`gh issue view ${issue.num} --repo tv-labs/lua\`.
+Issue: #${issue.num}. Read it first: \`gh issue view ${issue.num} --repo deviceio/lua\`.
 
 Pre-assigned (use these EXACTLY so parallel work does not collide):
 - Plan id: ${issue.planId}
@@ -318,8 +318,8 @@ an open PR. Be rigorous and skeptical — assume the author may have missed some
 
 PR #${impl.prNumber} for issue #${issue.num} on branch ${impl.branch}.
 Read the diff and metadata:
-  gh pr view ${impl.prNumber} --repo tv-labs/lua
-  gh pr diff ${impl.prNumber} --repo tv-labs/lua
+  gh pr view ${impl.prNumber} --repo deviceio/lua
+  gh pr diff ${impl.prNumber} --repo deviceio/lua
 You may also read the full files in the repo at /Users/dave/code/tvlabs/lua to
 get surrounding context for the diff.
 
@@ -336,7 +336,7 @@ Review for:
 - SIMPLIFICATION / reuse: dead code, needless complexity, duplication.
 ${impl.draft ? '- NOTE: this PR is a DRAFT (fix not landed green). Focus your review on whether the investigation/skip is sound and what is needed to finish.\n' : ''}
 Post a concise review to the PR summarizing your findings:
-  gh pr comment ${impl.prNumber} --repo tv-labs/lua --body "<your review markdown>"
+  gh pr comment ${impl.prNumber} --repo deviceio/lua --body "<your review markdown>"
 
 Then return the structured findings. Only include findings that are real and
 actionable. If the PR is clean, return an empty findings array with a positive
@@ -389,7 +389,7 @@ Rules:
   ('fix(<scope>): address review feedback' or more specific). No plan-id scope,
   no Co-Authored-By. Push to origin ${issue.branch}.
 - If the PR was a draft and is now fully green, you may mark it ready with
-  'gh pr ready ${review.prNumber} --repo tv-labs/lua'.
+  'gh pr ready ${review.prNumber} --repo deviceio/lua'.
 - DO NOT MERGE.
 
 Return the structured result.`,

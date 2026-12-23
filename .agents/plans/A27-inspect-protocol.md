@@ -225,7 +225,7 @@ iex> f
 
 ## What changed
 
-PR: [#218](https://github.com/tv-labs/lua/pull/218)
+PR: [#218](https://github.com/deviceio/lua/pull/218)
 
 Files touched:
 

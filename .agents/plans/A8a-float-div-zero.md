@@ -89,7 +89,7 @@ semantics gap, distinct from metamethod dispatch.
 
 ## What changed
 
-PR: https://github.com/tv-labs/lua/pull/204
+PR: https://github.com/deviceio/lua/pull/204
 
 Files touched:
 - `lib/lua/vm/executor.ex`: `safe_divide/2` returns `1.0e308`/`-1.0e308`/`:nan`

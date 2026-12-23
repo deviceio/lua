@@ -229,7 +229,7 @@ consults.
 
 ## What changed
 
-PR: [#197](https://github.com/tv-labs/lua/pull/197)
+PR: [#197](https://github.com/deviceio/lua/pull/197)
 
 ### Files touched
 

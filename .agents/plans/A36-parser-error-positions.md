@@ -308,7 +308,7 @@ iex> Lua.eval!("if true then")
 
 ## What changed
 
-PR: [#222](https://github.com/tv-labs/lua/pull/222)
+PR: [#222](https://github.com/deviceio/lua/pull/222)
 
 Files touched:
 

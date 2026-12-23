@@ -73,7 +73,7 @@ old = """  for (int i = 0; i < arity; i++)
   }
 """
 
-new = """  /* Patched for tv-labs/lua benchmarks: LUA_GLOBALSINDEX was removed in
+new = """  /* Patched for deviceio/lua benchmarks: LUA_GLOBALSINDEX was removed in
    * Lua 5.2. Push the globals table from the registry, then rawset against
    * it for each key/value pair. */
   lua_pushglobaltable(L);
