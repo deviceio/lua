@@ -603,6 +603,9 @@ defmodule DemoWeb.MemoryComponents do
             </span>
           </li>
         </ul>
+        <p :if={@view.omitted_edges > 0} class="mt-2 text-xs text-base-content/60">
+          {number(@view.omitted_edges)} more references between these objects are not drawn or listed.
+        </p>
         <details id="object-list" class="disclosure mt-3" phx-mounted={JS.ignore_attributes("open")}>
           <summary class="cursor-pointer text-sm">All objects as a list</summary>
           <p :if={@view.truncated?} class="mt-2 text-xs text-base-content/60">

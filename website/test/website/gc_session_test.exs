@@ -203,5 +203,29 @@ defmodule Website.GcSessionTest do
       assert [%{preview: [preview]}] = view.nodes
       assert String.valid?(preview)
     end
+
+    test "large strings count toward what a state may hold" do
+      pid = start(limits: [retained_bytes: 8_000_000])
+
+      source = "t = {} for i = 1, 20 do t[i] = string.rep(string.char(65 + i), 1000000) end"
+      GcSession.run(pid, source, 1, false)
+
+      assert_receive {:gc_session, ^pid, {:ended, :too_big}}, 5_000
+    end
+
+    test "an error message that is not UTF-8 can still be shown" do
+      view = run(start(), ~S|error("bad \255 byte")|)
+
+      assert view.error =~ "bad"
+      assert String.valid?(view.error)
+    end
+
+    test "text is cut by bytes, not characters" do
+      view = run(start(), "print(string.rep(string.char(204, 129), 100000))")
+
+      assert [line] = view.output
+      assert byte_size(line) <= 210
+      assert String.valid?(line)
+    end
   end
 end

@@ -84,4 +84,23 @@ defmodule Lua.VM.GCSnapshotTest do
     snap(lua, base)
     assert lua.state == before
   end
+
+  test "draws one edge for each pair of objects", %{lua: lua, base: base} do
+    lua = run(lua, "a = {} b = {} for i = 1, 1000 do a[i] = b end")
+
+    assert %{edges: [%{key: 1}], omitted_edges: 0} = snap(lua, base)
+  end
+
+  test "stops at max_edges and says how many are left out", %{lua: lua, base: base} do
+    lua = run(lua, "a = {} b = {} c = {} a[1] = b a[2] = c b[1] = c")
+
+    assert %{edges: [_], omitted_edges: 2} = snap(lua, base, max_edges: 1)
+  end
+
+  test "follows table keys as well as values", %{lua: lua, base: base} do
+    lua = run(lua, "local key = {} holder = { [key] = true }")
+
+    assert %{edges: [%{from: {:table, from}, to: {:table, to}}]} = snap(lua, base)
+    assert from != to
+  end
 end

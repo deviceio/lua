@@ -335,6 +335,7 @@ defmodule Lua.VM.GC do
     hide_below = Keyword.get(opts, :hide_below, 0)
     keep = Keyword.get(opts, :keep, [])
     max_nodes = Keyword.get(opts, :max_nodes, 300)
+    max_edges = Keyword.get(opts, :max_edges, 600)
     live = reached(state, roots(state, keep), %{})
 
     objects =
@@ -362,13 +363,16 @@ defmodule Lua.VM.GC do
         }
       end)
 
-    edges =
+    # A table's keys keep their objects alive as its values do. One edge for
+    # each pair of objects, however many entries make the reference.
+    references =
       for from <- drawn,
           {key, value} <- entries(state, from),
-          to <- direct(state, value),
+          to <- direct(state, key) ++ direct(state, value),
           is_map_key(shown, to),
-          uniq: true,
           do: %{from: from, to: to, key: key}
+
+    {edges, omitted} = references |> Enum.uniq_by(&{&1.from, &1.to}) |> Enum.split(max_edges)
 
     %{
       totals: %{
@@ -389,6 +393,7 @@ defmodule Lua.VM.GC do
       roots: snapshot_roots(state, keep, hide_below, shown),
       nodes: nodes,
       edges: edges,
+      omitted_edges: length(omitted),
       truncated?: truncated?
     }
   end

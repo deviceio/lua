@@ -41,6 +41,7 @@ defmodule Website.GcSession do
     retained_bytes: 32_000_000,
     source_bytes: 20_000,
     max_nodes: 300,
+    max_edges: 600,
     history: 200,
     output_lines: 200
   }
@@ -222,6 +223,13 @@ defmodule Website.GcSession do
   def handle_info(:expired, state), do: finish(state, :expired)
   def handle_info({:DOWN, _, :process, _, _}, state), do: {:stop, :normal, state}
 
+  # A process's memory leaves out its larger binaries, which live outside its
+  # heap, so those are added. One referred to twice is counted once.
+  defp retained_bytes do
+    [memory: memory, binary: binaries] = Process.info(self(), [:memory, :binary])
+    memory + (binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.sum_by(&elem(&1, 1)))
+  end
+
   defp finish(state, reason) do
     send(state.owner, {:gc_session, self(), {:ended, reason}})
     {:stop, :normal, state}
@@ -237,9 +245,8 @@ defmodule Website.GcSession do
     {:ok, :cancel} = :timer.cancel(killer)
 
     :erlang.garbage_collect()
-    {:memory, memory} = Process.info(self(), :memory)
 
-    if memory > state.limits.retained_bytes do
+    if retained_bytes() > state.limits.retained_bytes do
       finish(state, :too_big)
     else
       view = Map.merge(view, %{events: state.events, output: output, error: error})
@@ -344,7 +351,8 @@ defmodule Website.GcSession do
       GC.snapshot(state.lua.state,
         hide_below: state.hide_below,
         keep: if(state.keep?, do: state.held, else: []),
-        max_nodes: state.limits.max_nodes
+        max_nodes: state.limits.max_nodes,
+        max_edges: state.limits.max_edges
       )
 
     state = name_cells(state, snapshot.nodes)
@@ -379,6 +387,7 @@ defmodule Website.GcSession do
       edges: edges,
       roots: roots,
       truncated?: snapshot.truncated?,
+      omitted_edges: snapshot.omitted_edges,
       history: Enum.reverse(state.history),
       held: held(state)
     }
@@ -438,15 +447,14 @@ defmodule Website.GcSession do
       else: binary |> :binary.part(0, min(byte_size(binary), 40)) |> inspect()
   end
 
-  defp cut(text, length) do
-    if byte_size(text) <= length do
-      text
-    else
-      case String.slice(text, 0, length) do
-        ^text -> text
-        sliced -> sliced <> "…"
-      end
-    end
+  # Bounded in bytes, not characters: one character can be any number of them.
+  # The result is valid UTF-8 whatever the script put in the text.
+  defp cut(text, max_bytes) do
+    text = String.replace_invalid(text)
+
+    if byte_size(text) <= max_bytes,
+      do: text,
+      else: String.replace_invalid(binary_part(text, 0, max_bytes), "") <> "…"
   end
 
   defp strip_ansi(text), do: String.replace(text, ~r/\e\[[\d;]*[\x40-\x7E]/, "")
