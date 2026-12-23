@@ -65,4 +65,39 @@ defmodule DemoWeb.ClientInputTest do
     assert websocket[:max_frame_size] == 262_144
     assert websocket[:max_fragmented_message_size] == 262_144
   end
+
+  describe "a request body" do
+    @limit DemoWeb.Plugs.BodyLimit.max_bytes()
+
+    test "over the limit is refused before the long-poll transport reads it", %{conn: conn} do
+      conn =
+        conn
+        |> put_req_header("content-type", "application/x-ndjson")
+        |> put_req_header("content-length", Integer.to_string(@limit + 1))
+        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
+
+      assert conn.status == 413
+    end
+
+    test "of undeclared length is refused", %{conn: conn} do
+      conn =
+        conn
+        |> put_req_header("content-type", "application/x-ndjson")
+        |> put_req_header("transfer-encoding", "chunked")
+        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
+
+      assert conn.status == 411
+    end
+
+    test "within the limit reaches the transport", %{conn: conn} do
+      conn =
+        conn
+        |> put_req_header("content-type", "application/x-ndjson")
+        |> put_req_header("content-length", Integer.to_string(@limit))
+        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
+
+      # The transport's own answer for a session it does not know.
+      assert conn.resp_body =~ "410"
+    end
+  end
 end
