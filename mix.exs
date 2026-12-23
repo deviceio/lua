@@ -83,6 +83,7 @@ defmodule Lua.MixProject do
           "guides/working-with-lua.livemd": [title: "Working with Lua"],
           "guides/migrating-to-1.0.md": [title: "Migrating to 1.0"],
           "guides/sandboxing.md": [title: "Security & Sandboxing"],
+          "guides/require-and-libraries.md": [title: "require & Libraries"],
           "guides/mix_tasks.md": [title: "Mix Tasks & the ~LUA sigil"],
           "guides/examples/quickstart.livemd": [title: "Quickstart"],
           "guides/examples/userdata.livemd": [title: "Userdata"],
@@ -97,6 +98,7 @@ defmodule Lua.MixProject do
             "guides/working-with-lua.livemd",
             "guides/migrating-to-1.0.md",
             "guides/sandboxing.md",
+            "guides/require-and-libraries.md",
             "guides/mix_tasks.md"
           ],
           Examples: ~r{guides/examples/}

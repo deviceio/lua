@@ -105,6 +105,9 @@ only the modules you mean to share, and that nothing untrusted can write to.
 `require_from` opens `require` and nothing else: `load`, `dofile` and the `io` and
 `os` functions keep their own setting.
 
+For modules that are not on disk, and for third-party libraries, see
+[`require` and third-party libraries](require-and-libraries.md).
+
 ### Sandboxing a single path
 
 `Lua.sandbox/2` sandboxes one path of a state you already have. It also takes the
