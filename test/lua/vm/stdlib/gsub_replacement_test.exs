@@ -1,5 +1,5 @@
 defmodule Lua.VM.Stdlib.GsubReplacementTest do
-  @moduledoc "Pins Lua 5.3 §6.4 `string.gsub` table and function replacement values."
+  @moduledoc "Pins Lua 5.3 §6.4 `string.gsub` replacement values."
   use ExUnit.Case, async: true
 
   defp run(code) do
@@ -59,6 +59,31 @@ defmodule Lua.VM.Stdlib.GsubReplacementTest do
       """
 
       assert run(code) == [false, "stop", 2]
+    end
+  end
+
+  # Expected values are those of the PUC-Lua reference interpreter.
+  describe "number replacement" do
+    test "is inserted as a string for each match" do
+      assert run(~S|return string.gsub("abc", "b", 5)|) == ["a5c", 1]
+      assert run(~S|return string.gsub("abc", ".", 3)|) == ["333", 3]
+      assert run(~S|return string.gsub("abc", "b", 2.5)|) == ["a2.5c", 1]
+      assert run(~S|return string.gsub("abc", "b", 3.0)|) == ["a3.0c", 1]
+      assert run(~S|return string.gsub("abc", "b", -0.0)|) == ["a-0.0c", 1]
+      assert run(~S|return string.gsub("abc", "b", -7)|) == ["a-7c", 1]
+    end
+
+    test "respects the match limit" do
+      assert run(~S|return string.gsub("abc", "x", 5)|) == ["abc", 0]
+      assert run(~S|return string.gsub("abc", "b", 5, 0)|) == ["abc", 0]
+    end
+
+    test "is written as tostring writes it" do
+      for number <- ["1e100", "2^63", "1/3", "1/0", "-1/0"] do
+        assert [true] = run(~s|return string.gsub("b", "b", #{number}) == tostring(#{number})|)
+      end
+
+      assert run(~S|return string.gsub("b", "b", 0/0)|) == ["nan", 1]
     end
   end
 

@@ -120,6 +120,7 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
       ~S|string.gsub("abc", "b", "x")|,
       ~S|string.gsub("abc", "b", "%0")|,
       ~S|string.gsub("abc", "", "")|,
+      ~S|string.gsub("abc", "b", 5)|,
       ~S|string.gsub("abc", "b", {})|,
       ~S|string.gsub("abc", "b", function() end)|,
       ~S|string.gsub("abc", "b", "x", 0)|

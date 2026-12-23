@@ -1314,6 +1314,10 @@ defmodule Lua.VM.Stdlib.String do
         is_binary(repl) ->
           repl
 
+        # A number is a replacement string, written as `tostring` writes it.
+        is_number(repl) or repl == :nan ->
+          Value.to_string(repl)
+
         match?({:tref, _}, repl) ->
           # Table replacement: the key is the first capture, and the lookup
           # follows `__index`, which may run Lua and change the state.
