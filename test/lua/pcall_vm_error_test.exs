@@ -115,7 +115,7 @@ defmodule Lua.PcallVMErrorTest do
           {"os.difftime(1e308, -1e308)", "bad argument #1 to 'os.difftime'"},
           {"('x'):find('[')", "malformed pattern (missing ']')"},
           {"string.match('hello world', '[^]?')", "malformed pattern (missing ']')"},
-          {"string.gmatch('a', '[')", "malformed pattern (missing ']')"},
+          {"string.gmatch('a', '[')()", "malformed pattern (missing ']')"},
           {"string.gsub('a', '[', '')", "malformed pattern (missing ']')"},
           {"string.find('a', '[%')", "malformed pattern"},
           {"string.find('a', '%b')", "malformed pattern (missing arguments to '%b')"},
