@@ -143,7 +143,7 @@ defmodule DemoWeb.PlaygroundLive do
   end
 
   @impl true
-  def handle_async(:lua_run, {:ok, result}, socket) do
+  def handle_async(:lua_run, {:ok, result}, %{assigns: %{running: true}} = socket) do
     socket =
       socket
       |> finish_lua_run()
@@ -158,6 +158,9 @@ defmodule DemoWeb.PlaygroundLive do
 
     {:noreply, socket}
   end
+
+  # A result that was already on its way when the page stopped waiting for it.
+  def handle_async(:lua_run, {:ok, _result}, socket), do: {:noreply, socket}
 
   # A run the page cancelled itself leaves what is already shown in place.
   def handle_async(:lua_run, {:exit, {:shutdown, :cancel}}, socket), do: {:noreply, socket}
