@@ -2,7 +2,9 @@ defmodule Lua.VM.GCPropertyTest do
   @moduledoc """
   Random programs run twice, once without any collection and once with collections
   at arbitrary points, and have to agree on every result and on every object that
-  is still reachable. `Lua.GCCheck` checks each collection on its own as well.
+  is still reachable. `Lua.GCCheck` checks each explicit collection on its own as
+  well. Half of the programs also run the second state with `gc: :auto`, so that
+  it collects by itself whenever a call hands it back.
 
   The short run is part of `mix test`. The long one is not:
 
@@ -189,7 +191,15 @@ defmodule Lua.VM.GCPropertyTest do
   # -- running the same program with and without collection -----------------
   # `stress?` also collects inside every native call. Doing that so often leaves the write
   # barrier's remembered set mostly empty, so programs run both with and without it.
-  defp fresh(collect?, stress?) do
+  #
+  # `pacing` is `:manual`, or the thresholds of a state that collects by itself.
+  defp fresh(collect?, stress?, pacing) do
+    options =
+      case pacing do
+        {minor_after, major_pause} when collect? -> [gc: :auto, gc_minor_after: minor_after, gc_major_pause: major_pause]
+        _ -> []
+      end
+
     reentering = fn lua, call -> if collect?, do: GCCheck.collect_inside(lua, call), else: call.(lua) end
 
     call = fn function ->
@@ -230,7 +240,9 @@ defmodule Lua.VM.GCPropertyTest do
     }
 
     lua =
-      Enum.reduce(callbacks, Lua.new(sandboxed: []), fn {name, function}, lua -> Lua.set!(lua, [name], function) end)
+      Enum.reduce(callbacks, Lua.new([sandboxed: []] ++ options), fn {name, function}, lua ->
+        Lua.set!(lua, [name], function)
+      end)
 
     {_, lua} =
       Lua.eval!(
@@ -265,6 +277,11 @@ defmodule Lua.VM.GCPropertyTest do
 
   defp step({:hold, x}, lua, _held), do: {:ok, lua, [lua |> Lua.get!([String.to_atom(x)], decode: false) |> Lua.unwrap()]}
 
+  defp step({:hold_private, x}, lua, held) do
+    {:ok, lua, [ref]} = step({:hold, x}, lua, held)
+    {:ok, Lua.put_private(lua, :held, ref), [ref]}
+  end
+
   defp step(:put_private, lua, held) do
     {t, lua} = Lua.encode!(lua, %{"v" => 1})
     {:ok, Lua.put_private(lua, :p, t), held}
@@ -292,32 +309,47 @@ defmodule Lua.VM.GCPropertyTest do
   end
 
   property "collecting anywhere never changes a program's results or its reachable heap" do
-    check all(program <- program(14), stress? <- boolean(), max_runs: @runs) do
-      compare(program, stress?)
+    check all(program <- program(14), stress? <- boolean(), pacing <- pacing(), max_runs: @runs) do
+      compare(program, stress?, pacing)
     end
   end
 
   @tag :gc_long
   @tag timeout: :infinity
   property "the same, over many more and longer programs" do
-    check all(program <- program(40), stress? <- boolean(), max_runs: @long_runs, max_generation_size: 60) do
-      compare(program, stress?)
+    check all(
+            program <- program(40),
+            stress? <- boolean(),
+            pacing <- pacing(),
+            max_runs: @long_runs,
+            max_generation_size: 60
+          ) do
+      compare(program, stress?, pacing)
     end
+  end
+
+  defp pacing do
+    one_of([constant(:manual), tuple({integer(1..200), member_of([100, 150, 200])})])
   end
 
   defp program(max_length) do
     list_of({op(), member_of([:none, :minor, :minor, :major, :auto])}, min_length: 1, max_length: max_length)
   end
 
-  defp compare(program, stress?) do
-    start = {fresh(false, false), [], fresh(true, stress?), []}
+  defp compare(program, stress?, pacing) do
+    start = {fresh(false, false, pacing), [], fresh(true, stress?, pacing), []}
 
     Enum.reduce(program, {start, start}, fn
       {:save, _}, {current, _saved} -> {current, current}
       {:restore, mode}, {_current, saved} -> {advance(saved, nil, mode), saved}
-      {op, mode}, {current, saved} -> {advance(current, op, mode), saved}
+      {op, mode}, {current, saved} -> {advance(current, anchor(op, pacing), mode), saved}
     end)
   end
+
+  # A state that collects by itself frees what only the host holds, so there a held
+  # reference goes into private storage as well.
+  defp anchor({:hold, x}, pacing) when pacing != :manual, do: {:hold_private, x}
+  defp anchor(op, _pacing), do: op
 
   # Runs `op` on both states, then collects the second one as `mode` says.
   defp advance({plain, h1, coll, h2}, op, mode) do

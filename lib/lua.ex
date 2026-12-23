@@ -201,6 +201,53 @@ defmodule Lua do
         iex> lua = Lua.new(max_decode_nodes: 100)
         iex> Lua.eval!(lua, "local t = {} for i = 1, 20 do t = {t, t} end return t")
         ** (Lua.RuntimeException) Lua runtime error: decoded value exceeds :max_decode_nodes (100)
+
+  ## Garbage collection
+
+  A state keeps every table, closure cell and userdata a script creates until
+  it is collected. Nothing is collected unless you ask for it, either by
+  calling `gc/2` yourself or with these options.
+
+  * `:gc` - (default `:manual`) `:auto` collects whenever `eval!/3`,
+    `call_function/3` or `call_function!/3` hands the state back and no other
+    Lua is running on it. A state that lives for one evaluation gains nothing
+    from it.
+  * `:gc_minor_after` - (default 1,000) how many new tables, cells and userdata
+    make the next collection worth running. Higher collects less often and
+    holds more garbage in between.
+  * `:gc_major_pause` - (default 200) a percentage, with Lua's meaning of
+    "pause": the whole heap is collected again once it reaches this share of
+    what survived the last full collection. At least 100.
+
+  The two thresholds also pace `gc/2` in its default `:auto` mode.
+
+      iex> lua = Lua.new(gc: :auto, gc_minor_after: 1)
+      iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
+      iex> map_size(lua.state.tables) < 100
+      true
+
+  **What survives an automatic collection** is what Lua can reach (globals,
+  metatables, private values, what a callback's closure captured) and, for
+  the call that triggered it, what that call returns and the function and
+  arguments you passed to it. A table, function or userdata reference that
+  only your Elixir code holds may be freed by any later call that does not
+  pass or return it, and using it afterwards raises:
+
+      iex> lua = Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100)
+      iex> {[table], lua} = Lua.eval!(lua, "return {1, 2}", decode: false)
+      iex> Lua.decode!(lua, table)
+      [{1, 1}, {2, 2}]
+      iex> {_, lua} = Lua.eval!(lua, "kept = {} for i = 1, 10 do kept[i] = {} end")
+      iex> try do
+      ...>   Lua.decode!(lua, table)
+      ...> rescue
+      ...>   error in Lua.RuntimeException -> Exception.message(error) =~ "not in this Lua state"
+      ...> end
+      true
+
+  To keep a reference for later, store it where Lua can reach it
+  (`set!/3` a global, or `put_private/3`), or leave `:gc` at `:manual` and
+  pass it to `gc/2` in `:keep`.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
@@ -213,7 +260,10 @@ defmodule Lua do
         max_string_bytes: Limits.max_string_bytes(),
         max_instructions: :infinity,
         max_table_elements: Limits.max_element_count(),
-        max_decode_nodes: Limits.max_decode_nodes()
+        max_decode_nodes: Limits.max_decode_nodes(),
+        gc: :manual,
+        gc_minor_after: 1_000,
+        gc_major_pause: 200
       )
 
     sandboxed = Keyword.fetch!(opts, :sandboxed)
@@ -224,6 +274,9 @@ defmodule Lua do
     max_instructions = validate_max_instructions!(Keyword.fetch!(opts, :max_instructions))
     max_table_elements = validate_max_table_elements!(Keyword.fetch!(opts, :max_table_elements))
     max_decode_nodes = validate_max_decode_nodes!(Keyword.fetch!(opts, :max_decode_nodes))
+    gc_auto? = validate_gc!(Keyword.fetch!(opts, :gc))
+    gc_minor_after = validate_gc_minor_after!(Keyword.fetch!(opts, :gc_minor_after))
+    gc_major_pause = validate_gc_major_pause!(Keyword.fetch!(opts, :gc_major_pause))
 
     lua = template(sandboxed, exclude)
 
@@ -236,7 +289,8 @@ defmodule Lua do
             max_string_bytes: max_string_bytes,
             max_instructions: max_instructions,
             max_table_elements: max_table_elements,
-            max_decode_nodes: max_decode_nodes
+            max_decode_nodes: max_decode_nodes,
+            gc: %{lua.state.gc | auto?: gc_auto?, minor_after: gc_minor_after, major_pause: gc_major_pause}
         }
     }
   end
@@ -308,6 +362,20 @@ defmodule Lua do
     raise ArgumentError,
           ":max_decode_nodes must be a positive integer or :infinity, got: #{inspect(other)}"
   end
+
+  defp validate_gc!(:manual), do: false
+  defp validate_gc!(:auto), do: true
+  defp validate_gc!(other), do: raise(ArgumentError, ":gc must be :manual or :auto, got: #{inspect(other)}")
+
+  defp validate_gc_minor_after!(count) when is_integer(count) and count > 0, do: count
+
+  defp validate_gc_minor_after!(other),
+    do: raise(ArgumentError, ":gc_minor_after must be a positive integer, got: #{inspect(other)}")
+
+  defp validate_gc_major_pause!(percent) when is_integer(percent) and percent >= 100, do: percent
+
+  defp validate_gc_major_pause!(other),
+    do: raise(ArgumentError, ":gc_major_pause must be an integer of at least 100, got: #{inspect(other)}")
 
   @doc """
   Write Lua code that is parsed at compile-time.
@@ -633,16 +701,16 @@ defmodule Lua do
           {:ok, proto} ->
             {:ok, results, new_state} = Lua.VM.execute(proto, state)
 
-            results =
+            decoded =
               if opts[:decode] do
                 Value.decode_list(results, new_state)
               else
                 results
               end
 
-            results = Display.wrap_results(results, new_state, opts[:decode])
+            wrapped = Display.wrap_results(decoded, new_state, opts[:decode])
 
-            {results, %{lua | state: new_state}}
+            {wrapped, %{lua | state: collect_after_call(new_state, results)}}
 
           {:error, msg} ->
             raise Lua.CompilerException, msg
@@ -678,16 +746,16 @@ defmodule Lua do
 
     {:ok, results, new_state} = Lua.VM.execute(proto, state)
 
-    results =
+    decoded =
       if opts[:decode] do
         Value.decode_list(results, new_state)
       else
         results
       end
 
-    results = Display.wrap_results(results, new_state, opts[:decode])
+    wrapped = Display.wrap_results(decoded, new_state, opts[:decode])
 
-    {results, %{lua | state: new_state}}
+    {wrapped, %{lua | state: collect_after_call(new_state, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -884,7 +952,13 @@ defmodule Lua do
   @spec call_function(t(), term(), [term()]) ::
           {:ok, [term()], t()} | {:error, Exception.t(), t()}
   def call_function(%__MODULE__{} = lua, name, args) do
-    finish_call(lua, resolve_and_call(lua, name, args))
+    case finish_call(lua, resolve_and_call(lua, name, args)) do
+      {:ok, results, lua} ->
+        {:ok, results, %{lua | state: collect_after_call(lua.state, [name, args, results])}}
+
+      {:error, exception, lua} ->
+        {:error, exception, %{lua | state: collect_after_call(lua.state, [name, args, exception])}}
+    end
   end
 
   # `call_function/3` is a programmatic protected-call boundary. Its `:error`
@@ -1060,11 +1134,21 @@ defmodule Lua do
     # `Lua.RuntimeException` runs `Exception.message/1` (the terminal renderer)
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
     case resolve_and_call(lua, func, args) do
-      {:ok, ret, new_state} -> {ret, %{lua | state: new_state}}
+      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(new_state, [func, args, ret])}}
       {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
       {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
   end
+
+  # Automatic collection, for a state made with `gc: :auto`. Only the host entry
+  # points call this, as they hand the state back: `Lua.VM.execute/2` is not one,
+  # because `require` re-enters it. While Lua is running `entry_depth` is above
+  # zero and nothing happens. `keep` is what the host is left holding from this
+  # call.
+  defp collect_after_call(%State{entry_depth: 0, gc: %{auto?: true}} = state, keep),
+    do: GC.collect(state, keep, :auto, :automatic)
+
+  defp collect_after_call(%State{} = state, _keep), do: state
 
   @doc """
   Returns the underlying VM tag tuple for a display struct returned by
@@ -1374,11 +1458,12 @@ defmodule Lua do
   @doc """
   Frees tables, closure cells and userdata that Lua can no longer reach.
 
-  The VM has no automatic collector, so a long-lived state that keeps
-  running code grows without bound unless this is called between
-  evaluations. Calling it after every evaluation is cheap: by default it
-  does nothing until enough new objects have been allocated, and then
-  usually traces only the objects created since the previous collection.
+  A long-lived state that keeps running code grows without bound unless it
+  is collected. `Lua.new(gc: :auto)` collects between evaluations for you;
+  this is the manual lever, for a state left at `:manual` or for choosing
+  when a collection happens. Calling it after every evaluation is cheap: by
+  default it does nothing until enough new objects have been allocated, and
+  then usually traces only the objects created since the previous collection.
 
   Anything reachable from globals, metatables, private storage, Elixir
   callbacks or `:keep` survives. A `%Lua{}` that a callback captured is not
@@ -1414,11 +1499,12 @@ defmodule Lua do
 
     * `:keep` - (default `[]`) extra values to treat as roots.
     * `:mode` - (default `:auto`) one of:
-      * `:auto` - does nothing until 1,000 tables, closure cells and
-        userdata have been allocated since the last collection, then runs
-        a minor collection, followed by a major one if the heap has doubled
-        since the last major collection. The first `:auto` collection on a
-        state is always major.
+      * `:auto` - does nothing until `:gc_minor_after` tables, closure cells
+        and userdata have been allocated since the last collection, then
+        runs a minor collection, followed by a major one once the heap
+        reaches `:gc_major_pause` percent of what survived the last one
+        (see `new/1`). The first `:auto` collection on a state is always
+        major.
       * `:minor` - frees only unreachable objects created since the last
         collection. Older garbage waits for a major collection.
       * `:major` - traces and frees the whole heap.
@@ -1427,6 +1513,54 @@ defmodule Lua do
         iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
         iex> lua = Lua.gc(lua, mode: :major)
         iex> {[42], _} = Lua.eval!(lua, "return 42")
+
+  ## Telemetry
+
+  Every collection pass, automatic or manual, is a `:telemetry` span. An
+  `:auto` call that runs a minor and then a major collection is two spans,
+  and one that finds nothing to do emits nothing.
+
+  | Event | Measurements |
+  | ----- | ------------ |
+  | `[:lua, :gc, :start]` | `:system_time`, `:monotonic_time`, `:heap_size`, `:young` |
+  | `[:lua, :gc, :stop]` | `:duration`, `:monotonic_time`, `:heap_before`, `:heap_after`, `:freed`, `:freed_tables`, `:freed_upvalues`, `:freed_userdata`, `:young_before`, `:remembered`, `:next_major_at` |
+  | `[:lua, :gc, :exception]` | `:duration`, `:monotonic_time` |
+
+  Times are in `:native` units. The sizes are numbers of objects (tables,
+  closure cells and userdata), not bytes. `:young` and `:young_before` count
+  those allocated since the last collection, and `:remembered` the older
+  tables written since then.
+
+  All three events carry `:mode` (`:minor` or `:major`, what the pass is),
+  `:requested_mode` (`:auto`, `:minor` or `:major`), `:trigger` (`:automatic`
+  or `:explicit`) and `:telemetry_span_context`. `:exception` adds `:kind`,
+  `:reason` and `:stacktrace`; so that no heap contents reach a handler,
+  `:reason` is only the exception's module and the stacktrace holds arities in
+  place of arguments. A collection raising is a bug in this library.
+
+  Counting collections:
+
+      defmodule GCCounter do
+        def attach(counter) do
+          :telemetry.attach("lua-gc-counter", [:lua, :gc, :stop], &__MODULE__.handle/4, counter)
+        end
+
+        def handle(_event, %{freed: freed}, %{mode: mode}, counter) do
+          slot = if mode == :minor, do: 1, else: 2
+          :counters.add(counter, slot, 1)
+          :counters.add(counter, 3, freed)
+        end
+      end
+
+      counter = :counters.new(3, [])
+      GCCounter.attach(counter)
+
+      lua = Lua.new(gc: :auto)
+      {_, _lua} = Lua.eval!(lua, "for i = 1, 5000 do local t = {i} end")
+
+      [minor: :counters.get(counter, 1), major: :counters.get(counter, 2), freed: :counters.get(counter, 3)]
+
+  A handler runs in the process that is collecting, so keep it short.
   """
   @spec gc(t(), keyword()) :: t()
   def gc(%__MODULE__{state: state} = lua, opts \\ []) do

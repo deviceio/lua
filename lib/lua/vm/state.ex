@@ -73,7 +73,14 @@ defmodule Lua.VM.State do
             # The write barrier reads `gc_young_from` and `gc_remembered`; only a collection reads `gc`.
             gc_young_from: 0,
             gc_remembered: %{},
-            gc: %{old_cells: %{}, userdata_from: 0, major_at: 0},
+            gc: %{
+              auto?: false,
+              minor_after: 1_000,
+              major_pause: 200,
+              old_cells: %{},
+              userdata_from: 0,
+              major_at: 0
+            },
             # Memoizes parsed `string.format` templates (format string ->
             # compiled segment list) so a format string reused across calls —
             # the common `for ... string.format(FMT, ...)` loop shape — is
@@ -108,6 +115,9 @@ defmodule Lua.VM.State do
           gc_young_from: non_neg_integer(),
           gc_remembered: %{optional(non_neg_integer()) => true},
           gc: %{
+            auto?: boolean(),
+            minor_after: pos_integer(),
+            major_pause: pos_integer(),
             old_cells: %{optional(reference()) => true},
             userdata_from: non_neg_integer(),
             major_at: non_neg_integer()
@@ -456,7 +466,7 @@ defmodule Lua.VM.State do
     raise RuntimeError,
       value:
         "cannot use #{what} not in this Lua state: a collection frees what the script cannot reach " <>
-          "(pass values held outside the state in Lua.gc/2's :keep)",
+          "(to keep a value held outside the state, store it in a global or pass it in Lua.gc/2's :keep)",
       state: state
   end
 

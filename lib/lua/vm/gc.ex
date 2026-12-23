@@ -28,11 +28,20 @@ defmodule Lua.VM.GC do
 
   ## Pacing
 
-  `:auto` does nothing until 1,000 tables, cells and userdata have been
-  allocated since the last collection, then runs a minor collection, then
-  a major one once the heap has doubled since the last major — the same
-  200% pause Lua uses by default. The first `:auto` collection on a state
-  is always major.
+  `:auto` does nothing until `gc.minor_after` (1,000 by default) tables,
+  cells and userdata have been allocated since the last collection, then
+  runs a minor collection, then a major one once the heap has reached
+  `gc.major_pause` percent of what was live after the last major — 200 by
+  default, the pause Lua uses. The first `:auto` collection on a state is
+  always major.
+
+  ## Telemetry
+
+  Every pass, minor or major, is one `[:lua, :gc]` span. A minor followed by
+  a major is two spans. The events are documented on `Lua.gc/2`. They carry
+  counts and timings only, never anything read from the heap, which is why
+  the `:exception` event replaces the reason with the exception's module and
+  strips the arguments out of the stacktrace.
 
   ## Safe points
 
@@ -58,30 +67,106 @@ defmodule Lua.VM.GC do
   alias Lua.VM.State
   alias Lua.VM.Table
 
-  @minor_after 1_000
-
   @type mode :: :auto | :minor | :major
+  @type trigger :: :automatic | :explicit
 
   @doc """
   Frees the heap objects unreachable from the roots and `keep`.
+
+  `trigger` only labels the telemetry events.
   """
-  @spec collect(State.t(), [term()], mode()) :: State.t()
-  def collect(%State{entry_depth: depth}, _keep, _mode) when depth > 0 do
+  @spec collect(State.t(), [term()], mode(), trigger()) :: State.t()
+  def collect(state, keep, mode, trigger \\ :explicit)
+
+  def collect(%State{entry_depth: depth}, _keep, _mode, _trigger) when depth > 0 do
     raise ArgumentError, "Lua.gc/2 must not be called while Lua code is running"
   end
 
-  def collect(%State{gc: %{major_at: 0}} = state, keep, :auto), do: major(state, keep)
+  def collect(%State{gc: %{major_at: 0}} = state, keep, :auto, trigger) do
+    pass(state, keep, :major, :auto, trigger)
+  end
 
-  def collect(%State{} = state, keep, :auto) do
-    if young_count(state) < @minor_after do
-      maybe_major(state, keep)
+  def collect(%State{gc: %{minor_after: minor_after}} = state, keep, :auto, trigger) do
+    if young_count(state) < minor_after do
+      maybe_major(state, keep, trigger)
     else
-      state |> minor(keep) |> maybe_major(keep)
+      state |> pass(keep, :minor, :auto, trigger) |> maybe_major(keep, trigger)
     end
   end
 
-  def collect(%State{} = state, keep, :minor), do: minor(state, keep)
-  def collect(%State{} = state, keep, :major), do: major(state, keep)
+  def collect(%State{} = state, keep, mode, trigger), do: pass(state, keep, mode, mode, trigger)
+
+  # One collection wrapped in a telemetry span. `:telemetry.span/3` cannot put
+  # measurements on its start event, so the events are sent by hand, with its
+  # names and units.
+  defp pass(state, keep, mode, requested_mode, trigger) do
+    started = System.monotonic_time()
+    heap_before = heap_size(state)
+    young = young_count(state)
+
+    metadata = %{mode: mode, requested_mode: requested_mode, trigger: trigger, telemetry_span_context: make_ref()}
+
+    :telemetry.execute(
+      [:lua, :gc, :start],
+      %{system_time: System.system_time(), monotonic_time: started, heap_size: heap_before, young: young},
+      metadata
+    )
+
+    try do
+      sweep(state, keep, mode)
+    catch
+      kind, reason ->
+        stacktrace = __STACKTRACE__
+        now = System.monotonic_time()
+
+        :telemetry.execute(
+          [:lua, :gc, :exception],
+          %{duration: now - started, monotonic_time: now},
+          Map.merge(metadata, %{
+            kind: kind,
+            reason: redact_reason(kind, reason, stacktrace),
+            stacktrace: Enum.map(stacktrace, &redact_frame/1)
+          })
+        )
+
+        :erlang.raise(kind, reason, stacktrace)
+    else
+      swept ->
+        now = System.monotonic_time()
+        heap_after = heap_size(swept)
+
+        :telemetry.execute(
+          [:lua, :gc, :stop],
+          %{
+            duration: now - started,
+            monotonic_time: now,
+            heap_before: heap_before,
+            heap_after: heap_after,
+            freed: heap_before - heap_after,
+            freed_tables: map_size(state.tables) - map_size(swept.tables),
+            freed_upvalues: map_size(state.upvalue_cells) - map_size(swept.upvalue_cells),
+            freed_userdata: map_size(state.userdata) - map_size(swept.userdata),
+            young_before: young,
+            remembered: map_size(state.gc_remembered),
+            next_major_at: swept.gc.major_at
+          },
+          metadata
+        )
+
+        swept
+    end
+  end
+
+  defp sweep(state, keep, :minor), do: minor(state, keep)
+  defp sweep(state, keep, :major), do: major(state, keep)
+
+  # An error from inside a pass can hold the heap: a `KeyError` carries the map.
+  defp redact_reason(:error, reason, stacktrace), do: Exception.normalize(:error, reason, stacktrace).__struct__
+  defp redact_reason(_kind, _reason, _stacktrace), do: :redacted
+
+  defp redact_frame({module, function, args, location}) when is_list(args), do: {module, function, length(args), location}
+
+  defp redact_frame(frame), do: frame
 
   defp young_count(%State{gc: gc} = state) do
     state.table_next_id - state.gc_young_from +
@@ -95,8 +180,8 @@ defmodule Lua.VM.GC do
 
   defp heap_size(state), do: map_size(state.tables) + map_size(state.upvalue_cells) + map_size(state.userdata)
 
-  defp maybe_major(state, keep) do
-    if heap_size(state) >= state.gc.major_at, do: major(state, keep), else: state
+  defp maybe_major(state, keep, trigger) do
+    if heap_size(state) >= state.gc.major_at, do: pass(state, keep, :major, :auto, trigger), else: state
   end
 
   defp minor(%State{gc: gc} = state, keep) do
@@ -150,7 +235,7 @@ defmodule Lua.VM.GC do
           state.gc
           | old_cells: cell_set(cells),
             userdata_from: state.userdata_next_id,
-            major_at: max(2 * live, live + @minor_after)
+            major_at: max(div(live * state.gc.major_pause, 100), live + state.gc.minor_after)
         }
     }
   end

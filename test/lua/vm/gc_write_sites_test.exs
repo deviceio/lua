@@ -23,6 +23,7 @@ defmodule Lua.VM.GCWriteSitesTest do
   #     together, so they stay consistent with each other.
   #   * delete_cell removes a cell nothing else can read, from the heap and from
   #     the collector's records at once.
+  #   * Lua.new sets the pacing options on a state nothing has collected.
   #
   # `upvalue_cells` is not listed: a minor collection treats every old cell as a
   # root, so a write to a cell needs no barrier.
@@ -31,7 +32,7 @@ defmodule Lua.VM.GCWriteSitesTest do
     userdata: [{"lua/vm/state.ex", :alloc_userdata}, {"lua/vm/state.ex", :unwind_to}],
     gc_remembered: [{"lua/vm/state.ex", :put_table}, {"lua/vm/state.ex", :unwind_to}],
     gc_young_from: [{"lua/vm/state.ex", :unwind_to}],
-    gc: [{"lua/vm/state.ex", :unwind_to}, {"lua/vm/state.ex", :delete_cell}]
+    gc: [{"lua.ex", :new}, {"lua/vm/state.ex", :unwind_to}, {"lua/vm/state.ex", :delete_cell}]
   }
 
   @collector "lua/vm/gc.ex"
