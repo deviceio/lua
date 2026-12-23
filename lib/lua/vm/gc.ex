@@ -362,7 +362,8 @@ defmodule Lua.VM.GC do
 
   # A function is entered once. Functions can share others without limit (each of
   # forty can hold the one below twice), so walking every path to one would not
-  # finish.
+  # finish. One is passed over only when another that captured the very same
+  # terms has been entered: walking it would reach nothing new.
   defp drain([fun | rest], ctx, {tables, cells, userdata, funs} = marks) when is_function(fun) do
     case Function.info(fun, :env) do
       {:env, []} ->
@@ -372,20 +373,16 @@ defmodule Lua.VM.GC do
         key = fun_key(fun, env)
         seen = Map.get(funs, key, [])
 
-        if Enum.any?(seen, &:erts_debug.same(&1, fun)) do
+        if Enum.any?(seen, &same_terms?(&1, env)) do
           drain(rest, ctx, marks)
         else
-          drain([env | rest], ctx, {tables, cells, userdata, Map.put(funs, key, [fun | seen])})
+          drain([env | rest], ctx, {tables, cells, userdata, Map.put(funs, key, [env | seen])})
         end
     end
   end
 
   defp drain([%{__struct__: struct} | rest], ctx, marks) when struct in [Lua, State] do
     drain(rest, ctx, marks)
-  end
-
-  defp drain([%{__struct__: _} = struct | rest], ctx, marks) do
-    drain([Map.from_struct(struct) | rest], ctx, marks)
   end
 
   defp drain([map | rest], ctx, marks) when is_map(map) do
@@ -404,10 +401,27 @@ defmodule Lua.VM.GC do
   # Where to look for a function already entered. A function cannot be a map key
   # itself: hashing one walks everything it captured, by every path, and cannot
   # be interrupted. So the key is its code and an outline of what it captured,
-  # cut off at a fixed depth and width, and the functions under one key are then
-  # compared by identity. The outline is there to keep those lists short; two
-  # functions that differ only below the cut share one.
+  # cut off at a fixed depth and width, and what the functions under one key
+  # captured is then compared term by term, by identity. The outline is there to
+  # keep those lists short; two functions that differ only below the cut share one.
   defp fun_key(fun, env), do: {fun_name(fun), Enum.map(env, &outline(&1, 2))}
+
+  # The same terms in memory, which equal ones need not be. Comparing by value
+  # would walk shared structure once for every path to it.
+  defp same_terms?([a | as], [b | bs]), do: :erts_debug.same(a, b) and same_terms?(as, bs)
+  defp same_terms?([], []), do: true
+  defp same_terms?(_, _), do: false
+
+  @doc false
+  # A number for a wrapped function to capture, so that the outline of whatever
+  # holds it shows which function it wraps and each layer of a chain of wrapped
+  # functions gets a key of its own. Equal functions get equal numbers, so that
+  # wrapping one twice gives one value to Lua. Different functions can get the
+  # same number: it only chooses where to look, never what is passed over.
+  def function_mark(fun) do
+    {:env, env} = Function.info(fun, :env)
+    :erlang.phash2(fun_key(fun, env), 4_294_967_296)
+  end
 
   defp fun_name(fun) do
     {:module, module} = Function.info(fun, :module)

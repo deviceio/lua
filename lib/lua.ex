@@ -224,6 +224,10 @@ defmodule Lua do
 
   The two thresholds also pace `gc/2` in its default `:auto` mode.
 
+  Whether a state collects by itself is recorded on the `%Lua{}` struct too, so
+  if you put a state into a `%Lua{}` yourself, keep the rest of the struct it
+  came from (`%{lua | state: state}`); a new struct does not collect.
+
       iex> lua = Lua.new(gc: :auto, gc_minor_after: 1)
       iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
       iex> map_size(lua.state.tables) < 100
@@ -1731,11 +1735,12 @@ defmodule Lua do
   # `Lua.encode!/2` on the same convention. `function_name`/`scope` feed only
   # the error message.
   #
-  # `mark` tells the collector one wrapped function from another without
-  # looking into it (see `Lua.VM.GC`). The guard always passes: it is there so
-  # that the closure keeps the reference.
+  # Lua compares the result and uses it as a table key, so wrapping the same
+  # function again must give an equal value. `mark` is for the collector (see
+  # `Lua.VM.GC.function_mark/1`). The guard always passes: it is there so that
+  # the closure keeps the number.
   defp wrap_callback(func, function_name, scope) when is_function(func, 1) do
-    mark = make_ref()
+    mark = GC.function_mark(func)
 
     {:native_func,
      fn args, state when args !== mark ->
@@ -1746,7 +1751,7 @@ defmodule Lua do
   end
 
   defp wrap_callback(func, function_name, scope) when is_function(func, 2) do
-    mark = make_ref()
+    mark = GC.function_mark(func)
 
     {:native_func,
      fn args, state when args !== mark ->

@@ -174,6 +174,10 @@ defmodule Lua.GCCheck do
 
   defp norm(fun, st) when is_function(fun) do
     info = Function.info(fun)
+    # The number a wrapped callback captures comes from what the callback closes
+    # over, which is left out below.
+    info =
+      if info[:module] == Lua, do: Keyword.update!(info, :env, &Enum.reject(&1, fn v -> is_integer(v) end)), else: info
 
     if info[:module] == __MODULE__ do
       # The wrapper made by `stress_natives/2`: compare the function it wraps.

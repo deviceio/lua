@@ -7,6 +7,7 @@ defmodule Lua.VM.GCTest do
 
   use ExUnit.Case, async: true
 
+  alias Lua.VM.GC
   alias Lua.VM.State
 
   @soak """
@@ -376,6 +377,74 @@ defmodule Lua.VM.GCTest do
 
       assert Lua.decode!(lua, a) == [{"v", 1}]
       assert Lua.decode!(lua, b) == [{"v", 2}]
+    end
+
+    # What two functions capture this deep does not show in the outline they are
+    # filed under, so these two get one key and one mark.
+    test "functions filed under one key are each traced" do
+      {[a, b], lua} = Lua.eval!(Lua.new(), "return {v = 1}, {v = 2}", decode: false)
+      hold = fn kind, deep -> fn -> {kind, deep} end end
+      one = hold.(:same, [[[Lua.unwrap(a)]]])
+      two = hold.(:same, [[[Lua.unwrap(b)]]])
+      assert GC.function_mark(one) == GC.function_mark(two)
+
+      lua = Lua.put_private(lua, :funs, [one, two])
+
+      for mode <- [:minor, :major] do
+        collected = Lua.gc(lua, mode: mode)
+        assert Lua.decode!(collected, a) == [{"v", 1}]
+        assert Lua.decode!(collected, b) == [{"v", 2}]
+      end
+    end
+
+    test "callbacks with the same mark are each traced" do
+      {[a, b], lua} = Lua.eval!(Lua.new(), "return {v = 1}, {v = 2}", decode: false)
+      callback = fn deep -> fn _args, lua -> {[deep |> hd() |> hd() |> hd()], lua} end end
+      one = callback.([[[Lua.unwrap(a)]]])
+      two = callback.([[[Lua.unwrap(b)]]])
+      assert GC.function_mark(one) == GC.function_mark(two)
+
+      lua = lua |> Lua.set!([:one], one) |> Lua.set!([:two], two)
+
+      for mode <- [:minor, :major] do
+        {results, _} = Lua.eval!(Lua.gc(lua, mode: mode), "return one().v, two().v")
+        assert results == [1, 2]
+      end
+    end
+
+    test "one function handed to Lua many times is collected quickly" do
+      within_deadline(fn ->
+        handler = fn args -> args end
+        {_, lua} = Lua.encode!(Lua.new(), List.duplicate(handler, 100_000))
+        Lua.gc(lua, mode: :major)
+        :ok
+      end)
+    end
+
+    test "a long chain of callbacks that wrap one another is collected quickly" do
+      within_deadline(fn ->
+        lua = Lua.new()
+
+        chain =
+          Enum.reduce(1..100_000, :none, fn _, inner ->
+            {outer, _} = Lua.encode!(lua, fn _ -> [inner] end)
+            outer
+          end)
+
+        Lua.gc(Lua.put_private(lua, :chain, chain), mode: :major)
+        :ok
+      end)
+    end
+  end
+
+  test "a map in private storage may have any :__struct__" do
+    {[t], lua} = Lua.eval!(Lua.new(), "return {v = 1}", decode: false)
+
+    for name <- ["text", 1, {:a}, Lua.unwrap(t)] do
+      held = %{:__struct__ => name, :x => Lua.unwrap(t)}
+      lua = lua |> Lua.put_private(:held, held) |> Lua.gc(mode: :major)
+
+      assert Lua.decode!(lua, t) == [{"v", 1}]
     end
   end
 

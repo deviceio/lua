@@ -1289,6 +1289,39 @@ defmodule LuaTest do
     end
   end
 
+  describe "an Elixir function handed to Lua again" do
+    test "is found under the key it was stored with" do
+      greet = fn args -> args end
+      lua = Lua.set!(Lua.new(), [:handler], greet)
+      {_, lua} = Lua.eval!(lua, "registered = {} registered[handler] = 'on'")
+
+      assert {["on"], _} = lua |> Lua.set!([:handler], greet) |> Lua.eval!("return registered[handler]")
+    end
+
+    test "is found under the key it was stored with after load_api/2 runs again" do
+      defmodule Reloaded do
+        @moduledoc false
+        use Lua.API, scope: "api"
+
+        deflua(f(x), do: x)
+      end
+
+      lua = Lua.load_api(Lua.new(), Reloaded)
+      {_, lua} = Lua.eval!(lua, "registered = {} registered[api.f] = 'on'")
+
+      assert {["on"], _} = lua |> Lua.load_api(Reloaded) |> Lua.eval!("return registered[api.f]")
+    end
+
+    test "is the same value each time" do
+      greet = fn args -> args end
+      {one, lua} = Lua.encode!(Lua.new(), greet)
+      {two, _} = Lua.encode!(lua, greet)
+
+      assert one == two
+      assert Lua.set!(Lua.new(), [:a], greet) == Lua.set!(Lua.new(), [:a], greet)
+    end
+  end
+
   describe "private data" do
     test "it can get, set, and delete private data" do
       lua = Lua.new()
