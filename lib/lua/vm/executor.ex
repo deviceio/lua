@@ -1439,8 +1439,8 @@ defmodule Lua.VM.Executor do
         # without going through this branch.
         args = collect_args(regs, base + 1, total_args)
         call_info = {proto.source, line, name_hint}
-        {state, instruction_count} = tick(state, instruction_count)
-        State.check_call_depth!(state)
+        instruction_count = tick_call(state, instruction_count)
+        check_call_depth(state, instruction_count)
         # Carry the tally into the dispatcher so the budget spans the
         # boundary; `Dispatcher.execute/4` seeds from `state.instruction_count` and
         # writes its final tally back there.
@@ -1507,14 +1507,15 @@ defmodule Lua.VM.Executor do
 
         call_info = {proto.source, line, name_hint}
 
-        {state, instruction_count} = tick(state, instruction_count)
-        State.check_call_depth!(state)
+        instruction_count = tick_call(state, instruction_count)
+        check_call_depth(state, instruction_count)
 
         state = %{
           state
           | call_stack: [call_info | state.call_stack],
             call_depth: state.call_depth + 1,
-            open_upvalues: %{}
+            open_upvalues: %{},
+            instruction_count: instruction_count
         }
 
         # Tail call — Erlang stack does not grow
@@ -3075,14 +3076,23 @@ defmodule Lua.VM.Executor do
 
   # Under a finite budget or a deadline the tick also stamps the tally into the
   # struct, so work charged behind a bridge is folded back in (see `State.tick!/2`).
-  @compile {:inline, tick: 2, stamp_tally: 2}
+  # A call rebuilds the struct anyway, so it takes only the tally from
+  # `tick_call/2` and writes it in that rebuild. The two do not share a body
+  # because the compiler inlines one level only.
+  @compile {:inline, tick: 2, tick_call: 2, check_call_depth: 2, stamp_tally: 2}
+
+  # The tick that needs nothing from `State.tick!/2`: under the budget, with the
+  # clock not due.
+  defguardp plain_tick(max, deadline, recorded, instruction_count)
+            when recorded <= instruction_count and instruction_count + 1 < max and
+                   (deadline == :infinity or
+                      (is_integer(deadline) and rem(instruction_count, @deadline_stride) != @deadline_stride - 1))
+
   defp tick(%State{max_instructions: :infinity, deadline: :infinity} = state, instruction_count),
     do: {state, instruction_count}
 
   defp tick(%State{max_instructions: max, deadline: deadline, instruction_count: recorded} = state, instruction_count)
-       when recorded <= instruction_count and instruction_count + 1 < max and
-              (deadline == :infinity or
-                 (is_integer(deadline) and rem(instruction_count, @deadline_stride) != @deadline_stride - 1)) do
+       when plain_tick(max, deadline, recorded, instruction_count) do
     instruction_count = instruction_count + 1
     {%{state | instruction_count: instruction_count}, instruction_count}
   end
@@ -3091,6 +3101,20 @@ defmodule Lua.VM.Executor do
     instruction_count = State.tick!(state, instruction_count)
     {%{state | instruction_count: instruction_count}, instruction_count}
   end
+
+  defp tick_call(%State{max_instructions: :infinity, deadline: :infinity}, instruction_count), do: instruction_count
+
+  defp tick_call(%State{max_instructions: max, deadline: deadline, instruction_count: recorded}, instruction_count)
+       when plain_tick(max, deadline, recorded, instruction_count), do: instruction_count + 1
+
+  defp tick_call(state, instruction_count), do: State.tick!(state, instruction_count)
+
+  # The overflow error carries the state, so it has to hold the new tally.
+  defp check_call_depth(%State{max_call_depth: max, call_depth: depth}, _instruction_count)
+       when max == :infinity or depth < max, do: :ok
+
+  defp check_call_depth(state, instruction_count),
+    do: State.check_call_depth!(%{state | instruction_count: instruction_count})
 
   defp stamp_tally(%State{instruction_count: recorded} = state, instruction_count) when recorded >= instruction_count,
     do: state
