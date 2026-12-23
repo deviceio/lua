@@ -270,9 +270,9 @@ defmodule Lua.Parser do
       {:eof, _} ->
         {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, rest}
 
+      # The block parser consumes the ";" itself.
       {:delimiter, :semicolon, _} ->
-        {_, rest2} = consume(skip_comments(rest))
-        {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, rest2}
+        {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, rest}
 
       _ ->
         case parse_expr_list(rest) do

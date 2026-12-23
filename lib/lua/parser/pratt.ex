@@ -144,7 +144,8 @@ defmodule Lua.Parser.Pratt do
   """
   @spec is_binary_op?(atom()) :: boolean()
   def is_binary_op?(op) do
-    binding_power(op) != nil
+    # `not`, `#` and negation have a binding power but take one operand.
+    op not in [:not, :neg, :len] and binding_power(op) != nil
   end
 
   @doc """

@@ -1,33 +1,143 @@
 defmodule Lua.AST.PrettyPrinterRoundTripTest do
   @moduledoc """
-  Printed source parses back to the AST it was printed from, wherever an
-  expression is called, indexed or used as a method receiver.
+  Printed source parses back to the AST it was printed from: every statement
+  and expression kind, every operator pairing, every literal, and the comments
+  the AST keeps. Positions are the only thing allowed to differ.
 
-  Lua 5.3 §3.4.10 allows those suffixes on a name or a parenthesised
-  expression only, so anything else in that position needs parentheses.
+  The generators build trees of the shape the parser produces. Parentheses, for
+  instance, are a node only around a call or `...`, where they change meaning.
   """
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  import Lua.AST.Builder, except: [property: 2, string: 1]
+  import Lua.AST.Builder, only: [chunk: 1, return_stmt: 1]
 
-  alias Lua.AST.Builder
+  alias Lua.AST.Block
+  alias Lua.AST.Chunk
+  alias Lua.AST.Expr
+  alias Lua.AST.Meta
   alias Lua.AST.PrettyPrinter
+  alias Lua.AST.Statement
   alias Lua.Parser
 
-  defp strip_meta(%_{} = struct) do
-    struct |> Map.from_struct() |> Map.delete(:meta) |> strip_meta() |> Map.put(:__struct__, struct.__struct__)
+  @binops [:or, :and, :lt, :gt, :le, :ge, :ne, :eq, :bor, :bxor, :band, :shl, :shr] ++
+            [:concat, :add, :sub, :mul, :div, :floordiv, :mod, :pow]
+  @unops [:not, :neg, :len, :bnot]
+  @keywords ~w(and break do else elseif end false for function goto if in local nil not or repeat return then true until while)
+
+  # Drops positions and ids, keeping each comment's type and text.
+  defp normalize(%Meta{metadata: metadata}) do
+    leading = metadata |> Map.get(:leading_comments, []) |> Enum.map(&{&1.type, &1.text})
+    trailing = metadata |> Map.get(:trailing_comment) |> then(&(&1 && {&1.type, &1.text}))
+    {leading, trailing}
   end
 
-  defp strip_meta(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, strip_meta(v)} end)
-  defp strip_meta(list) when is_list(list), do: Enum.map(list, &strip_meta/1)
-  defp strip_meta(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> strip_meta() |> List.to_tuple()
-  defp strip_meta(other), do: other
+  defp normalize(%module{} = struct) do
+    fields = struct |> Map.from_struct() |> Map.new(fn {k, v} -> {k, normalize_field(k, v)} end)
+    {module, fields}
+  end
 
-  defp assert_round_trip(ast) do
-    code = PrettyPrinter.print(ast)
+  defp normalize(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, normalize(v)} end)
+  defp normalize(list) when is_list(list), do: Enum.map(list, &normalize/1)
+  defp normalize(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> normalize() |> List.to_tuple()
+  defp normalize(other), do: other
+
+  defp normalize_field(:meta, nil), do: {[], nil}
+  defp normalize_field(_key, value), do: normalize(value)
+
+  defp assert_round_trip(ast, opts \\ []) do
+    code = PrettyPrinter.print(ast, opts)
     assert {:ok, reparsed} = Parser.parse(code), code
-    assert strip_meta(reparsed) == strip_meta(ast), code
+    assert normalize(reparsed) == normalize(ast), code
+  end
+
+  defp assert_source_round_trip(source) do
+    assert {:ok, ast} = Parser.parse(source)
+    assert_round_trip(ast)
+  end
+
+  defp var(name), do: %Expr.Var{name: name}
+  defp binop(op, left, right), do: %Expr.BinOp{op: op, left: left, right: right}
+  defp unop(op, operand), do: %Expr.UnOp{op: op, operand: operand}
+  defp number(value), do: %Expr.Number{value: value}
+
+  defp assert_expression_round_trip(expr), do: assert_round_trip(chunk([return_stmt([expr])]))
+
+  describe "operators" do
+    test "every pair of binary operators, nested on either side" do
+      for outer <- @binops, inner <- @binops do
+        nested = binop(inner, var("a"), var("b"))
+        assert_expression_round_trip(binop(outer, nested, var("c")))
+        assert_expression_round_trip(binop(outer, var("c"), nested))
+      end
+    end
+
+    test "every unary operator over and under every other operator" do
+      for unary <- @unops, other <- @binops do
+        assert_expression_round_trip(unop(unary, binop(other, var("a"), var("b"))))
+        assert_expression_round_trip(binop(other, unop(unary, var("a")), var("b")))
+        assert_expression_round_trip(binop(other, var("a"), unop(unary, var("b"))))
+      end
+
+      for first <- @unops, second <- @unops, third <- @unops do
+        assert_expression_round_trip(unop(first, unop(second, unop(third, var("a")))))
+      end
+    end
+
+    test "numbers that are not plain decimal literals" do
+      for value <- [-1, -9_223_372_036_854_775_808, 9_223_372_036_854_775_807, 1.0e308, 5.0e-324, 1.0e22] do
+        assert_expression_round_trip(number(value))
+        assert_expression_round_trip(binop(:pow, number(value), number(2)))
+        assert_expression_round_trip(unop(:neg, number(value)))
+      end
+    end
+
+    test "a negative float, which no literal produces, keeps its value" do
+      code = PrettyPrinter.print(chunk([return_stmt([binop(:pow, number(-2.0), number(2))])]))
+      assert {[4.0], _} = Lua.eval!(Lua.new(), code)
+    end
+  end
+
+  describe "parsed source round-trips" do
+    for source <- [
+          "return -(a + b)",
+          "return (a + b) // c",
+          "return not (a == b)",
+          "return #(a .. b)",
+          "return - -a",
+          "return 1 & (2 | 3) ~ 4 << (5 >> 6)",
+          ~S|return "a\rb"|,
+          ~S|return "\0\1\0012\a\b\f\v\127\255\xc3"|,
+          ~S|return {["a\n"] = 1}|,
+          "return 0xffffffffffffffff, 0x8000000000000000",
+          "function t:m() return self end",
+          "function a.b.c:m(x, ...) return ... end",
+          "--[==[ ]] ]==]\nreturn 1",
+          "--[==[ a]]==]\nreturn 1",
+          "--[==[ ]] ]=] ]==]\nreturn 1",
+          "x = 1 --[==[ ]] ]==]",
+          "return [==[ ]] ]=] ]==]",
+          "return [[\nfirst\r\nsecond\n]]",
+          "return [=[\n\n\\n \"quoted\"]=]",
+          "if a then b() end -- why",
+          "local f = function() end -- why",
+          "do f() --[[ a ]] end -- b",
+          "do --[[ a ]] f() --[[ b ]] ; --[[ c ]] g() end -- d",
+          "for i = 1, 2 do ; (f)() end -- why",
+          "while a do return end -- why",
+          "repeat until a --[[\ntwo lines ]]",
+          "do return; end",
+          "return;\nf()",
+          "do return ; (f)() end",
+          "do return --[[ a ]] ; f() end",
+          "return -- a\n;",
+          "--[=x\nreturn 1",
+          "do f() --[[ a ]] end"
+        ] do
+      test "round-trips #{inspect(source)}" do
+        assert_source_round_trip(unquote(source))
+      end
+    end
   end
 
   describe "source that needs parentheses around a prefix" do
@@ -68,54 +178,315 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     end
   end
 
-  property "statements with any expression in prefix position round-trip" do
-    check all(stmts <- list_of(statement(), min_length: 1, max_length: 4)) do
-      assert_round_trip(chunk(stmts))
+  describe "what the parser must keep or refuse" do
+    test "a comment between a bare return and \";\" stays with the return" do
+      {:ok, %Chunk{block: %Block{stmts: [statement]}}} = Parser.parse("return -- why\n;")
+      assert %{type: :single, text: " why"} = statement.meta.metadata.trailing_comment
+    end
+
+    for operator <- ["#", "not"] do
+      test "#{operator} is not a binary operator" do
+        assert {:error, _} = Parser.parse("return a #{unquote(operator)} b")
+      end
     end
   end
 
-  defp name, do: member_of(["a", "b", "f", "value"])
+  property "any chunk round-trips" do
+    check all(stmts <- block(3, true), indent <- member_of([2, 4]), max_runs: 1_000, max_generation_size: 30) do
+      assert_round_trip(%Chunk{block: stmts}, indent: indent)
+    end
+  end
 
-  defp literal do
+  @tag :slow
+  @tag timeout: 600_000
+  property "any chunk round-trips, over many more and deeper cases" do
+    check all(stmts <- block(4, true), max_runs: 2_000, max_generation_size: 30) do
+      assert_round_trip(%Chunk{block: stmts})
+    end
+  end
+
+  # Generators. `depth` bounds nesting; `varargs?` says whether `...` may appear.
+  # Each picks a kind before building its generator, so only that branch is built.
+
+  defp pick(kinds, build), do: bind(member_of(kinds), build)
+
+  defp name, do: member_of(["a", "b", "f", "value", "self", "_", "_1", "End", "goto_", "nil0"])
+
+  defp bytes do
+    piece =
+      one_of([
+        member_of(["\r", "\n", "\r\n", "\t", "\\", "\"", "'", "\0", "\a", "\b", "\f", "\v", "\e", "\d"]),
+        member_of(["0", "9", "a", " ", "]]", "]=]", "[[", "--", "\\z", "\\x41", "é", "€", <<0xC3>>, <<0xFF>>]),
+        binary(max_length: 3)
+      ])
+
+    map(list_of(piece, max_length: 6), &IO.iodata_to_binary/1)
+  end
+
+  defp integer_value do
+    one_of([non_negative_integer(), member_of([9_223_372_036_854_775_807, -1, -9_223_372_036_854_775_808])])
+  end
+
+  defp float_value do
     one_of([
-      constant(nil_lit()),
-      map(boolean(), &bool/1),
-      map(non_negative_integer(), &number/1),
-      map(member_of([0.5, 1.0, 2.25]), &number/1),
-      map(string([?a..?z, ?", ?', ?\\, ?\n, ?\t, ?\s]), &Builder.string/1),
-      constant(table([])),
-      map(non_negative_integer(), &table([{:list, number(&1)}])),
-      constant(function_expr([], [])),
-      map(name(), &var/1),
-      map(name(), &binop(:concat, var(&1), Builder.string("x"))),
-      map(name(), &unop(:neg, var(&1))),
-      map(name(), &unop(:not, var(&1)))
+      member_of([0.0, 0.5, 1.0, 100.0, 2.5e15, 1.0e22, 1.0e-7, 1.0e308, 5.0e-324]),
+      map(float(min: 0.0), &abs/1)
     ])
   end
 
-  defp expression, do: tree(literal(), &suffixed/1)
+  defp leaf(varargs?) do
+    kinds = [:nil_lit, :bool, :integer, :float, :string, :var]
+    kinds = if varargs?, do: [:vararg, :paren_vararg | kinds], else: kinds
 
-  defp suffixed(inner) do
+    pick(kinds, fn
+      :nil_lit -> constant(%Expr.Nil{})
+      :bool -> map(boolean(), &%Expr.Bool{value: &1})
+      :integer -> map(integer_value(), &number/1)
+      :float -> map(float_value(), &number/1)
+      :string -> map(bytes(), &%Expr.String{value: &1})
+      :var -> map(name(), &var/1)
+      :vararg -> constant(%Expr.Vararg{})
+      :paren_vararg -> constant(%Expr.Paren{inner: %Expr.Vararg{}})
+    end)
+  end
+
+  defp expression(0, varargs?), do: leaf(varargs?)
+
+  defp expression(depth, varargs?) do
+    kinds = [:leaf, :leaf, :binop, :binop, :unop, :table, :function, :call, :paren_call, :index, :property]
+
+    pick(kinds, fn
+      :leaf -> leaf(varargs?)
+      :binop -> binop_expression(depth - 1, varargs?)
+      :unop -> map({member_of(@unops), expression(depth - 1, varargs?)}, fn {op, e} -> unop(op, e) end)
+      :table -> table_expression(depth - 1, varargs?)
+      :function -> function_expression(depth - 1)
+      :call -> call_expression(depth - 1, varargs?)
+      :paren_call -> map(call_expression(depth - 1, varargs?), &%Expr.Paren{inner: &1})
+      :index -> index_expression(depth - 1, varargs?)
+      :property -> property_expression(depth - 1, varargs?)
+    end)
+  end
+
+  # What can be called or indexed. The parser never leaves a bare `...` there.
+  defp prefix(depth, varargs?) do
+    map(expression(depth, varargs?), fn
+      %Expr.Vararg{} = vararg -> %Expr.Paren{inner: vararg}
+      expr -> expr
+    end)
+  end
+
+  defp expressions(depth, varargs?, opts), do: list_of(expression(depth, varargs?), opts)
+
+  defp binop_expression(depth, varargs?) do
+    map({member_of(@binops), expression(depth, varargs?), expression(depth, varargs?)}, fn {op, l, r} ->
+      binop(op, l, r)
+    end)
+  end
+
+  defp table_expression(depth, varargs?) do
+    key =
+      one_of([
+        map(one_of([name(), member_of(@keywords), constant("a\n"), bytes()]), &%Expr.String{value: &1}),
+        expression(depth, varargs?)
+      ])
+
+    value = expression(depth, varargs?)
+
+    field =
+      one_of([
+        map(value, &{:list, &1}),
+        map({key, value}, fn {k, v} -> {:record, k, v} end)
+      ])
+
+    map(list_of(field, max_length: 3), &%Expr.Table{fields: &1})
+  end
+
+  defp parameters do
+    map({list_of(name(), max_length: 2), boolean()}, fn
+      {names, true} -> {names ++ [:vararg], true}
+      {names, false} -> {names, false}
+    end)
+  end
+
+  # `{params, body}`, with `...` in the body only when the parameters allow it.
+  defp function_parts(depth) do
+    bind(parameters(), fn {params, varargs?} ->
+      map(block(depth, varargs?), &{params, &1})
+    end)
+  end
+
+  defp function_expression(depth) do
+    map(function_parts(depth), fn {params, body} -> %Expr.Function{params: params, body: body} end)
+  end
+
+  defp call_expression(depth, varargs?) do
+    callee = prefix(depth, varargs?)
+    args = expressions(depth, varargs?, max_length: 2)
+
     one_of([
-      map({inner, list_of(inner, max_length: 2)}, fn {func, args} -> call(func, args) end),
-      map({inner, name(), list_of(inner, max_length: 2)}, fn {obj, method, args} ->
-        method_call(obj, method, args)
-      end),
-      map({inner, inner}, fn {table, key} -> index(table, key) end),
-      map({inner, name()}, fn {table, field} -> Builder.property(table, field) end)
+      map({callee, args}, fn {func, args} -> %Expr.Call{func: func, args: args} end),
+      map({callee, name(), args}, fn {object, method, args} ->
+        %Expr.MethodCall{object: object, method: method, args: args}
+      end)
     ])
   end
 
-  defp statement do
+  defp index_expression(depth, varargs?) do
+    map({prefix(depth, varargs?), expression(depth, varargs?)}, fn {table, key} ->
+      %Expr.Index{table: table, key: key}
+    end)
+  end
+
+  defp property_expression(depth, varargs?) do
+    map({prefix(depth, varargs?), name()}, fn {table, field} -> %Expr.Property{table: table, field: field} end)
+  end
+
+  defp block(depth, varargs?) do
+    map(list_of(statement(depth, varargs?), max_length: 3), &%Block{stmts: &1})
+  end
+
+  defp comment do
+    piece = member_of(["a", " ", "]", "[", "=", "-", "]]", "]=]", "]==]", "--", "\"", "\t", "é"])
+    text = map(list_of(piece, max_length: 6), &Enum.join/1)
+    # The parser never gives a "--" comment a leading "["; a long one may span lines.
+    single = filter(text, &(not String.starts_with?(&1, "[")))
+    lines = map(list_of(one_of([piece, member_of(["\n", "\r\n"])]), max_length: 8), &Enum.join/1)
+
     one_of([
-      map({expression(), list_of(expression(), max_length: 2)}, fn {func, args} ->
-        call_stmt(call(func, args))
-      end),
-      map({expression(), name()}, fn {obj, method} -> call_stmt(method_call(obj, method, [])) end),
-      map({expression(), name(), expression()}, fn {table, field, value} ->
-        assign([Builder.property(table, field)], [value])
-      end),
-      map({name(), expression()}, fn {target, value} -> assign([var(target)], [value]) end)
+      map(single, &%{type: :single, text: &1}),
+      map(lines, &%{type: :multi, text: &1})
     ])
+  end
+
+  defp comments do
+    frequency([
+      {4, constant({[], nil})},
+      {1, tuple({list_of(comment(), max_length: 2), one_of([constant(nil), comment()])})}
+    ])
+  end
+
+  defp with_comments(statement) do
+    map({statement, comments()}, fn {statement, {leading, trailing}} ->
+      # A trailing comment means the statement was written on one line, so no
+      # comment inside it can run to the end of a line or span two.
+      statement = if trailing, do: on_one_line(statement), else: statement
+      metadata = %{leading_comments: leading, trailing_comment: trailing}
+      %{statement | meta: %Meta{metadata: metadata}}
+    end)
+  end
+
+  defp on_one_line(%Meta{metadata: metadata} = meta) do
+    fit = fn %{text: text} -> %{type: :multi, text: String.replace(text, ["\r", "\n"], " ")} end
+
+    %{
+      meta
+      | metadata: %{
+          leading_comments: Enum.map(metadata.leading_comments, fit),
+          trailing_comment: metadata.trailing_comment && fit.(metadata.trailing_comment)
+        }
+    }
+  end
+
+  defp on_one_line(%_{} = struct), do: struct |> Map.from_struct() |> Enum.reduce(struct, &put_on_one_line/2)
+  defp on_one_line(list) when is_list(list), do: Enum.map(list, &on_one_line/1)
+  defp on_one_line(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> on_one_line() |> List.to_tuple()
+  defp on_one_line(other), do: other
+
+  defp put_on_one_line({key, value}, struct), do: Map.put(struct, key, on_one_line(value))
+
+  defp statement(depth, varargs?) do
+    simple = [:assign, :local, :call, :return, :break, :goto, :label]
+    nested = [:local_function, :function, :if, :while, :repeat, :for_num, :for_in, :do]
+    kinds = if depth > 0, do: simple ++ nested, else: simple
+
+    kinds |> pick(&statement(&1, max(depth - 1, 0), varargs?)) |> with_comments()
+  end
+
+  defp target(depth, varargs?) do
+    one_of([map(name(), &var/1), property_expression(depth, varargs?), index_expression(depth, varargs?)])
+  end
+
+  defp statement(:assign, depth, varargs?) do
+    targets = list_of(target(depth, varargs?), min_length: 1, max_length: 2)
+    values = expressions(depth, varargs?, min_length: 1, max_length: 2)
+    map({targets, values}, fn {t, v} -> %Statement.Assign{targets: t, values: v} end)
+  end
+
+  defp statement(:local, depth, varargs?) do
+    names = list_of(name(), min_length: 1, max_length: 2)
+    values = expressions(depth, varargs?, max_length: 2)
+    map({names, values}, fn {n, v} -> %Statement.Local{names: n, values: v} end)
+  end
+
+  defp statement(:call, depth, varargs?) do
+    map(call_expression(depth, varargs?), &%Statement.CallStmt{call: &1})
+  end
+
+  defp statement(:return, depth, varargs?) do
+    map(expressions(depth, varargs?, max_length: 2), &%Statement.Return{values: &1})
+  end
+
+  defp statement(:break, _depth, _varargs?), do: constant(%Statement.Break{})
+  defp statement(:goto, _depth, _varargs?), do: map(name(), &%Statement.Goto{label: &1})
+  defp statement(:label, _depth, _varargs?), do: map(name(), &%Statement.Label{name: &1})
+
+  defp statement(:local_function, depth, _varargs?) do
+    map({name(), function_parts(depth)}, fn {n, {params, body}} ->
+      %Statement.LocalFunc{name: n, params: params, body: body}
+    end)
+  end
+
+  defp statement(:function, depth, _varargs?) do
+    path = list_of(name(), min_length: 1, max_length: 3)
+
+    map({path, boolean(), name(), function_parts(depth)}, fn {path, method?, method, {params, body}} ->
+      path = if method?, do: path ++ [method], else: path
+      %Statement.FuncDecl{name: path, params: params, body: body, is_method: method?}
+    end)
+  end
+
+  defp statement(:if, depth, varargs?) do
+    condition = expression(depth, varargs?)
+    body = block(depth, varargs?)
+    elseifs = list_of(tuple({condition, body}), max_length: 2)
+
+    map({condition, body, elseifs, one_of([constant(nil), body])}, fn {c, b, elseifs, else_block} ->
+      %Statement.If{condition: c, then_block: b, elseifs: elseifs, else_block: else_block}
+    end)
+  end
+
+  defp statement(:while, depth, varargs?) do
+    map({expression(depth, varargs?), block(depth, varargs?)}, fn {c, b} ->
+      %Statement.While{condition: c, body: b}
+    end)
+  end
+
+  defp statement(:repeat, depth, varargs?) do
+    map({block(depth, varargs?), expression(depth, varargs?)}, fn {b, c} ->
+      %Statement.Repeat{body: b, condition: c}
+    end)
+  end
+
+  defp statement(:for_num, depth, varargs?) do
+    bound = expression(depth, varargs?)
+    step = one_of([constant(nil), bound])
+
+    map({name(), bound, bound, step, block(depth, varargs?)}, fn {var, start, limit, step, body} ->
+      %Statement.ForNum{var: var, start: start, limit: limit, step: step, body: body}
+    end)
+  end
+
+  defp statement(:for_in, depth, varargs?) do
+    vars = list_of(name(), min_length: 1, max_length: 3)
+    iterators = expressions(depth, varargs?, min_length: 1, max_length: 2)
+
+    map({vars, iterators, block(depth, varargs?)}, fn {vars, iterators, body} ->
+      %Statement.ForIn{vars: vars, iterators: iterators, body: body}
+    end)
+  end
+
+  defp statement(:do, depth, varargs?) do
+    map(block(depth, varargs?), &%Statement.Do{body: &1})
   end
 end

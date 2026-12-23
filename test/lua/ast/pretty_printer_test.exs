@@ -948,9 +948,9 @@ defmodule Lua.AST.PrettyPrinterTest do
       assert PrettyPrinter.print(ast) == "return 3.14159\n"
     end
 
-    test "formats negative numbers" do
+    test "formats negative integers as the hexadecimal literal that wraps to them" do
       ast = chunk([return_stmt([number(-42)])])
-      assert PrettyPrinter.print(ast) == "return -42\n"
+      assert PrettyPrinter.print(ast) == "return 0xFFFFFFFFFFFFFFD6\n"
     end
   end
 
