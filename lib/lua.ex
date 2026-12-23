@@ -28,9 +28,9 @@ defmodule Lua do
   # for future-proofing. Suppress dialyzer warnings on those defensive branches.
   @dialyzer {:no_match, eval!: 2, eval!: 3, parse_chunk: 1}
 
-  # `gc_auto?` repeats `state.gc.auto?`, set together with it by `new/1`, so that
-  # the host entry points of a state which does not collect can tell from this
-  # small struct and skip the look into the VM state on every call.
+  # `gc_auto?` repeats `state.gc.auto?`, so that the host entry points of a state
+  # which does not collect can tell from this small struct and skip the look into
+  # the VM state on every call. Whatever puts a state in a new `%Lua{}` sets it.
   defstruct [:state, debug: false, gc_auto?: false]
 
   @default_sandbox [
@@ -1719,7 +1719,7 @@ defmodule Lua do
     set!(lua, scope, %{})
   end
 
-  defp wrap(state), do: %__MODULE__{state: state}
+  defp wrap(%{gc: %{auto?: auto?}} = state), do: %__MODULE__{state: state, gc_auto?: auto?}
 
   # Builds the `{:native_func, closure}` for a user-supplied Elixir callback.
   #
