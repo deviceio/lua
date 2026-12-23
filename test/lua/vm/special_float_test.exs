@@ -139,10 +139,12 @@ defmodule Lua.VM.SpecialFloatTest do
   end
 
   test "concatenation takes the three as numbers, not through the string `__concat`" do
-    assert eval("""
-           getmetatable("").__concat = function() return "override" end
-           return 1.5 .. "x", math.huge .. "x", "x" .. -math.huge, math.huge .. 1
-           """) === ["1.5x", "infx", "x-inf", "inf1"]
+    code = """
+    getmetatable("").__concat = function() return "override" end
+    return 1.5 .. "x", math.huge .. "x", "x" .. -math.huge, math.huge .. 1
+    """
+
+    assert {["1.5x", "infx", "x-inf", "inf1"], _} = Lua.eval!(code)
   end
 
   describe "math library" do
