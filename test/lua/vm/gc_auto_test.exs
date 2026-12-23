@@ -187,6 +187,13 @@ defmodule Lua.VM.GCAutoTest do
       assert [{"inner", [{1, 1}, {2, 2}]}] = Lua.decode!(lua, table)
     end
 
+    test "a compiled chunk's returned table survives too" do
+      {chunk, lua} = Lua.load_chunk!(eager(), "return { 1, 2 }")
+      {[table], lua} = Lua.eval!(lua, chunk, decode: false)
+
+      assert Lua.decode!(lua, table) == [{1, 1}, {2, 2}]
+    end
+
     test "a function returned with decode: false keeps its upvalues, call after call" do
       # Each call grows the live heap, so each ends in a major collection.
       {[function], lua} =

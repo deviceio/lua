@@ -85,7 +85,7 @@ defmodule GCMutants do
     {"unwind: remembered set from entry", @state, "        gc_remembered: raised.gc_remembered,\n", "", 0},
     {"unwind: young boundary from entry", @state, "        gc_young_from: raised.gc_young_from,\n", "", 0},
     {"unwind: gc map from entry", @state, "        gc: raised.gc,\n", "", 0},
-    {"safe point: guard removed", @gc, "_mode) when depth > 0 do", "_mode) when depth > 1_000_000 do", 0},
+    {"safe point: guard removed", @gc, "_trigger) when depth > 0 do", "_trigger) when depth > 1_000_000 do", 0},
     {"safe point: eval does not count as entry", @vm, "State.enter_host(%{state | running: true})",
      "%{state | running: true}", 0},
     {"safe point: call_function (native) does not count", @lua,
