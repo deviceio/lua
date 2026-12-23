@@ -7,15 +7,23 @@ defmodule Demo.Application do
 
   @impl true
   def start(_type, _args) do
-    children = [
-      DemoWeb.Telemetry,
-      {DNSCluster, query: Application.get_env(:website, :dns_cluster_query) || :ignore},
-      {Phoenix.PubSub, name: Demo.PubSub},
-      # Start a worker by calling: Demo.Worker.start_link(arg)
-      # {Demo.Worker, arg},
-      # Start to serve requests, typically the last entry
-      DemoWeb.Endpoint
-    ]
+    Website.GcSession.attach_telemetry()
+
+    children =
+      [
+        DemoWeb.Telemetry,
+        {DNSCluster, query: Application.get_env(:website, :dns_cluster_query) || :ignore},
+        {Phoenix.PubSub, name: Demo.PubSub}
+        # Start a worker by calling: Demo.Worker.start_link(arg)
+        # {Demo.Worker, arg},
+        # The memory page's sessions start before the endpoint serves them.
+      ] ++
+        Website.GcSession.children() ++
+        [
+          Website.RunGate,
+          # Start to serve requests, typically the last entry
+          DemoWeb.Endpoint
+        ]
 
     # See https://hexdocs.pm/elixir/Supervisor.html
     # for other strategies and supported options

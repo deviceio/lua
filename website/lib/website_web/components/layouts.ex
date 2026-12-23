@@ -59,8 +59,9 @@ defmodule DemoWeb.Layouts do
           </span>
         </a>
 
-        <nav class="hidden md:flex items-center gap-1 ml-4">
+        <nav class="hidden lg:flex items-center gap-1 ml-4">
           <.nav_link href="/playground" active={@active == :playground}>Playground</.nav_link>
+          <.nav_link href="/memory" active={@active == :memory}>Memory</.nav_link>
           <.nav_link href="/tour" active={@active == :tour}>Tour</.nav_link>
           <.nav_link href="/reference/opcodes" active={@active == :opcodes}>Opcodes</.nav_link>
           <.nav_link href="/benchmarks" active={@active == :benchmarks}>Benchmarks</.nav_link>
@@ -88,17 +89,17 @@ defmodule DemoWeb.Layouts do
               d="M12 0C5.37 0 0 5.506 0 12.303c0 5.445 3.435 10.043 8.205 11.674.6.107.825-.262.825-.585 0-.292-.015-1.261-.015-2.291C6 21.67 5.22 20.346 4.98 19.654c-.135-.354-.72-1.446-1.23-1.738-.42-.23-1.02-.8-.015-.815.945-.015 1.62.892 1.845 1.261 1.08 1.86 2.805 1.338 3.495 1.015.105-.8.42-1.338.765-1.645-2.67-.308-5.46-1.37-5.46-6.075 0-1.338.465-2.446 1.23-3.307-.12-.308-.54-1.569.12-3.26 0 0 1.005-.323 3.3 1.26.96-.276 1.98-.415 3-.415s2.04.139 3 .416c2.295-1.6 3.3-1.261 3.3-1.261.66 1.691.24 2.952.12 3.26.765.861 1.23 1.953 1.23 3.307 0 4.721-2.805 5.767-5.475 6.075.435.384.81 1.122.81 2.276 0 1.645-.015 2.968-.015 3.383 0 .323.225.707.825.585a12.047 12.047 0 0 0 5.919-4.489A12.536 12.536 0 0 0 24 12.304C24 5.505 18.63 0 12 0Z"
             />
           </svg>
-          GitHub
+          <span class="lg:sr-only xl:not-sr-only">GitHub</span>
         </a>
-        <.theme_toggle class="hidden md:flex" />
+        <.theme_toggle class="hidden lg:flex" />
         <a
           href="/playground"
-          class="btn btn-primary shadow-sm min-h-11 md:min-h-0 md:h-8 md:btn-sm"
+          class="btn btn-primary shadow-sm min-h-11 lg:min-h-0 lg:h-8 lg:btn-sm"
         >
           Try it <.icon name="hero-arrow-right-micro" class="size-4" />
         </a>
 
-        <details class="disclosure md:hidden dropdown dropdown-end" id="mobile-nav">
+        <details class="disclosure lg:hidden dropdown dropdown-end" id="mobile-nav">
           <summary
             class="btn btn-ghost btn-square min-h-11 min-w-11 h-11 w-11"
             aria-label="Open navigation menu"
@@ -125,6 +126,14 @@ defmodule DemoWeb.Layouts do
                 class={@active == :playground && "active text-primary bg-primary/10"}
               >
                 Playground
+              </.link>
+            </li>
+            <li>
+              <.link
+                navigate="/memory"
+                class={@active == :memory && "active text-primary bg-primary/10"}
+              >
+                Memory
               </.link>
             </li>
             <li>
@@ -201,7 +210,7 @@ defmodule DemoWeb.Layouts do
         <div class="grid grid-cols-1 sm:grid-cols-4 gap-y-3 sm:gap-y-6 gap-x-8 mb-8 sm:mb-10">
           <div class="mb-2 sm:mb-0">
             <div class="group flex items-center gap-2 mb-3">
-              <.lua_mark class="h-6 w-6" />
+              <.lua_mark class="h-6 w-6" id="footer" />
               <span class="font-semibold tracking-tight">
                 Lua<span class="text-primary">.ex</span>
               </span>
@@ -215,6 +224,11 @@ defmodule DemoWeb.Layouts do
             <li>
               <.link navigate={~p"/playground"} class="text-base-content/70 hover:text-primary">
                 Playground
+              </.link>
+            </li>
+            <li>
+              <.link navigate={~p"/memory"} class="text-base-content/70 hover:text-primary">
+                Memory
               </.link>
             </li>
             <li>
@@ -371,24 +385,25 @@ defmodule DemoWeb.Layouts do
   end
 
   attr :class, :string, default: ""
+  attr :id, :string, default: "sm", doc: "tells apart the marks on one page"
 
   def lua_mark(assigns) do
     ~H"""
     <svg viewBox="0 0 64 64" class={["lua-mark overflow-visible", @class]} aria-hidden="true">
       <defs>
-        <linearGradient id="lua-mark-grad-sm" x1="0" x2="1" y1="0" y2="1">
+        <linearGradient id={"lua-mark-grad-#{@id}"} x1="0" x2="1" y1="0" y2="1">
           <stop offset="0%" stop-color="var(--lua-drop-from)" />
           <stop offset="100%" stop-color="var(--lua-drop-to)" />
         </linearGradient>
-        <mask id="lua-crescent-mask-sm">
+        <mask id={"lua-crescent-mask-#{@id}"}>
           <rect width="64" height="64" fill="white" />
           <circle cx="42" cy="28" r="14" fill="black" />
         </mask>
       </defs>
       <path
         d="M 32 4 Q 12 24 12 36 A 20 20 0 0 0 52 36 Q 52 24 32 4 Z"
-        fill="url(#lua-mark-grad-sm)"
-        mask="url(#lua-crescent-mask-sm)"
+        fill={"url(#lua-mark-grad-#{@id})"}
+        mask={"url(#lua-crescent-mask-#{@id})"}
       />
       <g class="lua-mark-satellite">
         <circle cx="52" cy="12" r="3.25" fill="var(--lua-satellite)" />

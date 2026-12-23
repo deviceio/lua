@@ -66,6 +66,7 @@ defmodule Lua.VM.GC do
   state are not roots: after a sweep they may dangle.
   """
 
+  alias Lua.VM.Display
   alias Lua.VM.State
   alias Lua.VM.Table
 
@@ -313,6 +314,186 @@ defmodule Lua.VM.GC do
       Map.values(state.open_upvalues),
       keep
     ]
+  end
+
+  # How many roots `snapshot/2` traces one by one. Each is a walk of its own.
+  @snapshot_roots 12
+
+  # Not public API: the project's website draws the heap from this.
+  @doc false
+  # A read-only picture of the heap. It collects nothing and changes nothing.
+  #
+  #   * `:hide_below` - tables with a smaller id are left out, which is how a
+  #     caller hides the standard library (`state.table_next_id` right after
+  #     `Lua.new/1`).
+  #   * `:keep` - extra roots, as for `Lua.gc/2`.
+  #   * `:max_nodes` - above this many objects only the totals and roots are
+  #     returned.
+  #
+  # An object is `{:table, id}`, `{:userdata, id}` or `{:cell, reference}`.
+  @spec snapshot(State.t(), keyword()) :: map()
+  def snapshot(%State{} = state, opts \\ []) do
+    hide_below = Keyword.get(opts, :hide_below, 0)
+    # Without the display wrappers. A wrapper's preview may name objects its value
+    # no longer reaches, and it uses up how deep `direct/2` looks.
+    keep = opts |> Keyword.get(:keep, []) |> Enum.map(&Display.unwrap/1)
+    max_nodes = Keyword.get(opts, :max_nodes, 300)
+    max_edges = Keyword.get(opts, :max_edges, 600)
+    live = reached(state, roots(state, keep), %{})
+
+    objects =
+      for(id <- Map.keys(state.tables), id >= hide_below, do: {:table, id}) ++
+        for(ref <- Map.keys(state.upvalue_cells), do: {:cell, ref}) ++
+        for(id <- Map.keys(state.userdata), do: {:userdata, id})
+
+    counts =
+      Enum.reduce(objects, %{}, fn object, acc ->
+        Map.update(acc, {generation(state, object), reached?(live, object)}, 1, &(&1 + 1))
+      end)
+
+    truncated? = length(objects) > max_nodes
+    drawn = if truncated?, do: [], else: Enum.sort(objects)
+    shown = Map.new(drawn, &{&1, true})
+
+    nodes =
+      Enum.map(drawn, fn object ->
+        %{
+          id: object,
+          generation: generation(state, object),
+          reachable?: reached?(live, object),
+          remembered?: remembered?(state, object),
+          entries: entries(state, object)
+        }
+      end)
+
+    # A table's keys keep their objects alive as its values do. One edge for
+    # each pair of objects, however many entries make the reference.
+    references =
+      for from <- drawn,
+          {key, value} <- entries(state, from),
+          to <- direct(state, key) ++ direct(state, value),
+          is_map_key(shown, to),
+          do: %{from: from, to: to, key: key}
+
+    {edges, omitted} = references |> Enum.uniq_by(&{&1.from, &1.to}) |> Enum.split(max_edges)
+
+    %{
+      totals: %{
+        young: Map.get(counts, {:young, true}, 0),
+        old: Map.get(counts, {:old, true}, 0),
+        dead_young: Map.get(counts, {:young, false}, 0),
+        dead_old: Map.get(counts, {:old, false}, 0),
+        remembered: map_size(state.gc.remembered),
+        hidden: map_size(state.tables) - Enum.count(objects, &match?({:table, _}, &1))
+      },
+      pacing: %{
+        young: young_count(state),
+        minor_after: state.gc.minor_after,
+        heap: heap_size(state),
+        next_major_at: state.gc.major_at,
+        auto?: state.gc.auto?
+      },
+      roots: snapshot_roots(state, keep, hide_below, shown),
+      nodes: nodes,
+      edges: edges,
+      omitted_edges: length(omitted),
+      truncated?: truncated?
+    }
+  end
+
+  defp reached(state, refs, hidden) do
+    {tables, cells, userdata, _funs} = drain([refs], context(state, 0, %{}), {hidden, %{}, %{}, %{}})
+    {tables, cells, userdata}
+  end
+
+  defp reached?({tables, _, _}, {:table, id}), do: is_map_key(tables, id)
+  defp reached?({_, cells, _}, {:cell, ref}), do: is_map_key(cells, ref)
+  defp reached?({_, _, userdata}, {:userdata, id}), do: is_map_key(userdata, id)
+
+  defp generation(%{gc: gc}, {:table, id}), do: if(id >= gc.young_from, do: :young, else: :old)
+  defp generation(%{gc: gc}, {:userdata, id}), do: if(id >= gc.userdata_from, do: :young, else: :old)
+  defp generation(%{gc: gc}, {:cell, ref}), do: if(is_map_key(gc.old_cells, ref), do: :old, else: :young)
+
+  defp remembered?(%{gc: gc}, {:table, id}), do: is_map_key(gc.remembered, id)
+  defp remembered?(_state, _object), do: false
+
+  # What an object holds, as `{key, value}` pairs.
+  defp entries(state, {:table, id}) do
+    %Table{arr: arr, data: data, metatable: metatable} = Map.fetch!(state.tables, id)
+
+    array =
+      if arr == :undefined,
+        do: [],
+        else: for({index, value} <- :array.sparse_to_orddict(arr), value != nil, do: {index + 1, value})
+
+    meta = if metatable, do: [{:metatable, metatable}], else: []
+    array ++ Enum.sort(data) ++ meta
+  end
+
+  defp entries(state, {:cell, ref}), do: [{:value, Map.fetch!(state.upvalue_cells, ref)}]
+  defp entries(state, {:userdata, id}), do: [{:value, Map.fetch!(state.userdata, id)}]
+
+  # The objects a value refers to itself, without following any of them.
+  defp direct(state, value), do: direct(state, value, 3, [])
+
+  defp direct(_state, {:tref, id}, _depth, acc), do: [{:table, id} | acc]
+  defp direct(_state, {:udref, id}, _depth, acc), do: [{:userdata, id} | acc]
+
+  defp direct(state, {tag, _proto, upvalues}, depth, acc) when tag in [:lua_closure, :compiled_closure],
+    do: direct(state, upvalues, depth, acc)
+
+  defp direct(state, ref, _depth, acc) when is_reference(ref),
+    do: if(is_map_key(state.upvalue_cells, ref), do: [{:cell, ref} | acc], else: acc)
+
+  defp direct(_state, _value, 0, acc), do: acc
+
+  defp direct(state, fun, depth, acc) when is_function(fun),
+    do: direct(state, elem(Function.info(fun, :env), 1), depth - 1, acc)
+
+  defp direct(state, tuple, depth, acc) when is_tuple(tuple), do: direct(state, Tuple.to_list(tuple), depth, acc)
+  defp direct(state, [head | tail], depth, acc), do: direct(state, tail, depth, direct(state, head, depth - 1, acc))
+  # A `Lua.eval!/3` result kept by the host wraps its reference in a struct.
+  defp direct(state, map, depth, acc) when is_map(map), do: direct(state, Map.values(map), depth - 1, acc)
+  defp direct(_state, _value, _depth, acc), do: acc
+
+  # Each global that holds something, and the `keep` values, with how many of
+  # the objects not hidden each one reaches.
+  defp snapshot_roots(state, keep, hide_below, shown) do
+    {:tref, g_id} = state.g_ref
+
+    named =
+      for {name, value} <- entries(state, {:table, g_id}),
+          is_binary(name),
+          direct(state, value) != [],
+          do: {{:global, name}, value}
+
+    # A hidden table is a root only once a script hangs something on it. Each is
+    # walked once, however many globals a script gives it to.
+    libraries = for {_name, {:tref, id} = value} <- named, id < hide_below, uniq: true, do: value
+    empty = MapSet.new(Enum.filter(libraries, &(visible_count(state, &1, hide_below) == 0)))
+
+    globals = Enum.reject(named, fn {_name, value} -> MapSet.member?(empty, value) end)
+
+    held = if keep == [], do: [], else: [{:keep, keep}]
+    {traced, rest} = Enum.split(held ++ globals, @snapshot_roots)
+
+    roots =
+      Enum.map(traced, fn {name, value} ->
+        %{
+          name: name,
+          objects: visible_count(state, value, hide_below),
+          refs: state |> direct(value) |> Enum.filter(&is_map_key(shown, &1))
+        }
+      end)
+
+    if rest == [], do: roots, else: roots ++ [%{name: {:more, length(rest)}, objects: nil, refs: []}]
+  end
+
+  # Hidden tables are walked, since a script can hang objects on them. The
+  # globals table is not: every root would then reach everything.
+  defp visible_count(%{g_ref: {:tref, g_id}} = state, value, hide_below) do
+    {tables, cells, userdata} = reached(state, value, %{g_id => true})
+    Enum.count(Map.keys(tables), &(&1 >= hide_below and &1 != g_id)) + map_size(cells) + map_size(userdata)
   end
 
   # Drain does not enter old objects (`id < young_from` or in `old_cells`).

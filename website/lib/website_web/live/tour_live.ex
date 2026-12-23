@@ -8,19 +8,24 @@ defmodule DemoWeb.TourLive do
   alias Website.LuaSandbox
 
   @lua_timeout_ms 1_500
+  # A run may first wait this long for its turn.
+  @queue_ms Website.RunGate.limits().wait_ms
 
   @impl true
-  def mount(_params, _session, socket) do
+  def mount(_params, session, socket) do
     lessons = LuaSandbox.tour_lessons()
 
     socket =
       socket
+      |> assign(:visitor, session["visitor"])
       |> assign(:page_title, "Tour of Lua")
       |> assign(:lessons, lessons)
       |> assign(:lesson, hd(lessons))
       |> assign(:source, Map.get(hd(lessons), :source, ""))
       |> assign(:result, nil)
       |> assign(:running, false)
+      |> assign(:waiting?, false)
+      |> assign(:run_ref, nil)
       |> assign(:show_bytecode, false)
       |> assign(:selected_block, 0)
       |> assign(:lua_timer_ref, nil)
@@ -111,19 +116,45 @@ defmodule DemoWeb.TourLive do
   end
 
   @impl true
-  def handle_info(:lua_timeout, %{assigns: %{running: true}} = socket) do
+  def handle_info(
+        {:lua_timeout, ref},
+        %{assigns: %{running: true, run_ref: ref}} = socket
+      ) do
     {:noreply, cancel_async(socket, :lua_run, :timeout)}
   end
 
-  def handle_info(:lua_timeout, socket), do: {:noreply, socket}
+  def handle_info({:lua_queued, ref}, %{assigns: %{run_ref: ref}} = socket) do
+    {:noreply, assign(socket, :waiting?, true)}
+  end
+
+  # The time a run may take is counted from when it gets its slot.
+  def handle_info({:lua_started, ref}, %{assigns: %{running: true, run_ref: ref}} = socket) do
+    {:noreply,
+     socket
+     |> assign(:waiting?, false)
+     |> start_timer(ref, @lua_timeout_ms)}
+  end
+
+  # About a run this page has since dropped.
+  def handle_info(_message, socket), do: {:noreply, socket}
+
+  defp start_timer(socket, ref, ms) do
+    if timer = socket.assigns.lua_timer_ref, do: Process.cancel_timer(timer)
+    assign(socket, :lua_timer_ref, Process.send_after(self(), {:lua_timeout, ref}, ms))
+  end
 
   defp start_lua_run(socket, source) do
+    visitor = socket.assigns.visitor
+    notify = {self(), ref = make_ref()}
+
     socket
     |> cancel_lua_run()
     |> assign(:source, source)
     |> assign(:running, true)
-    |> assign(:lua_timer_ref, Process.send_after(self(), :lua_timeout, @lua_timeout_ms))
-    |> start_async(:lua_run, fn -> LuaSandbox.run(source) end)
+    |> assign(:waiting?, false)
+    |> assign(:run_ref, ref)
+    |> start_timer(ref, @queue_ms + 2 * @lua_timeout_ms)
+    |> start_async(:lua_run, fn -> LuaSandbox.run(source, visitor, notify: notify) end)
   end
 
   defp cancel_lua_run(socket) do
@@ -409,7 +440,7 @@ defmodule DemoWeb.TourLive do
               </div>
 
               <%= if runnable?(@lesson) do %>
-                <.tour_output result={@result} running={@running} />
+                <.tour_output result={@result} running={@running} waiting?={@waiting?} />
               <% end %>
             <% end %>
 
@@ -477,6 +508,7 @@ defmodule DemoWeb.TourLive do
 
   attr :result, :map, default: nil
   attr :running, :boolean, required: true
+  attr :waiting?, :boolean, required: true
 
   defp tour_output(assigns) do
     ~H"""
@@ -487,6 +519,8 @@ defmodule DemoWeb.TourLive do
         </span>
         <span class="text-xs font-mono text-base-content/50">
           <%= cond do %>
+            <% @running and @waiting? -> %>
+              <span class="text-warning">waiting</span>
             <% @running -> %>
               <span class="text-primary">running…</span>
             <% match?(%{status: :ok}, @result) -> %>
@@ -504,6 +538,11 @@ defmodule DemoWeb.TourLive do
       </div>
       <div class="p-4 font-mono text-sm min-h-[80px]">
         <%= cond do %>
+          <% @running and @waiting? -> %>
+            <span class="text-base-content/70" role="status">
+              Waiting for a free slot: the site is busy running other scripts. Yours runs as soon as
+              one frees, and is given up after {div(Website.RunGate.limits().wait_ms, 1000)} seconds.
+            </span>
           <% @running -> %>
             <span class="text-base-content/50">…</span>
           <% match?(%{status: :error}, @result) -> %>

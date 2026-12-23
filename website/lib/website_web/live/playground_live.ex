@@ -9,11 +9,14 @@ defmodule DemoWeb.PlaygroundLive do
   alias Website.SharedSource
 
   @lua_timeout_ms 1_500
+  # A run may first wait this long for its turn.
+  @queue_ms Website.RunGate.limits().wait_ms
 
   @impl true
-  def mount(_params, _session, socket) do
+  def mount(_params, session, socket) do
     socket =
       socket
+      |> assign(:visitor, session["visitor"])
       |> assign(:page_title, "Playground")
       |> assign(:examples, LuaSandbox.examples())
       |> assign(:example_groups, LuaSandbox.examples_by_category())
@@ -22,6 +25,8 @@ defmodule DemoWeb.PlaygroundLive do
       |> assign(:blocks, LuaSandbox.example_blocks("hello"))
       |> assign(:result, nil)
       |> assign(:running, false)
+      |> assign(:waiting?, false)
+      |> assign(:run_ref, nil)
       |> assign(:show_bytecode, true)
       |> assign(:selected_block, 0)
       |> assign(:shared_source?, false)
@@ -177,11 +182,32 @@ defmodule DemoWeb.PlaygroundLive do
   end
 
   @impl true
-  def handle_info(:lua_timeout, %{assigns: %{running: true}} = socket) do
+  def handle_info(
+        {:lua_timeout, ref},
+        %{assigns: %{running: true, run_ref: ref}} = socket
+      ) do
     {:noreply, cancel_async(socket, :lua_run, :timeout)}
   end
 
-  def handle_info(:lua_timeout, socket), do: {:noreply, socket}
+  def handle_info({:lua_queued, ref}, %{assigns: %{run_ref: ref}} = socket) do
+    {:noreply, assign(socket, :waiting?, true)}
+  end
+
+  # The time a run may take is counted from when it gets its slot.
+  def handle_info({:lua_started, ref}, %{assigns: %{running: true, run_ref: ref}} = socket) do
+    {:noreply,
+     socket
+     |> assign(:waiting?, false)
+     |> start_timer(ref, @lua_timeout_ms)}
+  end
+
+  # About a run this page has since dropped.
+  def handle_info(_message, socket), do: {:noreply, socket}
+
+  defp start_timer(socket, ref, ms) do
+    if timer = socket.assigns.lua_timer_ref, do: Process.cancel_timer(timer)
+    assign(socket, :lua_timer_ref, Process.send_after(self(), {:lua_timeout, ref}, ms))
+  end
 
   defp load_example(socket, id) do
     source = default_source(id)
@@ -197,12 +223,17 @@ defmodule DemoWeb.PlaygroundLive do
   end
 
   defp start_lua_run(socket, source) do
+    visitor = socket.assigns.visitor
+    notify = {self(), ref = make_ref()}
+
     socket
     |> cancel_lua_run()
     |> assign(:source, source)
     |> assign(:running, true)
-    |> assign(:lua_timer_ref, Process.send_after(self(), :lua_timeout, @lua_timeout_ms))
-    |> start_async(:lua_run, fn -> LuaSandbox.run(source) end)
+    |> assign(:waiting?, false)
+    |> assign(:run_ref, ref)
+    |> start_timer(ref, @queue_ms + 2 * @lua_timeout_ms)
+    |> start_async(:lua_run, fn -> LuaSandbox.run(source, visitor, notify: notify) end)
   end
 
   defp cancel_lua_run(socket) do
@@ -348,8 +379,13 @@ defmodule DemoWeb.PlaygroundLive do
           !@show_bytecode && "grid-cols-1"
         ]}>
           <div class="flex flex-col gap-4 min-w-0">
-            <.editor_panel source={@source} running={@running} active_example={@active_example} />
-            <.output_panel result={@result} running={@running} />
+            <.editor_panel
+              source={@source}
+              running={@running}
+              waiting?={@waiting?}
+              active_example={@active_example}
+            />
+            <.output_panel result={@result} running={@running} waiting?={@waiting?} />
           </div>
 
           <%= if @show_bytecode do %>
@@ -397,6 +433,7 @@ defmodule DemoWeb.PlaygroundLive do
 
   attr :source, :string, required: true
   attr :running, :boolean, required: true
+  attr :waiting?, :boolean, required: true
   attr :active_example, :string, default: nil
 
   defp editor_panel(assigns) do
@@ -434,7 +471,8 @@ defmodule DemoWeb.PlaygroundLive do
             title={if empty_source?(@source), do: "Write some Lua first.", else: nil}
           >
             <%= if @running do %>
-              <span class="loading loading-spinner loading-xs" /> Running
+              <span class="loading loading-spinner loading-xs" />
+              {if @waiting?, do: "Waiting", else: "Running"}
             <% else %>
               <.icon name="hero-play-micro" class="size-4" /> Run
             <% end %>
@@ -464,6 +502,7 @@ defmodule DemoWeb.PlaygroundLive do
 
   attr :result, :map, default: nil
   attr :running, :boolean, required: true
+  attr :waiting?, :boolean, required: true
 
   defp output_panel(assigns) do
     ~H"""
@@ -472,6 +511,8 @@ defmodule DemoWeb.PlaygroundLive do
         <div class="text-sm font-semibold text-base-content/70">Output</div>
         <div class="flex items-center gap-3 text-xs font-mono text-base-content/50">
           <%= cond do %>
+            <% @running and @waiting? -> %>
+              <span class="text-warning">waiting</span>
             <% @running -> %>
               <span class="text-primary">executing…</span>
             <% match?(%{status: :ok}, @result) -> %>
@@ -501,6 +542,11 @@ defmodule DemoWeb.PlaygroundLive do
       </div>
       <div id="output-body" class="p-4 font-mono text-sm space-y-2 min-h-[140px]">
         <%= cond do %>
+          <% @running and @waiting? -> %>
+            <div class="text-base-content/70" role="status">
+              Waiting for a free slot: the site is busy running other scripts. Yours runs as soon as
+              one frees, and is given up after {div(Website.RunGate.limits().wait_ms, 1000)} seconds.
+            </div>
           <% @running -> %>
             <div class="text-base-content/50">Running on the BEAM…</div>
           <% match?(%{status: :error}, @result) -> %>

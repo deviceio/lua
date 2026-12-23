@@ -8,6 +8,7 @@ defmodule DemoWeb.Router do
     plug :put_root_layout, html: {DemoWeb.Layouts, :root}
     plug :protect_from_forgery
     plug :put_secure_browser_headers
+    plug DemoWeb.Plugs.Visitor
   end
 
   pipeline :api do
@@ -24,6 +25,8 @@ defmodule DemoWeb.Router do
     get "/", PageController, :home
     get "/about", PageController, :about
     get "/benchmarks", PageController, :benchmarks
+    live "/memory", MemoryLive
+    live "/memory/:example", MemoryLive
     live "/playground", PlaygroundLive, :index
     live "/playground/:example", PlaygroundLive, :example
     live "/tour", TourLive, :index
