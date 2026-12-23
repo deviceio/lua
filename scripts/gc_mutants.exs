@@ -1,0 +1,218 @@
+# Puts one bug at a time into the collector and reports which checks notice it.
+# It works on a copy of the project, so the checkout is never edited. Slow, and
+# not part of CI: run it after changing the collector or its tests.
+#
+#     elixir scripts/gc_mutants.exs [results.tsv]
+#
+# ONLY=text runs the bugs whose name contains the text. SHARD=0/3 runs every third
+# one, to split a run across shells. A bug whose text is no longer in the source
+# is reported as STALE: update its entry below.
+defmodule GCMutants do
+  @moduledoc false
+  @gc "lib/lua/vm/gc.ex"
+  @state "lib/lua/vm/state.ex"
+  @executor "lib/lua/vm/executor.ex"
+  @dispatcher "lib/lua/vm/dispatcher.ex"
+  @lua "lib/lua.ex"
+  @vm "lib/lua/vm.ex"
+  @stdlib "lib/lua/vm/stdlib.ex"
+  @table "lib/lua/vm/stdlib/table.ex"
+
+  @checks [
+    unit: ~w(test/lua/vm/gc_test.exs),
+    heap_writes: ~w(test/lua/vm/gc_write_sites_test.exs),
+    property: ~w(test/lua/vm/gc_property_test.exs),
+    suite: ~w(--only gc_suite test/lua/vm/gc_suite_stress_test.exs)
+  ]
+
+  # {name, file, text, replacement, which occurrence of the text, from 0}
+  @mutants [
+    {"root: _G dropped", @gc, "      state.g_ref,\n", "", 0},
+    {"root: metatables dropped", @gc, "      Map.values(state.metatables),\n", "", 0},
+    {"root: private dropped", @gc, "      Map.values(state.private),\n", "", 0},
+    {"root: open_upvalues dropped", @gc, "      Map.values(state.open_upvalues),\n      keep", "      keep", 0},
+    {"root: :keep dropped", @gc, "      Map.values(state.open_upvalues),\n      keep\n",
+     "      Map.values(state.open_upvalues), (_ = keep; [])\n", 0},
+    {"trace: metatable edge dropped (hash-only table)", @gc, "do: [table.metatable, table.data | rest]",
+     "do: [table.data | rest]", 0},
+    {"trace: metatable edge dropped (array table)", @gc, "[table.metatable, table.data | :array", "[table.data | :array",
+     0},
+    {"trace: table keys dropped", @gc, "fn k, v, acc -> [k, v | acc] end", "fn _k, v, acc -> [v | acc] end", 0},
+    {"trace: array part dropped", @gc, "fn _i, v, acc -> [v | acc] end", "fn _i, _v, acc -> acc end", 0},
+    {"trace: userdata payload dropped", @gc, "drain([payload | rest], ctx", "drain(rest, ctx", 0},
+    {"trace: Elixir function environment dropped", @gc,
+     "    {:env, env} = Function.info(fun, :env)\n    drain([env | rest], ctx, marks)",
+     "    _ = fun\n    drain(rest, ctx, marks)", 0},
+    {"trace: closure upvalues dropped", @gc, "drain([upvalues | rest], ctx, marks)",
+     "(_ = upvalues; drain(rest, ctx, marks))", 0},
+    {"trace: cell value dropped", @gc, "drain([value | rest], ctx, {tables, Map.put(cells",
+     "drain(rest, ctx, {tables, Map.put(cells", 0},
+    {"trace: structs not entered", @gc, "drain([Map.from_struct(struct) | rest], ctx, marks)",
+     "(_ = struct; drain(rest, ctx, marks))", 0},
+    {"minor: remembered set ignored", @gc, "drain([roots(state, keep), remembered, old_cell_values]",
+     "drain([roots(state, keep), (_ = remembered; []), old_cell_values]", 0},
+    {"minor: old cells not scanned", @gc, "drain([roots(state, keep), remembered, old_cell_values]",
+     "drain([roots(state, keep), remembered, (_ = old_cell_values; [])]", 0},
+    {"minor: frees one old table (off by one)", @gc, "for id <- state.gc_young_from..",
+     "for id <- (state.gc_young_from - 1)..", 0},
+    {"minor: surviving cells not promoted", @gc, "old_cells: Map.merge(gc.old_cells, cell_set(cells))",
+     "old_cells: gc.old_cells", 0},
+    {"major: surviving cells not promoted", @gc, "| old_cells: cell_set(cells),", "| old_cells: %{},", 0},
+    {"major: young boundary one too high", @gc,
+     "        userdata: userdata,\n        gc_young_from: state.table_next_id,",
+     "        userdata: userdata,\n        gc_young_from: state.table_next_id + 1,", 0},
+    {"fence: cells not promoted", @gc, "old_cells: promoted_cells(gc.old_cells, state.upvalue_cells)",
+     "old_cells: gc.old_cells", 0},
+    {"fence: tables not promoted", @gc,
+     "      | gc_young_from: state.table_next_id,\n        gc_remembered: %{},\n        gc: %{\n          gc\n",
+     "      | gc_remembered: %{},\n        gc: %{\n          gc\n", 0},
+    {"fence: userdata not promoted", @gc, "            userdata_from: state.userdata_next_id,\n            fences",
+     "            fences", 0},
+    {"reentrant: result not kept", @lua, "GC.reentrant(lua.state, fenced, [result])",
+     "GC.reentrant(lua.state, fenced, [])", 0},
+    {"barrier: never remembers", @state, "        gc_remembered: :maps.put(id, true, state.gc_remembered)",
+     "        gc_remembered: state.gc_remembered", 0},
+    {"barrier bypassed: dispatcher field write 1", @dispatcher,
+     "State.put_table(state, id, Table.put(table, name, value))",
+     "%{state | tables: :maps.put(id, Table.put(table, name, value), state.tables)}", 0},
+    {"barrier bypassed: dispatcher field write 2", @dispatcher,
+     "State.put_table(state, id, Table.put(table, name, value))",
+     "%{state | tables: :maps.put(id, Table.put(table, name, value), state.tables)}", 1},
+    {"barrier bypassed: table_newindex, no metatable", @executor, "State.put_table(state, id, updated)",
+     "%{state | tables: Map.put(state.tables, id, updated)}", 0},
+    {"barrier bypassed: table_newindex, existing key", @executor, "State.put_table(state, id, updated)",
+     "%{state | tables: Map.put(state.tables, id, updated)}", 1},
+    {"barrier bypassed: table_newindex, no __newindex", @executor, "State.put_table(state, id, updated)",
+     "%{state | tables: Map.put(state.tables, id, updated)}", 2},
+    {"barrier bypassed: update_table", @state, "    put_table(state, id, fun.(fetch_table!(state, id)))",
+     "    %{state | tables: Map.update!(state.tables, id, fun)}", 0},
+    {"barrier bypassed: table.sort", @table, "{[], State.put_table(state, id, updated)}",
+     "{[], %{state | tables: Map.put(state.tables, id, updated)}}", 0},
+    {"barrier bypassed: next() order flush", @stdlib, "{flushed, State.put_table(state, id, flushed)}",
+     "{flushed, %{state | tables: Map.put(state.tables, id, flushed)}}", 0},
+    {"unwind: remembered set from entry", @state, "        gc_remembered: raised.gc_remembered,\n", "", 0},
+    {"unwind: young boundary from entry", @state, "        gc_young_from: raised.gc_young_from,\n", "", 0},
+    {"unwind: gc map from entry", @state, "        gc: raised.gc,\n", "", 0},
+    {"safe point: guard removed", @gc, "_mode) when depth > 0 do", "_mode) when depth > 1_000_000 do", 0},
+    {"safe point: eval does not count as entry", @vm, "State.enter_host(%{state | running: true})",
+     "%{state | running: true}", 0},
+    {"safe point: call_function (native) does not count", @lua,
+     "defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)",
+     "defp call_uncharged({:native_func, _} = function, args, state),\n    do: Executor.call_function_uncharged(function, args, %{state | entry_depth: state.entry_depth - 1})\n\n  defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)",
+     0},
+    {"safe point: call_function (interpreted) does not count", @lua,
+     "Executor.execute(proto.instructions, callee_regs, upvalues, proto, state)\n",
+     "Executor.execute(proto.instructions, callee_regs, upvalues, proto, %{state | entry_depth: state.entry_depth - 1})\n",
+     0},
+    {"safe point: call_function (compiled) does not count", @lua,
+     "defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)",
+     "defp call_uncharged({:compiled_closure, _, _} = function, args, state),\n    do: Executor.call_function_uncharged(function, args, %{state | entry_depth: state.entry_depth - 1})\n\n  defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)",
+     0},
+    {"rollback: an earlier state is collected", @gc, "when returned < fenced, do: state",
+     "when returned < fenced and returned < 0, do: state", 0},
+    {"rollback: fences are not counted", @gc, "fences: gc.fences + 1", "fences: gc.fences", 0},
+    {"rollback: a major collection resets the count", @gc, "| old_cells: cell_set(cells),",
+     "| fences: 0,\n            old_cells: cell_set(cells),", 0},
+    {"memory: a fence keeps old closure values", @gc, "old_cells: promoted_cells(gc.old_cells, state.upvalue_cells)",
+     "old_cells: state.upvalue_cells", 0},
+    {"memory: a minor collection keeps old closure values", @gc, "Map.merge(gc.old_cells, cell_set(cells))",
+     "Map.merge(gc.old_cells, cells)", 0},
+    {"memory: a major collection keeps old closure values", @gc, "| old_cells: cell_set(cells),", "| old_cells: cells,",
+     0}
+  ]
+
+  def run(args) do
+    copy = copy_project()
+    mutants = selected()
+    {_, 0} = mix(copy, ["compile"])
+
+    for {check, test_args} <- @checks do
+      case mix(copy, ["test" | test_args]) do
+        {_, 0} -> :ok
+        {output, _} -> raise "#{check} fails before any bug is added:\n#{output}"
+      end
+    end
+
+    header = ["bug" | Enum.map(@checks, &to_string(elem(&1, 0)))]
+    IO.puts(Enum.join(header, "\t"))
+
+    rows =
+      for mutant <- mutants do
+        row = try_mutant(copy, mutant)
+        IO.puts(Enum.join(row, "\t"))
+        row
+      end
+
+    with [path | _] <- args do
+      File.write!(path, Enum.map([header | rows], &[Enum.join(&1, "\t"), "\n"]))
+    end
+
+    survivors = for [name | results] <- rows, "caught" not in results, do: name
+    IO.puts("\n#{length(rows) - length(survivors)} of #{length(rows)} noticed by at least one check")
+    Enum.each(survivors, &IO.puts("  not noticed: #{&1}"))
+    File.rm_rf!(copy)
+  end
+
+  defp selected do
+    only = System.get_env("ONLY", "")
+    [index, count] = "SHARD" |> System.get_env("0/1") |> String.split("/") |> Enum.map(&String.to_integer/1)
+
+    @mutants
+    |> Enum.filter(&String.contains?(elem(&1, 0), only))
+    |> Enum.drop(index)
+    |> Enum.take_every(count)
+  end
+
+  defp copy_project do
+    # Shards run side by side, each in its own OS process. mkdir! refuses a
+    # directory that already exists, so none can share or delete another's.
+    copy = Path.join(System.tmp_dir!(), "gc_mutants_#{System.pid()}_#{System.os_time()}")
+    File.mkdir!(copy)
+
+    for entry <- ~w(.formatter.exs mix.exs mix.lock README.md guides config lib priv tasks test deps _build),
+        File.exists?(entry) do
+      File.cp_r!(entry, Path.join(copy, entry))
+    end
+
+    copy
+  end
+
+  defp try_mutant(copy, {name, file, text, replacement, occurrence}) do
+    path = Path.join(copy, file)
+    original = File.read!(path)
+
+    case String.split(original, text) do
+      parts when length(parts) > occurrence + 1 ->
+        {before, rest} = Enum.split(parts, occurrence + 1)
+        File.write!(path, Enum.join(before, text) <> replacement <> Enum.join(rest, text))
+
+        try do
+          [name | results(copy)]
+        after
+          File.write!(path, original)
+        end
+
+      _ ->
+        [name, "STALE"]
+    end
+  end
+
+  defp results(copy) do
+    case mix(copy, ["compile"]) do
+      {_, 0} ->
+        for {_, test_args} <- @checks do
+          case mix(copy, ["test" | test_args]) do
+            {_, 0} -> "MISSED"
+            _ -> "caught"
+          end
+        end
+
+      {output, _} ->
+        ["DOES NOT COMPILE: " <> (output |> String.slice(-300, 300) |> String.replace("\n", " "))]
+    end
+  end
+
+  defp mix(copy, args), do: System.cmd("mix", args, cd: copy, env: [{"MIX_ENV", "test"}], stderr_to_stdout: true)
+end
+
+GCMutants.run(System.argv())
