@@ -863,7 +863,12 @@ defmodule Lua.VM.GCTest do
     # The default failure printed the whole heap, so a script's data reached whatever
     # logs the host's errors.
     defp freed_value(value) do
-      {_, lua} = Lua.eval!(Lua.new(), "for i = 1, 60 do _G['s' .. i] = {password = 'hunter2'} end")
+      {_, lua} =
+        Lua.eval!(
+          Lua.new(exclude: [[:debug, :getmetatable]]),
+          "for i = 1, 60 do _G['s' .. i] = {password = 'hunter2'} end"
+        )
+
       lua = Lua.put_private(lua, :secret, "hunter2")
       {_, lua} = Lua.encode!(lua, {:userdata, "hunter2"})
       {reference, lua} = Lua.encode!(lua, value)
