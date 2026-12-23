@@ -39,9 +39,12 @@ defmodule Lua.VM.GCWriteSitesTest do
       {"lua/vm/dispatcher.ex", :store_table}
     ],
     userdata: [{"lua/vm/state.ex", :alloc_userdata}, {"lua/vm/state.ex", :unwind_to}],
-    gc_remembered: [{"lua/vm/state.ex", :put_table}, {"lua/vm/state.ex", :unwind_to}],
-    gc_young_from: [{"lua/vm/state.ex", :unwind_to}],
-    gc: [{"lua.ex", :new}, {"lua/vm/state.ex", :unwind_to}, {"lua/vm/state.ex", :delete_cell}]
+    gc: [
+      {"lua.ex", :new},
+      {"lua/vm/state.ex", :put_table},
+      {"lua/vm/state.ex", :unwind_to},
+      {"lua/vm/state.ex", :delete_cell}
+    ]
   }
 
   @collector "lua/vm/gc.ex"
@@ -91,13 +94,13 @@ defmodule Lua.VM.GCWriteSitesTest do
     defmodule Sample do
       def update(state), do: %{state | tables: %{}}
       def struct_update(state), do: %State{state | userdata: %{}}
-      def put(state), do: Map.put(state, :gc_remembered, %{})
-      def piped(state), do: state |> Map.replace!(:gc_young_from, 0)
+      def put(state), do: Map.put(state, :tables, %{})
+      def piped(state), do: state |> Map.replace!(:userdata, %{})
       def nested(state), do: put_in(state.gc.major_at, 0)
       defp access(state) when is_map(state), do: update_in(state.tables, & &1)
       def erlang(state), do: :maps.put(:userdata, %{}, state)
-      def merged(state), do: Map.merge(state, %{gc_young_from: 0})
-      def banged(state), do: struct!(state, gc_remembered: %{})
+      def merged(state), do: Map.merge(state, %{userdata: %{}})
+      def banged(state), do: struct!(state, tables: %{})
       def lenient(state), do: state |> struct(%{gc: nil})
       def harmless(state), do: %{state | call_depth: state.tables}
     end
@@ -107,13 +110,13 @@ defmodule Lua.VM.GCWriteSitesTest do
              Enum.sort(
                tables: :update,
                userdata: :struct_update,
-               gc_remembered: :put,
-               gc_young_from: :piped,
+               tables: :put,
+               userdata: :piped,
                gc: :nested,
                tables: :access,
                userdata: :erlang,
-               gc_young_from: :merged,
-               gc_remembered: :banged,
+               userdata: :merged,
+               tables: :banged,
                gc: :lenient
              )
   end

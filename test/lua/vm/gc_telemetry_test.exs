@@ -45,7 +45,7 @@ defmodule Lua.VM.GCTelemetryTest do
     assert stop.freed_upvalues == 0
     assert stop.freed_userdata == 0
     assert stop.young_before == young
-    assert stop.remembered == map_size(lua.state.gc_remembered)
+    assert stop.remembered == map_size(lua.state.gc.remembered)
     assert stop.next_major_at == swept.state.gc.major_at
   end
 
@@ -111,7 +111,7 @@ defmodule Lua.VM.GCTelemetryTest do
     lua = run(collected(), "x = 'private'")
 
     # A remembered table that is not there: not reachable through the public API.
-    state = %{lua.state | gc_remembered: %{-1 => true}}
+    state = %{lua.state | gc: %{lua.state.gc | remembered: %{-1 => true}}}
 
     {_, events} =
       GCEvents.capture(fn ->

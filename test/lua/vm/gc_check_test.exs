@@ -43,7 +43,7 @@ defmodule Lua.VM.GCCheckTest do
     {_, lua} = Lua.eval!(%{lua | state: state}, "t.young = {}")
 
     assert_raise RuntimeError, ~r/not remembered/, fn ->
-      GCCheck.invariant!(%{lua.state | gc_remembered: %{}})
+      GCCheck.invariant!(%{lua.state | gc: %{lua.state.gc | remembered: %{}}})
     end
   end
 

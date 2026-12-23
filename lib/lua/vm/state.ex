@@ -69,10 +69,12 @@ defmodule Lua.VM.State do
             # require globals to be a real Lua table so `_ENV` reassignment
             # can redirect global access.
             g_ref: nil,
-            # The write barrier reads `gc_young_from` and `gc_remembered`; only a collection reads `gc`.
-            gc_young_from: 0,
-            gc_remembered: %{},
+            # The collector's bookkeeping, in one field so that a state which never
+            # collects copies one word for it. The write barrier reads `young_from`
+            # and `remembered`.
             gc: %{
+              young_from: 0,
+              remembered: %{},
               auto?: false,
               minor_after: 1_000,
               major_pause: 200,
@@ -110,9 +112,9 @@ defmodule Lua.VM.State do
           private: map(),
           multi_return_count: non_neg_integer(),
           g_ref: nil | {:tref, non_neg_integer()},
-          gc_young_from: non_neg_integer(),
-          gc_remembered: %{optional(non_neg_integer()) => true},
           gc: %{
+            young_from: non_neg_integer(),
+            remembered: %{optional(non_neg_integer()) => true},
             auto?: boolean(),
             minor_after: pos_integer(),
             major_pause: pos_integer(),
@@ -252,13 +254,12 @@ defmodule Lua.VM.State do
   | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           |                                 |
-  | `gc_remembered`, `gc_young_from`, `gc` |                                 |
+  | `gc`                                   |                                 |
 
-  The collector's bookkeeping (`gc_young_from`, `gc_remembered` and the
-  `gc` map holding `old_cells`) describes the heap, so it travels with the
-  heap fields. Restoring any of the three from `entry` could disagree with
-  `raised.tables` and let the next minor collection free objects that are
-  still live.
+  The collector's bookkeeping in `gc` (`young_from`, `remembered` and
+  `old_cells`) describes the heap, so it travels with the heap fields.
+  Restoring any of it from `entry` could disagree with `raised.tables` and let
+  the next minor collection free objects that are still live.
 
   The instruction tally `instruction_count` is also carried forward (monotonic max), not
   reset to the entry value: the work a protected call burned must still count
@@ -286,8 +287,6 @@ defmodule Lua.VM.State do
         metatables: raised.metatables,
         upvalue_cells: raised.upvalue_cells,
         private: raised.private,
-        gc_remembered: raised.gc_remembered,
-        gc_young_from: raised.gc_young_from,
         gc: raised.gc,
         rand_state: raised.rand_state,
         instruction_count: max(entry.instruction_count, raised.instruction_count)
@@ -410,11 +409,11 @@ defmodule Lua.VM.State do
   to an already remembered one, resolve in a function-head guard.
   """
   @spec put_table(t(), non_neg_integer(), Table.t()) :: t()
-  def put_table(%__MODULE__{gc_young_from: young_from} = state, id, table) when id >= young_from do
+  def put_table(%__MODULE__{gc: %{young_from: young_from}} = state, id, table) when id >= young_from do
     %{state | tables: :maps.put(id, table, state.tables)}
   end
 
-  def put_table(%__MODULE__{gc_remembered: remembered} = state, id, table) when is_map_key(remembered, id) do
+  def put_table(%__MODULE__{gc: %{remembered: remembered}} = state, id, table) when is_map_key(remembered, id) do
     %{state | tables: :maps.put(id, table, state.tables)}
   end
 
@@ -422,7 +421,7 @@ defmodule Lua.VM.State do
     %{
       state
       | tables: :maps.put(id, table, state.tables),
-        gc_remembered: :maps.put(id, true, state.gc_remembered)
+        gc: %{state.gc | remembered: :maps.put(id, true, state.gc.remembered)}
     }
   end
 

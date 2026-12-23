@@ -21,7 +21,7 @@ defmodule Lua.GCCheck do
   alias Lua.VM.State
   alias Lua.VM.Table
 
-  @not_roots [:__struct__, :tables, :upvalue_cells, :userdata, :gc, :gc_remembered, :gc_young_from, :call_stack]
+  @not_roots [:__struct__, :tables, :upvalue_cells, :userdata, :gc, :call_stack]
 
   # -- references held directly by a term ---------------------------------
   # `{:c, ref}` is a closure's upvalue cell and must be in the heap. `{:ref, ref}` is
@@ -83,12 +83,12 @@ defmodule Lua.GCCheck do
     if dangling != [], do: raise("GC: live reference to a freed object: #{inspect(Enum.take(dangling, 5))}")
 
     young? = fn
-      {:t, id} -> id >= s.gc_young_from
+      {:t, id} -> id >= s.gc.young_from
       {:u, id} -> id >= s.gc.userdata_from
       {kind, ref} when kind in [:c, :ref] -> is_map_key(s.upvalue_cells, ref) and not is_map_key(s.gc.old_cells, ref)
     end
 
-    for {id, t} <- s.tables, id < s.gc_young_from, not is_map_key(s.gc_remembered, id) do
+    for {id, t} <- s.tables, id < s.gc.young_from, not is_map_key(s.gc.remembered, id) do
       case Enum.filter(table_refs(t), young?) do
         [] -> :ok
         ys -> raise("GC: old table #{id} points at young #{inspect(Enum.take(ys, 3))} but is not remembered")
@@ -96,8 +96,8 @@ defmodule Lua.GCCheck do
     end
 
     for {ref, _} <- s.gc.old_cells, not is_map_key(s.upvalue_cells, ref), do: raise("GC: old cell missing from the heap")
-    for {id, _} <- s.gc_remembered, not is_map_key(s.tables, id), do: raise("GC: remembered table missing from the heap")
-    if s.gc_young_from > s.table_next_id, do: raise("GC: young boundary beyond the next id")
+    for {id, _} <- s.gc.remembered, not is_map_key(s.tables, id), do: raise("GC: remembered table missing from the heap")
+    if s.gc.young_from > s.table_next_id, do: raise("GC: young boundary beyond the next id")
     :ok
   end
 
@@ -115,7 +115,7 @@ defmodule Lua.GCCheck do
       if !same?, do: raise("GC #{mode}: live #{inspect(n)} was freed or changed")
     end
 
-    heap = [:tables, :upvalue_cells, :userdata, :gc, :gc_remembered, :gc_young_from]
+    heap = [:tables, :upvalue_cells, :userdata, :gc]
     if Map.drop(before, heap) !== Map.drop(aft, heap), do: raise("GC #{mode}: changed a field that is not the heap")
 
     left = map_size(aft.tables) + map_size(aft.upvalue_cells) + map_size(aft.userdata)
@@ -269,9 +269,13 @@ defmodule Lua.GCCheck do
   defp fence(%State{gc: gc} = s) do
     %{
       s
-      | gc_young_from: s.table_next_id,
-        gc_remembered: %{},
-        gc: %{gc | old_cells: Map.new(s.upvalue_cells, fn {ref, _} -> {ref, true} end), userdata_from: s.userdata_next_id}
+      | gc: %{
+          gc
+          | young_from: s.table_next_id,
+            remembered: %{},
+            old_cells: Map.new(s.upvalue_cells, fn {ref, _} -> {ref, true} end),
+            userdata_from: s.userdata_next_id
+        }
     }
   end
 

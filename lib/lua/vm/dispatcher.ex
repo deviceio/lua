@@ -2864,7 +2864,7 @@ defmodule Lua.VM.Dispatcher do
   # record, which is every write on a state that was never collected. Anything
   # else goes through the barrier.
   @compile {:inline, store_table: 3}
-  defp store_table(%{gc_young_from: young_from, tables: tables} = state, id, table) when id >= young_from,
+  defp store_table(%{gc: %{young_from: young_from}, tables: tables} = state, id, table) when id >= young_from,
     do: %{state | tables: :maps.put(id, table, tables)}
 
   defp store_table(state, id, table), do: State.put_table(state, id, table)

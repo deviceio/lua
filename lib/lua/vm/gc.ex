@@ -10,14 +10,14 @@ defmodule Lua.VM.GC do
   ## Generations
 
   Table ids are allocated in increasing order, so the tables created since
-  the last collection are exactly those with `id >= state.gc_young_from`.
+  the last collection are exactly those with `id >= state.gc.young_from`.
   A minor collection traces only those young tables, and the upvalue cells
   created since the last collection, and frees the unreachable ones. Its
   roots are:
 
     * the usual roots (below), traced only as far as young objects;
     * every older table written since the last collection, which
-      `Lua.VM.State.put_table/3` records in `gc_remembered`;
+      `Lua.VM.State.put_table/3` records in `gc.remembered`;
     * the value of every older upvalue cell. Cells are scanned rather than
       barriered: their ids are unordered and their values are shallow.
 
@@ -161,7 +161,7 @@ defmodule Lua.VM.GC do
             freed_upvalues: map_size(state.upvalue_cells) - map_size(swept.upvalue_cells),
             freed_userdata: map_size(state.userdata) - map_size(swept.userdata),
             young_before: young,
-            remembered: map_size(state.gc_remembered),
+            remembered: map_size(state.gc.remembered),
             next_major_at: swept.gc.major_at
           },
           metadata
@@ -183,7 +183,7 @@ defmodule Lua.VM.GC do
   defp redact_frame(frame), do: frame
 
   defp young_count(%State{gc: gc} = state) do
-    state.table_next_id - state.gc_young_from +
+    state.table_next_id - gc.young_from +
       (map_size(state.upvalue_cells) - map_size(gc.old_cells)) +
       (state.userdata_next_id - gc.userdata_from)
   end
@@ -199,10 +199,10 @@ defmodule Lua.VM.GC do
   end
 
   defp minor(%State{gc: gc} = state, keep) do
-    ctx = context(state, state.gc_young_from, gc.old_cells)
+    ctx = context(state, gc.young_from, gc.old_cells)
 
     remembered =
-      Enum.reduce(state.gc_remembered, [], fn {id, true}, acc ->
+      Enum.reduce(gc.remembered, [], fn {id, true}, acc ->
         table_children(Map.fetch!(state.tables, id), acc)
       end)
 
@@ -212,7 +212,7 @@ defmodule Lua.VM.GC do
       drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}})
 
     dead_tables =
-      for id <- state.gc_young_from..(state.table_next_id - 1)//1, not is_map_key(tables, id), do: id
+      for id <- gc.young_from..(state.table_next_id - 1)//1, not is_map_key(tables, id), do: id
 
     dead_cells =
       for {ref, _} <- state.upvalue_cells,
@@ -228,9 +228,13 @@ defmodule Lua.VM.GC do
       | tables: Map.drop(state.tables, dead_tables),
         upvalue_cells: Map.drop(state.upvalue_cells, dead_cells),
         userdata: Map.drop(state.userdata, dead_userdata),
-        gc_young_from: state.table_next_id,
-        gc_remembered: %{},
-        gc: %{gc | old_cells: Map.merge(gc.old_cells, cell_set(cells)), userdata_from: state.userdata_next_id}
+        gc: %{
+          gc
+          | young_from: state.table_next_id,
+            remembered: %{},
+            old_cells: Map.merge(gc.old_cells, cell_set(cells)),
+            userdata_from: state.userdata_next_id
+        }
     }
   end
 
@@ -243,11 +247,11 @@ defmodule Lua.VM.GC do
       | tables: tables,
         upvalue_cells: cells,
         userdata: userdata,
-        gc_young_from: state.table_next_id,
-        gc_remembered: %{},
         gc: %{
           state.gc
-          | old_cells: cell_set(cells),
+          | young_from: state.table_next_id,
+            remembered: %{},
+            old_cells: cell_set(cells),
             userdata_from: state.userdata_next_id,
             major_at: next_major_at(state.gc, live)
         }
