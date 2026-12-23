@@ -48,7 +48,7 @@ defmodule Lua.VM.DeadlineTest do
     assert Lua.deadline(Lua.set_deadline(lua, :infinity)) == :infinity
   end
 
-  test "to_timeout/1 values are accepted" do
+  test ":timer durations are accepted" do
     lua = Lua.set_deadline(Lua.new(), to_timeout(minute: 1))
     assert Lua.deadline(lua) in 59_000..60_000
   end

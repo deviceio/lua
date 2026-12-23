@@ -1426,7 +1426,7 @@ defmodule Lua do
   `timeout` is a non-negative integer, or `:infinity` to remove the limit (the
   default). Any other value raises `ArgumentError`.
 
-      iex> lua = Lua.new() |> Lua.set_deadline(to_timeout(minute: 1))
+      iex> lua = Lua.new() |> Lua.set_deadline(:timer.minutes(1))
       iex> {[45], _lua} = Lua.eval!(lua, "local s = 0 for i = 1, 9 do s = s + i end return s")
 
   When the time is up, running Lua raises a catchable `"deadline exceeded"`
