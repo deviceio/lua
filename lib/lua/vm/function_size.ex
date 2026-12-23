@@ -124,6 +124,12 @@ defmodule Lua.VM.FunctionSize do
     walk(stack, left - 1, words + 2 + div(bit_size(binary), 64), sizes, excess)
   end
 
+  # A hash reads every digit of a big integer.
+  defp walk([integer | stack], left, words, sizes, excess)
+       when is_integer(integer) and (integer > 0xFFFFFFFFFFFF or integer < -0xFFFFFFFFFFFF) do
+    walk(stack, left - 1, words + 1 + div(:erlang.external_size(integer), 8), sizes, excess)
+  end
+
   defp walk([_leaf | stack], left, words, sizes, excess), do: walk(stack, left - 1, words + 1, sizes, excess)
 
   defp running?(%State{running: running}), do: running

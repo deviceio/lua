@@ -146,6 +146,15 @@ defmodule Lua.VM.FunctionSizeTest do
     end
   end
 
+  test "a big integer counts for its digits" do
+    big = Bitwise.bsl(1, 64_000)
+    {fun, lua} = Lua.encode!(Lua.new(), fn _ -> [big] end)
+
+    assert_raise Lua.RuntimeException, ~r/too many times over/, fn ->
+      Enum.reduce(1..10, {fun, lua}, fn _, {f, lua} -> Lua.encode!(lua, fn _ -> [f, f] end) end)
+    end
+  end
+
   test "a callback over more than can be looked at is refused" do
     shared = Enum.reduce(1..40, :leaf, fn _, term -> {term, term} end)
 
