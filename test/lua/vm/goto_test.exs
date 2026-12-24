@@ -213,5 +213,14 @@ defmodule Lua.VM.GotoTest do
     test "goto into a nested block is rejected" do
       assert_compile_error("goto l; do ::l:: end", "no visible label 'l'")
     end
+
+    test "goto into a sibling block is rejected" do
+      assert_compile_error("do goto l end do ::l:: end", "no visible label 'l'")
+      assert_compile_error("if x then goto l else ::l:: end", "no visible label 'l'")
+    end
+
+    test "a sibling block's label does not stand in for the real target" do
+      assert_compile_error("do goto l end do ::l:: end local y ::l:: return y", "jumps into the scope of local 'y'")
+    end
   end
 end

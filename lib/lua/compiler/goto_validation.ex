@@ -63,17 +63,13 @@ defmodule Lua.Compiler.GotoValidation do
       labels: %{},
       locals: [],
       depth: 0,
+      block_seq: 0,
       block_kind: :block
     }
   end
 
   defp newest_pending(pending) do
-    {name, _seq} =
-      pending
-      |> Enum.map(fn {name, groups} ->
-        {name, Enum.max(Enum.map(groups, fn {_depth, [{seq, _nact} | _]} -> seq end))}
-      end)
-      |> Enum.max_by(fn {_name, seq} -> seq end)
+    {name, _gotos} = Enum.max_by(pending, fn {_name, [{seq, _nact} | _]} -> seq end)
 
     name
   end
@@ -85,10 +81,12 @@ defmodule Lua.Compiler.GotoValidation do
   # ones), keyed by name to `{nact, end?, depth}`; enclosing labels stay
   # visible so a goto can jump backward out to them.
   #
-  # `ctx.pending` holds the forward gotos not yet matched: by name, then in
-  # groups of one block depth each, deepest first, each entry `{seq, nact}`
-  # newest first. A label therefore takes the gotos it can satisfy off the
-  # front without reading the rest. `ctx.seq` orders gotos and block exits.
+  # `ctx.pending` holds the forward gotos not yet matched: by name, each entry
+  # `{seq, nact}`, newest first. `ctx.seq` orders gotos and block exits, and
+  # `ctx.block_seq` is its value on entry to the current block. A label can
+  # satisfy exactly the gotos written inside its block, which are those with
+  # `seq >= ctx.block_seq`: they sit at the front of the list, so it takes them
+  # without reading the rest.
   #
   # A goto that outlives a block has its count clamped to that block's entry
   # level. The clamps are not written into the gotos: `ctx.clamps` records
@@ -107,9 +105,10 @@ defmodule Lua.Compiler.GotoValidation do
     entry_locals = ctx.locals
     entry_labels = ctx.labels
     entry_depth = ctx.depth
+    entry_seq = ctx.block_seq
     entry_kind = ctx.block_kind
 
-    with {:ok, ctx} <- walk(stmts, %{ctx | depth: entry_depth + 1, block_kind: kind}) do
+    with {:ok, ctx} <- walk(stmts, %{ctx | depth: entry_depth + 1, block_seq: ctx.seq, block_kind: kind}) do
       # Gotos still pending when this block ends leave it: their locals go out
       # of scope, so clamp each one's active-local count down to this block's
       # entry level (PUC's `leaveblock` does the same). Without the clamp a
@@ -124,6 +123,7 @@ defmodule Lua.Compiler.GotoValidation do
            locals: entry_locals,
            labels: entry_labels,
            depth: entry_depth,
+           block_seq: entry_seq,
            block_kind: entry_kind
        }}
     end
@@ -189,7 +189,7 @@ defmodule Lua.Compiler.GotoValidation do
       _ ->
         ctx = %{ctx | labels: Map.put(ctx.labels, name, {ctx.nact, end?, ctx.depth})}
 
-        with {:ok, ctx} <- resolve_pending(name, ctx.nact, ctx.depth, end?, ctx) do
+        with {:ok, ctx} <- resolve_pending(name, ctx.nact, end?, ctx) do
           declare_labels(labels, end?, ctx)
         end
     end
@@ -207,11 +207,10 @@ defmodule Lua.Compiler.GotoValidation do
 
       nil ->
         # Forward (or enclosing-but-later) reference: defer. The goto's active
-        # local count and block depth are captured so the local-scope and
+        # local count and position are captured so the local-scope and
         # visibility checks can run when the label appears.
-        groups = Map.get(ctx.pending, name, [])
-        groups = add_pending(groups, ctx.depth, {ctx.seq, ctx.nact})
-        {:ok, %{ctx | pending: Map.put(ctx.pending, name, groups), seq: ctx.seq + 1}}
+        goto = {ctx.seq, ctx.nact}
+        {:ok, %{ctx | pending: Map.update(ctx.pending, name, [goto], &[goto | &1]), seq: ctx.seq + 1}}
     end
   end
 
@@ -285,25 +284,17 @@ defmodule Lua.Compiler.GotoValidation do
     end)
   end
 
-  defp add_pending([{deeper, _} = group | groups], depth, entry) when deeper > depth do
-    [group | add_pending(groups, depth, entry)]
-  end
-
-  defp add_pending([{depth, entries} | groups], depth, entry), do: [{depth, [entry | entries]} | groups]
-  defp add_pending(groups, depth, entry), do: [{depth, [entry]} | groups]
-
-  # When a label at `label_depth` appears, resolve the pending forward gotos it
-  # can satisfy. A label can only be the target of a goto in its own block or a
-  # nested one (`goto_depth >= label_depth`); a goto in an enclosing block
-  # (`goto_depth < label_depth`) cannot jump into this nested block, so it is
-  # left pending to bubble outward. A resolved goto is illegal if it jumps into
-  # the scope of a local: the label sees more active locals than the goto did,
-  # and the label is not at the end of its block.
-  defp resolve_pending(name, label_nact, label_depth, label_end?, ctx) do
+  # When a label appears, resolve the pending forward gotos it can satisfy:
+  # those in its own block or one nested in it. A goto in an enclosing or a
+  # sibling block cannot jump into this one, so it stays pending. A resolved
+  # goto is illegal if it jumps into the scope of a local: the label sees more
+  # active locals than the goto did, and the label is not at the end of its
+  # block.
+  defp resolve_pending(name, label_nact, label_end?, ctx) do
     {matched, rest} =
       ctx.pending
       |> Map.get(name, [])
-      |> Enum.split_while(fn {goto_depth, _entries} -> goto_depth >= label_depth end)
+      |> Enum.split_while(fn {seq, _nact} -> seq >= ctx.block_seq end)
 
     case not label_end? && crossing_goto(matched, label_nact, ctx.clamps) do
       {_seq, goto_nact} ->
@@ -324,9 +315,7 @@ defmodule Lua.Compiler.GotoValidation do
   # The newest of the matched gotos that had fewer locals active than the
   # label has, as `{seq, nact}`, or nil.
   defp crossing_goto(matched, label_nact, clamps) do
-    matched
-    |> Enum.flat_map(fn {_depth, entries} -> entries end)
-    |> Enum.reduce(nil, fn {seq, nact}, newest ->
+    Enum.reduce(matched, nil, fn {seq, nact}, newest ->
       nact = effective_nact(clamps, seq, nact)
 
       if label_nact > nact and (newest == nil or seq > elem(newest, 0)),
