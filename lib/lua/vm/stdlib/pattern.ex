@@ -21,7 +21,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   """
 
   import Bitwise
-  import Lua.VM.Special, only: [is_special: 1]
+  import Lua.VM.Special, only: [is_lua_number: 1]
 
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
@@ -446,8 +446,7 @@ defmodule Lua.VM.Stdlib.Pattern do
     replacement =
       case result do
         result when is_binary(result) -> result
-        result when is_number(result) -> to_string(result)
-        result when is_special(result) -> Value.to_string(result)
+        result when is_lua_number(result) -> Value.to_string(result)
         false -> whole_match
         nil -> whole_match
         other -> raise_invalid_replacement(other, state)
@@ -538,7 +537,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp capture_to_binary(value) when is_binary(value), do: value
   defp capture_to_binary(:unfinished), do: raise(RuntimeError, value: "unfinished capture")
   defp capture_to_binary(value) when is_integer(value), do: Integer.to_string(value)
-  defp capture_to_binary(value), do: to_string(value)
+  defp capture_to_binary(value), do: Value.to_string(value)
 
   # --- Pattern Compiler ---
 

@@ -10,7 +10,7 @@ defmodule Lua.VM.AssertionError do
   # them from the calling Lua source position via
   # `Lua.VM.Executor.current_position/0`.
 
-  import Lua.VM.Special, only: [is_special: 1]
+  import Lua.VM.Special, only: [is_lua_number: 1]
 
   alias Lua.VM.ErrorFormatter
   alias Lua.VM.Value
@@ -77,6 +77,6 @@ defmodule Lua.VM.AssertionError do
 
   defp stringify(nil), do: "nil"
   defp stringify(v) when is_binary(v), do: v
-  defp stringify(v) when is_special(v), do: Value.to_string(v)
+  defp stringify(v) when is_lua_number(v), do: Value.to_string(v)
   defp stringify(v), do: inspect(v)
 end
