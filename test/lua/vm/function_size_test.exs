@@ -496,7 +496,7 @@ defmodule Lua.VM.FunctionSizeTest do
 
       {[printed], used} = reductions(fn -> eval!(lua, "return tostring(callback30)") end)
 
-      assert printed =~ ~r/\Afunction: builtin: 0x[0-9A-F]{14}\z/
+      assert printed =~ ~r/\Afunction: 0x[0-9A-F]{14}\z/
       assert used < @max_reductions
     end
 

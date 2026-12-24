@@ -13,6 +13,8 @@ defmodule Lua.Parser.Error do
   suitable for editors, LSPs, and web frontends.
   """
 
+  alias Lua.VM.Value
+
   @type position :: %{
           line: pos_integer(),
           column: pos_integer(),
@@ -377,7 +379,7 @@ defmodule Lua.Parser.Error do
     case type do
       :keyword -> "'#{value}'"
       :identifier -> "identifier '#{value}'"
-      :number -> "number #{value}"
+      :number -> "number #{Value.to_string(value)}"
       :string -> "string \"#{value}\""
       :operator -> "operator '#{value}'"
       :delimiter -> "'#{value}'"

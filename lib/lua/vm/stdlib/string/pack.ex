@@ -15,7 +15,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
   """
 
   import Bitwise, only: [<<<: 2, &&&: 2]
-  import Lua.VM.Special, only: [is_special: 1]
+  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
@@ -699,9 +699,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
   defp to_float(_, fname), do: raise_runtime("bad argument to '#{fname}' (number expected)")
 
   defp to_string_arg(s, _) when is_binary(s), do: s
-  defp to_string_arg(n, _) when is_integer(n), do: Integer.to_string(n)
-  defp to_string_arg(n, _) when is_float(n), do: Float.to_string(n)
-  defp to_string_arg(n, _) when is_special(n), do: Value.to_string(n)
+  defp to_string_arg(n, _) when is_lua_number(n), do: Value.to_string(n)
   defp to_string_arg(_, fname), do: raise_runtime("bad argument to '#{fname}' (string expected)")
 
   # ---- pos normalization for unpack -------------------------------------

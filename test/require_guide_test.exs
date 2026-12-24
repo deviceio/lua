@@ -33,6 +33,7 @@ defmodule RequireGuideTest do
              "# from a directory",
              "# preload",
              "# loaded",
+             "# searcher",
              "# loader",
              "# use the loader",
              "# vendored",
@@ -54,6 +55,18 @@ defmodule RequireGuideTest do
 
   test "puts an Elixir library in package.loaded" do
     assert run("loaded").shouted == "HI"
+  end
+
+  test "looks modules up with a searcher" do
+    binding = run("searcher")
+    assert binding.message == "hello Ada"
+
+    lua = Lua.new(sandbox: Lua.Sandbox.allow("require"))
+    lua = Lua.set!(lua, ["find_module"], binding.find_module)
+    code = "table.insert(package.searchers, find_module) return pcall(require, 'nope')"
+
+    assert {[false, message], _} = Lua.eval!(lua, code)
+    assert message =~ "no module 'nope' in the store"
   end
 
   test "uses the loader" do
@@ -120,16 +133,20 @@ defmodule RequireGuideTest do
       %{lua: Lua.new(sandbox: Lua.Sandbox.allow("require"))}
     end
 
-    test "searchers, searchpath, cpath, loadlib and config are absent", %{lua: lua} do
-      code =
-        "return package.searchers, package.loaders, package.searchpath, package.cpath, package.loadlib, package.config"
+    test "loaders, searchpath, cpath and loadlib are absent", %{lua: lua} do
+      code = "return package.loaders, package.searchpath, package.cpath, package.loadlib"
 
-      assert {[nil, nil, nil, nil, nil, nil], _} = Lua.eval!(lua, code)
+      assert {[nil, nil, nil, nil], _} = Lua.eval!(lua, code)
     end
 
-    test "assigned searchers and __index loaders are ignored", %{lua: lua} do
+    test "searchers and config are there", %{lua: lua} do
+      code = "return #package.searchers, package.config"
+
+      assert {[2, "/\n;\n?\n!\n-\n"], _} = Lua.eval!(lua, code)
+    end
+
+    test "__index loaders are ignored", %{lua: lua} do
       for setup <- [
-            "package.searchers = { function() return function() return 1 end end }",
             "setmetatable(package.preload, { __index = function() return function() return 1 end end })",
             "setmetatable(package.loaded, { __index = function() return 1 end })"
           ] do
@@ -181,11 +198,10 @@ defmodule RequireGuideTest do
     assert run("loadstring").answer == 42
   end
 
-  test "sets the globals Penlight reads at load time", %{tmp_dir: dir} do
+  test "loads Penlight without shims", %{tmp_dir: dir} do
     write!(dir, "pl/List.lua", """
-    assert(tostring(assert):match('builtin'))
+    assert(not tostring(assert):match('builtin'))
     assert(package.config:sub(1, 1) == '/')
-    assert(loadstring('local goto = 1') == nil)
 
     return function(t)
       return { sorted = function() table.sort(t) return { concat = function(_, sep) return table.concat(t, sep) end } end }

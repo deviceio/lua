@@ -2,54 +2,41 @@
 
 This is the strategic overview. For per-PR detail, see [`.agents/plans/`](.agents/plans).
 
-## Status: 2026-07-05
+## Status: 2026-12-23
 
-- **Version**: `1.0.0-rc.3` shipped (rc.0–rc.3 all released); `1.0.0`
-  final is pending the release cut.
-- **Lua 5.3 official suite**: 20/29 files passing. 9 fully clean
-  (`api`, `bitwise`, `code`, `locals`, `nextvar`, `simple_test`, `tpack`,
-  `utf8`, `vararg`) plus 11 passing with documented skip-ranges (`all`,
-  `calls`, `constructs`, `events`, `gc`, `goto`, `literals`, `math`,
-  `pm`, `sort`, `strings`). The remaining 9 are the documented
-  exclusions: 5 whole-file skips (`big`, `closure` — perf-bound, revisit
-  in 1.0.x; `coroutine`, `db` — capability non-goals; `errors` — PUC
-  error-wording divergence) plus 4 deliberate non-goals (`main`, `files`,
-  `attrib`, `verybig` — filesystem/subprocess). `strings`, `sort`, and
-  `math` were promoted in #368.
-- **Current focus**: closing the `1.0.0` release gates in
-  [`A13`](.agents/plans/A13-release-rc1.md) — the suite gate is **MET**
-  (20/29 passing with 9 documented exclusions), and the one-time
-  perf-gate check is satisfied (fib already at 1.03–1.11× Luerl after
-  #324/#360). Remaining work is the release-cut and docs true-up.
+- **Version**: `1.1.0` is the latest release. It put size limits on by
+  default, made the instruction and call-depth limits count work that used to
+  be free, and brought many behaviours in line with PUC-Lua 5.3.
+- **On `main`, not yet released**: a host-set deadline for running scripts, a
+  generational garbage collector that runs between host calls
+  (`Lua.new(gc: :auto)`, `Lua.gc/2`), `Lua.Sandbox` for choosing what scripts
+  can call, and infinity and NaN as `:inf`, `:neg_inf` and `:nan`.
+- **Lua 5.3 official suite**: 20 of the 29 files pass, some with documented
+  line ranges skipped (`test/lua53_skips.exs`, `mix lua.suite --status`). The
+  other 9 are 5 files skipped whole (`big`, `closure`, `coroutine`, `db`,
+  `errors`) and 4 deliberate non-goals (`main`, `files`, `attrib`, `verybig`).
 
-## Release sequencing (decided 2026-06-15)
+## Releases
 
-The 1.0.0 milestone is deliberately **lean**: its sole job is to freeze
-the public API around the completed Luerl → Elixir-native rewrite. We do
-not add new public surface in the release that freezes the surface.
+- **1.0.0** froze the public API around the completed Luerl to Elixir-native
+  rewrite.
+- **1.1.0** was the safety and conformance release described above. It did not
+  include `Lua.Encoder` or a virtual filesystem, both once expected in it.
+- [`CHANGELOG.md`](CHANGELOG.md) is the record of what each release holds.
 
-- **1.0.0** — stabilize the rewrite. Suite + perf + docs gates only. The
-  rewrite already meets or beats Luerl where it counts (native VM,
-  structured errors, `parse_structured/1`, `:max_instructions`, O(1)
-  `#t`/`pairs`); the dimensions we trail (coroutines, full `io`,
-  weak tables and `__gc`) are documented deliberate non-goals, not gaps. Four
-  milestone issues were already satisfied by rc.3 and closed (#77, #89,
-  #92, and #87, the latter moot post-Luerl).
-- **1.1.0** — additive DX + virtualization plumbing on the frozen API:
-  the `Lua.Encoder` protocol + `deflua` auto-marshalling (#341), and the
-  VFS plumbing that routes `os`/`require` IO through an in-memory virtual
-  filesystem (#297, PR #302) **with the deny-list unchanged**. All
-  additive → minor bump.
-- **2.0.0** — full virtualization: flip the sandbox default so `os`/`io`
-  operate against the VFS and nothing reaches the host. This changes
-  observable behaviour (today's sandbox refusals become successes), so it
-  is an honest major bump, built on 1.1's plumbing as a config-flip rather
-  than a rewrite.
+## Planned, not scheduled
 
-Rationale: bundling a brand-new public protocol (`Lua.Encoder`) into the
-API freeze would commit us to it before it is battle-tested; de-sandboxing
-is a major-version event by nature, so doing it as 2.0 soon after 1.0 is
-SemVer working as intended, not a delay.
+None of these has a release or a date.
+
+- **Virtual filesystem**: route the IO behind `os` and `require` through an
+  in-memory filesystem (#297). Opening `os` and `io` to scripts by default
+  against it would change observable behaviour, so that step needs a major
+  release.
+- **Garbage collection during an evaluation**: today the collector runs only
+  between host calls, so a single long evaluation still grows until it returns
+  (#429).
+- **`Lua.Encoder`**: a protocol for encoding and decoding Elixir values, with
+  auto-marshalling in `deflua` (#341).
 
 ## Done
 
@@ -80,48 +67,14 @@ The new Elixir-native VM (replacing Luerl) is built up through:
     `LUA_BENCH_MODE` (PR #230). 17 min → 80 s for the full suite in
     quick mode; full mode preserved for publishable numbers.
 
-## In flight: Direction A — Suite Triage (milestone `1.0.0`)
+## Direction A: suite triage (shipped in `1.0.0`)
 
-**Goal**: push the official Lua 5.3 test suite from 6/29 to a healthier
-pass rate, without regressing unit tests, then cut `1.0.0-rc.1`.
+The official Lua 5.3 test suite was brought from 6 of 29 files passing to the
+state described under Status. Per-PR plans are in
+[`.agents/plans/A*.md`](.agents/plans). What is still skipped, and why, is
+recorded line by line in `test/lua53_skips.exs`.
 
-The version jump from `0.4` to `1.0` reflects the magnitude of the VM
-rewrite (Luerl is no longer a runtime dependency) and a commitment to
-public API stability. Cutting an `rc` first leaves room to catch
-regressions before locking 1.0 final.
-
-Per-PR plans live in [`.agents/plans/A*.md`](.agents/plans). Issues track them
-under the [`0.5.0` milestone](https://github.com/deviceio/lua/milestone/1).
-
-### High-leverage fixes (one bug → many files)
-
-- ~~**A0**: 64-bit integer overflow wrapping for arithmetic and bitwise ops
-  (Lua 5.3 §3.4.1; deliberate divergence from Luerl bignum semantics).~~
-  Shipped in PR #177.
-- ~~**A1**: Empty/missing-key table reads return `nil` (unblocks ~6 files).~~
-  In review in PR #179.
-- ~~**A2**: Long-string `[[ … ]]` lexer handles embedded `]` and level brackets `[==[`.~~
-  In review in PR #180.
-- ~~**A3**: Comment tokens leak past lexer in `calls.lua`.~~
-  In review in PR #182.
-- **A4**: Pre-load Lua stdlibs into `package.loaded` so `require"io"` resolves.
-
-### Per-file assertions (one PR each, ≤ ½ day)
-
-- **A5–A9**: `bitwise`, `locals`, `nextvar`, `events`, `pm`.
-
-### Investigations
-
-- **A10**: Timeouts in `big.lua`, `closure.lua`, `utf8.lua`.
-
-### Polish
-
-- ~~**A11**: Clear in-source TODOs (`compiler.ex:34`, `compiler_exception.ex:27`,
-  `stdlib.ex:412`).~~ Shipped in PR #194.
-- **A12**: README and CHANGELOG for 1.0.0-rc.1.
-- **A13**: Cut `1.0.0-rc.1` (blocked on the rest).
-
-## Direction B — Performance (`1.0.x`)
+## Direction B — Performance
 
 Several B-direction wins landed early on (PRs #153–#156, #223). The
 B4–B8 sweep in May 2026 then attempted four larger architectural
@@ -196,27 +149,16 @@ ephemeral plan files.
   of every workload's profile and the BEAM gives us no way around
   that without going outside the VM (NIFs, ETS, persistent_term).
 
-### Remaining lever: B5 — Compile prototypes to Erlang functions
+### B5: from generated Erlang to a dispatcher
 
-B5 is the architectural lever for serious throughput: translate each
-`%Lua.Compiler.Prototype{}` to an Erlang function body and call
-`:compile.forms/2`, letting the BEAM JIT (BEAMASM on OTP 25+)
-natively optimize the hot path. Plan stretch: fib parity with Luerl
-(±5%). Plan:
-[`.agents/plans/B5-compile-prototypes-to-erlang.md`](.agents/plans/B5-compile-prototypes-to-erlang.md).
-
-B4's deferral does not block B5: the `Lua.Compiler.Linearize`
-implementation from B4 can be reintroduced as a compile-time
-preparation step (feeding B5's codegen flat bytecode) without
-touching the runtime executor.
-
-B5 is larger than B4 — full Erlang-AST codegen, module compile / load
-/ purge lifecycle, fallback path for opcodes not yet translated. The
-plan acknowledges that landing the framework is itself a
-multi-month effort. Default position until a clear motivating
-workload appears: **paused, with the implementation findings above
-documenting why incremental dispatch-shape work is unlikely to move
-the needle**.
+The first B5 translated each prototype to an Erlang module with
+`:compile.forms/2`. It was faster, and it was dropped: every compile created a
+module and an atom that the BEAM cannot safely reclaim. Its replacement,
+[`B5-dispatcher-and-bytecode`](.agents/plans/B5-dispatcher-and-bytecode.md),
+encodes a prototype as data (`Lua.Compiler.Bytecode`) and runs it with one
+hand-written module (`Lua.VM.Dispatcher`), with no code generated at runtime.
+It shipped in `1.0.0`; prototypes that use an instruction it does not cover run
+on the interpreter.
 
 ## Deferred (intentional, not in 1.0)
 
@@ -247,8 +189,6 @@ Other deferrals in this milestone:
   `Lua.gc/2`); it treats weak tables as strong and never runs finalizers.
 - **Full debug library** (`db.lua`).
 - **C-stack tests** (`cstack.lua`).
-- **Backward `goto` and goto-out-of-conditional** (3 skipped unit tests in
-  `test/lua/compiler/integration_test.exs`).
 
 ## Glossary
 
@@ -261,5 +201,5 @@ Other deferrals in this milestone:
 
 - The agent updates the **Status** section above on each merged PR via the
   `ship-a-plan` skill.
-- The human (Dave) updates the **In flight / Next / Deferred** sections on Mondays
-  or whenever strategy shifts.
+- The human (Dave) updates the **Releases / Planned / Deferred** sections on
+  Mondays or whenever strategy shifts.

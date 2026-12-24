@@ -10,6 +10,7 @@ defmodule Lua.VM.Value do
   import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.Numeral
+  alias Lua.VM.FloatFormat
   alias Lua.VM.FunctionSize
   alias Lua.VM.GC
   alias Lua.VM.Limits
@@ -52,14 +53,7 @@ defmodule Lua.VM.Value do
   def to_string(false), do: "false"
   def to_string(v) when is_integer(v), do: Integer.to_string(v)
 
-  def to_string(v) when is_float(v) do
-    # Lua displays floats with at least one decimal place
-    if v == Float.floor(v) and abs(v) < 1.0e15 do
-      :erlang.float_to_binary(v, decimals: 1)
-    else
-      Float.to_string(v)
-    end
-  end
+  def to_string(v) when is_float(v), do: FloatFormat.to_lua(v)
 
   def to_string(:inf), do: "inf"
   def to_string(:neg_inf), do: "-inf"
@@ -80,7 +74,7 @@ defmodule Lua.VM.Value do
   # only deep inside can share.
   def to_string({:native_func, fun} = f) do
     id = if FunctionSize.quick_to_hash?(fun), do: :erlang.phash2(f), else: GC.function_mark(fun)
-    "function: builtin: 0x#{address(id)}"
+    "function: 0x#{address(id)}"
   end
 
   def to_string(other), do: inspect(other)

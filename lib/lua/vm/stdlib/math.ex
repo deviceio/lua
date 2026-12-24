@@ -316,16 +316,13 @@ defmodule Lua.VM.Stdlib.Math do
   # toward zero (truncated division). Per Lua 5.3 §6.7:
   #
   #   * If both x and y are integers, the result is an integer.
-  #   * Otherwise the result is a float computed via C's fmod (matching
-  #     `:math.fmod/2`).
+  #   * Otherwise the result is a float, as C's fmod gives it (see
+  #     `float_fmod/2`).
   #   * For two integers, y == 0 raises "bad argument #2 ... (zero)".
   #   * The integer case y == -1 short-circuits to 0 to avoid overflow on
   #     `mininteger / -1` (matching the C implementation in lmathlib.c).
   #
-  # Note: Lua 5.3 defines `math.fmod(x, 0.0)` as NaN for floats. The BEAM has
-  # no NaN value, so we raise instead — consistent with the rest of this VM,
-  # which raises on `0.0 / 0.0` and similar (see safe_divide/2 in
-  # Lua.VM.Executor).
+  # A float remainder by zero, or of an infinity, is NaN (the atom `:nan`).
   defp math_fmod([x, y], _state) when is_integer(x) and is_integer(y) and y == 0 do
     raise ArgumentError,
       function_name: "math.fmod",

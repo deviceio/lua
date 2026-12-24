@@ -21,7 +21,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   """
 
   import Bitwise
-  import Lua.VM.Special, only: [is_special: 1]
+  import Lua.VM.Special, only: [is_lua_number: 1]
 
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
@@ -29,8 +29,6 @@ defmodule Lua.VM.Stdlib.Pattern do
   alias Lua.VM.Stdlib.Util
   alias Lua.VM.Value
 
-  # A matcher step and a byte of the result are each one unit of work.
-  @steps_per_instruction Limits.work_per_instruction()
   # PUC-Lua's MAXCCALLS and LUA_MAXCAPTURES.
   @max_match_depth 200
   @max_captures 32
@@ -446,8 +444,7 @@ defmodule Lua.VM.Stdlib.Pattern do
     replacement =
       case result do
         result when is_binary(result) -> result
-        result when is_number(result) -> to_string(result)
-        result when is_special(result) -> Value.to_string(result)
+        result when is_lua_number(result) -> Value.to_string(result)
         false -> whole_match
         nil -> whole_match
         other -> raise_invalid_replacement(other, state)
@@ -538,7 +535,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp capture_to_binary(value) when is_binary(value), do: value
   defp capture_to_binary(:unfinished), do: raise(RuntimeError, value: "unfinished capture")
   defp capture_to_binary(value) when is_integer(value), do: Integer.to_string(value)
-  defp capture_to_binary(value), do: to_string(value)
+  defp capture_to_binary(value), do: Value.to_string(value)
 
   # --- Pattern Compiler ---
 
@@ -1028,22 +1025,23 @@ defmodule Lua.VM.Stdlib.Pattern do
   #
   # Fuel is the steps left before the tally reaches `max_instructions`, so it
   # alone determines the tally to charge back.
+  # A matcher step and a byte of the result are each one unit of work.
 
   defp available_fuel(%State{max_instructions: max, instruction_count: tally}) when is_integer(max) do
-    (max - 1 - tally) * @steps_per_instruction
+    (max - 1 - tally) * Limits.work_per_instruction()
   end
 
   defp available_fuel(_state), do: @unbounded_fuel
 
   defp store_fuel(%State{max_instructions: max} = state, fuel) when is_integer(max) do
-    %{state | instruction_count: max - 1 - div(fuel, @steps_per_instruction)}
+    %{state | instruction_count: max - 1 - div(fuel, Limits.work_per_instruction())}
   end
 
   defp store_fuel(state, _fuel), do: state
 
   # `store_fuel/2` kept whole instructions only; the lent remainder comes back.
   defp fuel_after_callback(%State{max_instructions: max} = state, lent_fuel) when is_integer(max) do
-    available_fuel(state) + rem(lent_fuel, @steps_per_instruction)
+    available_fuel(state) + rem(lent_fuel, Limits.work_per_instruction())
   end
 
   defp fuel_after_callback(_state, lent_fuel), do: lent_fuel

@@ -29,10 +29,6 @@ defmodule Lua.VM.Dispatcher do
   alias Lua.VM.State
   alias Lua.VM.Table
 
-  # Mirror of the interpreter's concat ceiling, inlined as a compile-time
-  # constant so the binary-binary fast path stays a single comparison. See
-  # `Lua.VM.Executor.concat_checked/2` for the rationale.
-
   # Opcode tags. These must stay in lockstep with `Lua.Compiler.Bytecode`.
   # The module-attribute form lets each case branch match a constant
   # integer, which the BEAM collapses to a jump table.

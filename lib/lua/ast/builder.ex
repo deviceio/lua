@@ -23,6 +23,15 @@ defmodule Lua.AST.Builder do
       func_decl("add", ["a", "b"], [
         return_stmt([binop(:add, var("a"), var("b"))])
       ])
+
+  ## Names
+
+  Variables, locals, parameters, loop variables, function names, method names
+  and labels must be Lua names: ASCII letters, digits and underscores, not
+  starting with a digit, and not a reserved word. Anything else raises
+  `ArgumentError`, as no Lua source could spell it. A table field is a key
+  rather than a name, so `property/3` takes any string; use `index/3` with
+  `string/2` when the printed source must be valid for a key that is not a name.
   """
 
   alias Lua.AST.Block
@@ -30,6 +39,7 @@ defmodule Lua.AST.Builder do
   alias Lua.AST.Expr
   alias Lua.AST.Meta
   alias Lua.AST.Statement
+  alias Lua.Lexer
 
   # Chunk and Block
 
@@ -92,7 +102,7 @@ defmodule Lua.AST.Builder do
 
   @doc "Creates a variable reference"
   @spec var(String.t(), Meta.t() | nil) :: Expr.Var.t()
-  def var(name, meta \\ nil), do: %Expr.Var{name: name, meta: meta}
+  def var(name, meta \\ nil), do: %Expr.Var{name: name!(name, "var"), meta: meta}
 
   @doc """
   Creates a property access (obj.prop)
@@ -244,7 +254,7 @@ defmodule Lua.AST.Builder do
   def method_call(object, method, args, meta \\ nil) do
     %Expr.MethodCall{
       object: object,
-      method: method,
+      method: name!(method, "method_call"),
       args: args,
       meta: meta
     }
@@ -267,12 +277,7 @@ defmodule Lua.AST.Builder do
   """
   @spec function_expr([String.t()], [Statement.t()], keyword()) :: Expr.Function.t()
   def function_expr(params, body_stmts, opts \\ []) do
-    params_with_vararg =
-      if Keyword.get(opts, :vararg, false) do
-        params ++ [:vararg]
-      else
-        params
-      end
+    params_with_vararg = params!(params, opts, "function_expr")
 
     %Expr.Function{
       params: params_with_vararg,
@@ -320,7 +325,7 @@ defmodule Lua.AST.Builder do
   @spec local([String.t()], [Expr.t()], Meta.t() | nil) :: Statement.Local.t()
   def local(names, values \\ [], meta \\ nil) do
     %Statement.Local{
-      names: names,
+      names: names!(names, "local"),
       values: values,
       meta: meta
     }
@@ -339,15 +344,10 @@ defmodule Lua.AST.Builder do
   @spec local_func(String.t(), [String.t()], [Statement.t()], keyword()) ::
           Statement.LocalFunc.t()
   def local_func(name, params, body_stmts, opts \\ []) do
-    params_with_vararg =
-      if Keyword.get(opts, :vararg, false) do
-        params ++ [:vararg]
-      else
-        params
-      end
+    params_with_vararg = params!(params, opts, "local_func")
 
     %Statement.LocalFunc{
-      name: name,
+      name: name!(name, "local_func"),
       params: params_with_vararg,
       body: block(body_stmts),
       meta: Keyword.get(opts, :meta)
@@ -356,6 +356,10 @@ defmodule Lua.AST.Builder do
 
   @doc """
   Creates a function declaration.
+
+  `name` is a path, as a list (`["math", "add"]`) or a dotted string
+  (`"math.add"`). With `is_method: true` its last part is the method name, so it
+  needs at least two parts.
 
   ## Examples
 
@@ -370,16 +374,9 @@ defmodule Lua.AST.Builder do
   @spec func_decl(String.t() | [String.t()], [String.t()], [Statement.t()], keyword()) ::
           Statement.FuncDecl.t()
   def func_decl(name, params, body_stmts, opts \\ []) do
-    name_parts = if is_binary(name), do: [name], else: name
-
-    params_with_vararg =
-      if Keyword.get(opts, :vararg, false) do
-        params ++ [:vararg]
-      else
-        params
-      end
-
     is_method = Keyword.get(opts, :is_method, false)
+    name_parts = func_name!(name, is_method)
+    params_with_vararg = params!(params, opts, "func_decl")
 
     %Statement.FuncDecl{
       name: name_parts,
@@ -492,7 +489,7 @@ defmodule Lua.AST.Builder do
           Statement.ForNum.t()
   def for_num(var_name, start, limit, body_stmts, opts \\ []) do
     %Statement.ForNum{
-      var: var_name,
+      var: name!(var_name, "for_num"),
       start: start,
       limit: limit,
       step: Keyword.get(opts, :step),
@@ -516,7 +513,7 @@ defmodule Lua.AST.Builder do
   @spec for_in([String.t()], [Expr.t()], [Statement.t()], Meta.t() | nil) :: Statement.ForIn.t()
   def for_in(vars, iterators, body_stmts, meta \\ nil) do
     %Statement.ForIn{
-      vars: vars,
+      vars: names!(vars, "for_in"),
       iterators: iterators,
       body: block(body_stmts),
       meta: meta
@@ -570,9 +567,50 @@ defmodule Lua.AST.Builder do
 
   @doc "Creates a goto statement"
   @spec goto_stmt(String.t(), Meta.t() | nil) :: Statement.Goto.t()
-  def goto_stmt(label, meta \\ nil), do: %Statement.Goto{label: label, meta: meta}
+  def goto_stmt(label, meta \\ nil), do: %Statement.Goto{label: name!(label, "goto_stmt"), meta: meta}
 
   @doc "Creates a label"
   @spec label(String.t(), Meta.t() | nil) :: Statement.Label.t()
-  def label(name, meta \\ nil), do: %Statement.Label{name: name, meta: meta}
+  def label(name, meta \\ nil), do: %Statement.Label{name: name!(name, "label"), meta: meta}
+
+  # Names
+
+  defp name!(name, builder) do
+    if Lexer.name?(name) do
+      name
+    else
+      raise ArgumentError,
+            "Lua.AST.Builder.#{builder}: #{inspect(name)} is not a Lua name (ASCII letters, " <>
+              "digits and underscores, not starting with a digit, and not a reserved word)"
+    end
+  end
+
+  defp names!(names, builder), do: Enum.map(names, &name!(&1, builder))
+
+  defp params!(params, opts, builder) do
+    params =
+      Enum.map(params, fn
+        :vararg -> :vararg
+        name -> name!(name, builder)
+      end)
+
+    if Keyword.get(opts, :vararg, false), do: params ++ [:vararg], else: params
+  end
+
+  # A dotted string is the path it prints as, so it compiles to the same function.
+  defp func_name!(name, is_method) when is_binary(name), do: func_name!(String.split(name, "."), is_method)
+
+  defp func_name!([_ | _] = parts, is_method) do
+    if is_method and match?([_], parts) do
+      raise ArgumentError,
+            "Lua.AST.Builder.func_decl: a method needs a table and a method name, " <>
+              ~s|such as ["obj", "method"], got: #{inspect(parts)}|
+    end
+
+    names!(parts, "func_decl")
+  end
+
+  defp func_name!(parts, _is_method) do
+    raise ArgumentError, "Lua.AST.Builder.func_decl: expected a name or a list of names, got: #{inspect(parts)}"
+  end
 end
