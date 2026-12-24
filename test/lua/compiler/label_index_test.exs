@@ -18,7 +18,7 @@ defmodule Lua.Compiler.LabelIndexTest do
       LabelIndex.new([
         {"a", [], 2, :outer},
         {"a", [1], 4, :enclosing},
-        {"a", [1, 2], 6, :nested},
+        {"a", [2, 1], 6, :nested},
         {"a", [3], 8, :sibling}
       ])
 

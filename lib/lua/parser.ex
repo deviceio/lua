@@ -462,7 +462,7 @@ defmodule Lua.Parser do
 
         case expect(rest, :identifier) do
           {:ok, {_, var, _}, rest2} ->
-            parse_generic_for(vars ++ [var], rest2, start_pos)
+            parse_generic_for([var | vars], rest2, start_pos)
 
           {:error, reason} ->
             {:error, reason}
@@ -477,7 +477,7 @@ defmodule Lua.Parser do
              {:ok, _, rest5} <- expect(rest4, :keyword, :end) do
           {:ok,
            %Statement.ForIn{
-             vars: vars,
+             vars: Enum.reverse(vars),
              iterators: iterators,
              body: body,
              meta: Meta.new(start_pos)
@@ -529,7 +529,7 @@ defmodule Lua.Parser do
 
         case expect(rest, :identifier) do
           {:ok, {_, name, _}, rest2} ->
-            parse_function_name_rest(names ++ [name], rest2)
+            parse_function_name_rest([name | names], rest2)
 
           {:error, reason} ->
             {:error, reason}
@@ -540,14 +540,14 @@ defmodule Lua.Parser do
 
         case expect(rest, :identifier) do
           {:ok, {_, name, _}, rest2} ->
-            {:ok, names ++ [name], true, rest2}
+            {:ok, Enum.reverse([name | names]), true, rest2}
 
           {:error, reason} ->
             {:error, reason}
         end
 
       _ ->
-        {:ok, names, false, tokens}
+        {:ok, Enum.reverse(names), false, tokens}
     end
   end
 
@@ -639,10 +639,10 @@ defmodule Lua.Parser do
       {:ok, expr, rest2} ->
         case peek(rest2) do
           {:delimiter, :comma, _} ->
-            parse_assignment_targets(targets ++ [expr], rest2)
+            parse_assignment_targets([expr | targets], rest2)
 
           {:operator, :assign, _} ->
-            parse_assignment(targets ++ [expr], rest2)
+            parse_assignment(Enum.reverse(targets, [expr]), rest2)
 
           _ ->
             unexpected_token_error(rest2, "Expected '=' or ',' in assignment")
@@ -718,14 +718,14 @@ defmodule Lua.Parser do
 
         case expect(rest, :identifier) do
           {:ok, {_, name, _}, rest2} ->
-            parse_name_list_rest(names ++ [name], rest2)
+            parse_name_list_rest([name | names], rest2)
 
           {:error, reason} ->
             {:error, reason}
         end
 
       _ ->
-        {:ok, names, tokens}
+        {:ok, Enum.reverse(names), tokens}
     end
   end
 

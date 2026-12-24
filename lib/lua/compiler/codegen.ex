@@ -33,7 +33,7 @@ defmodule Lua.Compiler.Codegen do
 
     # Plan A16: chunk-level `_ENV` is bound at register 0. Emit a `load_env`
     # at the very start so it holds `_G` before user code runs.
-    instructions = [Instruction.load_env(0) | body_instructions]
+    instructions = [Instruction.load_env(0) | flatten(body_instructions)]
 
     # Compute line range from block statements
     lines = compute_line_range(block)
@@ -85,15 +85,16 @@ defmodule Lua.Compiler.Codegen do
         {[new_instructions, line_instr | chunks], ctx}
       end)
 
-    {concat_chunks(chunks), ctx}
+    {Enum.reverse(chunks), ctx}
   end
 
-  # Instructions collected a chunk at a time, newest first. Appending each
-  # chunk to the ones before it instead copies them all again every time, so a
-  # long block or table constructor would cost the square of its length.
-  # `:lists.append/1` shares the last chunk rather than copying it, which keeps
-  # a block that ends in a nested block from copying the whole body per level.
-  defp concat_chunks(chunks), do: chunks |> Enum.reverse() |> :lists.append()
+  # While a statement or expression is being generated its instructions are a
+  # nested list: `[prefix, instruction]` costs the same however long `prefix`
+  # is, where `prefix ++ [instruction]` copies it, and code that grows that way
+  # costs the square of its length. A list is flattened once, where it becomes
+  # the body of an instruction or a prototype. `List.flatten/1` does not look
+  # inside tuples, so the bodies already nested in it are not walked again.
+  defp flatten(instructions), do: List.flatten(instructions)
 
   # Capture the current `ctx.next_reg` as a peak before a downward reset.
   # Each `gen_expr` site that lowers `next_reg` (typically after a callee
@@ -251,7 +252,7 @@ defmodule Lua.Compiler.Codegen do
       [value] ->
         # return single value
         {value_instructions, result_reg, ctx} = gen_expr(value, ctx)
-        {value_instructions ++ [Instruction.return_instr(result_reg, 1)], ctx}
+        {[value_instructions, Instruction.return_instr(result_reg, 1)], ctx}
 
       [_, _ | _] = multiple ->
         # Check if last value is vararg - needs special handling
@@ -279,7 +280,7 @@ defmodule Lua.Compiler.Codegen do
                     [Instruction.move(target_reg, value_reg)]
                   end
 
-                {instructions ++ value_instructions ++ move, ctx}
+                {[instructions, value_instructions, move], ctx}
               end)
 
             # Load all varargs starting after the init values
@@ -288,7 +289,7 @@ defmodule Lua.Compiler.Codegen do
 
             # Return with negative count: -(init_count + 1) to encode fixed + variable
             init_count = length(init_values)
-            {init_instructions ++ [vararg_instruction, Instruction.return_instr(base_reg, -(init_count + 1))], ctx}
+            {[init_instructions, vararg_instruction, Instruction.return_instr(base_reg, -(init_count + 1))], ctx}
 
           call_expr when is_struct(call_expr, Expr.Call) or is_struct(call_expr, Expr.MethodCall) ->
             # return a, b, f() - load a,b then expand all results of f()
@@ -310,7 +311,7 @@ defmodule Lua.Compiler.Codegen do
                     [Instruction.move(target_reg, value_reg)]
                   end
 
-                {instructions ++ value_instructions ++ move, ctx}
+                {[instructions, value_instructions, move], ctx}
               end)
 
             # Compile the tail call
@@ -319,9 +320,8 @@ defmodule Lua.Compiler.Codegen do
             call_instructions = patch_call_result_count(call_instructions, -2)
 
             # Return with {:multi_return, fixed_count} to indicate fixed + expanded results
-            {init_instructions ++
-               call_instructions ++
-               [Instruction.return_instr(base_reg, {:multi_return, fixed_count})], ctx}
+            {[init_instructions, call_instructions, Instruction.return_instr(base_reg, {:multi_return, fixed_count})],
+             ctx}
 
           _ ->
             # Normal multi-value return
@@ -343,10 +343,10 @@ defmodule Lua.Compiler.Codegen do
                     [Instruction.move(target_reg, value_reg)]
                   end
 
-                {instructions ++ value_instructions ++ move, ctx}
+                {[instructions, value_instructions, move], ctx}
               end)
 
-            {all_instructions ++ [Instruction.return_instr(base_reg, length(multiple))], ctx}
+            {[all_instructions, Instruction.return_instr(base_reg, length(multiple))], ctx}
         end
     end
   end
@@ -358,7 +358,7 @@ defmodule Lua.Compiler.Codegen do
 
         {store_instructions, ctx} = gen_assign_target(target, value_reg, ctx)
 
-        {value_instructions ++ store_instructions, ctx}
+        {[value_instructions, store_instructions], ctx}
 
       _ ->
         # Multi-assignment: a, b, c = x, y, z
@@ -385,8 +385,11 @@ defmodule Lua.Compiler.Codegen do
         {init_instructions, init_regs, ctx} =
           Enum.reduce(init_values, {[], [], ctx}, fn value, {instructions, regs, ctx} ->
             {value_instructions, value_reg, ctx} = gen_expr(value, ctx)
-            {instructions ++ value_instructions, regs ++ [value_reg], ctx}
+            {[instructions, value_instructions], [value_reg | regs], ctx}
           end)
+
+        init_regs = Enum.reverse(init_regs)
+        init_count = length(init_regs)
 
         # If last value is a call or vararg, expand multiple returns
         {multi_instructions, multi_base, ctx} =
@@ -395,18 +398,7 @@ defmodule Lua.Compiler.Codegen do
               needed = num_targets - length(init_values)
               {call_instr, call_reg, ctx} = gen_expr(last_value, ctx)
 
-              call_instr =
-                case List.last(call_instr) do
-                  {:call, cb, arg_count, _result_count, hint} ->
-                    List.replace_at(
-                      call_instr,
-                      length(call_instr) - 1,
-                      {:call, cb, arg_count, max(needed, 1), hint}
-                    )
-
-                  _ ->
-                    call_instr
-                end
+              call_instr = patch_call_result_count(call_instr, max(needed, 1))
 
               # Reserve register slots for all of the call's expanded
               # results so subsequent temp-register allocations (e.g.
@@ -429,20 +421,15 @@ defmodule Lua.Compiler.Codegen do
 
         # Build the list of value registers for each target
         value_regs =
-          Enum.map(0..(num_targets - 1), fn i ->
-            cond do
-              i < length(init_regs) ->
-                Enum.at(init_regs, i)
-
-              last_kind != :none ->
-                # Value comes from the multi-return call or vararg
-                multi_offset = i - length(init_regs)
-                multi_base + multi_offset
-
-              true ->
-                nil
-            end
-          end)
+          if num_targets <= init_count do
+            Enum.take(init_regs, num_targets)
+          else
+            init_regs ++
+              Enum.map(init_count..(num_targets - 1), fn i ->
+                # Value comes from the multi-return call or vararg, if any
+                if last_kind != :none, do: multi_base + i - init_count
+              end)
+          end
 
         {copy_instructions, value_regs, ctx} = copy_overwritten_values(targets, value_regs, ctx)
 
@@ -451,26 +438,22 @@ defmodule Lua.Compiler.Codegen do
         # Generate assignment instructions for each target
         {assign_instructions, ctx} =
           targets
-          |> Enum.with_index()
-          |> Enum.reduce({[], ctx}, fn {target, i}, {instructions, ctx} ->
-            value_reg = Enum.at(value_regs, i)
-
+          |> Enum.zip(value_regs)
+          |> Enum.reduce({[], ctx}, fn {target, value_reg}, {instructions, ctx} ->
             if is_nil(value_reg) do
               # No value for this target — assign nil
               nil_reg = ctx.next_reg
               ctx = %{ctx | next_reg: nil_reg + 1}
               nil_instr = [Instruction.load_constant(nil_reg, nil)]
               {store_instr, ctx} = gen_assign_target(target, nil_reg, ctx)
-              {instructions ++ nil_instr ++ store_instr, ctx}
+              {[instructions, nil_instr, store_instr], ctx}
             else
               {store_instr, ctx} = gen_assign_target(target, value_reg, ctx)
-              {instructions ++ store_instr, ctx}
+              {[instructions, store_instr], ctx}
             end
           end)
 
-        {init_instructions ++
-           multi_instructions ++
-           copy_instructions ++ operand_instructions ++ assign_instructions, ctx}
+        {[init_instructions, multi_instructions, copy_instructions, operand_instructions, assign_instructions], ctx}
     end
   end
 
@@ -506,8 +489,11 @@ defmodule Lua.Compiler.Codegen do
     {value_instructions, value_regs, ctx} =
       Enum.reduce(init_values, {[], [], ctx}, fn value, {instructions, regs, ctx} ->
         {new_instructions, reg, ctx} = gen_expr(value, ctx)
-        {instructions ++ new_instructions, regs ++ [reg], ctx}
+        {[instructions, new_instructions], [reg | regs], ctx}
       end)
+
+    value_regs = Enum.reverse(value_regs)
+    value_count = length(value_regs)
 
     # If last value is a call or vararg, generate it requesting multiple returns
     {multi_instructions, multi_base, ctx} =
@@ -516,18 +502,7 @@ defmodule Lua.Compiler.Codegen do
           needed = num_names - length(init_values)
           {call_instr, call_reg, ctx} = gen_expr(last_value, ctx)
 
-          call_instr =
-            case List.last(call_instr) do
-              {:call, cb, arg_count, _result_count, hint} ->
-                List.replace_at(
-                  call_instr,
-                  length(call_instr) - 1,
-                  {:call, cb, arg_count, max(needed, 1), hint}
-                )
-
-              _ ->
-                call_instr
-            end
+          call_instr = patch_call_result_count(call_instr, max(needed, 1))
 
           {call_instr, call_reg, ctx}
 
@@ -542,30 +517,9 @@ defmodule Lua.Compiler.Codegen do
       end
 
     # Generate move instructions to copy values to their assigned registers
-    move_instructions =
-      names
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {_name, index} ->
-        dest_reg = Enum.at(reg_list, index)
+    move_instructions = gen_local_moves(names, reg_list, value_regs, value_count, last_kind, multi_base)
 
-        cond do
-          index < length(value_regs) ->
-            source_reg = Enum.at(value_regs, index)
-            if dest_reg == source_reg, do: [], else: [Instruction.move(dest_reg, source_reg)]
-
-          last_kind != :none ->
-            # Value comes from multi-return call or vararg expansion
-            multi_offset = index - length(value_regs)
-            source_reg = multi_base + multi_offset
-            if dest_reg == source_reg, do: [], else: [Instruction.move(dest_reg, source_reg)]
-
-          true ->
-            # No value for this local - it's implicitly nil
-            [Instruction.load_constant(dest_reg, nil)]
-        end
-      end)
-
-    {value_instructions ++ multi_instructions ++ move_instructions, ctx}
+    {[value_instructions, multi_instructions, move_instructions], ctx}
   end
 
   defp gen_statement(
@@ -583,9 +537,9 @@ defmodule Lua.Compiler.Codegen do
     {else_instructions, ctx} = gen_elseifs_and_else(elseifs, else_block, ctx)
 
     # Create the test instruction
-    test_instruction = Instruction.test(cond_reg, then_instructions, else_instructions)
+    test_instruction = Instruction.test(cond_reg, flatten(then_instructions), flatten(else_instructions))
 
-    {condition_instructions ++ [test_instruction], ctx}
+    {[condition_instructions, test_instruction], ctx}
   end
 
   defp gen_statement(%Statement.While{condition: condition, body: body}, ctx) do
@@ -597,7 +551,8 @@ defmodule Lua.Compiler.Codegen do
     body_instructions = append_block_close(body_instructions, body, ctx)
 
     # Create while loop instruction
-    loop_instruction = Instruction.while_loop(condition_instructions, cond_reg, body_instructions)
+    loop_instruction =
+      Instruction.while_loop(flatten(condition_instructions), cond_reg, flatten(body_instructions))
 
     {append_block_close([loop_instruction], body, ctx), ctx}
   end
@@ -617,7 +572,7 @@ defmodule Lua.Compiler.Codegen do
 
     # Create repeat loop instruction
     loop_instruction =
-      Instruction.repeat_loop(body_instructions, condition_instructions, cond_reg)
+      Instruction.repeat_loop(flatten(body_instructions), flatten(condition_instructions), cond_reg)
 
     {append_block_close([loop_instruction], body, ctx), ctx}
   end
@@ -666,13 +621,16 @@ defmodule Lua.Compiler.Codegen do
 
     # Create numeric for instruction
     # The VM will handle: copying base to loop_var_reg, incrementing, checking limit
-    loop_instruction = Instruction.numeric_for(base, loop_var_reg, body_instructions)
+    loop_instruction = Instruction.numeric_for(base, loop_var_reg, flatten(body_instructions))
 
-    {start_instructions ++
-       limit_instructions ++
-       step_instructions ++
-       init_instructions ++
-       [loop_instruction, Instruction.close_upvalues(loop_var_reg)], ctx}
+    {[
+       start_instructions,
+       limit_instructions,
+       step_instructions,
+       init_instructions,
+       loop_instruction,
+       Instruction.close_upvalues(loop_var_reg)
+     ], ctx}
   end
 
   defp gen_statement(%Statement.ForIn{vars: vars, iterators: iterators, body: body} = for_stmt, ctx) do
@@ -699,9 +657,9 @@ defmodule Lua.Compiler.Codegen do
     body_instructions = append_block_close(body_instructions, body, ctx)
 
     # Emit generic_for instruction with var_regs as a list of register indices
-    loop_instruction = Instruction.generic_for(base, var_regs, body_instructions)
+    loop_instruction = Instruction.generic_for(base, var_regs, flatten(body_instructions))
 
-    {iter_instructions ++ [loop_instruction, Instruction.close_upvalues(hd(var_regs))], ctx}
+    {[iter_instructions, loop_instruction, Instruction.close_upvalues(hd(var_regs))], ctx}
   end
 
   defp gen_statement(%Statement.CallStmt{call: call}, ctx) do
@@ -709,18 +667,7 @@ defmodule Lua.Compiler.Codegen do
     {call_instructions, _result_reg, ctx} = gen_expr(call, ctx)
 
     # Patch the last instruction to request 0 results
-    call_instructions =
-      case List.last(call_instructions) do
-        {:call, base, arg_count, _result_count, hint} ->
-          List.replace_at(
-            call_instructions,
-            length(call_instructions) - 1,
-            {:call, base, arg_count, 0, hint}
-          )
-
-        _ ->
-          call_instructions
-      end
+    call_instructions = patch_call_result_count(call_instructions, 0)
 
     {call_instructions, ctx}
   end
@@ -766,7 +713,7 @@ defmodule Lua.Compiler.Codegen do
               raise "codegen: missing var_map entry for FuncDecl target #{inspect(name)}"
           end
 
-        {closure_instructions ++ store_instructions, ctx}
+        {[closure_instructions, store_instructions], ctx}
 
       [_first | rest] ->
         # Dotted name: load the head value via the var_map entry resolved
@@ -777,13 +724,12 @@ defmodule Lua.Compiler.Codegen do
           Enum.reduce(Enum.slice(rest, 0..-2//1), {get_instructions, table_reg, ctx}, fn field, {instrs, reg, ctx} ->
             field_reg = ctx.next_reg
             ctx = %{ctx | next_reg: field_reg + 1}
-            {instrs ++ [Instruction.get_field(field_reg, reg, field)], field_reg, ctx}
+            {[instrs, Instruction.get_field(field_reg, reg, field)], field_reg, ctx}
           end)
 
         last_field = List.last(rest)
 
-        {closure_instructions ++ final_instructions ++ [Instruction.set_field(final_table_reg, last_field, closure_reg)],
-         ctx}
+        {[closure_instructions, final_instructions, Instruction.set_field(final_table_reg, last_field, closure_reg)], ctx}
     end
   end
 
@@ -817,7 +763,7 @@ defmodule Lua.Compiler.Codegen do
         []
       end
 
-    {closure_instructions ++ move_instructions ++ update_upvalue, ctx}
+    {[closure_instructions, move_instructions, update_upvalue], ctx}
   end
 
   # Do: do...end block
@@ -831,7 +777,7 @@ defmodule Lua.Compiler.Codegen do
     # close helper short-circuits when `open_upvalues` is empty, which is the
     # overwhelming common case.
     threshold = Map.fetch!(ctx.scope.var_map, {:do_close_threshold, Scope.node_key(do_stmt)})
-    {body_instructions ++ [Instruction.close_upvalues(threshold)], ctx}
+    {[body_instructions, Instruction.close_upvalues(threshold)], ctx}
   end
 
   # Break statement
@@ -879,11 +825,11 @@ defmodule Lua.Compiler.Codegen do
       |> Enum.with_index()
       |> Enum.reduce({[], 0, ctx}, fn {expr, index}, {acc, filled, ctx} ->
         {instrs, count, ctx} = gen_for_in_value(expr, index, index == last_index, base, ctx)
-        {acc ++ instrs, max(filled, index + count), ctx}
+        {[acc, instrs], max(filled, index + count), ctx}
       end)
 
     padding = for slot <- filled..2//1, do: Instruction.load_constant(base + slot, nil)
-    {instructions ++ padding, ctx}
+    {[instructions, padding], ctx}
   end
 
   # Returns the instructions, how many slots from `index` they filled, and ctx.
@@ -899,21 +845,16 @@ defmodule Lua.Compiler.Codegen do
     wanted = 3 - index
     {instrs, reg, ctx} = gen_expr(expr, ctx)
 
-    case List.last(instrs) do
-      {:call, call_base, arg_count, _result_count, hint} ->
-        instrs = List.replace_at(instrs, length(instrs) - 1, {:call, call_base, arg_count, wanted, hint})
-        {instrs ++ gen_for_in_moves(call_base, base + index, wanted), wanted, ctx}
-
-      _ ->
-        raise "codegen: generic for call expression did not end in a :call instruction, got #{inspect(List.last(instrs))} (register #{reg})"
-    end
+    # A call leaves its results from `reg`, the register it was called in.
+    instrs = patch_call_result_count(instrs, wanted)
+    {[instrs, gen_for_in_moves(reg, base + index, wanted)], wanted, ctx}
   end
 
   defp gen_for_in_value(expr, index, _last?, base, ctx) do
     {instrs, reg, ctx} = gen_expr(expr, ctx)
 
     if index < 3 do
-      {instrs ++ gen_for_in_moves(reg, base + index, 1), 1, ctx}
+      {[instrs, gen_for_in_moves(reg, base + index, 1)], 1, ctx}
     else
       {instrs, 0, ctx}
     end
@@ -943,7 +884,7 @@ defmodule Lua.Compiler.Codegen do
   # and `return` drops the frame's cells.)
   defp append_block_close(instructions, block, ctx) do
     case Map.fetch(ctx.scope.var_map, {:block_close_threshold, Scope.node_key(block)}) do
-      {:ok, threshold} -> instructions ++ [Instruction.close_upvalues(threshold)]
+      {:ok, threshold} -> [instructions, Instruction.close_upvalues(threshold)]
       :error -> instructions
     end
   end
@@ -985,16 +926,17 @@ defmodule Lua.Compiler.Codegen do
     {copies, regs, ctx, _written} =
       targets
       |> Enum.zip(value_regs)
-      |> Enum.reduce({[], [], ctx, []}, fn {target, value_reg}, {copies, regs, ctx, written} ->
+      |> Enum.reduce({[], [], ctx, MapSet.new()}, fn {target, value_reg}, {copies, regs, ctx, written} ->
         {copies, value_reg, ctx} =
-          if value_reg in written do
+          if MapSet.member?(written, value_reg) do
             temp = ctx.next_reg
             {[Instruction.move(temp, value_reg) | copies], temp, %{ctx | next_reg: temp + 1}}
           else
             {copies, value_reg, ctx}
           end
 
-        {copies, [value_reg | regs], ctx, local_target_regs(target, ctx) ++ written}
+        written = Enum.reduce(local_target_regs(target, ctx), written, &MapSet.put(&2, &1))
+        {copies, [value_reg | regs], ctx, written}
       end)
 
     {Enum.reverse(copies), Enum.reverse(regs), ctx}
@@ -1041,10 +983,14 @@ defmodule Lua.Compiler.Codegen do
         {[target_instructions | instructions], [evaluated | acc], ctx, note_target(earlier, target, ctx)}
       end)
 
-    {instructions |> Enum.reverse() |> Enum.concat(), Enum.reverse(targets), ctx}
+    {Enum.reverse(instructions), Enum.reverse(targets), ctx}
   end
 
-  defp new_earlier, do: %{vars: [], tables?: false, env?: false}
+  # The scope entries of the targets seen so far, the registers and global
+  # names among them, and what else they can change.
+  defp new_earlier do
+    %{vars: MapSet.new(), registers: MapSet.new(), globals: MapSet.new(), tables?: false, env?: false}
+  end
 
   defp operands_changed?(%Expr.Property{table: table}, earlier, ctx), do: changed_by_earlier?(table, earlier, ctx)
 
@@ -1063,7 +1009,7 @@ defmodule Lua.Compiler.Codegen do
     hint = name_hint(table_expr, ctx)
     {table_instructions, table_reg, ctx} = gen_stable_operand(table_expr, earlier, ctx)
     {key_instructions, key_reg, ctx} = gen_stable_operand(key_expr, earlier, ctx)
-    {table_instructions ++ key_instructions, {:evaluated, target, table_reg, key_reg, hint}, ctx}
+    {[table_instructions, key_instructions], {:evaluated, target, table_reg, key_reg, hint}, ctx}
   end
 
   defp evaluate_target_operand(target, _early?, _earlier, ctx), do: {[], target, ctx}
@@ -1074,9 +1020,9 @@ defmodule Lua.Compiler.Codegen do
     first_free = ctx.next_reg
     {instructions, reg, ctx} = gen_expr(expr, ctx)
 
-    if reg < first_free and reg in earlier_registers(earlier) do
+    if reg < first_free and MapSet.member?(earlier.registers, reg) do
       temp = ctx.next_reg
-      {instructions ++ [Instruction.move(temp, reg)], temp, %{ctx | next_reg: temp + 1}}
+      {[instructions, Instruction.move(temp, reg)], temp, %{ctx | next_reg: temp + 1}}
     else
       {instructions, reg, ctx}
     end
@@ -1087,21 +1033,28 @@ defmodule Lua.Compiler.Codegen do
   # any assigns `_ENV`.
   defp note_target(earlier, %Expr.Var{name: name} = target, ctx) do
     entry = Map.get(ctx.scope.var_map, Scope.node_key(target))
-    %{earlier | vars: [entry | earlier.vars], env?: earlier.env? or name == "_ENV"}
+    earlier = %{earlier | vars: MapSet.put(earlier.vars, entry), env?: earlier.env? or name == "_ENV"}
+
+    case entry do
+      {kind, reg} when kind in [:register, :captured_local] ->
+        %{earlier | registers: MapSet.put(earlier.registers, reg)}
+
+      {:env_field, _env_ref, global} ->
+        %{earlier | globals: MapSet.put(earlier.globals, global)}
+
+      _ ->
+        earlier
+    end
   end
 
   defp note_target(earlier, _target, _ctx), do: %{earlier | tables?: true}
-
-  defp earlier_registers(%{vars: vars}) do
-    for {kind, reg} <- vars, kind in [:register, :captured_local], do: reg
-  end
 
   # An operand is unchanged by earlier targets when it is a constant, or a
   # variable none of them assigns. A global is also changed by a store into a
   # table (`_G.x`) and by assigning `_ENV`. Anything else (a call, an index,
   # an operator, which may run a metamethod) is evaluated early whenever an
   # earlier target exists.
-  defp changed_by_earlier?(_expr, %{vars: [], tables?: false}, _ctx), do: false
+  defp changed_by_earlier?(_expr, %{vars: %MapSet{map: vars}, tables?: false}, _ctx) when map_size(vars) == 0, do: false
   defp changed_by_earlier?(%Expr.Number{}, _earlier, _ctx), do: false
   defp changed_by_earlier?(%Expr.String{}, _earlier, _ctx), do: false
   defp changed_by_earlier?(%Expr.Bool{}, _earlier, _ctx), do: false
@@ -1110,11 +1063,10 @@ defmodule Lua.Compiler.Codegen do
   defp changed_by_earlier?(%Expr.Var{} = var, earlier, ctx) do
     case Map.get(ctx.scope.var_map, Scope.node_key(var)) do
       {:env_field, _env_ref, name} ->
-        earlier.tables? or earlier.env? or
-          Enum.any?(earlier.vars, &match?({:env_field, _env_ref, ^name}, &1))
+        earlier.tables? or earlier.env? or MapSet.member?(earlier.globals, name)
 
       entry ->
-        entry in earlier.vars
+        MapSet.member?(earlier.vars, entry)
     end
   end
 
@@ -1168,7 +1120,7 @@ defmodule Lua.Compiler.Codegen do
   defp gen_assign_target(%Expr.Property{table: table_expr, field: field}, value_reg, ctx) do
     hint = name_hint(table_expr, ctx)
     {table_instructions, table_reg, ctx} = gen_expr(table_expr, ctx)
-    {table_instructions ++ [Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
+    {[table_instructions, Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
   end
 
   defp gen_assign_target(%Expr.Index{table: table_expr, key: key_expr}, value_reg, ctx) do
@@ -1176,9 +1128,7 @@ defmodule Lua.Compiler.Codegen do
     {table_instructions, table_reg, ctx} = gen_expr(table_expr, ctx)
     {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
 
-    {table_instructions ++
-       key_instructions ++
-       [Instruction.set_table(table_reg, key_reg, value_reg, hint)], ctx}
+    {[table_instructions, key_instructions, Instruction.set_table(table_reg, key_reg, value_reg, hint)], ctx}
   end
 
   # Helper functions for if statement code generation
@@ -1205,9 +1155,9 @@ defmodule Lua.Compiler.Codegen do
     {else_instructions, ctx} = gen_elseifs_and_else(rest_elseifs, else_block, ctx)
 
     # Create nested test instruction
-    test_instruction = Instruction.test(cond_reg, then_instructions, else_instructions)
+    test_instruction = Instruction.test(cond_reg, flatten(then_instructions), flatten(else_instructions))
 
-    {condition_instructions ++ [test_instruction], ctx}
+    {[condition_instructions, test_instruction], ctx}
   end
 
   # Generate code for an expression, returning {instructions, result_register, context}
@@ -1235,14 +1185,7 @@ defmodule Lua.Compiler.Codegen do
     {[Instruction.load_constant(reg, nil)], reg, ctx}
   end
 
-  # A binary operator's instructions are built as a nested list and flattened
-  # once, at the top of the operator tree. A long `a + b + c` or `a .. b .. c`
-  # is a tree as deep as it is long, and appending at every node would copy the
-  # instructions below it once per node.
-  defp gen_expr(%Expr.BinOp{} = binop, ctx) do
-    {instructions, dest_reg, ctx} = gen_binop(binop, ctx)
-    {List.flatten(instructions), dest_reg, ctx}
-  end
+  defp gen_expr(%Expr.BinOp{} = binop, ctx), do: gen_binop(binop, ctx)
 
   defp gen_expr(%Expr.UnOp{op: op, operand: operand}, ctx) do
     hint = name_hint(operand, ctx)
@@ -1263,7 +1206,7 @@ defmodule Lua.Compiler.Codegen do
         :bnot -> Instruction.bitwise_not(dest_reg, operand_reg, hint)
       end
 
-    {operand_instructions ++ [operation_instruction], dest_reg, ctx}
+    {[operand_instructions, operation_instruction], dest_reg, ctx}
   end
 
   defp gen_expr(%Expr.Var{} = var, ctx) do
@@ -1361,11 +1304,10 @@ defmodule Lua.Compiler.Codegen do
           vararg_instruction = Instruction.vararg(vararg_base, 0)
           call_instruction = Instruction.call(base_reg, -(arg_count + 1), 1, name_hint)
 
-          {function_instructions ++
-             move_function ++
-             arg_instructions ++
-             move_instructions ++
-             [vararg_instruction, call_instruction], ctx}
+          {[
+             [function_instructions, move_function, arg_instructions, move_instructions, vararg_instruction],
+             call_instruction
+           ], ctx}
 
         :multi_call ->
           # f(a, b, g()) - load a, b then expand all results of g()
@@ -1392,12 +1334,10 @@ defmodule Lua.Compiler.Codegen do
           # Outer call uses {:multi, fixed_count} to collect fixed + expanded args
           call_instruction = Instruction.call(base_reg, {:multi, fixed_count}, 1, name_hint)
 
-          {function_instructions ++
-             move_function ++
-             arg_instructions ++
-             move_instructions ++
-             inner_call_instructions ++
-             [call_instruction], ctx}
+          {[
+             [function_instructions, move_function, arg_instructions, move_instructions, inner_call_instructions],
+             call_instruction
+           ], ctx}
 
         :normal ->
           # Normal function call
@@ -1411,11 +1351,7 @@ defmodule Lua.Compiler.Codegen do
 
           call_instruction = Instruction.call(base_reg, arg_count, 1, name_hint)
 
-          {function_instructions ++
-             move_function ++
-             arg_instructions ++
-             move_instructions ++
-             [call_instruction], ctx}
+          {[[function_instructions, move_function, arg_instructions, move_instructions], call_instruction], ctx}
       end
 
     # A single-result call leaves its result in `base_reg`; the callee,
@@ -1475,7 +1411,7 @@ defmodule Lua.Compiler.Codegen do
 
             # {:multi, init_count} means init_count fixed + state.multi_return_count variable
             set_list_instruction = Instruction.set_list(dest, start_reg, {:multi, init_count}, 0)
-            {init_instructions ++ [vararg_instruction, set_list_instruction], ctx}
+            {[init_instructions, vararg_instruction, set_list_instruction], ctx}
 
           %Expr.Vararg{} ->
             # Table with just {...}
@@ -1499,7 +1435,7 @@ defmodule Lua.Compiler.Codegen do
 
             # set_list with {:multi, init_count} to use multi_return_count from state
             set_list_instruction = Instruction.set_list(dest, start_reg, {:multi, init_count}, 0)
-            {init_instructions ++ call_instructions ++ [set_list_instruction], ctx}
+            {[init_instructions, call_instructions, set_list_instruction], ctx}
 
           _ ->
             # Normal list fields (no vararg)
@@ -1509,7 +1445,7 @@ defmodule Lua.Compiler.Codegen do
             {value_instructions, ctx} = gen_list_fields(list_fields, start_reg, ctx)
 
             set_list_instruction = Instruction.set_list(dest, start_reg, array_hint, 0)
-            {value_instructions ++ [set_list_instruction], ctx}
+            {[value_instructions, set_list_instruction], ctx}
         end
       end
 
@@ -1529,7 +1465,7 @@ defmodule Lua.Compiler.Codegen do
         end
       end)
 
-    {[new_table_instruction] ++ list_instructions ++ concat_chunks(record_chunks), dest, ctx}
+    {[new_table_instruction, list_instructions, Enum.reverse(record_chunks)], dest, ctx}
   end
 
   defp gen_expr(%Expr.Property{table: table_expr, field: field}, ctx) do
@@ -1537,7 +1473,7 @@ defmodule Lua.Compiler.Codegen do
     {table_instructions, table_reg, ctx} = gen_expr(table_expr, ctx)
     dest = ctx.next_reg
     ctx = %{ctx | next_reg: dest + 1}
-    {table_instructions ++ [Instruction.get_field(dest, table_reg, field, hint)], dest, ctx}
+    {[table_instructions, Instruction.get_field(dest, table_reg, field, hint)], dest, ctx}
   end
 
   defp gen_expr(%Expr.Index{table: table_expr, key: key_expr}, ctx) do
@@ -1547,7 +1483,7 @@ defmodule Lua.Compiler.Codegen do
     dest = ctx.next_reg
     ctx = %{ctx | next_reg: dest + 1}
 
-    {table_instructions ++ key_instructions ++ [Instruction.get_table(dest, table_reg, key_reg, hint)], dest, ctx}
+    {[table_instructions, key_instructions, Instruction.get_table(dest, table_reg, key_reg, hint)], dest, ctx}
   end
 
   defp gen_expr(%Expr.MethodCall{object: obj_expr, method: method, args: args}, ctx) do
@@ -1604,11 +1540,8 @@ defmodule Lua.Compiler.Codegen do
         # Fixed slots above R[base]: self (1) + arg_count.
         call_instruction = Instruction.call(base_reg, -(arg_count + 2), 1, call_hint)
 
-        {object_instructions ++
-           [self_instruction] ++
-           arg_instructions ++
-           move_instructions ++
-           [vararg_instruction, call_instruction], base_reg, ctx}
+        prefix = [object_instructions, self_instruction, arg_instructions, move_instructions, vararg_instruction]
+        {[prefix, call_instruction], base_reg, ctx}
 
       :multi_call ->
         # obj:m(a, b, g()) — load a, b then expand all results of g()
@@ -1634,12 +1567,8 @@ defmodule Lua.Compiler.Codegen do
         # Fixed slots above R[base]: self (1) + fixed_count.
         call_instruction = Instruction.call(base_reg, {:multi, 1 + fixed_count}, 1, call_hint)
 
-        {object_instructions ++
-           [self_instruction] ++
-           arg_instructions ++
-           move_instructions ++
-           inner_call_instructions ++
-           [call_instruction], base_reg, ctx}
+        prefix = [object_instructions, self_instruction, arg_instructions, move_instructions, inner_call_instructions]
+        {[prefix, call_instruction], base_reg, ctx}
 
       :normal ->
         arg_count = length(args)
@@ -1652,11 +1581,8 @@ defmodule Lua.Compiler.Codegen do
 
         call_instruction = Instruction.call(base_reg, arg_count + 1, 1, call_hint)
 
-        {object_instructions ++
-           [self_instruction] ++
-           arg_instructions ++
-           move_instructions ++
-           [call_instruction], base_reg, ctx}
+        prefix = [object_instructions, self_instruction, arg_instructions, move_instructions]
+        {[prefix, call_instruction], base_reg, ctx}
     end
   end
 
@@ -1680,14 +1606,14 @@ defmodule Lua.Compiler.Codegen do
     {load_instrs, env_reg, ctx} = gen_load_env(env_ref, ctx)
     dest = ctx.next_reg
     ctx = %{ctx | next_reg: dest + 1}
-    {load_instrs ++ [Instruction.get_field(dest, env_reg, name, {:global, name})], dest, ctx}
+    {[load_instrs, Instruction.get_field(dest, env_reg, name, {:global, name})], dest, ctx}
   end
 
   # Emit a `_ENV` lookup followed by a `set_field` writing `value_reg` into
   # `_ENV[name]`.
   defp gen_env_field_set(env_ref, name, value_reg, ctx) do
     {load_instrs, env_reg, ctx} = gen_load_env(env_ref, ctx)
-    {load_instrs ++ [Instruction.set_field(env_reg, name, value_reg, {:global, name})], ctx}
+    {[load_instrs, Instruction.set_field(env_reg, name, value_reg, {:global, name})], ctx}
   end
 
   # Load `_ENV` into a register based on its `var_ref`. Returns the
@@ -1727,6 +1653,8 @@ defmodule Lua.Compiler.Codegen do
 
     # Compute line range from function body
     lines = compute_line_range(node.body)
+
+    body_instructions = flatten(body_instructions)
 
     # Create the nested prototype (include nested prototypes from body)
     nested_proto = %Prototype{
@@ -1799,7 +1727,7 @@ defmodule Lua.Compiler.Codegen do
         {[move, value_instructions | chunks], ctx}
       end)
 
-    {concat_chunks(chunks), ctx}
+    {Enum.reverse(chunks), ctx}
   end
 
   defp gen_operand(%Expr.BinOp{} = binop, ctx), do: gen_binop(binop, ctx)
@@ -1827,7 +1755,7 @@ defmodule Lua.Compiler.Codegen do
 
     # test_and: if falsy(left_reg) then dest=left else execute right_body
     and_instruction =
-      Instruction.test_and(dest_reg, left_reg, right_instructions ++ move_instruction)
+      Instruction.test_and(dest_reg, left_reg, flatten([right_instructions, move_instruction]))
 
     {[left_instructions, and_instruction], dest_reg, ctx}
   end
@@ -1854,7 +1782,7 @@ defmodule Lua.Compiler.Codegen do
 
     # test_or: if truthy(left_reg) then dest=left else execute right_body
     or_instruction =
-      Instruction.test_or(dest_reg, left_reg, right_instructions ++ move_instruction)
+      Instruction.test_or(dest_reg, left_reg, flatten([right_instructions, move_instruction]))
 
     {[left_instructions, or_instruction], dest_reg, ctx}
   end
@@ -1906,6 +1834,29 @@ defmodule Lua.Compiler.Codegen do
     {[left_instructions, right_instructions, operation_instruction], dest_reg, ctx}
   end
 
+  # Copies each `local`'s value into its register, or clears it when the
+  # statement has no value for it.
+  defp gen_local_moves(names, regs, value_regs, value_count, last_kind, multi_base) do
+    sources =
+      cond do
+        length(names) <= value_count -> value_regs
+        last_kind == :none -> value_regs
+        true -> value_regs ++ Enum.to_list(multi_base..(multi_base + length(names) - value_count - 1))
+      end
+
+    move_locals(names, regs, sources)
+  end
+
+  defp move_locals([], _regs, _sources), do: []
+
+  defp move_locals([_ | names], [dest | regs], []),
+    do: [Instruction.load_constant(dest, nil) | move_locals(names, regs, [])]
+
+  defp move_locals([_ | names], [dest | regs], [dest | sources]), do: move_locals(names, regs, sources)
+
+  defp move_locals([_ | names], [dest | regs], [source | sources]),
+    do: [Instruction.move(dest, source) | move_locals(names, regs, sources)]
+
   # Evaluates a call's arguments in order, returning the register each landed in.
   defp gen_args(args, ctx) do
     {chunks, regs, ctx} =
@@ -1914,7 +1865,7 @@ defmodule Lua.Compiler.Codegen do
         {[arg_instructions | chunks], [arg_reg | regs], ctx}
       end)
 
-    {concat_chunks(chunks), Enum.reverse(regs), ctx}
+    {Enum.reverse(chunks), Enum.reverse(regs), ctx}
   end
 
   # Move argument values to their expected contiguous positions (base_start+i)
@@ -1932,19 +1883,10 @@ defmodule Lua.Compiler.Codegen do
     end)
   end
 
-  # Patch the last {:call, ...} instruction's result_count
-  defp patch_call_result_count(instructions, new_result_count) do
-    case List.last(instructions) do
-      {:call, base, arg_count, _old_result_count, name_hint} ->
-        List.replace_at(
-          instructions,
-          length(instructions) - 1,
-          {:call, base, arg_count, new_result_count, name_hint}
-        )
-
-      _ ->
-        instructions
-    end
+  # Patch the result_count of the call that ends a call expression. `gen_expr`
+  # returns a call's instructions as `[prefix, call]`.
+  defp patch_call_result_count([prefix, {:call, base, arg_count, _old_result_count, name_hint}], new_result_count) do
+    [prefix, {:call, base, arg_count, new_result_count, name_hint}]
   end
 
   # Classify an expression for use as the `name_hint` on `:call` /
@@ -1963,12 +1905,19 @@ defmodule Lua.Compiler.Codegen do
   end
 
   defp name_hint(%Expr.Property{table: table_expr, field: field}, ctx) do
-    {:field, field, name_hint(table_expr, ctx)}
+    {:field, field, receiver_hint(table_expr, ctx)}
   end
 
   defp name_hint(%Expr.Index{table: table_expr, key: %Expr.String{value: name}}, ctx) do
-    {:field, name, name_hint(table_expr, ctx)}
+    {:field, name, receiver_hint(table_expr, ctx)}
   end
 
   defp name_hint(_, _ctx), do: nil
+
+  # A message names a field's receiver but nothing further out, so the hint
+  # stops there. Carrying the whole chain would cost the square of its length
+  # for `a.b.c.d...`, as each access holds the hint for its own table.
+  defp receiver_hint(%Expr.Property{field: field}, _ctx), do: {:field, field, nil}
+  defp receiver_hint(%Expr.Index{key: %Expr.String{value: name}}, _ctx), do: {:field, name, nil}
+  defp receiver_hint(expr, ctx), do: name_hint(expr, ctx)
 end

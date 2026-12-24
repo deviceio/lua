@@ -63,10 +63,7 @@ defmodule Lua.Parser.Comments do
   def attach_comments(meta, leading_comments, trailing_comment) do
     meta = meta || Meta.new()
 
-    meta =
-      Enum.reduce(leading_comments, meta, fn comment, acc ->
-        Meta.add_leading_comment(acc, comment)
-      end)
+    meta = Meta.add_leading_comments(meta, leading_comments)
 
     if trailing_comment do
       Meta.set_trailing_comment(meta, trailing_comment)
