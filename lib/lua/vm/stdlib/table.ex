@@ -293,9 +293,7 @@ defmodule Lua.VM.Stdlib.Table do
   # Coerce a single element to its concatenated string form. Strings pass
   # through; numbers stringify; anything else is an error naming the index.
   defp concat_value(v, _idx) when is_binary(v), do: v
-  defp concat_value(v, _idx) when is_number(v), do: to_string(v)
-
-  defp concat_value(v, _idx) when is_special(v), do: Value.to_string(v)
+  defp concat_value(v, _idx) when is_lua_number(v), do: Value.to_string(v)
 
   defp concat_value(v, idx) do
     raise ArgumentError,
