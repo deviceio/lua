@@ -1733,7 +1733,7 @@ defmodule Lua.VM.Executor do
     results =
       cond do
         count == 0 ->
-          [nil]
+          []
 
         count < 0 ->
           init_count = -(count + 1)

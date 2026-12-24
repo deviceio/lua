@@ -1507,7 +1507,7 @@ defmodule Lua.VM.Dispatcher do
         return_one(:erlang.element(base + 1, regs), state, frames, instruction_count, cs, cd, ou)
 
       {@op_return_zero} ->
-        return_one(nil, state, frames, instruction_count, cs, cd, ou)
+        return_multi([], state, frames, instruction_count, cs, cd, ou)
 
       # ── Table opcodes ───────────────────────────────────────────────
       #
@@ -2515,7 +2515,7 @@ defmodule Lua.VM.Dispatcher do
     end
   end
 
-  # List-return path for `:return_multi`, `:return_collect`,
+  # List-return path for `:return_zero`, `:return_multi`, `:return_collect`,
   # `:return_proto_varargs`, and the non-compiled-callee branch of
   # `:call_multi`. Mirrors `return_one/7`'s frame-variant handling.
 
