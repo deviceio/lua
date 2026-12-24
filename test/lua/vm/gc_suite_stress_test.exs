@@ -11,7 +11,9 @@ defmodule Lua.VM.GCSuiteStressTest do
 
   @moduletag :lua53
   @moduletag :gc_suite
-  @moduletag timeout: 300_000
+  # Only a guard against a hang: gc.lua alone runs for a minute on an idle machine,
+  # and many times that on a busy one.
+  @moduletag timeout: 1_800_000
 
   @dir "test/lua53_tests"
   # Files the suite runner does not run either.
