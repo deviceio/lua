@@ -36,6 +36,16 @@ defmodule SandboxingGuideTest do
     assert message =~ "deadline exceeded" or message =~ "instruction budget exceeded"
   end
 
+  test "the source size example refuses a large script" do
+    {value, _bindings} = Code.eval_string(code("untrusted_source = String.duplicate"))
+    assert value == {:error, :source_too_large}
+  end
+
+  test "the nesting depth example refuses deeply nested source" do
+    {result, _bindings} = Code.eval_string(code("lua = Lua.new(max_nesting_depth: 200)"))
+    assert result
+  end
+
   describe "SafeLua" do
     # `include_shared_binaries` is an OTP 27 option, as the guide says.
     if String.to_integer(System.otp_release()) < 27, do: @describetag(:skip)

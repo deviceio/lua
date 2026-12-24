@@ -642,30 +642,26 @@ defmodule Lua.VM.Stdlib do
   defp compile_loaded_chunk(source, env, state) do
     state = Limits.charge!(state, byte_size(source))
 
-    case Lua.Parser.parse(source) do
-      {:ok, ast} ->
-        # Compiler currently never returns errors, always succeeds — see
-        # `Lua.Compiler.compile!/2` for the matching note.
-        {:ok, prototype} = Lua.Compiler.compile(ast)
+    with {:ok, ast} <- Lua.Parser.parse(source),
+         {:ok, prototype} <- Lua.Compiler.compile(ast, max_nesting_depth: state.max_nesting_depth) do
+      # A loaded chunk's sole upvalue is `_ENV`. Back it with a real cell
+      # holding `env` so `load_env` sources it (instead of `_G`), the chunk's
+      # global writes route through `env`, and `debug.getupvalue`/`setupvalue`
+      # can read and mutate it.
+      env_cell = make_ref()
+      state = %{state | upvalue_cells: Map.put(state.upvalue_cells, env_cell, env)}
 
-        # A loaded chunk's sole upvalue is `_ENV`. Back it with a real cell
-        # holding `env` so `load_env` sources it (instead of `_G`), the chunk's
-        # global writes route through `env`, and `debug.getupvalue`/`setupvalue`
-        # can read and mutate it.
-        env_cell = make_ref()
-        state = %{state | upvalue_cells: Map.put(state.upvalue_cells, env_cell, env)}
+      # When the bytecode compiler accepts the loaded chunk, surface
+      # it as a `:compiled_closure` so the dispatcher takes over.
+      # Otherwise fall back to the standard interpreted closure.
+      closure =
+        case prototype.bytecode do
+          nil -> {:lua_closure, prototype, {env_cell}}
+          _ -> {:compiled_closure, prototype, {env_cell}}
+        end
 
-        # When the bytecode compiler accepts the loaded chunk, surface
-        # it as a `:compiled_closure` so the dispatcher takes over.
-        # Otherwise fall back to the standard interpreted closure.
-        closure =
-          case prototype.bytecode do
-            nil -> {:lua_closure, prototype, {env_cell}}
-            _ -> {:compiled_closure, prototype, {env_cell}}
-          end
-
-        {[closure], state}
-
+      {[closure], state}
+    else
       {:error, reason} ->
         error_msg = format_parse_error(reason)
         {[nil, error_msg], state}
@@ -897,7 +893,7 @@ defmodule Lua.VM.Stdlib do
   # Parse, compile, and execute a module file.
   defp parse_and_execute_module(modname, file_path, content, state) do
     with {:ok, ast} <- Lua.Parser.parse(content),
-         {:ok, proto} <- Lua.Compiler.compile(ast),
+         {:ok, proto} <- Lua.Compiler.compile(ast, max_nesting_depth: state.max_nesting_depth),
          # A module chunk receives its name and the file it was read from as `...`.
          proto = %{proto | varargs: [modname, file_path]},
          # `require` runs mid-evaluation: inherit the caller's instruction

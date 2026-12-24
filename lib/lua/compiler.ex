@@ -11,13 +11,15 @@ defmodule Lua.Compiler do
   alias Lua.Compiler.Codegen
   alias Lua.Compiler.GotoResolution
   alias Lua.Compiler.GotoValidation
+  alias Lua.Compiler.Nesting
   alias Lua.Compiler.Peephole
   alias Lua.Compiler.Prototype
   alias Lua.Compiler.Scope
 
   @type compile_opts :: [
           source: binary(),
-          peephole: boolean()
+          peephole: boolean(),
+          max_nesting_depth: pos_integer() | :infinity
         ]
 
   @doc """
@@ -36,6 +38,9 @@ defmodule Lua.Compiler do
   its coverage; anything else stays on the interpreter. The instruction
   stream is preserved either way, so error reporting and tooling continue to
   work unchanged.
+
+  `max_nesting_depth: n` refuses a chunk nested deeper than `n` levels (see
+  `Lua.Compiler.Nesting`). The default is `:infinity`.
   """
   @spec compile(Chunk.t(), compile_opts()) :: {:ok, Prototype.t()} | {:error, term()}
   def compile(%Chunk{} = chunk, opts \\ []) do
@@ -47,9 +52,11 @@ defmodule Lua.Compiler do
     # already-stamped chunk: a chunk carrying hand-built nodes spliced into a
     # parsed one is partially stamped, and proving otherwise costs the walk
     # this would save.
-    chunk = Ids.assign(chunk)
+    max_nesting_depth = Keyword.get(opts, :max_nesting_depth, :infinity)
 
-    with :ok <- GotoValidation.validate(chunk),
+    with :ok <- Nesting.validate(chunk, max_nesting_depth),
+         chunk = Ids.assign(chunk),
+         :ok <- GotoValidation.validate(chunk),
          {:ok, scope_state} <- Scope.resolve(chunk, opts),
          {:ok, prototype} <- Codegen.generate(chunk, scope_state, opts) do
       # Peephole first — it rewrites the raw instruction stream, so both the

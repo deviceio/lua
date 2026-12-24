@@ -487,6 +487,57 @@ Lua.eval!(lua, next_script)         # fresh budget
 Lua.eval!(kept_state, next_script)  # kept from a callback: no fresh budget
 ```
 
+## Bounding compile cost
+
+A script is lexed, parsed and compiled before it runs, so `:max_instructions`
+and `Lua.set_deadline/2` do not limit that work. It grows with the size of the
+source, and can use several hundred bytes of memory for each byte of it.
+
+Refuse source that is too large before you hand it to `Lua`. Choose the limit
+from the largest script you expect:
+
+```elixir
+untrusted_source = String.duplicate("x = 1 ", 100_000)
+max_source_bytes = 64 * 1024
+
+result =
+  if byte_size(untrusted_source) <= max_source_bytes do
+    {:ok, Lua.eval!(Lua.new(), untrusted_source)}
+  else
+    {:error, :source_too_large}
+  end
+
+result
+#=> {:error, :source_too_large}
+```
+
+`:max_nesting_depth` also refuses deeply nested source. It is off by default.
+PUC-Lua's own limit is 200:
+
+```elixir
+lua = Lua.new(max_nesting_depth: 200)
+source = "return " <> String.duplicate("{", 500) <> String.duplicate("}", 500)
+
+message =
+  try do
+    Lua.eval!(lua, source)
+  rescue
+    error in Lua.CompilerException -> Exception.message(error)
+  end
+
+message =~ "too many C levels"
+#=> true
+```
+
+The process wrapper in the next section bounds the time and memory of compiling
+too, because `Lua.eval!/2` compiles in the process that calls it.
+
+A script can also compile code while it runs, with `load` (blocked by default)
+and `require` (needs paths you configure). `:max_nesting_depth` applies to
+both. `load` charges one instruction for every 16 bytes of source, which is far
+less than compiling them costs, and `require` charges nothing for compiling a
+module. If scripts may use either one, run them in the process wrapper.
+
 ## Limiting wall-clock time and total memory
 
 For most scripts, `Lua.set_deadline/2` with an instruction budget is enough. Both
