@@ -145,13 +145,17 @@ defmodule Lua.Compiler.Peephole do
   @scan_registers 64
 
   # How many instructions one liveness question may scan in a larger function,
-  # nested ones included, where the scans can overlap. Running out answers
-  # "still live", which only leaves a rewrite undone. Without it
-  # `return x, x, x, …` and deeply nested loops cost the square of their
-  # length to compile.
-  @scan_budget 256
-  # A budget that counts down from here never reaches zero.
-  @unlimited -1
+  # where the scans can overlap. Running out answers "still live", which only
+  # leaves a rewrite undone. Without it `return x, x, x, …` and deeply nested
+  # loops cost the square of their length to compile. The budget is kept in
+  # units so that an instruction nested in a loop or branch, which answers for
+  # less, can cost a fraction of one in the block being scanned. A higher cost
+  # per step rewrites more of the same code as an unbounded scan would, and
+  # costs proportionally more on the worst shapes.
+  @step_cost 8
+  @scan_budget 256 * @step_cost
+  # More than any chunk can spend.
+  @unlimited 1_000_000_000_000
 
   # Parent instructions walked to prove self-calls, across all the children of
   # one function; and the fewest children proved however large the parent.
@@ -1061,7 +1065,7 @@ defmodule Lua.Compiler.Peephole do
   # A `break` reached before the killing write does suppress it, though —
   # the value would survive the block on that path and reach code the outer
   # lists cover.
-  # `budget` is how many more instructions the scan may look at, shared by all
+  # `budget` is how many more units the scan may spend, shared by all
   # the lists. `@unlimited` never runs out.
   defp dead?(_reg, [], _prototypes, _budget), do: true
 
@@ -1084,7 +1088,7 @@ defmodule Lua.Compiler.Peephole do
   # `:read` also stands for running out of budget: neither lets the register
   # be called dead.
   defp scan([], _reg, _prototypes, _escaped, budget), do: {:through, budget}
-  defp scan(_instructions, _reg, _prototypes, _escaped, 0), do: :read
+  defp scan(_instructions, _reg, _prototypes, _escaped, budget) when budget <= 0, do: :read
 
   defp scan([instr | rest], reg, prototypes, escaped, budget) do
     case look(instr, reg, prototypes, budget) do
@@ -1095,12 +1099,12 @@ defmodule Lua.Compiler.Peephole do
         cond do
           writes?(instr, reg) and not escaped -> :killed
           writes?(instr, reg) -> {:through, budget}
-          true -> scan(rest, reg, prototypes, escaped or breaks?(instr), budget - 1)
+          true -> scan(rest, reg, prototypes, escaped or breaks?(instr), budget - @step_cost)
         end
     end
   end
 
-  # `reads?/3`, spending one of the budget on each instruction nested in
+  # `reads?/3`, spending one unit of the budget on each instruction nested in
   # `instr`. A loop or branch holds a subtree of any size, and counting it as
   # one instruction lets every question walk everything nested below it.
   defp look(instr, reg, prototypes, budget) do
@@ -1123,7 +1127,7 @@ defmodule Lua.Compiler.Peephole do
   end
 
   defp look_each([], _reg, _prototypes, budget), do: budget
-  defp look_each(_instructions, _reg, _prototypes, 0), do: :read
+  defp look_each(_instructions, _reg, _prototypes, budget) when budget <= 0, do: :read
 
   defp look_each([instr | rest], reg, prototypes, budget) do
     case look(instr, reg, prototypes, budget) do
