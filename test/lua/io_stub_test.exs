@@ -95,7 +95,7 @@ defmodule Lua.IoStubTest do
                Lua.eval!(Lua.new(sandboxed: []), "return pcall(rawlen)")
 
       assert message =~ "rawlen"
-      assert message =~ "value expected"
+      assert message =~ "table or string expected, got no value"
     end
 
     test "rawlen on a function raises" do

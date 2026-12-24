@@ -15,11 +15,10 @@ defmodule Lua.VM.Stdlib.String.Pack do
   """
 
   import Bitwise, only: [<<<: 2, &&&: 2]
-  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
-  alias Lua.VM.Value
+  alias Lua.VM.Stdlib.Args
 
   # Platform constants. We run on the 64-bit BEAM, so these match the
   # standard 64-bit C ABI that Lua 5.3 was specced against.
@@ -53,7 +52,7 @@ defmodule Lua.VM.Stdlib.String.Pack do
   """
   def pack(fmt, args, max_bytes) when is_binary(fmt) do
     ops = parse(fmt)
-    do_pack(ops, args, <<>>, max_bytes)
+    do_pack(ops, args, 2, <<>>, max_bytes)
   end
 
   @doc """
@@ -344,36 +343,36 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   # `acc` is the packed output so far; its size is the position alignment
   # is computed from.
-  defp do_pack([], _args, acc, _max_bytes), do: acc
+  defp do_pack([], _args, _argn, acc, _max_bytes), do: acc
 
-  defp do_pack([{:align, alignment} | ops], args, acc, max_bytes) do
+  defp do_pack([{:align, alignment} | ops], args, argn, acc, max_bytes) do
     fill = rem(alignment - rem(byte_size(acc), alignment), alignment)
     check_room!(acc, fill, max_bytes)
     pad = :binary.copy(<<0>>, fill)
-    do_pack(ops, args, acc <> pad, max_bytes)
+    do_pack(ops, args, argn, acc <> pad, max_bytes)
   end
 
-  defp do_pack([{:padding, n} | ops], args, acc, max_bytes) do
+  defp do_pack([{:padding, n} | ops], args, argn, acc, max_bytes) do
     check_room!(acc, n, max_bytes)
-    do_pack(ops, args, acc <> :binary.copy(<<0>>, n), max_bytes)
+    do_pack(ops, args, argn, acc <> :binary.copy(<<0>>, n), max_bytes)
   end
 
-  defp do_pack([{:int, signed?, size, endian} | ops], [val | rest], acc, max_bytes) do
-    n = to_integer(val, "string.pack")
+  defp do_pack([{:int, signed?, size, endian} | ops], [val | rest], argn, acc, max_bytes) do
+    n = Args.integer!(val, argn, "string.pack")
     bytes = encode_int(n, size, signed?, endian)
     check_room!(acc, size, max_bytes)
-    do_pack(ops, rest, acc <> bytes, max_bytes)
+    do_pack(ops, rest, argn + 1, acc <> bytes, max_bytes)
   end
 
-  defp do_pack([{:float, size, endian} | ops], [val | rest], acc, max_bytes) do
-    f = to_float(val, "string.pack")
+  defp do_pack([{:float, size, endian} | ops], [val | rest], argn, acc, max_bytes) do
+    f = to_float(Args.number!(val, argn, "string.pack"))
     bytes = encode_float(f, size, endian)
     check_room!(acc, size, max_bytes)
-    do_pack(ops, rest, acc <> bytes, max_bytes)
+    do_pack(ops, rest, argn + 1, acc <> bytes, max_bytes)
   end
 
-  defp do_pack([{:fixed_string, n} | ops], [val | rest], acc, max_bytes) do
-    s = to_string_arg(val, "string.pack")
+  defp do_pack([{:fixed_string, n} | ops], [val | rest], argn, acc, max_bytes) do
+    s = Args.string!(val, argn, "string.pack")
 
     if byte_size(s) > n do
       raise_runtime("string longer than given size")
@@ -381,11 +380,11 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
     check_room!(acc, n, max_bytes)
     padded = s <> :binary.copy(<<0>>, n - byte_size(s))
-    do_pack(ops, rest, acc <> padded, max_bytes)
+    do_pack(ops, rest, argn + 1, acc <> padded, max_bytes)
   end
 
-  defp do_pack([{:lstring, prefix_size, endian} | ops], [val | rest], acc, max_bytes) do
-    s = to_string_arg(val, "string.pack")
+  defp do_pack([{:lstring, prefix_size, endian} | ops], [val | rest], argn, acc, max_bytes) do
+    s = Args.string!(val, argn, "string.pack")
     len = byte_size(s)
 
     # Length prefix must fit in `prefix_size` bytes, unsigned.
@@ -397,23 +396,22 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
     prefix = encode_int(len, prefix_size, false, endian)
     check_room!(acc, prefix_size + len, max_bytes)
-    do_pack(ops, rest, acc <> prefix <> s, max_bytes)
+    do_pack(ops, rest, argn + 1, acc <> prefix <> s, max_bytes)
   end
 
-  defp do_pack([{:zstring} | ops], [val | rest], acc, max_bytes) do
-    s = to_string_arg(val, "string.pack")
+  defp do_pack([{:zstring} | ops], [val | rest], argn, acc, max_bytes) do
+    s = Args.string!(val, argn, "string.pack")
 
     if String.contains?(s, <<0>>) do
       raise_runtime("string contains zeros")
     end
 
     check_room!(acc, byte_size(s) + 1, max_bytes)
-    do_pack(ops, rest, acc <> s <> <<0>>, max_bytes)
+    do_pack(ops, rest, argn + 1, acc <> s <> <<0>>, max_bytes)
   end
 
-  defp do_pack([_op | _], [], _acc, _max_bytes) do
-    raise_runtime("bad argument to 'pack' (no value)")
-  end
+  # A format that wants more values than were passed reads nil, as PUC-Lua does.
+  defp do_pack([_ | _] = ops, [], argn, acc, max_bytes), do: do_pack(ops, [nil], argn, acc, max_bytes)
 
   # `@max_total_size` bounds only what the format parser will read, so a
   # `c<n>` field or a run of string arguments can still ask for far more
@@ -673,34 +671,8 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   # ---- argument coercion -------------------------------------------------
 
-  defp to_integer(n, _) when is_integer(n), do: n
-
-  defp to_integer(n, _) when is_float(n) do
-    if n == Float.floor(n) and n >= -(1 <<< 63) and n <= (1 <<< 63) - 1 do
-      trunc(n)
-    else
-      raise_runtime("number has no integer representation")
-    end
-  end
-
-  defp to_integer(n, _) when is_special(n), do: raise_runtime("number has no integer representation")
-
-  defp to_integer(s, fname) when is_binary(s) do
-    case Value.parse_number(s) do
-      nil -> raise_runtime("bad argument (number expected)")
-      number -> to_integer(number, fname)
-    end
-  end
-
-  defp to_integer(_, fname), do: raise_runtime("bad argument to '#{fname}' (number expected)")
-
-  defp to_float(n, _) when is_special(n), do: n
-  defp to_float(n, _) when is_number(n), do: n / 1
-  defp to_float(_, fname), do: raise_runtime("bad argument to '#{fname}' (number expected)")
-
-  defp to_string_arg(s, _) when is_binary(s), do: s
-  defp to_string_arg(n, _) when is_lua_number(n), do: Value.to_string(n)
-  defp to_string_arg(_, fname), do: raise_runtime("bad argument to '#{fname}' (string expected)")
+  defp to_float(n) when is_integer(n), do: n / 1
+  defp to_float(n), do: n
 
   # ---- pos normalization for unpack -------------------------------------
 

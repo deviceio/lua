@@ -6,17 +6,17 @@ defmodule Lua.VM.Stdlib do
   scope when the standard library is installed.
   """
 
-  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
+  import Lua.VM.Special, only: [is_lua_number: 1]
 
   alias Lua.Numeral
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
   alias Lua.VM.Executor
   alias Lua.VM.Limits
-  alias Lua.VM.Numeric
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Args
   alias Lua.VM.Table
   alias Lua.VM.Value
 
@@ -146,11 +146,8 @@ defmodule Lua.VM.Stdlib do
 
   defp tonumber(value, []), do: to_number_or_nil(value)
   defp tonumber(value, [nil | _]), do: to_number_or_nil(value)
-  defp tonumber(value, [base | _]), do: tonumber_in_base(value, integer_argument!(base_number(base), "tonumber", 2))
-
-  # As `luaL_checkinteger` does, a base written as a numeric string is converted.
-  defp base_number(base) when is_binary(base), do: Value.parse_number(base) || base
-  defp base_number(base), do: base
+  # As `luaL_checkinteger` does, a base written as a numeral string is converted.
+  defp tonumber(value, [base | _]), do: tonumber_in_base(value, Args.integer!(base, 2, "tonumber"))
 
   defp to_number_or_nil(value) when is_lua_number(value), do: value
   defp to_number_or_nil(value) when is_binary(value), do: Value.parse_number(value)
@@ -253,7 +250,7 @@ defmodule Lua.VM.Stdlib do
   # are treated as level 1 for now.
   defp lua_error([message | rest], state) do
     {line, source} = Executor.current_position()
-    level = error_level(rest)
+    level = Args.opt_integer([message | rest], 2, "error", 1)
 
     raise RuntimeError,
       value: message,
@@ -267,17 +264,6 @@ defmodule Lua.VM.Stdlib do
     {line, source} = Executor.current_position()
     raise RuntimeError, value: nil, line: line, source: source, state: state
   end
-
-  defp error_level([level | _]) when is_number(level), do: level
-
-  defp error_level([level | _]) when is_special(level) do
-    raise ArgumentError,
-      function_name: "error",
-      arg_num: 2,
-      details: "number has no integer representation"
-  end
-
-  defp error_level(_), do: 1
 
   # §6.1 position prefix: only string messages, only when `level ~= 0`, and
   # only when the executor recorded a usable position. A `{nil, _}` position
@@ -306,10 +292,7 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
-  defp lua_assert([], state) do
-    {line, source} = Executor.current_position()
-    raise AssertionError, value: "assertion failed!", line: line, source: source, state: state
-  end
+  defp lua_assert([], _state), do: raise(ArgumentError.value_expected("assert", 1))
 
   # pcall(f [, arg1, ...]) — calls function in protected mode
   # Returns true, result(s) on success or false, error_message on error.
@@ -372,7 +355,7 @@ defmodule Lua.VM.Stdlib do
 
   defp lua_rawset(args, _state), do: raise(table_argument_error("rawset", args))
 
-  defp table_argument_error(function_name, []), do: ArgumentError.value_expected(function_name, 1)
+  defp table_argument_error(function_name, []), do: Args.type_error!(:no_value, 1, function_name, "table")
 
   defp table_argument_error(function_name, [{:tref, _} | _] = too_few_args),
     do: missing_argument_error(function_name, too_few_args)
@@ -398,9 +381,7 @@ defmodule Lua.VM.Stdlib do
     {[byte_size(v)], state}
   end
 
-  defp lua_rawlen([], _state) do
-    raise ArgumentError.value_expected("rawlen", 1)
-  end
+  defp lua_rawlen([], _state), do: Args.type_error!(:no_value, 1, "rawlen", "table or string")
 
   defp lua_rawlen([v | _], _state) do
     raise ArgumentError,
@@ -518,77 +499,44 @@ defmodule Lua.VM.Stdlib do
   defp lua_select([index | _], _state) when is_integer(index),
     do: raise(ArgumentError, function_name: "select", arg_num: 1, details: "index out of range")
 
-  defp lua_select([index | args], state) when is_float(index) or is_special(index),
-    do: lua_select([integer_argument!(index, "select", 1) | args], state)
+  # A string index starting with `#` counts; any other index is an integer
+  # argument.
+  defp lua_select(["#" <> _ | args], state), do: lua_select(["#" | args], state)
 
-  defp lua_select([non_valid | _], _state) do
-    raise ArgumentError,
-      function_name: "select",
-      arg_num: 1,
-      expected: "number or '#'",
-      got: Value.type_name(non_valid)
-  end
-
-  defp lua_select([], _state) do
-    raise ArgumentError.value_expected("select", 1)
-  end
-
-  # `luaL_checkinteger`: accepts a float with an exact integer value.
-  defp integer_argument!(value, _function_name, _arg_num) when is_integer(value), do: value
-
-  defp integer_argument!(value, function_name, arg_num) when is_float(value) do
-    truncated = trunc(value)
-
-    if value == truncated and Numeric.signed?(truncated) do
-      truncated
-    else
-      raise ArgumentError,
-        function_name: function_name,
-        arg_num: arg_num,
-        details: "number has no integer representation"
-    end
-  end
-
-  defp integer_argument!(value, function_name, arg_num) when is_special(value) do
-    raise ArgumentError,
-      function_name: function_name,
-      arg_num: arg_num,
-      details: "number has no integer representation"
-  end
-
-  defp integer_argument!(value, function_name, arg_num),
-    do: raise(ArgumentError.type_error(function_name, arg_num, "number", Value.type_name(value)))
+  defp lua_select(args, state), do: lua_select([Args.integer(args, 1, "select") | Enum.drop(args, 1)], state)
 
   # load(chunk, chunkname, mode, env) — loads a Lua chunk
   # `chunk` may be either a string or a reader function. A reader function
   # is called repeatedly; each call must return a string piece, and the
   # chunk ends when it returns nil, an empty string, or no value.
   # Returns the compiled function, or (nil, error message) on failure.
-  defp lua_load([chunk | rest], state) when is_binary(chunk) do
+  # The chunk name and mode are checked as `luaL_optstring` checks them.
+  defp lua_load(args, state) do
+    _chunkname = Args.opt_string(args, 2, "load", nil)
+    _mode = Args.opt_string(args, 3, "load", nil)
+
+    load_chunk(args, state)
+  end
+
+  defp load_chunk([chunk | rest], state) when is_binary(chunk) do
     compile_loaded_chunk(chunk, load_env_arg(rest, state), state)
   end
 
-  defp lua_load([{:lua_closure, _, _} = reader | rest], state) do
+  defp load_chunk([{tag, _, _} = reader | rest], state) when tag in [:lua_closure, :compiled_closure] do
     load_from_reader(reader, load_env_arg(rest, state), state)
   end
 
-  defp lua_load([{:compiled_closure, _, _} = reader | rest], state) do
+  defp load_chunk([{:native_func, _} = reader | rest], state) do
     load_from_reader(reader, load_env_arg(rest, state), state)
   end
 
-  defp lua_load([{:native_func, _} = reader | rest], state) do
-    load_from_reader(reader, load_env_arg(rest, state), state)
+  # A number is a string chunk, as for any string argument.
+  defp load_chunk([chunk | rest], state) when is_lua_number(chunk) do
+    load_chunk([Value.to_string(chunk) | rest], state)
   end
 
-  defp lua_load([_other | _], state) do
-    # Lua 5.3 reference: "If chunk is not a string, load also accepts a
-    # function value." Anything else is rejected.
-    {[nil, "bad argument #1 to 'load' (string or function expected)"], state}
-  end
-
-  defp lua_load([], _state) do
-    raise ArgumentError.value_expected("load", 1)
-  end
+  defp load_chunk([other | _], _state), do: Args.type_error!(other, 1, "load", "function")
+  defp load_chunk([], _state), do: Args.type_error!(:no_value, 1, "load", "function")
 
   # Calls the reader function in a loop, accumulating string pieces until
   # it signals end-of-chunk (nil or ""). Bails out with `(nil, error_msg)`
@@ -717,9 +665,7 @@ defmodule Lua.VM.Stdlib do
       got: Value.type_name(non_table)
   end
 
-  defp lua_setmetatable([], _state) do
-    raise ArgumentError.value_expected("setmetatable", 1)
-  end
+  defp lua_setmetatable([], _state), do: Args.type_error!(:no_value, 1, "setmetatable", "table")
 
   # getmetatable(object) — returns the metatable of an object
   defp lua_getmetatable([{:tref, _} = tref | _], state) do
@@ -825,17 +771,7 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
-  defp lua_require([non_string | _], _state) do
-    raise ArgumentError,
-      function_name: "require",
-      arg_num: 1,
-      expected: "string",
-      got: Value.type_name(non_string)
-  end
-
-  defp lua_require([], _state) do
-    raise ArgumentError.value_expected("require", 1)
-  end
+  defp lua_require(args, state), do: lua_require([Args.string(args, 1, "require")], state)
 
   # Loads a module with its name in `state.loading`. A load that raises needs no
   # cleanup: a protected call restores that field with the rest of the control
@@ -1073,10 +1009,9 @@ defmodule Lua.VM.Stdlib do
   end
 
   # collectgarbage stub — no-op accepting all standard modes
+  # The options of Lua 5.3 and 5.4.
   defp lua_collectgarbage(args, state) do
-    mode = List.first(args) || "collect"
-
-    case mode do
+    case Args.opt_string(args, 1, "collectgarbage", "collect") do
       "count" ->
         # Return plausible memory usage in KB and remainder bytes
         {[0.0, 0], state}
@@ -1084,9 +1019,11 @@ defmodule Lua.VM.Stdlib do
       "isrunning" ->
         {[true], state}
 
-      _ ->
-        # "collect", "stop", "restart", "step", "setpause", "setstepmul", "generational", "incremental"
+      mode when mode in ~w(collect stop restart step setpause setstepmul generational incremental) ->
         {[0], state}
+
+      mode ->
+        raise ArgumentError, function_name: "collectgarbage", arg_num: 1, details: "invalid option '#{mode}'"
     end
   end
 

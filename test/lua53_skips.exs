@@ -59,7 +59,6 @@ collector_control =
     ),
   "calls.lua" =>
     skip.([24..36], :stdlib, "print does not call a user-overridden _ENV.tostring") ++
-      skip.([217..217], :stdlib, "math.sin rejects an extra argument that PUC-Lua ignores") ++
       skip.([238..251, 253..257, 269..273, 303..307], :unimplemented, harness_load) ++
       skip.(
         [261..266, 283..285, 287..288, 309..317, 319..348, 365..399],

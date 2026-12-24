@@ -43,6 +43,7 @@ defmodule Lua.VM.Stdlib.Math do
   alias Lua.VM.Numeric
   alias Lua.VM.Special
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Args
   alias Lua.VM.Stdlib.Util
   alias Lua.VM.Value
 
@@ -102,51 +103,21 @@ defmodule Lua.VM.Stdlib.Math do
     {[if(x === :neg_inf, do: :inf, else: x)], state}
   end
 
-  defp math_abs([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.abs",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_abs([], _state) do
-    raise ArgumentError.value_expected("math.abs", 1)
-  end
+  defp math_abs(args, state), do: math_abs([rounding_arg(args, 1, "math.abs")], state)
 
   # math.acos(x)
   defp math_acos([x], state) when is_lua_number(x) do
     {[acos(x)], state}
   end
 
-  defp math_acos([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.acos",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_acos([], _state) do
-    raise ArgumentError.value_expected("math.acos", 1)
-  end
+  defp math_acos(args, state), do: math_acos([Args.number(args, 1, "math.acos")], state)
 
   # math.asin(x)
   defp math_asin([x], state) when is_lua_number(x) do
     {[asin(x)], state}
   end
 
-  defp math_asin([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.asin",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_asin([], _state) do
-    raise ArgumentError.value_expected("math.asin", 1)
-  end
+  defp math_asin(args, state), do: math_asin([Args.number(args, 1, "math.asin")], state)
 
   # math.atan(y [, x])
   defp math_atan([y], state) when is_number(y) do
@@ -165,24 +136,13 @@ defmodule Lua.VM.Stdlib.Math do
     {[atan(y, x)], state}
   end
 
-  defp math_atan([y, x | _], _state) when is_lua_number(y) do
-    raise ArgumentError,
-      function_name: "math.atan",
-      arg_num: 2,
-      expected: "number",
-      got: Util.typeof(x)
-  end
+  defp math_atan(args, state) do
+    y = Args.number(args, 1, "math.atan")
 
-  defp math_atan([y | _], _state) do
-    raise ArgumentError,
-      function_name: "math.atan",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(y)
-  end
-
-  defp math_atan([], _state) do
-    raise ArgumentError.value_expected("math.atan", 1)
+    case Args.opt_number(args, 2, "math.atan", nil) do
+      nil -> math_atan([y], state)
+      x -> math_atan([y, x], state)
+    end
   end
 
   # math.ceil(x). An integer argument is already integral and is returned
@@ -196,17 +156,7 @@ defmodule Lua.VM.Stdlib.Math do
     {[integral_float_result(Float.ceil(x))], state}
   end
 
-  defp math_ceil([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.ceil",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_ceil([], _state) do
-    raise ArgumentError.value_expected("math.ceil", 1)
-  end
+  defp math_ceil(args, state), do: math_ceil([rounding_arg(args, 1, "math.ceil")], state)
 
   # math.cos(x)
   defp math_cos([x], state) when is_number(x) do
@@ -217,68 +167,28 @@ defmodule Lua.VM.Stdlib.Math do
     {[:nan], state}
   end
 
-  defp math_cos([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.cos",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_cos([], _state) do
-    raise ArgumentError.value_expected("math.cos", 1)
-  end
+  defp math_cos(args, state), do: math_cos([Args.number(args, 1, "math.cos")], state)
 
   # math.deg(x) — radians to degrees
   defp math_deg([x], state) when is_lua_number(x) do
     {[Special.mul(x, 180.0 / :math.pi())], state}
   end
 
-  defp math_deg([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.deg",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_deg([], _state) do
-    raise ArgumentError.value_expected("math.deg", 1)
-  end
+  defp math_deg(args, state), do: math_deg([Args.number(args, 1, "math.deg")], state)
 
   # math.rad(x) — degrees to radians
   defp math_rad([x], state) when is_lua_number(x) do
     {[Special.mul(x, :math.pi() / 180.0)], state}
   end
 
-  defp math_rad([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.rad",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_rad([], _state) do
-    raise ArgumentError.value_expected("math.rad", 1)
-  end
+  defp math_rad(args, state), do: math_rad([Args.number(args, 1, "math.rad")], state)
 
   # math.exp(x)
   defp math_exp([x], state) when is_lua_number(x) do
     {[exp(x)], state}
   end
 
-  defp math_exp([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.exp",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_exp([], _state) do
-    raise ArgumentError.value_expected("math.exp", 1)
-  end
+  defp math_exp(args, state), do: math_exp([Args.number(args, 1, "math.exp")], state)
 
   # math.floor(x). An integer argument is already integral and is returned
   # unchanged; routing it through a float would lose precision near the 64-bit
@@ -291,20 +201,19 @@ defmodule Lua.VM.Stdlib.Math do
     {[integral_float_result(Float.floor(x))], state}
   end
 
-  defp math_floor([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.floor",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_floor([], _state) do
-    raise ArgumentError.value_expected("math.floor", 1)
-  end
+  defp math_floor(args, state), do: math_floor([rounding_arg(args, 1, "math.floor")], state)
 
   # Lua 5.3 §6.7: `math.floor`/`math.ceil` return an integer when the integral
   # result fits the signed 64-bit range, otherwise the (already integral) float.
+  # For a function whose result depends on whether it was given an integer or a
+  # float: a numeric string is not an integer to it, so it is read as a float
+  # (PUC-Lua's `lua_isinteger` then `luaL_checknumber`).
+  defp rounding_arg(args, n, function_name) do
+    number = Args.number(args, n, function_name)
+
+    if is_binary(Enum.at(args, n - 1)) and is_integer(number), do: number / 1, else: number
+  end
+
   defp integral_float_result(f) do
     truncated = trunc(f)
     if Numeric.signed?(truncated), do: truncated, else: f
@@ -343,28 +252,15 @@ defmodule Lua.VM.Stdlib.Math do
     {[float_fmod(x, y)], state}
   end
 
-  defp math_fmod([x, y | _], _state) when is_lua_number(x) do
-    raise ArgumentError,
-      function_name: "math.fmod",
-      arg_num: 2,
-      expected: "number",
-      got: Util.typeof(y)
-  end
+  # Only two integers take the integer branch; a numeric string is a float.
+  defp math_fmod(args, state) do
+    x = rounding_arg(args, 1, "math.fmod")
+    y = rounding_arg(args, 2, "math.fmod")
 
-  defp math_fmod([x], _state) when is_lua_number(x) do
-    raise ArgumentError.value_expected("math.fmod", 2)
-  end
-
-  defp math_fmod([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.fmod",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_fmod([], _state) do
-    raise ArgumentError.value_expected("math.fmod", 1)
+    case args do
+      [a, b | _] when is_integer(a) and is_integer(b) -> math_fmod([a, b], state)
+      _ -> {[float_fmod(x, y)], state}
+    end
   end
 
   # math.log(x [, base])
@@ -376,24 +272,13 @@ defmodule Lua.VM.Stdlib.Math do
     {[Special.div(ln(x), ln(base))], state}
   end
 
-  defp math_log([x, base | _], _state) when is_lua_number(x) do
-    raise ArgumentError,
-      function_name: "math.log",
-      arg_num: 2,
-      expected: "number",
-      got: Util.typeof(base)
-  end
+  defp math_log(args, state) do
+    x = Args.number(args, 1, "math.log")
 
-  defp math_log([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.log",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_log([], _state) do
-    raise ArgumentError.value_expected("math.log", 1)
+    case Args.opt_number(args, 2, "math.log", nil) do
+      nil -> math_log([x], state)
+      base -> math_log([x, base], state)
+    end
   end
 
   # math.max(x, ...)
@@ -401,7 +286,7 @@ defmodule Lua.VM.Stdlib.Math do
     state = Limits.charge_elements!(state, args)
 
     cond do
-      Enum.all?(args, &is_number/1) ->
+      Enum.all?(args, &is_number/1) or Enum.all?(args, &is_binary/1) ->
         {[Enum.max(args)], state}
 
       Enum.all?(args, &is_lua_number/1) ->
@@ -428,7 +313,7 @@ defmodule Lua.VM.Stdlib.Math do
     state = Limits.charge_elements!(state, args)
 
     cond do
-      Enum.all?(args, &is_number/1) ->
+      Enum.all?(args, &is_number/1) or Enum.all?(args, &is_binary/1) ->
         {[Enum.min(args)], state}
 
       Enum.all?(args, &is_lua_number/1) ->
@@ -461,10 +346,6 @@ defmodule Lua.VM.Stdlib.Math do
     {[integer], %{state | rand_state: rand_state}}
   end
 
-  # Lua 5.3 §6.7: the interval `[m, n]` is too large when its span `n - m`
-  # exceeds the signed 64-bit range (e.g. `math.random(minint, 0)`). The span
-  # is computed in unbounded integer arithmetic before the range check so the
-  # overflow is detected rather than silently wrapping.
   defp math_random([m, n], _state) when is_integer(m) and is_integer(n) and m <= n and n - m > @max_int do
     raise ArgumentError,
       function_name: "math.random",
@@ -476,32 +357,21 @@ defmodule Lua.VM.Stdlib.Math do
     {[m + offset - 1], %{state | rand_state: rand_state}}
   end
 
-  defp math_random([m, n | _], _state) when is_integer(m) and is_integer(n) do
+  defp math_random(args, _state)
+       when (length(args) == 1 and is_integer(hd(args))) or
+              (length(args) == 2 and is_integer(hd(args)) and is_integer(hd(tl(args)))) do
     raise ArgumentError,
       function_name: "math.random",
       details: "interval is empty"
   end
 
-  defp math_random([m, n | _], _state) when is_integer(m) and is_special(n),
-    do: no_integer_representation!("math.random", 2)
+  defp math_random([_] = args, state), do: math_random([Args.integer(args, 1, "math.random")], state)
 
-  defp math_random([m, n | _], _state) when is_integer(m) do
-    raise ArgumentError,
-      function_name: "math.random",
-      arg_num: 2,
-      expected: "number",
-      got: Util.typeof(n)
+  defp math_random([_, _] = args, state) do
+    math_random([Args.integer(args, 1, "math.random"), Args.integer(args, 2, "math.random")], state)
   end
 
-  defp math_random([m | _], _state) when is_special(m), do: no_integer_representation!("math.random", 1)
-
-  defp math_random([m | _], _state) do
-    raise ArgumentError,
-      function_name: "math.random",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(m)
-  end
+  defp math_random(_args, _state), do: raise(ArgumentError.wrong_number_of_arguments("random"))
 
   # math.randomseed(x [, y])
   defp math_randomseed([x], state) when is_integer(x) do
@@ -512,29 +382,13 @@ defmodule Lua.VM.Stdlib.Math do
     {[], seed_generator(state, {x, y, 0})}
   end
 
-  defp math_randomseed([x, y | _], _state) when is_integer(x) and is_special(y),
-    do: no_integer_representation!("math.randomseed", 2)
+  defp math_randomseed(args, state) do
+    x = Args.integer(args, 1, "math.randomseed")
 
-  defp math_randomseed([x, y | _], _state) when is_integer(x) do
-    raise ArgumentError,
-      function_name: "math.randomseed",
-      arg_num: 2,
-      expected: "number",
-      got: Util.typeof(y)
-  end
-
-  defp math_randomseed([x | _], _state) when is_special(x), do: no_integer_representation!("math.randomseed", 1)
-
-  defp math_randomseed([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.randomseed",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_randomseed([], _state) do
-    raise ArgumentError.value_expected("math.randomseed", 1)
+    case Args.opt_integer(args, 2, "math.randomseed", nil) do
+      nil -> math_randomseed([x], state)
+      y -> math_randomseed([x, y], state)
+    end
   end
 
   defp seed_generator(state, seed), do: %{state | rand_state: :rand.seed_s(:exsss, seed)}
@@ -556,34 +410,14 @@ defmodule Lua.VM.Stdlib.Math do
     {[:nan], state}
   end
 
-  defp math_sin([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.sin",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_sin([], _state) do
-    raise ArgumentError.value_expected("math.sin", 1)
-  end
+  defp math_sin(args, state), do: math_sin([Args.number(args, 1, "math.sin")], state)
 
   # math.sqrt(x)
   defp math_sqrt([x], state) when is_lua_number(x) do
     {[sqrt(x)], state}
   end
 
-  defp math_sqrt([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.sqrt",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_sqrt([], _state) do
-    raise ArgumentError.value_expected("math.sqrt", 1)
-  end
+  defp math_sqrt(args, state), do: math_sqrt([Args.number(args, 1, "math.sqrt")], state)
 
   # math.tan(x)
   defp math_tan([x], state) when is_number(x) do
@@ -594,17 +428,7 @@ defmodule Lua.VM.Stdlib.Math do
     {[:nan], state}
   end
 
-  defp math_tan([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.tan",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_tan([], _state) do
-    raise ArgumentError.value_expected("math.tan", 1)
-  end
+  defp math_tan(args, state), do: math_tan([Args.number(args, 1, "math.tan")], state)
 
   # math.tointeger(x). Returns x as an integer when it has an exact integer
   # value within the signed 64-bit range, otherwise nil. Strings are coerced
@@ -670,6 +494,7 @@ defmodule Lua.VM.Stdlib.Math do
   # float input returns floor/ceil-toward-zero as a float plus the
   # fractional remainder.
   defp math_modf([:nan | _], state), do: {[:nan, :nan], state}
+
   defp math_modf([x | _], state) when is_special(x), do: {[x, 0.0], state}
 
   defp math_modf([x | _], state) when is_integer(x) do
@@ -691,17 +516,7 @@ defmodule Lua.VM.Stdlib.Math do
     end
   end
 
-  defp math_modf([x | _], _state) do
-    raise ArgumentError,
-      function_name: "math.modf",
-      arg_num: 1,
-      expected: "number",
-      got: Util.typeof(x)
-  end
-
-  defp math_modf([], _state) do
-    raise ArgumentError.value_expected("math.modf", 1)
-  end
+  defp math_modf(args, state), do: math_modf([rounding_arg(args, 1, "math.modf")], state)
 
   # math.ult(a, b) — unsigned 64-bit comparison of two integers.
   defp math_ult([a, b | _], state) when is_integer(a) and is_integer(b) do
@@ -711,28 +526,8 @@ defmodule Lua.VM.Stdlib.Math do
     {[ua < ub], state}
   end
 
-  defp math_ult([a, _ | _], _state) when is_special(a), do: no_integer_representation!("math.ult", 1)
-
-  defp math_ult([a, b | _], _state) when is_integer(a) and is_special(b), do: no_integer_representation!("math.ult", 2)
-
-  defp math_ult([a, _ | _], _state) when not is_integer(a) do
-    raise ArgumentError,
-      function_name: "math.ult",
-      arg_num: 1,
-      expected: "integer",
-      got: Util.typeof(a)
-  end
-
-  defp math_ult([_, b | _], _state) do
-    raise ArgumentError,
-      function_name: "math.ult",
-      arg_num: 2,
-      expected: "integer",
-      got: Util.typeof(b)
-  end
-
-  defp math_ult(_args, _state) do
-    raise ArgumentError.value_expected("math.ult", 1)
+  defp math_ult(args, state) do
+    math_ult([Args.integer(args, 1, "math.ult"), Args.integer(args, 2, "math.ult")], state)
   end
 
   # ── Functions defined on every float, infinities and NaN included ──────────
@@ -781,11 +576,4 @@ defmodule Lua.VM.Stdlib.Math do
   defp float_fmod(x, y) when x === :nan or y === :nan or x === :inf or x === :neg_inf, do: :nan
   defp float_fmod(x, y) when is_special(y), do: x * 1.0
   defp float_fmod(_x, _zero), do: :nan
-
-  defp no_integer_representation!(function_name, arg_num) do
-    raise ArgumentError,
-      function_name: function_name,
-      arg_num: arg_num,
-      details: "number has no integer representation"
-  end
 end

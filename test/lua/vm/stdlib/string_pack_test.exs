@@ -4,6 +4,7 @@ defmodule Lua.VM.Stdlib.StringPackTest do
   alias Lua.Compiler
   alias Lua.Parser
   alias Lua.VM
+  alias Lua.VM.ArgumentError
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Stdlib
@@ -154,7 +155,7 @@ defmodule Lua.VM.Stdlib.StringPackTest do
     test "a string argument converts like tonumber, however long" do
       assert lua!(~S{return string.pack('<i4', ' 0x10 ')}) == [<<16, 0, 0, 0>>]
 
-      assert_raise RuntimeError, ~r/number has no integer representation/, fn ->
+      assert_raise ArgumentError, ~r/bad argument #2 to 'string.pack' \(number has no integer representation\)/, fn ->
         lua!(~S{return string.pack('j', string.rep('9', 1000000))})
       end
     end
