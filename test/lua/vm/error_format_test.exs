@@ -39,7 +39,7 @@ defmodule Lua.VM.ErrorFormatTest do
 
     test "string.sub with non-integer index" do
       assert_raise LuaArgumentError,
-                   ~r/bad argument #2 to 'string\.sub' \(number expected\)/,
+                   ~r/bad argument #2 to 'string\.sub' \(number expected, got string\)/,
                    fn -> run("return string.sub('abc', 'x')") end
     end
 
@@ -53,7 +53,7 @@ defmodule Lua.VM.ErrorFormatTest do
   describe "value expected" do
     test "math.abs with no args" do
       assert_raise LuaArgumentError,
-                   ~r/bad argument #1 to 'math\.abs' \(value expected\)/,
+                   ~r/bad argument #1 to 'math\.abs' \(number expected, got no value\)/,
                    fn -> run("return math.abs()") end
     end
   end

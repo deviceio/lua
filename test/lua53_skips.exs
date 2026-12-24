@@ -69,12 +69,6 @@
       issue: nil
     },
     %{
-      lines: 217..218,
-      category: :stdlib,
-      reason: "math.sin / table.sort reject extra args; PUC-Lua silently ignores them",
-      issue: nil
-    },
-    %{
       lines: 219..401,
       category: :unimplemented,
       reason:

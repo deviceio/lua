@@ -32,6 +32,7 @@ defmodule Lua.VM.Stdlib.Debug do
   alias Lua.VM.Executor
   alias Lua.VM.Limits
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Args
   alias Lua.VM.Value
 
   @impl true
@@ -78,6 +79,12 @@ defmodule Lua.VM.Stdlib.Debug do
         arg_num: 1,
         details: "number has no integer representation"
     end
+  end
+
+  # Anything that is not a function is a level.
+  defp debug_getinfo([level | rest], state)
+       when is_binary(level) or is_boolean(level) or is_nil(level) or (is_tuple(level) and elem(level, 0) == :tref) do
+    debug_getinfo([Args.integer!(level, 1, "debug.getinfo") | rest], state)
   end
 
   # The levels are the running function, its callers, the main chunk and then
@@ -211,9 +218,15 @@ defmodule Lua.VM.Stdlib.Debug do
   defp stack_position_for_level(_, _state), do: nil
 
   # debug.traceback([message [, level]]) — returns traceback string
+  defp debug_traceback([message | _], state)
+       when not (is_nil(message) or is_binary(message) or is_number(message) or is_special(message)) do
+    # A message that is not a string comes back untouched.
+    {[message], state}
+  end
+
   defp debug_traceback(args, state) do
     message = List.first(args)
-    _level = Enum.at(args, 1, 1)
+    _level = Args.opt_integer(args, 2, "debug.traceback", 1)
 
     header = "stack traceback:"
 
@@ -288,12 +301,8 @@ defmodule Lua.VM.Stdlib.Debug do
 
   # debug.getupvalue(f, up) — returns the name and value of the up-th upvalue of
   # function `f`, or nil when `up` is out of range or `f` is not a Lua closure.
-  defp debug_getupvalue([_, n | _], _state) when is_special(n) do
-    raise ArgumentError, function_name: "debug.getupvalue", arg_num: 2, details: "number has no integer representation"
-  end
-
-  defp debug_getupvalue([closure, n | _], state) when is_number(n) do
-    case upvalue_slot(closure, n) do
+  defp debug_getupvalue([closure, n | _], state) do
+    case upvalue_slot(closure, Args.integer!(n, 2, "debug.getupvalue")) do
       {:ok, name, cell} ->
         case state.upvalue_cells do
           %{^cell => value} -> {[name, value], state}
@@ -309,14 +318,10 @@ defmodule Lua.VM.Stdlib.Debug do
 
   # debug.setupvalue(f, up, value) — assigns `value` to the up-th upvalue of
   # function `f`, returning its name (or nil when out of range / not a closure).
-  defp debug_setupvalue([_, n | _], _state) when is_special(n) do
-    raise ArgumentError, function_name: "debug.setupvalue", arg_num: 2, details: "number has no integer representation"
-  end
-
-  defp debug_setupvalue([closure, n | rest], state) when is_number(n) do
+  defp debug_setupvalue([closure, n | rest], state) do
     value = List.first(rest)
 
-    case upvalue_slot(closure, n) do
+    case upvalue_slot(closure, Args.integer!(n, 2, "debug.setupvalue")) do
       {:ok, name, cell} ->
         {[name], %{state | upvalue_cells: Map.put(state.upvalue_cells, cell, value)}}
 
@@ -333,7 +338,7 @@ defmodule Lua.VM.Stdlib.Debug do
   # which is built alongside the upvalue tuple and is the same length by
   # construction.
   defp upvalue_slot({tag, proto, upvalues}, n) when tag in [:lua_closure, :compiled_closure] do
-    index = trunc(n) - 1
+    index = n - 1
 
     if index >= 0 and index < tuple_size(upvalues) do
       {:ok, Enum.at(proto.upvalue_names, index), elem(upvalues, index)}

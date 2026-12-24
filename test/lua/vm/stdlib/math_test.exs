@@ -254,19 +254,19 @@ defmodule Lua.VM.Stdlib.MathTest do
       end
     end
 
-    test "math.fmod with too few arguments raises value expected" do
+    test "math.fmod with too few arguments raises number expected" do
       assert {:ok, ast0} = Parser.parse("return math.fmod()")
       assert {:ok, proto0} = Compiler.compile(ast0, source: "test.lua")
       state = Stdlib.install(State.new())
 
-      assert_raise LuaArgumentError, ~r/bad argument #1 to 'math\.fmod' \(value expected\)/, fn ->
+      assert_raise LuaArgumentError, ~r/bad argument #1 to 'math\.fmod' \(number expected, got no value\)/, fn ->
         VM.execute(proto0, state)
       end
 
       assert {:ok, ast1} = Parser.parse("return math.fmod(5)")
       assert {:ok, proto1} = Compiler.compile(ast1, source: "test.lua")
 
-      assert_raise LuaArgumentError, ~r/bad argument #2 to 'math\.fmod' \(value expected\)/, fn ->
+      assert_raise LuaArgumentError, ~r/bad argument #2 to 'math\.fmod' \(number expected, got no value\)/, fn ->
         VM.execute(proto1, state)
       end
     end

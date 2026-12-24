@@ -27,7 +27,7 @@ defmodule Lua.VM.Stdlib.Table do
 
   @behaviour Lua.VM.Stdlib.Library
 
-  import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
+  import Lua.VM.Special, only: [is_lua_number: 1]
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
@@ -36,6 +36,7 @@ defmodule Lua.VM.Stdlib.Table do
   alias Lua.VM.RuntimeError
   alias Lua.VM.Special
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Args
   alias Lua.VM.Stdlib.Util
   alias Lua.VM.Table
   alias Lua.VM.Value
@@ -71,8 +72,6 @@ defmodule Lua.VM.Stdlib.Table do
     {[], state}
   end
 
-  defp table_insert([{:tref, _}, pos, _], _state) when is_special(pos), do: no_integer_representation!("table.insert", 2)
-
   defp table_insert([{:tref, _} = tref, pos, value], state) when is_integer(pos) do
     # Insert at position, shift elements up.
     {len, state} = Executor.table_length(tref, state)
@@ -102,7 +101,12 @@ defmodule Lua.VM.Stdlib.Table do
     {[], state}
   end
 
-  defp table_insert(args, _state) when length(args) > 3 do
+  defp table_insert([{:tref, _} = tref, pos, value], state) do
+    table_insert([tref, Args.integer!(pos, 2, "table.insert"), value], state)
+  end
+
+  # A table with no value, or with more than a position and a value.
+  defp table_insert([{:tref, _} | _], _state) do
     raise ArgumentError.wrong_number_of_arguments("insert")
   end
 
@@ -114,9 +118,7 @@ defmodule Lua.VM.Stdlib.Table do
       got: Util.typeof(tref)
   end
 
-  defp table_insert([], _state) do
-    raise ArgumentError.value_expected("table.insert", 1)
-  end
+  defp table_insert([], _state), do: Args.type_error!(:no_value, 1, "table.insert", "table")
 
   # table.remove(list [, pos])
   defp table_remove([{:tref, _} = tref], state) do
@@ -126,8 +128,6 @@ defmodule Lua.VM.Stdlib.Table do
     {len, state} = Executor.table_length(tref, state)
     do_table_remove(tref, len, len, state)
   end
-
-  defp table_remove([{:tref, _}, pos], _state) when is_special(pos), do: no_integer_representation!("table.remove", 2)
 
   defp table_remove([{:tref, _} = tref, pos], state) when is_integer(pos) do
     {len, state} = Executor.table_length(tref, state)
@@ -150,6 +150,15 @@ defmodule Lua.VM.Stdlib.Table do
     end
   end
 
+  # A nil position is an absent one; anything else is read as an integer.
+  defp table_remove([{:tref, _} = tref, pos | _] = args, state) do
+    case Args.opt_integer(args, 2, "table.remove", nil) do
+      nil -> table_remove([tref], state)
+      integer when integer === pos -> table_remove([tref, pos], state)
+      integer -> table_remove([tref, integer], state)
+    end
+  end
+
   defp table_remove([tref | _], _state) do
     raise ArgumentError,
       function_name: "table.remove",
@@ -158,9 +167,7 @@ defmodule Lua.VM.Stdlib.Table do
       got: Util.typeof(tref)
   end
 
-  defp table_remove([], _state) do
-    raise ArgumentError.value_expected("table.remove", 1)
-  end
+  defp table_remove([], _state), do: Args.type_error!(:no_value, 1, "table.remove", "table")
 
   defp do_table_remove(tref, len, pos, state) do
     # Read the value at `pos` first (via __index) so we can return it.
@@ -192,47 +199,16 @@ defmodule Lua.VM.Stdlib.Table do
   end
 
   # table.concat(list [, sep [, i [, j]]])
-  defp table_concat([{:tref, id} = tref | rest], state) do
-    sep = Enum.at(rest, 0, "")
-    i = Enum.at(rest, 1, 1)
+  defp table_concat([{:tref, id} = tref | _] = args, state) do
+    sep = Args.opt_string(args, 2, "table.concat", "")
+    i = Args.opt_integer(args, 3, "table.concat", 1)
 
     # `j` defaults to #list, which itself routes through __len.
     {j, state} =
-      case Enum.at(rest, 2) do
-        nil ->
-          Executor.table_length(tref, state)
-
-        explicit ->
-          {explicit, state}
+      case Args.opt_integer(args, 4, "table.concat", nil) do
+        nil -> Executor.table_length(tref, state)
+        explicit -> {explicit, state}
       end
-
-    if !is_binary(sep) do
-      raise ArgumentError,
-        function_name: "table.concat",
-        arg_num: 2,
-        expected: "string",
-        got: Util.typeof(sep)
-    end
-
-    if is_special(i), do: no_integer_representation!("table.concat", 3)
-
-    if !is_integer(i) do
-      raise ArgumentError,
-        function_name: "table.concat",
-        arg_num: 3,
-        expected: "number",
-        got: Util.typeof(i)
-    end
-
-    if is_special(j), do: no_integer_representation!("table.concat", 4)
-
-    if !is_integer(j) do
-      raise ArgumentError,
-        function_name: "table.concat",
-        arg_num: 4,
-        expected: "number",
-        got: Util.typeof(j)
-    end
 
     # Read each element. Empty range (i > j) yields "". Plain tables (no
     # metatable) read directly from `data`, skipping the __index dispatch;
@@ -293,9 +269,7 @@ defmodule Lua.VM.Stdlib.Table do
   # Coerce a single element to its concatenated string form. Strings pass
   # through; numbers stringify; anything else is an error naming the index.
   defp concat_value(v, _idx) when is_binary(v), do: v
-  defp concat_value(v, _idx) when is_number(v), do: to_string(v)
-
-  defp concat_value(v, _idx) when is_special(v), do: Value.to_string(v)
+  defp concat_value(v, _idx) when is_lua_number(v), do: Value.to_string(v)
 
   defp concat_value(v, idx) do
     raise ArgumentError,
@@ -474,39 +448,16 @@ defmodule Lua.VM.Stdlib.Table do
   end
 
   # table.unpack(list [, i [, j]])
-  defp table_unpack([{:tref, _} = tref | rest], state) do
-    # Treat nil as "not provided" — fall back to defaults. `i` defaults
-    # to 1 and `j` defaults to #list (which routes through __len).
-    i = Enum.at(rest, 0) || 1
+  defp table_unpack([{:tref, _} = tref | _] = args, state) do
+    # A nil bound is an absent one. `i` defaults to 1 and `j` to #list
+    # (which routes through __len).
+    i = Args.opt_integer(args, 2, "table.unpack", 1)
 
     {j, state} =
-      case Enum.at(rest, 1) do
-        nil ->
-          Executor.table_length(tref, state)
-
-        explicit ->
-          {explicit, state}
+      case Args.opt_integer(args, 3, "table.unpack", nil) do
+        nil -> Executor.table_length(tref, state)
+        explicit -> {explicit, state}
       end
-
-    if is_special(i), do: no_integer_representation!("table.unpack", 2)
-
-    if !is_integer(i) do
-      raise ArgumentError,
-        function_name: "table.unpack",
-        arg_num: 2,
-        expected: "number",
-        got: Util.typeof(i)
-    end
-
-    if is_special(j), do: no_integer_representation!("table.unpack", 3)
-
-    if !is_integer(j) do
-      raise ArgumentError,
-        function_name: "table.unpack",
-        arg_num: 3,
-        expected: "number",
-        got: Util.typeof(j)
-    end
 
     # Reject an oversized result count before materialising anything, with
     # the message `lua_checkstack` gives at PUC's stack limit.
@@ -546,10 +497,6 @@ defmodule Lua.VM.Stdlib.Table do
   end
 
   # table.move(a1, f, e, t [, a2])
-  defp table_move([_, f, _, _ | _], _state) when is_special(f), do: no_integer_representation!("table.move", 2)
-  defp table_move([_, _, e, _ | _], _state) when is_special(e), do: no_integer_representation!("table.move", 3)
-  defp table_move([_, _, _, t | _], _state) when is_special(t), do: no_integer_representation!("table.move", 4)
-
   defp table_move([{:tref, _} = tref1, f, e, t | rest], state) when is_integer(f) and is_integer(e) and is_integer(t) do
     tref2 = List.first(rest) || tref1
 
@@ -572,73 +519,17 @@ defmodule Lua.VM.Stdlib.Table do
     {[tref2], state}
   end
 
-  # All of f, e, t are valid integers but arg1 is not a table. Mirrors
-  # ltablib.c tmove, which checks the indices (args 2-4) before the
-  # source table (arg 1): `table.move(1, 2, 3, 4)` blames arg #1.
-  defp table_move([tref1, f, e, t | _rest], _state) when is_integer(f) and is_integer(e) and is_integer(t) do
-    raise ArgumentError,
-      function_name: "table.move",
-      arg_num: 1,
-      expected: "table",
-      got: Util.typeof(tref1)
-  end
+  # ltablib.c tmove reads the indices (args 2-4) before it looks at the source
+  # table: `table.move(1, 2, 3, 4)` blames arg #1, `table.move(1)` arg #2.
+  defp table_move(args, state) do
+    f = Args.integer(args, 2, "table.move")
+    e = Args.integer(args, 3, "table.move")
+    t = Args.integer(args, 4, "table.move")
 
-  # f and e are valid integers but the destination t is the wrong type.
-  defp table_move([_tref1, f, e, t | _rest], _state) when is_integer(f) and is_integer(e) do
-    raise ArgumentError,
-      function_name: "table.move",
-      arg_num: 4,
-      expected: "number",
-      got: Util.typeof(t)
-  end
-
-  # f and e are valid integers but the destination t was omitted. PUC's
-  # luaL_checkinteger blames the absent arg #4 with "got no value", not the
-  # present arg #3.
-  defp table_move([_tref1, f, e], _state) when is_integer(f) and is_integer(e) do
-    raise ArgumentError,
-      function_name: "table.move",
-      arg_num: 4,
-      expected: "number",
-      got: "no value"
-  end
-
-  # f is a valid integer but e is the wrong type.
-  defp table_move([_tref1, f, e | _rest], _state) when is_integer(f) do
-    raise ArgumentError,
-      function_name: "table.move",
-      arg_num: 3,
-      expected: "number",
-      got: Util.typeof(e)
-  end
-
-  # f is a valid integer but e was omitted: blame the absent arg #3.
-  defp table_move([_tref1, f], _state) when is_integer(f) do
-    raise ArgumentError,
-      function_name: "table.move",
-      arg_num: 3,
-      expected: "number",
-      got: "no value"
-  end
-
-  defp table_move([_tref1, f | _rest], _state) do
-    raise ArgumentError,
-      function_name: "table.move",
-      arg_num: 2,
-      expected: "number",
-      got: Util.typeof(f)
-  end
-
-  defp table_move([tref1 | _], _state) do
-    raise ArgumentError,
-      function_name: "table.move",
-      arg_num: 1,
-      expected: "table",
-      got: Util.typeof(tref1)
-  end
-
-  defp table_move([], _state) do
-    raise ArgumentError.value_expected("table.move", 1)
+    case args do
+      [{:tref, _} = tref1, _, _, _ | rest] -> table_move([tref1, f, e, t | rest], state)
+      [tref1 | _] -> Args.type_error!(tref1, 1, "table.move", "table")
+    end
   end
 
   # Mirrors ltablib.c tmove for a non-empty range (f <= e). First the two
@@ -708,12 +599,5 @@ defmodule Lua.VM.Stdlib.Table do
       {:ok, table} -> table.metatable == nil
       :error -> true
     end
-  end
-
-  defp no_integer_representation!(function_name, arg_num) do
-    raise ArgumentError,
-      function_name: function_name,
-      arg_num: arg_num,
-      details: "number has no integer representation"
   end
 end

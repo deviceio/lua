@@ -27,7 +27,7 @@ defmodule Lua.VM.StringTest do
     end
 
     test "string.lower raises on non-string" do
-      code = "return string.lower(123)"
+      code = "return string.lower({})"
       assert {:ok, ast} = Parser.parse(code)
       assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
       state = Stdlib.install(State.new())
@@ -1756,14 +1756,16 @@ defmodule Lua.VM.StringTest do
       end
     end
 
-    property "%d truncates floats to integers", %{state: state} do
+    property "%d rejects a float with no integer representation", %{state: state} do
       check all(
               int_part <- integer(-100..100),
               frac <- integer(1..99)
             ) do
         float_val = int_part + frac / 100
-        result = run_format("return string.format(\"%d\", #{float_val})", state)
-        assert result == Integer.to_string(trunc(float_val))
+
+        assert_raise ArgumentError, ~r/number has no integer representation/, fn ->
+          run_format("return string.format(\"%d\", #{float_val})", state)
+        end
       end
     end
 

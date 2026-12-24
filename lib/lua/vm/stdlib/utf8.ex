@@ -23,13 +23,12 @@ defmodule Lua.VM.Stdlib.Utf8 do
   @behaviour Lua.VM.Stdlib.Library
 
   import Bitwise
-  import Lua.VM.Special, only: [is_special: 1]
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
-  alias Lua.VM.Stdlib.Util
+  alias Lua.VM.Stdlib.Args
 
   @charpattern "[\0-\x7F\xC2-\xFD][\x80-\xBF]*"
   @max_codepoint 0x10FFFF
@@ -73,7 +72,7 @@ defmodule Lua.VM.Stdlib.Utf8 do
   end
 
   defp encode_one(cp, idx) do
-    cp = check_integer(cp, "utf8.char", idx)
+    cp = Args.integer!(cp, idx, "utf8.char")
 
     if cp >= 0 and cp <= @max_codepoint do
       encode_codepoint(cp)
@@ -103,22 +102,10 @@ defmodule Lua.VM.Stdlib.Utf8 do
   # utf8.codepoint(s [, i [, j]])
   # ---------------------------------------------------------------------------
 
-  defp utf8_codepoint([], _state) do
-    raise ArgumentError.value_expected("utf8.codepoint", 1)
-  end
-
-  defp utf8_codepoint([s | _], _state) when not is_binary(s) do
-    raise ArgumentError,
-      function_name: "utf8.codepoint",
-      arg_num: 1,
-      expected: "string",
-      got: Util.typeof(s)
-  end
-
-  defp utf8_codepoint([s | rest], state) do
+  defp utf8_codepoint([s | _] = args, state) when is_binary(s) do
     len = byte_size(s)
-    i = check_integer(Enum.at(rest, 0, 1), "utf8.codepoint", 2)
-    j = check_integer(Enum.at(rest, 1, i), "utf8.codepoint", 3)
+    i = Args.opt_integer(args, 2, "utf8.codepoint", 1)
+    j = Args.opt_integer(args, 3, "utf8.codepoint", i)
 
     posi = u_posrelat(i, len)
     posj = u_posrelat(j, len)
@@ -142,6 +129,10 @@ defmodule Lua.VM.Stdlib.Utf8 do
     {collect_codepoints(s, posi, posj, [], 0, state.max_table_elements), state}
   end
 
+  defp utf8_codepoint(args, state) do
+    utf8_codepoint([Args.string(args, 1, "utf8.codepoint") | Enum.drop(args, 1)], state)
+  end
+
   defp collect_codepoints(_s, posi, posj, acc, _count, _max_count) when posi > posj do
     Enum.reverse(acc)
   end
@@ -159,22 +150,10 @@ defmodule Lua.VM.Stdlib.Utf8 do
   # utf8.len(s [, i [, j]])
   # ---------------------------------------------------------------------------
 
-  defp utf8_len([], _state) do
-    raise ArgumentError.value_expected("utf8.len", 1)
-  end
-
-  defp utf8_len([s | _], _state) when not is_binary(s) do
-    raise ArgumentError,
-      function_name: "utf8.len",
-      arg_num: 1,
-      expected: "string",
-      got: Util.typeof(s)
-  end
-
-  defp utf8_len([s | rest], state) do
+  defp utf8_len([s | _] = args, state) when is_binary(s) do
     len = byte_size(s)
-    i = check_integer(Enum.at(rest, 0, 1), "utf8.len", 2)
-    j = check_integer(Enum.at(rest, 1, -1), "utf8.len", 3)
+    i = Args.opt_integer(args, 2, "utf8.len", 1)
+    j = Args.opt_integer(args, 3, "utf8.len", -1)
 
     posi = u_posrelat(i, len)
     posj = u_posrelat(j, len)
@@ -197,6 +176,10 @@ defmodule Lua.VM.Stdlib.Utf8 do
     {do_utf8_len(s, posi, posj, 0), state}
   end
 
+  defp utf8_len(args, state) do
+    utf8_len([Args.string(args, 1, "utf8.len") | Enum.drop(args, 1)], state)
+  end
+
   defp do_utf8_len(_s, posi, posj, n) when posi > posj, do: [n]
 
   defp do_utf8_len(s, posi, posj, n) do
@@ -210,28 +193,11 @@ defmodule Lua.VM.Stdlib.Utf8 do
   # utf8.offset(s, n [, i])
   # ---------------------------------------------------------------------------
 
-  defp utf8_offset([], _state) do
-    raise ArgumentError.value_expected("utf8.offset", 1)
-  end
-
-  defp utf8_offset([s | _], _state) when not is_binary(s) do
-    raise ArgumentError,
-      function_name: "utf8.offset",
-      arg_num: 1,
-      expected: "string",
-      got: Util.typeof(s)
-  end
-
-  defp utf8_offset([s], _state) when is_binary(s) do
-    raise ArgumentError.value_expected("utf8.offset", 2)
-  end
-
-  defp utf8_offset([s | rest], state) do
-    n = check_integer(Enum.at(rest, 0), "utf8.offset", 2)
+  defp utf8_offset([s | _] = args, state) when is_binary(s) do
+    n = Args.integer(args, 2, "utf8.offset")
     len = byte_size(s)
     default_i = if n >= 0, do: 1, else: len + 1
-    raw_i = Enum.at(rest, 1, default_i)
-    i = check_integer(raw_i, "utf8.offset", 3)
+    i = Args.opt_integer(args, 3, "utf8.offset", default_i)
     posi = u_posrelat(i, len)
 
     if posi < 1 or posi > len + 1 do
@@ -245,6 +211,10 @@ defmodule Lua.VM.Stdlib.Utf8 do
     pos = posi - 1
     result = offset_within_budget(s, n, pos, len, state)
     {result, Limits.charge!(state, scanned_bytes(result, n, posi, len))}
+  end
+
+  defp utf8_offset(args, state) do
+    utf8_offset([Args.string(args, 1, "utf8.offset") | Enum.drop(args, 1)], state)
   end
 
   # The bytes a scan crosses are known only once it is done, so under a budget it
@@ -346,22 +316,12 @@ defmodule Lua.VM.Stdlib.Utf8 do
   # utf8.codes(s)
   # ---------------------------------------------------------------------------
 
-  defp utf8_codes([], _state) do
-    raise ArgumentError.value_expected("utf8.codes", 1)
-  end
-
   defp utf8_codes([s | _], state) when is_binary(s) do
     iter = {:native_func, &codes_iter/2}
     {[iter, s, 0], state}
   end
 
-  defp utf8_codes([v | _], _state) do
-    raise ArgumentError,
-      function_name: "utf8.codes",
-      arg_num: 1,
-      expected: "string",
-      got: Util.typeof(v)
-  end
+  defp utf8_codes(args, state), do: utf8_codes([Args.string(args, 1, "utf8.codes")], state)
 
   defp codes_iter([s, prev_pos], state) when is_binary(s) and is_integer(prev_pos) do
     len = byte_size(s)
@@ -404,36 +364,6 @@ defmodule Lua.VM.Stdlib.Utf8 do
   # ---------------------------------------------------------------------------
   # Shared helpers
   # ---------------------------------------------------------------------------
-
-  defp check_integer(v, _fn, _arg) when is_integer(v), do: v
-
-  defp check_integer(v, fn_name, arg) when is_float(v) do
-    int = trunc(v)
-
-    if int == v do
-      int
-    else
-      raise ArgumentError,
-        function_name: fn_name,
-        arg_num: arg,
-        details: "number has no integer representation"
-    end
-  end
-
-  defp check_integer(v, fn_name, arg) when is_special(v) do
-    raise ArgumentError,
-      function_name: fn_name,
-      arg_num: arg,
-      details: "number has no integer representation"
-  end
-
-  defp check_integer(v, fn_name, arg) do
-    raise ArgumentError,
-      function_name: fn_name,
-      arg_num: arg,
-      expected: "number",
-      got: Util.typeof(v)
-  end
 
   # Lua 5.3 PUC u_posrelat: normalise a possibly-negative position to a
   # 1-based byte index. Returns 0 when a negative position underflows the

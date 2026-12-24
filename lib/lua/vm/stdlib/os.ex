@@ -30,6 +30,7 @@ defmodule Lua.VM.Stdlib.Os do
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Args
   alias Lua.VM.Stdlib.Util
   alias Lua.VM.Value
 
@@ -69,42 +70,12 @@ defmodule Lua.VM.Stdlib.Os do
     {[seconds], state}
   end
 
-  # os.difftime(t2, t1) — t2 - t1 as a float number of seconds.
-  defp os_difftime([t2, t1 | _], state) when is_number(t2) and is_number(t1) do
-    {[difference(t2, t1)], state}
-  end
-
-  # PUC-Lua reads both times as integers, so infinity and NaN are refused.
-  defp os_difftime([t2 | _], _state) when is_special(t2), do: not_a_time!(1)
-  defp os_difftime([_, t1 | _], _state) when is_special(t1), do: not_a_time!(2)
-
-  defp os_difftime([t2 | _], state) when is_number(t2) do
-    {[t2 / 1], state}
-  end
-
-  defp os_difftime([t2 | _], _state) do
-    raise ArgumentError.type_error("os.difftime", 1, "number", Util.typeof(t2))
-  end
-
-  defp os_difftime([], _state) do
-    raise ArgumentError.value_expected("os.difftime", 1)
-  end
-
-  defp not_a_time!(arg_num) do
-    raise ArgumentError,
-      function_name: "os.difftime",
-      arg_num: arg_num,
-      details: "number has no integer representation"
-  end
-
-  # A float difference past the float range has no BEAM representation.
-  defp difference(t2, t1) do
-    (t2 - t1) / 1
-  rescue
-    ArithmeticError ->
-      reraise ArgumentError,
-              [function_name: "os.difftime", arg_num: 1, details: "number out of range"],
-              __STACKTRACE__
+  # os.difftime(t2, t1) — t2 - t1 as a float number of seconds. As PUC-Lua,
+  # both times are read as integers; `t1` defaults to 0.
+  defp os_difftime(args, state) do
+    t2 = Args.integer(args, 1, "os.difftime")
+    t1 = Args.opt_integer(args, 2, "os.difftime", 0)
+    {[(t2 - t1) / 1], state}
   end
 
   # os.time([table]) — current epoch seconds, or seconds for the given
@@ -157,24 +128,11 @@ defmodule Lua.VM.Stdlib.Os do
   end
 
   # os.date([format [, time]]) — formats a time.
-  defp os_date([], state), do: os_date(["%c"], state)
-  defp os_date([nil | rest], state), do: os_date(["%c" | rest], state)
-
-  defp os_date([format | rest], state) when is_binary(format) do
+  defp os_date(args, state) do
+    format = Args.opt_string(args, 1, "os.date", "%c")
     state = Limits.charge!(state, byte_size(format))
     {format, utc?} = strip_utc_flag(format)
-
-    time =
-      case rest do
-        [t | _] when is_number(t) ->
-          trunc(t)
-
-        [t | _] when is_special(t) ->
-          raise ArgumentError, function_name: "os.date", arg_num: 2, details: "number has no integer representation"
-
-        _ ->
-          System.os_time(:second)
-      end
+    time = Args.opt_integer(args, 2, "os.date", nil) || System.os_time(:second)
 
     dt = to_datetime(time, utc?)
 
@@ -184,32 +142,27 @@ defmodule Lua.VM.Stdlib.Os do
     end
   end
 
-  defp os_date([format | _], _state) do
-    raise ArgumentError.type_error("os.date", 1, "string", Util.typeof(format))
-  end
-
   # os.getenv(name) — value of an environment variable, or nil.
-  defp os_getenv([name | _], state) when is_binary(name) do
-    {[System.get_env(name)], state}
-  end
-
-  defp os_getenv([name | _], _state) do
-    raise ArgumentError.type_error("os.getenv", 1, "string", Util.typeof(name))
-  end
-
-  defp os_getenv([], _state) do
-    raise ArgumentError.value_expected("os.getenv", 1)
+  defp os_getenv(args, state) do
+    {[System.get_env(Args.string(args, 1, "os.getenv"))], state}
   end
 
   # os.setlocale([locale [, category]]) — the sandbox only carries the default
   # "C" locale. A query (nil locale) and a request for "C" or "" all report
   # "C"; any other named locale is unavailable, so return nil like a C runtime
   # whose locale data is missing.
-  defp os_setlocale([locale | _], state) when locale not in [nil, "C", ""] do
-    {[nil], state}
-  end
+  @locale_categories ~w(all collate ctype monetary numeric time)
 
-  defp os_setlocale(_args, state), do: {["C"], state}
+  defp os_setlocale(args, state) do
+    locale = Args.opt_string(args, 1, "os.setlocale", nil)
+    category = Args.opt_string(args, 2, "os.setlocale", "all")
+
+    if category not in @locale_categories do
+      raise ArgumentError, function_name: "os.setlocale", arg_num: 2, details: "invalid option '#{category}'"
+    end
+
+    {[if(locale in [nil, "C", ""], do: "C")], state}
+  end
 
   # os.tmpname() — a name usable for a temporary file.
   #

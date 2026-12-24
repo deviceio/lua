@@ -34,8 +34,8 @@ defmodule Lua.VM.Stdlib.String do
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
   alias Lua.VM.Limits
-  alias Lua.VM.Numeric
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Args
   alias Lua.VM.Stdlib.Pattern
   alias Lua.VM.Stdlib.String.Pack
   alias Lua.VM.Stdlib.Util
@@ -126,13 +126,7 @@ defmodule Lua.VM.Stdlib.String do
     {[String.downcase(str)], state}
   end
 
-  defp string_lower([other | _], _state) do
-    raise_string_expected(1, "lower", other)
-  end
-
-  defp string_lower([], _state) do
-    raise_arg_expected(1, "lower")
-  end
+  defp string_lower(args, state), do: string_lower([Args.string(args, 1, "string.lower")], state)
 
   # string.upper(s) - converts string to uppercase
   defp string_upper([str | _], state) when is_binary(str) do
@@ -140,35 +134,22 @@ defmodule Lua.VM.Stdlib.String do
     {[String.upcase(str)], state}
   end
 
-  defp string_upper([other | _], _state) do
-    raise_string_expected(1, "upper", other)
-  end
-
-  defp string_upper([], _state) do
-    raise_arg_expected(1, "upper")
-  end
+  defp string_upper(args, state), do: string_upper([Args.string(args, 1, "string.upper")], state)
 
   # string.len(s) - returns length of string
   defp string_len([str | _], state) when is_binary(str) do
     {[byte_size(str)], state}
   end
 
-  defp string_len([other | _], _state) do
-    raise_string_expected(1, "len", other)
-  end
-
-  defp string_len([], _state) do
-    raise_arg_expected(1, "len")
-  end
+  defp string_len(args, state), do: string_len([Args.string(args, 1, "string.len")], state)
 
   # string.sub(s, i [, j]) - returns substring from position i to j
-  defp string_sub([str | rest], state) when is_binary(str) do
-    i = integer_argument!(Enum.at(rest, 0), "string.sub", 2)
-
+  defp string_sub([str, i | rest], state) when is_binary(str) and is_integer(i) do
     j =
-      case Enum.at(rest, 1) do
-        nil -> -1
-        value -> integer_argument!(value, "string.sub", 3)
+      case rest do
+        [] -> -1
+        [j | _] when is_integer(j) -> j
+        _ -> sub_end(rest)
       end
 
     # Mirror PUC-Lua's str_sub: keep 1-based positions, then clamp.
@@ -189,130 +170,29 @@ defmodule Lua.VM.Stdlib.String do
     {[result], state}
   end
 
-  defp string_sub([other | _], _state) do
-    raise_string_expected(1, "sub", other)
+  defp string_sub(args, state) do
+    str = Args.string(args, 1, "string.sub")
+    i = Args.integer(args, 2, "string.sub")
+    string_sub([str, i | Enum.drop(args, 2)], state)
   end
 
-  defp string_sub([], _state) do
-    raise_arg_expected(1, "sub")
-  end
-
-  # An integer argument. As everywhere in the library, a numeric string counts.
-  defp integer_argument!(value, function_name, arg_num) do
-    case to_integer_argument(value) do
-      integer when is_integer(integer) ->
-        integer
-
-      other ->
-        if is_lua_number(numeric_argument(other)) do
-          raise ArgumentError,
-            function_name: function_name,
-            arg_num: arg_num,
-            details: "number has no integer representation"
-        else
-          raise ArgumentError,
-            function_name: function_name,
-            arg_num: arg_num,
-            expected: "number"
-        end
-    end
-  end
-
-  # The integer an argument stands for, or the argument itself when it has none,
-  # which the caller's integer check then rejects.
-  defp to_integer_argument(value) do
-    case numeric_argument(value) do
-      integer when is_integer(integer) ->
-        integer
-
-      float when is_float(float) ->
-        if float == Float.floor(float) and Numeric.signed?(trunc(float)), do: trunc(float), else: value
-
-      _other ->
-        value
-    end
-  end
-
-  defp numeric_argument(value) when is_binary(value), do: Value.parse_number(value) || value
-  defp numeric_argument(value), do: value
+  # A third argument that is not an integer as it stands: nil, or one to convert.
+  defp sub_end([nil | _]), do: -1
+  defp sub_end([j | _]), do: Args.integer!(j, 3, "string.sub")
 
   # string.rep(s, n [, sep]) - repeats string s n times with optional separator
   defp string_rep([str, n | rest], state) when is_binary(str) and is_integer(n) do
     do_string_rep(str, n, rest, state)
   end
 
-  defp string_rep([str, n | rest], state) when is_binary(str) and is_binary(n) do
-    case numeric_argument(n) do
-      number when is_lua_number(number) ->
-        string_rep([str, number | rest], state)
-
-      _other ->
-        raise ArgumentError,
-          function_name: "string.rep",
-          arg_num: 2,
-          expected: "number",
-          got: Util.typeof(n)
-    end
-  end
-
-  # Lua 5.3 accepts floats with integer values as integer args. `2^3`
-  # always yields the float 8.0 in Lua, so without this coercion
-  # `string.rep("x", 2^3)` rejects an obviously-valid count.
-  defp string_rep([str, n | rest], state) when is_binary(str) and is_float(n) do
-    if n == Float.floor(n) and Numeric.signed?(trunc(n)) do
-      do_string_rep(str, trunc(n), rest, state)
-    else
-      raise ArgumentError,
-        function_name: "string.rep",
-        arg_num: 2,
-        details: "number has no integer representation"
-    end
-  end
-
-  defp string_rep([str, n | _], _state) when is_binary(str) and is_special(n) do
-    raise ArgumentError,
-      function_name: "string.rep",
-      arg_num: 2,
-      details: "number has no integer representation"
-  end
-
-  defp string_rep([str, n | _], _state) when is_binary(str) do
-    raise ArgumentError,
-      function_name: "string.rep",
-      arg_num: 2,
-      expected: "number",
-      got: Util.typeof(n)
-  end
-
-  defp string_rep([other, _ | _], _state) do
-    raise_string_expected(1, "rep", other)
-  end
-
-  defp string_rep([_], _state) do
-    raise ArgumentError,
-      function_name: "string.rep",
-      arg_num: 2,
-      expected: "number"
-  end
-
-  defp string_rep([], _state) do
-    raise_arg_expected(1, "rep")
+  defp string_rep(args, state) do
+    str = Args.string(args, 1, "string.rep")
+    n = Args.integer(args, 2, "string.rep")
+    string_rep([str, n | Enum.drop(args, 2)], state)
   end
 
   defp do_string_rep(str, n, rest, state) do
-    sep =
-      case Enum.at(rest, 0, "") do
-        number when is_lua_number(number) -> Value.to_string(number)
-        other -> other
-      end
-
-    if !is_binary(sep) do
-      raise ArgumentError,
-        function_name: "string.rep",
-        arg_num: 3,
-        expected: "string",
-        got: Util.typeof(sep)
-    end
+    sep = separator(rest)
 
     if n <= 0 do
       {[""], state}
@@ -328,6 +208,11 @@ defmodule Lua.VM.Stdlib.String do
       {[result], state}
     end
   end
+
+  defp separator([]), do: ""
+  defp separator([sep | _]) when is_binary(sep), do: sep
+  defp separator([nil | _]), do: ""
+  defp separator([sep | _]), do: Args.string!(sep, 3, "string.rep")
 
   # Build the repeated string with allocation proportional to the *result*
   # size. The obvious `Enum.map_join(1..n, sep, ...)` materializes an
@@ -349,27 +234,12 @@ defmodule Lua.VM.Stdlib.String do
     {[reversed], state}
   end
 
-  defp string_reverse([other | _], _state) do
-    raise_string_expected(1, "reverse", other)
-  end
-
-  defp string_reverse([], _state) do
-    raise_arg_expected(1, "reverse")
-  end
+  defp string_reverse(args, state), do: string_reverse([Args.string(args, 1, "string.reverse")], state)
 
   # string.byte(s [, i [, j]]) - returns byte values of characters at positions i to j
   defp string_byte([str | rest], state) when is_binary(str) do
-    i =
-      case Enum.at(rest, 0) do
-        nil -> 1
-        value -> integer_argument!(value, "string.byte", 2)
-      end
-
-    j =
-      case Enum.at(rest, 1) do
-        nil -> i
-        value -> integer_argument!(value, "string.byte", 3)
-      end
+    i = byte_bound(rest, 2, 1)
+    j = byte_bound(Enum.drop(rest, 1), 3, i)
 
     # Per Lua 5.3 §6.4.2, string.byte semantics: posi = max(i, 1) (after
     # normalising negative indices); posj = min(j, #s). If posj < posi the
@@ -388,58 +258,36 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp string_byte([other | _], _state) do
-    raise_string_expected(1, "byte", other)
+  defp string_byte(args, state) do
+    string_byte([Args.string(args, 1, "string.byte") | Enum.drop(args, 1)], state)
   end
 
-  defp string_byte([], _state) do
-    raise_arg_expected(1, "byte")
-  end
+  defp byte_bound([value | _], _n, _default) when is_integer(value), do: value
+  defp byte_bound([nil | _], _n, default), do: default
+  defp byte_bound([value | _], n, _default), do: Args.integer!(value, n, "string.byte")
+  defp byte_bound([], _n, default), do: default
 
   # string.char(...) - converts byte values to characters
   defp string_char(args, state) do
     state = Limits.charge_elements!(state, args)
-    args = Enum.map(args, &to_integer_argument/1)
+    bytes = char_bytes(args, 1)
 
-    # Every argument is one byte, so the result's size is the argument count.
-    # Validate first (a bad argument keeps its own error), then refuse an
-    # oversized result before building it.
-    result =
-      args
-      |> Enum.with_index(1)
-      |> Enum.find_value(fn {arg, idx} ->
-        cond do
-          is_special(numeric_argument(arg)) -> {:error, idx, "number has no integer representation"}
-          not is_integer(arg) -> {:error, idx, "number expected"}
-          arg < 0 or arg > 255 -> {:error, idx, "value out of range"}
-          true -> nil
-        end
-      end)
-      |> case do
-        nil ->
-          Limits.check_string_size!(length(args), state.max_string_bytes, state)
-          :erlang.list_to_binary(args)
+    # Every argument is one byte, so the result's size is the argument count:
+    # refuse an oversized result before building it.
+    Limits.check_string_size!(length(bytes), state.max_string_bytes, state)
+    {[:erlang.list_to_binary(bytes)], state}
+  end
 
-        error ->
-          error
-      end
+  defp char_bytes([], _n), do: []
 
-    case result do
-      {:error, arg_num, "number expected"} ->
-        raise ArgumentError,
-          function_name: "string.char",
-          arg_num: arg_num,
-          expected: "number"
+  defp char_bytes([arg | rest], n) do
+    byte = Args.integer!(arg, n, "string.char")
 
-      {:error, arg_num, details} ->
-        raise ArgumentError,
-          function_name: "string.char",
-          arg_num: arg_num,
-          details: details
-
-      str ->
-        {[str], state}
+    if byte < 0 or byte > 255 do
+      raise ArgumentError, function_name: "string.char", arg_num: n, details: "value out of range"
     end
+
+    [byte | char_bytes(rest, n + 1)]
   end
 
   # Upper bound on cached format templates. The set of distinct format strings
@@ -453,12 +301,8 @@ defmodule Lua.VM.Stdlib.String do
     keep_charge(charge_format!(state, fmt, args), &render_charged_format(&1, fmt, args))
   end
 
-  defp string_format([other | _], _state) do
-    raise_string_expected(1, "format", other)
-  end
-
-  defp string_format([], _state) do
-    raise_arg_expected(1, "format")
+  defp string_format(args, state) do
+    string_format([Args.string(args, 1, "string.format") | Enum.drop(args, 1)], state)
   end
 
   defp render_charged_format(state, fmt, args) do
@@ -505,7 +349,7 @@ defmodule Lua.VM.Stdlib.String do
   # Specifier bytes that, when they appear immediately after `%`, mean the
   # directive carries no flags/width/precision (those all precede the
   # conversion char). Such a directive needs no width/sign passes, so it
-  # compiles to a `{:bare, char}` segment that renders via `convert_raw/5`.
+  # compiles to a `{:bare, char}` segment that renders via `convert_raw/6`.
   @bare_specifiers ~c"diuxXoeEfgGaAscq"
 
   # Compile a format string into a flat segment list of `{:lit, binary}`,
@@ -559,14 +403,14 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   defp render_format([{:bare, c} | rest], [arg | remaining_args], acc, argn, size, max_bytes) do
-    piece = convert_raw(c, arg, nil, 0, nil)
+    piece = convert_raw(c, arg, argn, nil, 0, nil)
     size = size + piece_size(piece)
     Limits.check_string_size!(size, max_bytes)
     render_format(rest, remaining_args, [acc, piece], argn + 1, size, max_bytes)
   end
 
   defp render_format([{:spec, spec} | rest], [arg | remaining_args], acc, argn, size, max_bytes) do
-    piece = apply_format_spec(spec, arg)
+    piece = apply_format_spec(spec, arg, argn)
     size = size + piece_size(piece)
     Limits.check_string_size!(size, max_bytes)
     render_format(rest, remaining_args, [acc, piece], argn + 1, size, max_bytes)
@@ -667,7 +511,7 @@ defmodule Lua.VM.Stdlib.String do
 
   defp parse_number(str, acc, digits), do: {acc, digits, str}
 
-  # Keep the conversion char as a raw integer code point so apply_format_spec/2
+  # Keep the conversion char as a raw integer code point so apply_format_spec/3
   # dispatches on BEAM integer patterns rather than one-byte binaries.
   defp parse_specifier(<<c, rest::binary>>), do: {c, rest}
 
@@ -684,13 +528,13 @@ defmodule Lua.VM.Stdlib.String do
   # corrupt that literal, so %q never threads through the width/sign machinery
   # (PUC-Lua likewise refuses to apply modifiers to %q). Every other conversion
   # takes the padding pipeline below.
-  defp apply_format_spec({_flags, _width, _precision, ?q}, arg) do
-    format_quoted(arg)
+  defp apply_format_spec({_flags, _width, _precision, ?q}, arg, argn) do
+    format_quoted(arg, argn)
   end
 
-  defp apply_format_spec({flags, width, precision, specifier}, arg) do
+  defp apply_format_spec({flags, width, precision, specifier}, arg, argn) do
     specifier
-    |> convert_raw(arg, precision, flags, width)
+    |> convert_raw(arg, argn, precision, flags, width)
     |> apply_sign_flag(flags, specifier)
     |> apply_width_flags(width_flags(flags, arg), width)
   end
@@ -700,37 +544,32 @@ defmodule Lua.VM.Stdlib.String do
   defp width_flags(flags, arg) when is_number(arg), do: flags
 
   defp width_flags(flags, arg) when (flags &&& @flag_zero) != 0 do
-    if is_special(numeric_argument(arg)), do: flags &&& bnot(@flag_zero), else: flags
+    if is_special(numeric_value(arg)), do: flags &&& bnot(@flag_zero), else: flags
   end
 
   defp width_flags(flags, _arg), do: flags
 
+  # A string that spells a number, such as "1e999", converts to it.
+  defp numeric_value(value) when is_binary(value), do: Value.parse_number(value) || value
+  defp numeric_value(value), do: value
+
   # Render the raw (un-padded, un-signed) conversion for a specifier. Shared by
   # the full parse path above and the bare-specifier fast path in
   # `render_format/3`'s `{:bare, c}` clause.
-  # A numeric string converts for every numeric specifier.
-  defp convert_raw(specifier, arg, precision, flags, width) when is_binary(arg) and specifier in ~c"diuxXoc" do
-    case to_integer_argument(arg) do
-      integer when is_integer(integer) -> convert_raw(specifier, integer, precision, flags, width)
-      _other -> convert_number(specifier, special_or_self(arg), precision, flags, width)
-    end
+  # A numeric specifier reads its argument as a number, and an integer one as an
+  # integer. `argn` is the argument's position, for the error.
+  defp convert_raw(specifier, arg, argn, precision, flags, width) when specifier in ~c"diuxXoc" and not is_integer(arg) do
+    convert_number(specifier, Args.integer!(arg, argn, "string.format"), argn, precision, flags, width)
   end
 
-  defp convert_raw(specifier, arg, precision, flags, width) when is_binary(arg) and specifier in ~c"feEgGaA" do
-    convert_number(specifier, numeric_argument(arg), precision, flags, width)
+  defp convert_raw(specifier, arg, argn, precision, flags, width) when specifier in ~c"feEgGaA" and not is_number(arg) do
+    convert_number(specifier, Args.number!(arg, argn, "string.format"), argn, precision, flags, width)
   end
 
-  defp convert_raw(specifier, arg, precision, flags, width), do: convert_number(specifier, arg, precision, flags, width)
+  defp convert_raw(specifier, arg, argn, precision, flags, width),
+    do: convert_number(specifier, arg, argn, precision, flags, width)
 
-  # `'1e999'` is a number with no integer representation, not a non-number.
-  defp special_or_self(arg) do
-    case numeric_argument(arg) do
-      special when is_special(special) -> special
-      _other -> arg
-    end
-  end
-
-  defp convert_number(specifier, arg, precision, flags, width) do
+  defp convert_number(specifier, arg, argn, precision, flags, width) do
     case specifier do
       ?d -> format_spec_integer(arg)
       ?i -> format_spec_integer(arg)
@@ -747,7 +586,8 @@ defmodule Lua.VM.Stdlib.String do
       ?A -> format_spec_hexfloat(arg, precision, :upper)
       ?c -> format_char(arg)
       ?s -> format_spec_string(arg, precision, flags, width)
-      ?q -> format_quoted(arg)
+      # Reached by a bare %q; one with modifiers is answered before this.
+      ?q -> format_quoted(arg, argn)
       _ -> raise ArgumentError, function_name: "string.format", details: "invalid option '%#{<<specifier>>}'"
     end
   end
@@ -770,27 +610,9 @@ defmodule Lua.VM.Stdlib.String do
 
   defp apply_sign_flag(raw, _flags, _specifier), do: raw
 
-  defp format_spec_integer(val) when is_integer(val), do: Integer.to_string(val)
-  defp format_spec_integer(val) when is_float(val), do: Integer.to_string(trunc(val))
+  defp format_spec_integer(val), do: Integer.to_string(val)
 
-  defp format_spec_integer(val) when is_special(val), do: no_integer_representation!("string.format")
-
-  defp format_spec_integer(_) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
-  end
-
-  defp format_spec_unsigned(val) when is_integer(val) and val >= 0, do: Integer.to_string(val)
-
-  # Wrap negative as unsigned 64-bit
-  defp format_spec_unsigned(val) when is_integer(val), do: Integer.to_string(val + 0x10000000000000000)
-
-  defp format_spec_unsigned(val) when is_float(val), do: format_spec_unsigned(trunc(val))
-
-  defp format_spec_unsigned(val) when is_special(val), do: no_integer_representation!("string.format")
-
-  defp format_spec_unsigned(_) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
-  end
+  defp format_spec_unsigned(val), do: Integer.to_string(as_unsigned64(val))
 
   # C printf writes the infinities and NaN as words.
   defp format_spec_float(val, _precision) when is_special(val), do: special_string(val, :lower)
@@ -798,10 +620,6 @@ defmodule Lua.VM.Stdlib.String do
   defp format_spec_float(val, precision) when is_number(val) do
     float_val = val / 1
     fixed_float(float_val, precision)
-  end
-
-  defp format_spec_float(_, _) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
   end
 
   # C printf/PUC-Lua case these words by the conversion: "inf" and "nan" for the
@@ -916,10 +734,6 @@ defmodule Lua.VM.Stdlib.String do
     if case_style == :upper, do: String.upcase(str), else: str
   end
 
-  defp format_spec_scientific(_, _, _) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
-  end
-
   # Format a float in scientific notation: mantissa e+/-exp with at least 2 digit exponent
   defp format_scientific_str(float_val, precision) do
     if float_val == 0.0 do
@@ -981,10 +795,6 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp format_spec_general(_, _, _) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
-  end
-
   defp strip_trailing_zeros(str) do
     if String.contains?(str, ".") do
       str |> String.trim_trailing("0") |> String.trim_trailing(".")
@@ -1004,37 +814,22 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp format_spec_hex(val, :upper) when is_integer(val) do
+  defp format_spec_hex(val, :upper) do
     Integer.to_string(as_unsigned64(val), 16)
   end
 
-  defp format_spec_hex(val, :lower) when is_integer(val) do
+  defp format_spec_hex(val, :lower) do
     # `Integer.to_string/2` emits uppercase hex; lowercase the ASCII A–F bytes
     # directly instead of routing through `String.downcase/1`'s Unicode path,
     # which showed up hot in format-heavy loops.
     lower_hex(Integer.to_string(as_unsigned64(val), 16), <<>>)
   end
 
-  defp format_spec_hex(val, case_style) when is_float(val), do: format_spec_hex(trunc(val), case_style)
-
-  defp format_spec_hex(val, _) when is_special(val), do: no_integer_representation!("string.format")
-
-  defp format_spec_hex(_, _) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
-  end
-
   defp lower_hex(<<>>, acc), do: acc
   defp lower_hex(<<b, rest::binary>>, acc) when b >= ?A and b <= ?F, do: lower_hex(rest, <<acc::binary, b + 32>>)
   defp lower_hex(<<b, rest::binary>>, acc), do: lower_hex(rest, <<acc::binary, b>>)
 
-  defp format_spec_octal(val) when is_integer(val), do: Integer.to_string(as_unsigned64(val), 8)
-  defp format_spec_octal(val) when is_float(val), do: format_spec_octal(trunc(val))
-
-  defp format_spec_octal(val) when is_special(val), do: no_integer_representation!("string.format")
-
-  defp format_spec_octal(_) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
-  end
+  defp format_spec_octal(val), do: Integer.to_string(as_unsigned64(val), 8)
 
   # PUC-Lua's %x/%X/%o/%u read the integer as an unsigned 64-bit value, so a
   # negative argument prints its two's-complement bit pattern.
@@ -1056,10 +851,6 @@ defmodule Lua.VM.Stdlib.String do
   defp format_spec_hexfloat(arg, _precision, case_style) when is_number(arg) do
     str = float_to_hexfloat(arg / 1)
     if case_style == :upper, do: String.upcase(str), else: str
-  end
-
-  defp format_spec_hexfloat(_, _, _) do
-    raise ArgumentError, function_name: "string.format", expected: "number"
   end
 
   defp format_spec_string(arg, precision, flags, width) do
@@ -1085,9 +876,7 @@ defmodule Lua.VM.Stdlib.String do
   defp contains_zero?(<<0, _::binary>>), do: true
   defp contains_zero?(<<_, rest::binary>>), do: contains_zero?(rest)
 
-  defp format_char(val) when is_integer(val) and val >= 0 and val <= 255, do: <<val>>
-
-  defp format_char(val) when is_special(val), do: no_integer_representation!("string.format")
+  defp format_char(val) when val >= 0 and val <= 255, do: <<val>>
 
   defp format_char(_) do
     raise ArgumentError,
@@ -1098,11 +887,11 @@ defmodule Lua.VM.Stdlib.String do
   # %q emits a literal that the Lua reader parses back to the same value.
   # Strings are quoted byte-by-byte following PUC-Lua's `addquoted`; numbers,
   # nil and booleans follow `addliteral`. Other types have no literal form.
-  defp format_quoted(val) when is_binary(val) do
+  defp format_quoted(val, _argn) when is_binary(val) do
     IO.iodata_to_binary([?", quote_string_bytes(val), ?"])
   end
 
-  defp format_quoted(val) when is_integer(val) do
+  defp format_quoted(val, _argn) when is_integer(val) do
     # math.mininteger has no decimal literal form (its negation overflows), so
     # PUC-Lua emits it as a hexadecimal literal that wraps to the same value.
     if val == -0x8000000000000000 do
@@ -1112,18 +901,19 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp format_quoted(val) when is_float(val), do: quote_float(val)
+  defp format_quoted(val, _argn) when is_float(val), do: quote_float(val)
   # No numeral spells these, so PUC-Lua writes expressions that evaluate to them.
-  defp format_quoted(:inf), do: "1e9999"
-  defp format_quoted(:neg_inf), do: "-1e9999"
-  defp format_quoted(:nan), do: "(0/0)"
-  defp format_quoted(nil), do: "nil"
-  defp format_quoted(true), do: "true"
-  defp format_quoted(false), do: "false"
+  defp format_quoted(:inf, _argn), do: "1e9999"
+  defp format_quoted(:neg_inf, _argn), do: "-1e9999"
+  defp format_quoted(:nan, _argn), do: "(0/0)"
+  defp format_quoted(nil, _argn), do: "nil"
+  defp format_quoted(true, _argn), do: "true"
+  defp format_quoted(false, _argn), do: "false"
 
-  defp format_quoted(_) do
+  defp format_quoted(_, argn) do
     raise ArgumentError,
       function_name: "string.format",
+      arg_num: argn,
       details: "value has no literal form"
   end
 
@@ -1213,20 +1003,23 @@ defmodule Lua.VM.Stdlib.String do
   defp plain_text?(<<_, rest::binary>>), do: plain_text?(rest)
   defp plain_text?(<<>>), do: true
 
-  defp init_argument(init, function_name) do
-    case numeric_argument(init) do
-      number when is_number(number) -> trunc(number)
-      number when is_special(number) -> no_integer_representation!(function_name, 3)
-      _other -> 1
-    end
+  # `find` and `match` take the position to start at as their third argument.
+  defp init_argument([], _function_name), do: 1
+  defp init_argument([init | _], _function_name) when is_integer(init), do: init
+  defp init_argument([nil | _], _function_name), do: 1
+  defp init_argument([init | _], function_name), do: Args.integer!(init, 3, function_name)
+
+  # The subject and pattern as strings, followed by the rest of the arguments.
+  defp subject_and_pattern!(args, function_name) do
+    s = Args.string(args, 1, function_name)
+    pattern = Args.string(args, 2, function_name)
+    [s, pattern | Enum.drop(args, 2)]
   end
 
   # string.find(s, pattern [, init [, plain]])
   defp string_find([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
-    init = Enum.at(rest, 0, 1)
+    init = init_argument(rest, "string.find")
     plain = Enum.at(rest, 1, false)
-
-    init = init_argument(init, "string.find")
 
     # A position past the end finds nothing, and the pattern is never read.
     if init > byte_size(s) + 1 do
@@ -1238,14 +1031,7 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp string_find([other | _], _state) when not is_binary(other) do
-    raise_string_expected(1, "find", other)
-  end
-
-  defp string_find([_], _state), do: raise_arg_expected(2, "find")
-  defp string_find([_, other | _], _state), do: raise_string_expected(2, "find", other)
-
-  defp string_find([], _state), do: raise_arg_expected(1, "find")
+  defp string_find(args, state), do: string_find(subject_and_pattern!(args, "string.find"), state)
 
   defp find_from(s, pattern, init, plain, state) do
     # Like PUC-Lua's `str_find_aux`, a pattern with nothing to interpret is
@@ -1288,7 +1074,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.match(s, pattern [, init])
   defp string_match([s, pattern | rest], state) when is_binary(s) and is_binary(pattern) do
-    init = init_argument(Enum.at(rest, 0, 1), "string.match")
+    init = init_argument(rest, "string.match")
 
     case Pattern.match(s, pattern, init, state) do
       {{:match, captures}, state} -> {captures, state}
@@ -1296,14 +1082,7 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp string_match([other | _], _state) when not is_binary(other) do
-    raise_string_expected(1, "match", other)
-  end
-
-  defp string_match([_], _state), do: raise_arg_expected(2, "match")
-  defp string_match([_, other | _], _state), do: raise_string_expected(2, "match", other)
-
-  defp string_match([], _state), do: raise_arg_expected(1, "match")
+  defp string_match(args, state), do: string_match(subject_and_pattern!(args, "string.match"), state)
 
   # string.gmatch(s, pattern) - returns iterator function
   defp string_gmatch([s, pattern | _], state) when is_binary(s) and is_binary(pattern) do
@@ -1319,14 +1098,7 @@ defmodule Lua.VM.Stdlib.String do
     {[iter_func], state}
   end
 
-  defp string_gmatch([other | _], _state) when not is_binary(other) do
-    raise_string_expected(1, "gmatch", other)
-  end
-
-  defp string_gmatch([_], _state), do: raise_arg_expected(2, "gmatch")
-  defp string_gmatch([_, other | _], _state), do: raise_string_expected(2, "gmatch", other)
-
-  defp string_gmatch([], _state), do: raise_arg_expected(1, "gmatch")
+  defp string_gmatch(args, state), do: string_gmatch(subject_and_pattern!(args, "string.gmatch"), state)
 
   # An exhausted iterator's state is dropped, so a loop over many `gmatch`
   # calls does not grow the state with each one. A missing entry therefore
@@ -1349,9 +1121,7 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.gsub(s, pattern, repl [, n])
   defp string_gsub([s, pattern, repl | rest], state) when is_binary(s) and is_binary(pattern) do
-    max_n = numeric_argument(Enum.at(rest, 0))
-    if is_special(max_n), do: no_integer_representation!("string.gsub", 4)
-    max_n = if is_number(max_n), do: trunc(max_n)
+    max_n = replacement_limit(rest)
 
     # Determine stateful replacement: either a binary (literal pattern repl)
     # or a 2-arity fn `(args, state) -> {result, state}` so callback side
@@ -1379,33 +1149,26 @@ defmodule Lua.VM.Stdlib.String do
           end
 
         true ->
-          raise_bad_replacement()
+          raise_bad_replacement(repl)
       end
 
     {result, count, state} = Pattern.gsub_stateful(s, pattern, repl_fn, state, max_n)
     {[result, count], state}
   end
 
-  defp string_gsub([other | _], _state) when not is_binary(other) do
-    raise_string_expected(1, "gsub", other)
+  defp string_gsub(args, state) do
+    case subject_and_pattern!(args, "string.gsub") do
+      [_, _] -> raise_bad_replacement(:no_value)
+      converted -> string_gsub(converted, state)
+    end
   end
 
-  defp string_gsub([_], _state), do: raise_arg_expected(2, "gsub")
+  defp replacement_limit([]), do: nil
+  defp replacement_limit([nil | _]), do: nil
+  defp replacement_limit([n | _]), do: Args.integer!(n, 4, "string.gsub")
 
-  defp string_gsub([_, pattern | _], _state) when not is_binary(pattern) do
-    raise_string_expected(2, "gsub", pattern)
-  end
-
-  defp string_gsub([_, _], _state), do: raise_bad_replacement()
-
-  defp string_gsub([], _state), do: raise_arg_expected(1, "gsub")
-
-  defp raise_bad_replacement do
-    raise ArgumentError,
-      function_name: "string.gsub",
-      arg_num: 3,
-      expected: "string/function/table"
-  end
+  @spec raise_bad_replacement(term()) :: no_return()
+  defp raise_bad_replacement(repl), do: Args.type_error!(repl, 3, "string.gsub", "string/function/table")
 
   defp apply_width_flags(str, flags, width) do
     width = width || 0
@@ -1468,21 +1231,6 @@ defmodule Lua.VM.Stdlib.String do
   defp posrelat(pos, len) when -pos > len, do: 0
   defp posrelat(pos, len), do: len + pos + 1
 
-  # Error helpers
-  defp raise_string_expected(arg_num, func_name, value) do
-    type = Util.typeof(value)
-
-    raise ArgumentError,
-      function_name: "string.#{func_name}",
-      arg_num: arg_num,
-      expected: "string",
-      got: type
-  end
-
-  defp raise_arg_expected(arg_num, func_name) do
-    raise ArgumentError.value_expected("string.#{func_name}", arg_num)
-  end
-
   # string.pack(fmt, v1, v2, ...) — pack values per fmt
   # Padding and `c<n>` make the result's size unknown until it is built.
   defp string_pack([fmt | args], state) when is_binary(fmt) do
@@ -1491,30 +1239,27 @@ defmodule Lua.VM.Stdlib.String do
     {[packed], Limits.charge!(state, byte_size(packed))}
   end
 
-  defp string_pack([other | _], _state), do: raise_string_expected(1, "pack", other)
-  defp string_pack([], _state), do: raise_arg_expected(1, "pack")
+  defp string_pack(args, state) do
+    string_pack([Args.string(args, 1, "string.pack") | Enum.drop(args, 1)], state)
+  end
 
   # string.unpack(fmt, s [, pos]) — unpack values; returns vN..., next_pos
   defp string_unpack([fmt, s | rest], state) when is_binary(fmt) and is_binary(s) do
-    pos =
-      case rest do
-        [] -> 1
-        [p | _] when is_integer(p) -> p
-        [p | _] when is_float(p) -> trunc(p)
-        [p | _] when is_special(p) -> no_integer_representation!("string.unpack", 3)
-        _ -> raise ArgumentError, function_name: "string.unpack", arg_num: 3, expected: "number"
-      end
+    pos = start_position(rest)
 
     state = Limits.charge!(state, byte_size(fmt))
     {Pack.unpack(fmt, s, pos, state.max_table_elements), state}
   end
 
-  defp string_unpack([fmt, other | _], _state) when is_binary(fmt) do
-    raise_string_expected(2, "unpack", other)
+  defp string_unpack(args, state) do
+    fmt = Args.string(args, 1, "string.unpack")
+    str = Args.string(args, 2, "string.unpack")
+    string_unpack([fmt, str | Enum.drop(args, 2)], state)
   end
 
-  defp string_unpack([other | _], _state), do: raise_string_expected(1, "unpack", other)
-  defp string_unpack([], _state), do: raise_arg_expected(1, "unpack")
+  defp start_position([]), do: 1
+  defp start_position([nil | _]), do: 1
+  defp start_position([pos | _]), do: Args.integer!(pos, 3, "string.unpack")
 
   # string.packsize(fmt) — return size in bytes for fixed-size formats
   defp string_packsize([fmt | _], state) when is_binary(fmt) do
@@ -1522,13 +1267,7 @@ defmodule Lua.VM.Stdlib.String do
     {[Pack.packsize(fmt)], state}
   end
 
-  defp string_packsize([other | _], _state), do: raise_string_expected(1, "packsize", other)
-  defp string_packsize([], _state), do: raise_arg_expected(1, "packsize")
-
-  @spec no_integer_representation!(String.t()) :: no_return()
-  @spec no_integer_representation!(String.t(), pos_integer() | nil) :: no_return()
-  defp no_integer_representation!(function_name, arg_num \\ nil) do
-    opts = [function_name: function_name, details: "number has no integer representation"]
-    raise ArgumentError, if(arg_num, do: [arg_num: arg_num] ++ opts, else: opts)
+  defp string_packsize(args, state) do
+    string_packsize([Args.string(args, 1, "string.packsize")], state)
   end
 end
