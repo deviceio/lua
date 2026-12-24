@@ -658,10 +658,11 @@ defmodule Lua do
   ## What a script can reach
 
   These patterns are the only places `require` looks for files. Without a call
-  to this function it finds no file at all, and only the standard libraries and
-  `package.preload` can be required. A script cannot widen the search: it reads
-  its copy of the patterns in `package.path`, and assigning that, `package.cpath`
-  or the whole `package` table changes nothing about where `require` looks.
+  to this function it finds no file at all, and only the standard libraries,
+  `package.preload` and what a searcher in `package.searchers` supplies can be
+  required. A script cannot widen the file search: it reads its copy of the
+  patterns in `package.path`, and assigning that, `package.cpath` or the whole
+  `package` table changes nothing about where the file searcher looks.
 
   A module name is turned into a file path by replacing each `.` with `/` and
   putting the result where the pattern has `?`. A name with a `/`, a `\\` or a
