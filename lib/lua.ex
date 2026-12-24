@@ -371,6 +371,21 @@ defmodule Lua do
   | `sandboxed: []` | `sandbox: Sandbox.trusted()` |
   | `sandboxed: [[:os, :exit]]` | `sandbox: Sandbox.block(Sandbox.trusted(), "os.exit")` |
   | the default list and `[:string, :rep]` | `sandbox: Sandbox.block("string.rep")` |
+
+  ## Skipping the reload check
+
+  The standard library is built once and shared by later calls. In interactive
+  mode (`iex`, `mix run`, `mix test`) each call first checks that the modules it
+  was built from have not been reloaded; a release does not check. To skip the
+  check outside development in interactive mode too, set this when the library
+  is compiled:
+
+      # config/prod.exs
+      config :lua, check_reloads: false
+
+  It defaults to `true`. With it off, code that is reloaded at runtime leaves
+  the shared library stale, which raises `badfun` errors once the old code is
+  purged.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do

@@ -35,6 +35,15 @@ defmodule Lua.VM.Bootstrap do
   Lua-implementation code anyway — `:code.load_file/1`, a remote-console
   recompile, a hot upgrade — must call `reset/0` afterwards, or `fetch/2`
   keeps serving templates built against the replaced code.
+
+  A host that runs interactive mode where no code is reloaded, such as a
+  deployment started with `mix run`, can drop the check when the library is
+  compiled:
+
+      config :lua, check_reloads: false
+
+  No fingerprint is taken then, whatever the code mode, and the same rule as
+  for a release applies: call `reset/0` after loading new code.
   """
 
   @typep fingerprint :: :static | [{module(), binary()}]
@@ -54,6 +63,8 @@ defmodule Lua.VM.Bootstrap do
   # Earlier builds tracked the keys here at runtime. Erased by `reset/0` so a
   # release upgraded from one of those builds does not keep the entry forever.
   @obsolete_registry {__MODULE__, :keys}
+
+  @check_reloads Application.compile_env(:lua, :check_reloads, true)
 
   @doc """
   Returns the memoized template for `key`, building it with `builder` on a miss.
@@ -87,8 +98,9 @@ defmodule Lua.VM.Bootstrap do
   @doc """
   Erases every memoized template, so the next `fetch/2` of each key rebuilds.
 
-  Required after explicitly loading new Lua-implementation code in `:embedded`
-  mode (releases), where no staleness fingerprint exists — see the moduledoc.
+  Required after explicitly loading new Lua-implementation code where no
+  staleness fingerprint exists: in `:embedded` mode (releases), or with
+  `check_reloads: false` — see the moduledoc.
   Safe to call at any time in any mode; concurrent `fetch/2` callers simply
   rebuild.
   """
@@ -121,16 +133,14 @@ defmodule Lua.VM.Bootstrap do
 
   @spec fingerprint(term()) :: fingerprint()
   defp fingerprint(term) do
-    case :code.get_mode() do
-      :interactive ->
-        term
-        |> fun_modules()
-        |> Enum.concat(@template_modules)
-        |> Enum.uniq()
-        |> Enum.map(fn module -> {module, module.module_info(:md5)} end)
-
-      _embedded ->
-        :static
+    if @check_reloads and :code.get_mode() == :interactive do
+      term
+      |> fun_modules()
+      |> Enum.concat(@template_modules)
+      |> Enum.uniq()
+      |> Enum.map(fn module -> {module, module.module_info(:md5)} end)
+    else
+      :static
     end
   end
 
