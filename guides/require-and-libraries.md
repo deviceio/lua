@@ -28,8 +28,9 @@ lua = Lua.new(sandbox: Lua.Sandbox.require_from(lua_dir))
 `require("a.b")` reads `a/b.lua`. A plain directory means `dir/?.lua`; to also
 load `dir/name/init.lua`, pass a second pattern:
 `require_from([dir, Path.join(dir, "?/init.lua")])`. Each module runs once, and
-later calls return the cached value. Unlike PUC-Lua, a module file receives no
-arguments, so `...` at its top level is empty.
+later calls return the cached value. As in PUC-Lua, a module file receives two
+arguments, the module's name and the path of the file it was read from, so
+`local name, path = ...` at its top level reads both.
 
 ## Which standard hooks work
 
