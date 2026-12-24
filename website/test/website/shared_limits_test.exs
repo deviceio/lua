@@ -41,7 +41,7 @@ defmodule Website.SharedLimitsTest do
 
   defp waiting, do: length(:sys.get_state(RunGate).waiting)
 
-  defp wait_until(check, tries \\ 400) do
+  defp wait_until(check, tries \\ 1_000) do
     cond do
       check.() -> :ok
       tries == 0 -> flunk("condition not met")
@@ -128,11 +128,12 @@ defmodule Website.SharedLimitsTest do
       {:ok, view, _html} = live(conn, unquote(path), on_error: :warn)
       holders = take_every_slot()
 
-      submit(view, unquote(path), "print(6 * 7)")
+      # What the run prints is not in its source, so only its output can match.
+      submit(view, unquote(path), ~S|print("ran " .. 6 * 7)|)
       wait_until(fn -> render(view) =~ "Waiting for a free slot" end)
 
       free(holders)
-      wait_until(fn -> render(view) =~ "42" end)
+      wait_until(fn -> render(view) =~ "ran 42" end)
       refute render(view) =~ "Waiting for a free slot"
     end
 

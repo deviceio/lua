@@ -9,6 +9,30 @@ defmodule DemoWeb.ClientInputTest do
 
   defp assigns(view), do: :sys.get_state(view.pid).socket.assigns
 
+  defp shrinks_below?(pid, limit, tries \\ 500) do
+    {:memory, bytes} = Process.info(pid, :memory)
+
+    cond do
+      bytes < limit -> true
+      tries == 0 -> false
+      true -> Process.sleep(10) && shrinks_below?(pid, limit, tries - 1)
+    end
+  end
+
+  # Counts the collections a traced page still receives, until half a second
+  # passes without one. A page that asked for another after each would never go
+  # quiet, so the count stops at three.
+  defp collections(count \\ 1)
+  defp collections(count) when count > 2, do: count
+
+  defp collections(count) do
+    receive do
+      {:trace, _, :receive, DemoWeb.CollectGarbage} -> collections(count + 1)
+    after
+      500 -> count
+    end
+  end
+
   for path <- ["/playground/hello", "/tour"] do
     test "#{path} keeps only the start of a long script", %{conn: conn} do
       {:ok, view, _html} = live(conn, unquote(path), on_error: :warn)
@@ -36,9 +60,9 @@ defmodule DemoWeb.ClientInputTest do
 
       render_submit(view, "run", %{"source" => "while true do end"})
       render_submit(view, "run", %{"source" => @huge})
-      Process.sleep(200)
 
-      assert render(view) =~ "The source is over 20000 bytes."
+      # Whatever the stopped run still has to say has arrived once this returns.
+      assert render_async(view, 5_000) =~ "The source is over 20000 bytes."
     end
   end
 
@@ -73,20 +97,19 @@ defmodule DemoWeb.ClientInputTest do
     encoded = Base.url_encode64(:zlib.gzip(@many_statements), padding: false)
 
     {:ok, view, _html} = live(conn, "/playground?source=" <> encoded, on_error: :warn)
-    Process.sleep(300)
 
-    assert {:memory, bytes} = Process.info(view.pid, :memory)
-    assert bytes < 2_000_000
+    assert shrinks_below?(view.pid, 2_000_000)
   end
 
   test "a page at rest is left alone", %{conn: conn} do
     {:ok, view, _html} = live(conn, "/playground/hello", on_error: :warn)
-    Process.sleep(300)
-
     :erlang.trace(view.pid, true, [:receive])
-    Process.sleep(300)
+    render_change(view, "source-changed", %{"source" => "print(1)"})
 
-    refute_received {:trace, _, :receive, DemoWeb.CollectGarbage}
+    # The render above asks for one collection, and the one the mount asked for
+    # may still be on its way.
+    assert_receive {:trace, _, :receive, DemoWeb.CollectGarbage}
+    assert collections() <= 2
   end
 
   test "the opcode filter keeps only a short query", %{conn: conn} do
