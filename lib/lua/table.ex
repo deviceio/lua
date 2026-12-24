@@ -9,6 +9,9 @@ defmodule Lua.Table do
 
   import Lua.VM.Special, only: [is_lua_number: 1]
 
+  @reserved_words ~w(and break do else elseif end false for function goto if in
+                     local nil not or repeat return then true until while)
+
   @doc """
   Converts a Lua table into a list of its values.
 
@@ -106,10 +109,17 @@ defmodule Lua.Table do
       iex> Lua.Table.as_string([{"a", 1}, {"b", 2}])
       "{a = 1, b = 2}"
 
-  Lists that "look" like Lua tables are treated as lists
+  A sequence, a table whose keys are exactly the integers `1..n`, is written
+  as a list in index order, at any size
 
-      iex> Lua.Table.as_string([{1, "foo"}, {2, "bar"}])
+      iex> Lua.Table.as_string([{2, "bar"}, {1, "foo"}])
       ~S[{"foo", "bar"}]
+
+  Any other table is written with every key, numbers first, then the rest in
+  order
+
+      iex> Lua.Table.as_string([{"x", 1}, {4, "d"}, {1, "a"}])
+      ~S<{[1] = "a", [4] = "d", x = 1}>
 
   Lists are treated as lists
 
@@ -138,48 +148,42 @@ defmodule Lua.Table do
 
   defp default_formatter(_key, value), do: value
 
-  # List
-  defp print_table([{1, _} | _] = list, formatter) do
-    list
-    |> Enum.reduce([], fn {key, value}, acc ->
-      [acc, if(acc == [], do: "", else: ", "), format_value(key, value, formatter)]
-    end)
-    |> IO.iodata_to_binary()
+  defp print_table([{_, _} | _] = pairs, formatter) do
+    case sequence_values(pairs) do
+      {:ok, values} ->
+        join(Enum.with_index(values, fn value, index -> format_value(index + 1, value, formatter) end))
+
+      :error ->
+        print_keyed(pairs, formatter)
+    end
   end
 
   # List
   defp print_table([value | _] = list, formatter) when not is_tuple(value) do
-    list
-    |> Enum.reduce([], fn value, acc ->
-      [acc, if(acc == [], do: "", else: ", "), format_value(nil, value, formatter)]
-    end)
-    |> IO.iodata_to_binary()
+    join(Enum.map(list, &format_value(nil, &1, formatter)))
   end
 
   # Table
-  defp print_table(table, formatter) do
+  defp print_table(table, formatter), do: print_keyed(table, formatter)
+
+  defp print_keyed(table, formatter) do
     table
-    |> Enum.reduce([], fn {key, value}, acc ->
-      key_str = format_key(key)
-      value_str = format_value(key, value, formatter)
-
-      entry = "#{key_str} = #{value_str}"
-
-      [acc, if(acc == [], do: "", else: ", "), entry]
-    end)
-    |> then(fn parts ->
-      IO.iodata_to_binary(parts)
-    end)
+    |> Enum.sort_by(fn {key, _} -> sort_rank(key) end)
+    |> Enum.map(fn {key, value} -> "#{format_key(key)} = #{format_value(key, value, formatter)}" end)
+    |> join()
   end
 
+  defp join(entries), do: entries |> Enum.intersperse(", ") |> IO.iodata_to_binary()
+
   defp valid_identifier?(identifier) do
-    regex = ~r/^[[:alpha:]_][[:alnum:]_]*$/u
-    Regex.match?(regex, identifier)
+    identifier not in @reserved_words and Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*\z/, identifier)
   end
 
   defp format_key(number) when is_lua_number(number) do
     ["[", format_number(number), "]"]
   end
+
+  defp format_key(key) when is_boolean(key), do: ["[", Atom.to_string(key), "]"]
 
   defp format_key(key) do
     key = to_string(key)
@@ -187,8 +191,16 @@ defmodule Lua.Table do
     if valid_identifier?(key) do
       key
     else
-      ["[\"", key, "\"]"]
+      ["[\"", escape_key(key), "\"]"]
     end
+  end
+
+  defp escape_key(key) do
+    String.replace(key, ["\\", "\"", "\n", "\r"], fn
+      "\n" -> "\\n"
+      "\r" -> "\\r"
+      char -> "\\" <> char
+    end)
   end
 
   # Lua has no names for these, so write expressions that evaluate to them.
