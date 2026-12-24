@@ -524,8 +524,8 @@ defmodule Lua.Parser.StatementTest do
 
   describe "break and goto" do
     test "parses break" do
-      assert {:ok, chunk} = Parser.parse("break")
-      assert %{block: %{stmts: [%Statement.Break{}]}} = chunk
+      assert {:ok, chunk} = Parser.parse("while true do break end")
+      assert %{block: %{stmts: [%Statement.While{body: %{stmts: [%Statement.Break{}]}}]}} = chunk
     end
 
     test "parses goto" do
