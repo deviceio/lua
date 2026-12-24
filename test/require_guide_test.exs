@@ -157,11 +157,12 @@ defmodule RequireGuideTest do
       assert {["preload", "disk"], _} = Lua.eval!(lua, code)
     end
 
-    test "a module file receives no arguments", %{tmp_dir: dir} do
-      write!(dir, "args.lua", "return select('#', ...)")
+    test "a module file receives its name and the file it was read from", %{tmp_dir: dir} do
+      write!(dir, "args.lua", "return { select('#', ...), ... }")
       lua = Lua.new(sandbox: Lua.Sandbox.require_from(dir))
+      path = Path.join(dir, "args.lua")
 
-      assert {[0], _} = Lua.eval!(lua, "return require('args')")
+      assert {[2, "args", ^path], _} = Lua.eval!(lua, "local seen = require('args') return seen[1], seen[2], seen[3]")
     end
   end
 
