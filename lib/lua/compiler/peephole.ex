@@ -1090,6 +1090,16 @@ defmodule Lua.Compiler.Peephole do
   defp scan([], _reg, _prototypes, _escaped, budget), do: {:through, budget}
   defp scan(_instructions, _reg, _prototypes, _escaped, budget) when budget <= 0, do: :read
 
+  # An unbounded scan has nothing to count, and is most of what a chunk asks.
+  defp scan([instr | rest], reg, prototypes, escaped, budget) when budget > @scan_budget do
+    cond do
+      reads?(instr, reg, prototypes) -> :read
+      writes?(instr, reg) and not escaped -> :killed
+      writes?(instr, reg) -> {:through, budget}
+      true -> scan(rest, reg, prototypes, escaped or breaks?(instr), budget)
+    end
+  end
+
   defp scan([instr | rest], reg, prototypes, escaped, budget) do
     case look(instr, reg, prototypes, budget) do
       :read ->
