@@ -418,10 +418,18 @@ defmodule Lua.Compiler.Codegen do
               {call_instr, call_reg, ctx}
 
             :vararg ->
-              needed = num_targets - length(init_values)
-              vararg_base = ctx.next_reg
-              ctx = %{ctx | next_reg: vararg_base + needed}
-              {[Instruction.vararg(vararg_base, needed)], vararg_base, ctx}
+              # With the targets already covered by the earlier values there is
+              # nothing to load: `...` has no effect to keep, and a count of
+              # zero would mean "all of them".
+              case num_targets - length(init_values) do
+                needed when needed > 0 ->
+                  vararg_base = ctx.next_reg
+                  ctx = %{ctx | next_reg: vararg_base + needed}
+                  {[Instruction.vararg(vararg_base, needed)], vararg_base, ctx}
+
+                _ ->
+                  {[], nil, ctx}
+              end
 
             :none ->
               {[], nil, ctx}
