@@ -173,24 +173,26 @@ defmodule Lua do
         iex> message =~ "resulting string too large"
         true
 
-  * `:max_nesting_depth` - (default `:infinity`) refuses source nested deeper than this many
-    levels, as PUC-Lua does with its limit of 200. A level is a block (function bodies
-    included), the right operand of a binary operator, the operand of a unary operator, a
-    table field, a call argument or an index key. Left-leaning chains such as `a + b + c` or
-    `a.b.c`, `elseif` branches and parentheses add none. The chunk itself is the first level.
-    It applies to `Lua.eval!/2`, `Lua.load_chunk!/2`, and to `load` and `require` inside a
-    script, but not to `Lua.parse_chunk/1` or the `~LUA` sigil, which take no state. The
-    check runs after parsing. Accepts a positive integer or `:infinity` for no limit.
+  * `:max_nesting_depth` - (default `:infinity`) refuses source with more than this many
+    levels open at once, counting what PUC-Lua counts against its limit of 200: each
+    statement, each subexpression (an operand in parentheses, the operand of a unary
+    operator, the right operand of a binary one, a table field, a call argument, an index
+    key) and each further target of a multiple assignment. Chains that lean left, such as
+    `a + b + c`, `a.b.c` or `f()()`, and `elseif` branches add none. The parser stops at
+    the first level too many, before it has built the rest of the tree; the source is
+    still tokenized in full. It applies to `Lua.eval!/2`, `Lua.load_chunk!/2`, and to
+    `load` and `require` inside a script, but not to `Lua.parse_chunk/1` or the `~LUA`
+    sigil, which take no state. Accepts a positive integer or `:infinity` for no limit.
 
         iex> lua = Lua.new(max_nesting_depth: 3)
         iex> {:error, error} =
         ...>   try do
-        ...>     Lua.eval!(lua, "do do do end end end")
+        ...>     Lua.eval!(lua, "return ((1))")
         ...>   rescue
         ...>     error in Lua.CompilerException -> {:error, error}
         ...>   end
-        iex> error.errors
-        ["too many C levels (limit is 3)"]
+        iex> Exception.message(error) =~ "too many C levels (limit is 3)"
+        true
 
   * `:max_instructions` - (default `:infinity`) caps the number of VM instructions a single
     evaluation may execute. When a script exceeds this budget, a catchable
@@ -950,9 +952,9 @@ defmodule Lua do
   def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
-    case Lua.Parser.parse_structured(script) do
+    case Lua.Parser.parse_structured(script, max_nesting_depth: state.max_nesting_depth) do
       {:ok, ast} ->
-        case Lua.Compiler.compile(ast, source: opts[:source], max_nesting_depth: state.max_nesting_depth) do
+        case Lua.Compiler.compile(ast, source: opts[:source]) do
           {:ok, proto} ->
             {:ok, results, new_state} = Lua.VM.execute(proto, state)
 
@@ -1118,10 +1120,10 @@ defmodule Lua do
   @spec parse_chunk(String.t()) :: {:ok, Lua.Chunk.t()} | {:error, Lua.CompilerException.t()}
   def parse_chunk(code), do: parse_chunk(code, [])
 
-  defp parse_chunk(code, compile_opts) do
-    case Lua.Parser.parse_structured(code) do
+  defp parse_chunk(code, parse_opts) do
+    case Lua.Parser.parse_structured(code, parse_opts) do
       {:ok, ast} ->
-        case Lua.Compiler.compile(ast, compile_opts) do
+        case Lua.Compiler.compile(ast) do
           {:ok, proto} ->
             {:ok, %Lua.Chunk{prototype: proto}}
 

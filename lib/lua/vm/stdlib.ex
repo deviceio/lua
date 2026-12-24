@@ -642,8 +642,8 @@ defmodule Lua.VM.Stdlib do
   defp compile_loaded_chunk(source, env, state) do
     state = Limits.charge!(state, byte_size(source))
 
-    with {:ok, ast} <- Lua.Parser.parse(source),
-         {:ok, prototype} <- Lua.Compiler.compile(ast, max_nesting_depth: state.max_nesting_depth) do
+    with {:ok, ast} <- Lua.Parser.parse(source, max_nesting_depth: state.max_nesting_depth),
+         {:ok, prototype} <- Lua.Compiler.compile(ast) do
       # A loaded chunk's sole upvalue is `_ENV`. Back it with a real cell
       # holding `env` so `load_env` sources it (instead of `_G`), the chunk's
       # global writes route through `env`, and `debug.getupvalue`/`setupvalue`
@@ -892,8 +892,8 @@ defmodule Lua.VM.Stdlib do
 
   # Parse, compile, and execute a module file.
   defp parse_and_execute_module(modname, file_path, content, state) do
-    with {:ok, ast} <- Lua.Parser.parse(content),
-         {:ok, proto} <- Lua.Compiler.compile(ast, max_nesting_depth: state.max_nesting_depth),
+    with {:ok, ast} <- Lua.Parser.parse(content, max_nesting_depth: state.max_nesting_depth),
+         {:ok, proto} <- Lua.Compiler.compile(ast),
          # A module chunk receives its name and the file it was read from as `...`.
          proto = %{proto | varargs: [modname, file_path]},
          # `require` runs mid-evaluation: inherit the caller's instruction

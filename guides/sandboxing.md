@@ -512,7 +512,7 @@ result
 ```
 
 `:max_nesting_depth` also refuses deeply nested source. It is off by default.
-PUC-Lua's own limit is 200:
+PUC-Lua's own limit is 200, and the levels are counted as PUC-Lua counts them:
 
 ```elixir
 lua = Lua.new(max_nesting_depth: 200)
