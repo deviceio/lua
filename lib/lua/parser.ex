@@ -361,7 +361,7 @@ defmodule Lua.Parser do
   end
 
   defp parse_if([{:keyword, :if, pos} | rest], levels) do
-    with {:ok, condition, rest2} <- parse_expr(rest),
+    with {:ok, condition, rest2} <- parse_sub(rest, 0, levels),
          {:ok, _, rest3} <- expect(rest2, :keyword, :then),
          {:ok, then_block, rest4} <- parse_block(rest3, levels),
          {:ok, elseifs, else_block, rest5} <- parse_elseifs(rest4, levels) do
@@ -387,7 +387,7 @@ defmodule Lua.Parser do
       {:keyword, :elseif, _} ->
         {_, rest} = consume(tokens)
 
-        with {:ok, condition, rest2} <- parse_expr(rest),
+        with {:ok, condition, rest2} <- parse_sub(rest, 0, levels),
              {:ok, _, rest3} <- expect(rest2, :keyword, :then),
              {:ok, block, rest4} <- parse_block(rest3, levels),
              {:ok, more_elseifs, else_block, rest5} <- parse_elseifs(rest4, levels) do
@@ -411,7 +411,7 @@ defmodule Lua.Parser do
   end
 
   defp parse_while([{:keyword, :while, pos} | rest], levels) do
-    with {:ok, condition, rest2} <- parse_expr(rest),
+    with {:ok, condition, rest2} <- parse_sub(rest, 0, levels),
          {:ok, _, rest3} <- expect(rest2, :keyword, :do),
          {:ok, body, rest4} <- parse_block(rest3, levels),
          {:ok, _, rest5} <- expect(rest4, :keyword, :end) do
@@ -435,9 +435,9 @@ defmodule Lua.Parser do
             # Numeric for: for var = start, limit, step do ... end
             {_, rest3} = consume(rest2)
 
-            with {:ok, start, rest4} <- parse_expr(rest3),
+            with {:ok, start, rest4} <- parse_sub(rest3, 0, levels),
                  {:ok, _, rest5} <- expect(rest4, :delimiter, :comma),
-                 {:ok, limit, rest6} <- parse_expr(rest5),
+                 {:ok, limit, rest6} <- parse_sub(rest5, 0, levels),
                  {:ok, step, rest7} <- parse_for_step(rest6, levels),
                  {:ok, _, rest8} <- expect(rest7, :keyword, :do),
                  {:ok, body, rest9} <- parse_block(rest8, levels),
@@ -1169,7 +1169,7 @@ defmodule Lua.Parser do
       {:delimiter, :lbracket, _} ->
         {_, rest} = consume(tokens)
 
-        with {:ok, key, rest2} <- parse_expr(rest),
+        with {:ok, key, rest2} <- parse_sub(rest, 0, levels),
              {:ok, _, rest3} <- expect(rest2, :delimiter, :rbracket),
              {:ok, _, rest4} <- expect(rest3, :operator, :assign),
              {:ok, value, rest5} <- parse_sub(rest4, 0, levels) do

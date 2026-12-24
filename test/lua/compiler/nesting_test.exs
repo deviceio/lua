@@ -51,6 +51,48 @@ defmodule Lua.Compiler.NestingTest do
     error in Lua.CompilerException -> {:error, Exception.message(error)}
   end
 
+  # Every place the grammar takes an expression; `@` marks it.
+  @positions [
+    "return @",
+    "local a = @",
+    "local a, b = 1, @",
+    "a = @",
+    "a.b = @",
+    "a[@] = 1",
+    "f(@)",
+    "f(1, @)",
+    "o:m(@)",
+    "return a[@]",
+    "return {@}",
+    "return {1, @}",
+    "return {x = @}",
+    "return {[@] = 1}",
+    "return {[1] = @}",
+    "if @ then end",
+    "if x then elseif @ then end",
+    "while @ do end",
+    "repeat until @",
+    "for i = @, 2 do end",
+    "for i = 1, @ do end",
+    "for i = 1, 2, @ do end",
+    "for k in @ do end",
+    "for k in a, @ do end",
+    "return function() return @ end",
+    "return 1 + @",
+    "return -@"
+  ]
+
+  for position <- @positions do
+    test "an expression counts wherever it stands: #{position}" do
+      lua = Lua.new(max_nesting_depth: 20)
+      source = String.replace(unquote(position), "@", String.duplicate("(", 30) <> "1" <> String.duplicate(")", 30))
+
+      assert {:error, message} = compile(lua, source)
+      assert message =~ "too many C levels"
+      assert {:ok, _chunk} = compile(Lua.new(), source)
+    end
+  end
+
   test "chains that lean left and elseif branches add no levels" do
     lua = Lua.new(max_nesting_depth: 5)
 
