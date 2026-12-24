@@ -227,6 +227,10 @@ and raise catchable runtime errors, so `pcall` recovers from them in-band:
 See the runnable [Sandboxing example](guides/examples/sandboxing.livemd), or
 the [Security and sandboxing](guides/sandboxing.md) guide, for details.
 
+To load modules from a directory or from your own store, or to use a
+third-party Lua library, see
+[`require` and third-party libraries](guides/require-and-libraries.md).
+
 ### Metatables and metamethods
 
 Full metamethod dispatch is supported (`__index`, `__newindex`, `__call`,
@@ -294,6 +298,9 @@ Open any of them in Livebook, or read them rendered under **Examples** on
   guide covers compile-time validation and tooling.
 - The [Security and sandboxing](guides/sandboxing.md) guide covers the sandbox,
   allocation guards, recursion limits, and bounding CPU and memory.
+- The [`require` and third-party libraries](guides/require-and-libraries.md)
+  guide covers modules on disk or in your own store, and using pure-Lua
+  libraries.
 
 > #### Lua the Elixir library vs Lua the language {: .info}
 > When referring to this library, `Lua` is stylized as a link. References to

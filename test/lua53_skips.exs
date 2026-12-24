@@ -15,7 +15,7 @@
 #       issue: 287                # optional GitHub issue number, or nil
 #     }
 #
-# Use `lines: :all` for files awaiting initial triage. The test driver
+# Use `lines: :all` for a file that cannot run at all. The test driver
 # tags those `@tag :skip`. Files with specific ranges run with those
 # lines commented out (line numbers preserved for error reporting).
 #
@@ -29,243 +29,122 @@
 # exercise filesystem I/O and subprocess invocation that we will
 # never support in an embedded sandboxed VM.
 
+# Builds one entry per range for ranges that share a cause.
+skip = fn ranges, category, reason ->
+  Enum.map(ranges, &%{lines: &1, category: category, reason: reason, issue: nil})
+end
+
+whole_file = fn category, reason -> skip.([:all], category, reason) end
+
+binary_chunks = "string.dump is not provided, so the binary-chunk assertions in this block cannot run"
+
+harness_load =
+  "the suite harness replaces load with one that only accepts a string chunk, not a reader function"
+
+finalizers = "__gc finalizers never run, so nothing they would set or raise happens"
+finalizer_wait = "waits for a __gc finalizer to run, which never happens, so the call never returns"
+weak_tables = "weak tables are not collected from inside a script, so dead entries stay"
+
+collector_control =
+  "collectgarbage inside a script is a stub: the collector cannot be stopped or stepped"
+
 %{
-  "all.lua" => [
-    %{
-      lines: 137..208,
-      category: :unimplemented,
-      reason:
-        "harness drives every other suite file via dofile/loadfile/string.dump/coroutine.wrap, none supported in the sandbox",
-      issue: 259
-    },
-    %{
-      lines: 211..263,
-      category: :unimplemented,
-      reason: "post-run summary uses io.open and timing files unavailable in the sandbox",
-      issue: 259
-    }
-  ],
-  "big.lua" => [
-    %{
-      lines: :all,
-      category: :performance,
-      reason:
-        "1.0 exclusion (perf): runs >90s in isolation. Perf-bound on the BEAM tuple-copy ceiling; revisit in 1.0.x alongside B5 / the recursion-cost work (#324).",
-      issue: nil
-    }
-  ],
-  "calls.lua" => [
-    %{
-      lines: 24..36,
-      category: :stdlib,
-      reason: "print does not call user-overridden _ENV.tostring at each invocation",
-      issue: nil
-    },
-    %{
-      lines: 135..137,
-      category: :parser,
-      reason:
-        "parser treats `(fn)(args)` on a new line as a call on the previous expression (Lua 5.3 §3.3.1 ambiguity wart); test expects two statements",
-      issue: nil
-    },
-    %{
-      lines: 217..218,
-      category: :stdlib,
-      reason: "math.sin / table.sort reject extra args; PUC-Lua silently ignores them",
-      issue: nil
-    },
-    %{
-      lines: 219..401,
-      category: :unimplemented,
-      reason:
-        "load() / string.dump / debug.getupvalue / coroutine.wrap and tail-call counting all exercised below this line; needs its own triage pass",
-      issue: nil
-    }
-  ],
-  "closure.lua" => [
-    %{
-      lines: :all,
-      category: :performance,
-      reason:
-        "1.0 exclusion (perf): runs >90s in isolation. Perf-bound; revisit in 1.0.x alongside B5 / the recursion-cost work (#324).",
-      issue: nil
-    }
-  ],
-  "constructs.lua" => [
-    %{
-      lines: 284..299,
-      category: :performance,
-      reason:
-        "createcases(4) plus the load()/exec loop over all 204105 combinations exceeds the 60s ExUnit default timeout; the VM result is correct (verified green up to level 4 by test/lua/vm/short_circuit_test.exs --include slow)",
-      issue: nil
-    },
-    %{
-      lines: 303..304,
-      category: :stdlib,
-      reason:
-        "checkload asserts the load() error message contains 'expected'; the suite-runner load() returns 'parse error: ...' for syntax errors",
-      issue: nil
-    },
-    %{
-      lines: 306..311,
-      category: :stdlib,
-      reason:
-        "checkload asserts the load() error message contains 'too long'; the compiler has no control-structure-too-long check",
-      issue: nil
-    }
-  ],
-  "coroutine.lua" => [
-    %{
-      lines: :all,
-      category: :unimplemented,
-      reason: "1.0 exclusion (capability non-goal): coroutines not implemented",
-      issue: nil
-    }
-  ],
-  "db.lua" => [
-    %{
-      lines: :all,
-      category: :unimplemented,
-      reason: "1.0 exclusion (capability non-goal): full debug library not implemented",
-      issue: nil
-    }
-  ],
-  "errors.lua" => [
-    %{
-      lines: :all,
-      category: :stdlib,
-      reason:
-        "1.0 exclusion: checkmessage/checksyntax assert PUC-Lua `[string \"...\"]:N:` parse-error wording, but the suite-harness load() returns `parse error: ...`. Matching PUC error wording verbatim is out of scope for 1.0.",
-      issue: nil
-    }
-  ],
-  "events.lua" => [
-    %{
-      lines: 403..432,
-      category: :unimplemented,
-      reason: "debug.setmetatable on primitive types (number, boolean, nil) not supported",
-      issue: nil
-    }
-  ],
-  "gc.lua" => [
-    %{
-      lines: 167..622,
-      category: :unimplemented,
-      reason:
-        "collectgarbage is a no-op stub: step/stop/restart pacing, count shrinkage, weak tables and __gc finalizers not implemented",
-      issue: 260
-    }
-  ],
-  "goto.lua" => [
-    %{
-      lines: 163..195,
-      category: :stdlib,
-      reason:
-        "asserts upvalue cell identity via debug.upvalueid, which is a stub returning nil " <>
-          "(upvalue-cell introspection not implemented). The goto control flow these closures " <>
-          "exercise is still covered: the preceding `assert(#a == 6)` runs.",
-      issue: nil
-    }
-  ],
-  "literals.lua" => [
-    %{
-      lines: 40..47,
-      category: :semantic,
-      reason: "debug.getinfo(1).currentline reports per-statement line, not per-call-site",
-      issue: nil
-    },
-    %{
-      lines: 72..112,
-      category: :stdlib,
-      reason: "load() parse-error messages do not match PUC-Lua 'near ...' format",
-      issue: nil
-    },
-    %{
-      lines: 219..223,
-      category: :semantic,
-      reason: "debug.getinfo(1).currentline reports per-statement line, not per-call-site",
-      issue: nil
-    },
-    %{
-      lines: 247..261,
-      category: :unimplemented,
-      reason: "coroutine.wrap / yield not implemented",
-      issue: nil
-    },
-    %{
-      lines: 264..288,
-      category: :unimplemented,
-      reason: "os.setlocale not implemented; locale-dependent number parsing",
-      issue: nil
-    }
-  ],
+  "all.lua" =>
+    skip.([137..138, 153..187], :stdlib, "loadfile and dofile are sandboxed") ++
+      skip.([219..230, 251..262], :stdlib, "io.open is sandboxed"),
+  "big.lua" =>
+    whole_file.(
+      :performance,
+      "does not finish within 100 seconds; it also needs coroutine.wrap"
+    ),
+  "calls.lua" =>
+    skip.([24..36], :stdlib, "print does not call a user-overridden _ENV.tostring") ++
+      skip.([217..217], :stdlib, "math.sin rejects an extra argument that PUC-Lua ignores") ++
+      skip.([238..251, 253..257, 269..273, 303..307], :unimplemented, harness_load) ++
+      skip.(
+        [261..266, 283..285, 287..288, 309..317, 319..348, 365..399],
+        :unimplemented,
+        binary_chunks
+      ),
+  "closure.lua" =>
+    whole_file.(
+      :unimplemented,
+      "loops until a weak table entry is collected, which a script cannot trigger, so the file never ends"
+    ),
+  "constructs.lua" =>
+    skip.(
+      [290..299],
+      :performance,
+      "the load()/exec loop over every combination exceeds the 60s ExUnit default timeout; " <>
+        "test/lua/vm/short_circuit_test.exs covers the lower levels"
+    ) ++
+      skip.(
+        [303..304],
+        :stdlib,
+        "checkload looks for 'expected' in the syntax error message; ours spells it 'Expected'"
+      ) ++
+      skip.([306..311], :stdlib, "the compiler has no 'control structure too long' error"),
+  "coroutine.lua" => whole_file.(:unimplemented, "coroutines are not implemented"),
+  "db.lua" =>
+    whole_file.(
+      :unimplemented,
+      "tests the debug library (hooks, stack levels, locals), which is only partly implemented"
+    ),
+  "errors.lua" =>
+    whole_file.(
+      :stdlib,
+      "asserts PUC-Lua's exact error message wording throughout, which ours does not reproduce"
+    ),
+  "events.lua" =>
+    skip.(
+      [407..410, 415..415, 417..418, 423..423, 425..427],
+      :unimplemented,
+      "debug.setmetatable accepts a number, boolean or nil, but the VM does not consult " <>
+        "that metatable for indexing, length or arithmetic"
+    ),
+  "gc.lua" =>
+    skip.([184..195, 200..216], :unimplemented, collector_control) ++
+      skip.(
+        [246..248, 262..264, 277..283, 286..289, 305..305, 322..323],
+        :unimplemented,
+        weak_tables
+      ) ++
+      skip.([314..314, 320..320, 333..333, 339..339], :unimplemented, finalizer_wait) ++
+      skip.([360..362, 369..370, 376..377, 441..444, 447..449], :unimplemented, finalizers) ++
+      skip.([472..520], :unimplemented, "coroutines are not implemented"),
+  "goto.lua" =>
+    skip.(
+      [169..184, 190..195],
+      :stdlib,
+      "asserts upvalue identity through debug.upvalueid, which is a stub returning nil"
+    ),
+  "literals.lua" =>
+    skip.(
+      [40..47],
+      :semantic,
+      "debug.getinfo(1).currentline reports the statement's line, not the line of the call"
+    ) ++
+      skip.(
+        [78..91, 97..112],
+        :stdlib,
+        "load() syntax error messages do not match PUC-Lua's 'near ...' format"
+      ) ++
+      skip.([259..261], :unimplemented, "coroutines are not implemented"),
   "locals.lua" => [],
-  "math.lua" => [
-    %{
-      lines: 412..413,
-      category: :unimplemented,
-      reason:
-        "`2.0^1200` and `2.0^2000` overflow the double range; `^` yields the :nan sentinel instead of the 1.0e308 infinity stand-in that tonumber returns for the same magnitude",
-      issue: nil
-    },
-    %{
-      lines: 550..553,
-      category: :unimplemented,
-      reason:
-        "`math.huge % x` should be NaN, but math.huge is the finite 1.0e308 stand-in so the modulo returns a real remainder (no true IEEE infinity on the BEAM)",
-      issue: nil
-    },
-    %{
-      lines: 695..695,
-      category: :unimplemented,
-      reason:
-        "signed-zero division `1/-0.0` should yield -inf; the BEAM does not preserve the sign of zero through division and the inf stand-in is always positive",
-      issue: nil
-    },
-    %{
-      lines: 700..718,
-      category: :unimplemented,
-      reason:
-        "true-infinity arithmetic (math.huge*2+1, inf-inf=NaN) and NaN-keyed table rawset depend on IEEE infinity/NaN the BEAM lacks; math.huge is a finite 1.0e308 stand-in",
-      issue: nil
-    }
-  ],
-  "sort.lua" => [
-    %{
-      lines: 201..209,
-      category: :semantic,
-      reason:
-        "table.sort with a deliberately-inconsistent comparator should raise 'invalid order function'; our merge sort never detects it (PUC's quicksort-specific bounds check)",
-      issue: 262
-    },
-    %{
-      lines: 260..308,
-      category: :performance,
-      reason:
-        "50000-element table.sort timing block: one comparator calls load() (excluded in the sandbox). The perm block above (lines 240-249) and test/lua/vm/stdlib/table_test.exs cover plain `<` ordering on numbers/strings and explicit-comparator dispatch (including a comparator that drives a __lt metamethod). The trailing `setmetatable(.., {__lt=..}); table.sort(a)` case is NOT covered: our default (no-comparator) sort compares only numbers and strings and never dispatches __lt, so a default sort over table elements raises 'attempt to compare table with table' instead of ordering through __lt.",
-      issue: 262
-    }
-  ],
-  "strings.lua" => [
-    %{
-      lines: 199..206,
-      category: :stdlib,
-      reason:
-        "string.format %s/%q does not dispatch the __tostring/__name metamethods (no per-arg tostring), so a table argument cannot be coerced to its literal form.",
-      issue: nil
-    },
-    %{
-      lines: 275..280,
-      category: :semantic,
-      reason:
-        "%a/%A of 1/0 and 0/0 expect 'inf'/'nan', but the VM clamps division by zero to a finite 1.0e308 instead of an IEEE infinity.",
-      issue: nil
-    },
-    %{
-      lines: 371..376,
-      category: :unimplemented,
-      reason: "coroutine library is not implemented (coroutine.wrap).",
-      issue: nil
-    }
-  ]
+  "sort.lua" =>
+    skip.(
+      [207..209],
+      :semantic,
+      "table.sort does not raise 'invalid order function' for an inconsistent comparator"
+    ) ++
+      skip.(
+        [306..308],
+        :semantic,
+        "table.sort without a comparator does not use __lt and raises 'attempt to compare table with table'"
+      ),
+  "strings.lua" =>
+    skip.([201..201], :stdlib, "string.format %s does not call __tostring") ++
+      skip.([203..204], :stdlib, "string.format %s does not use __name") ++
+      skip.([206..206], :stdlib, "tostring returns a non-string __tostring result instead of raising") ++
+      skip.([371..376], :unimplemented, "coroutines are not implemented")
 }

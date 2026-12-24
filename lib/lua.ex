@@ -371,6 +371,21 @@ defmodule Lua do
   | `sandboxed: []` | `sandbox: Sandbox.trusted()` |
   | `sandboxed: [[:os, :exit]]` | `sandbox: Sandbox.block(Sandbox.trusted(), "os.exit")` |
   | the default list and `[:string, :rep]` | `sandbox: Sandbox.block("string.rep")` |
+
+  ## Skipping the reload check
+
+  The standard library is built once and shared by later calls. In interactive
+  mode (`iex`, `mix run`, `mix test`) each call first checks that the modules it
+  was built from have not been reloaded; a release does not check. To skip the
+  check outside development in interactive mode too, set this when the library
+  is compiled:
+
+      # config/prod.exs
+      config :lua, check_reloads: false
+
+  It defaults to `true`. With it off, code that is reloaded at runtime leaves
+  the shared library stale, which raises `badfun` errors once the old code is
+  purged.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
@@ -658,10 +673,11 @@ defmodule Lua do
   ## What a script can reach
 
   These patterns are the only places `require` looks for files. Without a call
-  to this function it finds no file at all, and only the standard libraries and
-  `package.preload` can be required. A script cannot widen the search: it reads
-  its copy of the patterns in `package.path`, and assigning that, `package.cpath`
-  or the whole `package` table changes nothing about where `require` looks.
+  to this function it finds no file at all, and only the standard libraries,
+  `package.preload` and what a searcher in `package.searchers` supplies can be
+  required. A script cannot widen the file search: it reads its copy of the
+  patterns in `package.path`, and assigning that, `package.cpath` or the whole
+  `package` table changes nothing about where the file searcher looks.
 
   A module name is turned into a file path by replacing each `.` with `/` and
   putting the result where the pattern has `?`. A name with a `/`, a `\\` or a
@@ -1329,7 +1345,7 @@ defmodule Lua do
          args,
          %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
        ) do
-    {results, new_state} = call_uncharged(function, args, %{state | running: true})
+    {results, new_state} = Executor.call_function_uncharged(function, args, %{state | running: true})
     {:ok, results, %{new_state | running: state.running}}
   rescue
     e -> {:error, e, %{recover_state(e, state) | running: state.running}}
@@ -1339,30 +1355,12 @@ defmodule Lua do
     entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
 
     try do
-      {results, new_state} = call_uncharged(function, args, State.charge_call!(entry))
+      {results, new_state} = Executor.call_function_uncharged(function, args, State.charge_call!(entry))
       {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
     end
   end
-
-  defp call_uncharged({:lua_closure, proto, upvalues}, args, state) do
-    callee_regs = Tuple.duplicate(nil, max(proto.max_registers, proto.param_count) + 64)
-
-    callee_regs =
-      args
-      |> Enum.with_index()
-      |> Enum.reduce(callee_regs, fn {arg, i}, regs ->
-        if i < proto.param_count, do: put_elem(regs, i, arg), else: regs
-      end)
-
-    {results, _regs, new_state} =
-      Executor.execute(proto.instructions, callee_regs, upvalues, proto, state)
-
-    {results, new_state}
-  end
-
-  defp call_uncharged(function, args, state), do: Executor.call_function_uncharged(function, args, state)
 
   # This is a protected-call boundary like pcall: trapping the error
   # unwinds control state, but heap effects the callee made before raising

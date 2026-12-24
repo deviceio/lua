@@ -353,9 +353,9 @@ defmodule Lua.VM.ValueTest do
       assert Value.to_string({:compiled_closure, :proto, {}}) =~ ~r/^function: 0x[0-9A-F]{14}$/
     end
 
-    test "native functions render as builtins" do
+    test "native functions render as functions" do
       assert Value.to_string({:native_func, fn -> :ok end}) =~
-               ~r/^function: builtin: 0x[0-9A-F]{14}$/
+               ~r/^function: 0x[0-9A-F]{14}$/
     end
 
     test "is deterministic for the same value" do

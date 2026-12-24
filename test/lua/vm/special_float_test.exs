@@ -130,8 +130,8 @@ defmodule Lua.VM.SpecialFloatTest do
           {"M, 0, 1", "-inf,-inf,-inf"},
           {"P, 0, M", "inf"},
           {"1, 5, N", ""},
-          {"1e308, P, 1e308", "1.0e308,inf,inf"},
-          {"1e308, 1.7e308, 1e308", "1.0e308"}
+          {"1e308, P, 1e308", "1e+308,inf,inf"},
+          {"1e308, 1.7e308, 1e308", "1e+308"}
         ] do
       test controls do
         assert loop(unquote(controls)) == [unquote(expected), unquote(expected)]

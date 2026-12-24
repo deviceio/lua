@@ -9,8 +9,25 @@ defmodule SandboxingGuideTest do
     code
   end
 
+  # The recipe's second-long timeout can fire on a busy machine before a script
+  # reaches the end a test is about. Those tests run the same code with more time.
+  defp patient(code) do
+    patient =
+      code
+      |> String.replace("defmodule SafeLua do", "defmodule PatientSafeLua do")
+      |> String.replace("@timeout_ms 1_000", "@timeout_ms 20_000")
+
+    [_, _] = String.split(patient, "@timeout_ms 20_000")
+    patient
+  end
+
   setup_all do
-    if String.to_integer(System.otp_release()) >= 27, do: Code.eval_string(code("defmodule SafeLua do"))
+    if String.to_integer(System.otp_release()) >= 27 do
+      recipe = code("defmodule SafeLua do")
+      Code.eval_string(recipe)
+      Code.eval_string(patient(recipe))
+    end
+
     :ok
   end
 
@@ -25,10 +42,10 @@ defmodule SandboxingGuideTest do
 
     # In a process of its own that traps nothing. Gives the result, and what the
     # recipe left behind: messages, and whether the caller still traps no exits.
-    defp run(source) do
+    defp run(source, recipe \\ PatientSafeLua) do
       {caller, ref} =
         spawn_monitor(fn ->
-          result = apply(SafeLua, :run, [Lua.new(), source])
+          result = apply(recipe, :run, [Lua.new(), source])
           # Long enough for a late exit signal to arrive.
           Process.sleep(100)
           exit({:survived, result, Process.info(self(), [:messages, :trap_exit])})
@@ -44,7 +61,7 @@ defmodule SandboxingGuideTest do
     end
 
     test "stops an endless loop, and the caller survives it" do
-      for _ <- 1..3, do: assert(run("while true do end") == {:error, :timeout})
+      for _ <- 1..3, do: assert(run("while true do end", SafeLua) == {:error, :timeout})
     end
 
     test "stops a script that fills the memory, and the caller survives it" do

@@ -34,7 +34,7 @@ defmodule Website.LuaSandboxTest do
     ref = Process.monitor(caller)
 
     assert_receive {:survived, :timeout}, 10_000
-    assert_receive {:DOWN, ^ref, :process, ^caller, :normal}, 1_000
+    assert_receive {:DOWN, ^ref, :process, ^caller, :normal}
   end
 
   test "a snippet that finishes leaves nothing in the caller's mailbox" do

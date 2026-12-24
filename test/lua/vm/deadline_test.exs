@@ -13,11 +13,18 @@ defmodule Lua.VM.DeadlineTest do
   defp now, do: System.monotonic_time(:millisecond)
   defp passed(lua), do: Lua.set_deadline(lua, 0)
 
-  # A deadline that is over but not yet found to be, so only a clock read ends the script.
-  defp expired(lua) do
+  # Gives the running script a deadline and outlives it, so the next clock read finds
+  # it past however fast or slow the machine is.
+  defp run_out(lua) do
     lua = Lua.set_deadline(lua, 1)
     Process.sleep(5)
     lua
+  end
+
+  # `run_out()` in Lua. A deadline set before the script starts can be over before
+  # the script reaches its `pcall`, which then traps nothing.
+  defp with_run_out(lua) do
+    Lua.set!(lua, [:run_out], fn _args, lua -> {[], run_out(lua)} end)
   end
 
   defp assert_deadline(lua, script) do
@@ -68,8 +75,8 @@ defmodule Lua.VM.DeadlineTest do
   end
 
   test "a passed deadline stays on the returned state" do
-    lua = Lua.set_deadline(Lua.new(), 20)
-    {[false, _message], lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
+    script = "return pcall(function() run_out() while true do end end)"
+    {[false, _message], lua} = Lua.eval!(with_run_out(Lua.new()), script)
     assert Lua.deadline(lua) == 0
   end
 
@@ -99,8 +106,8 @@ defmodule Lua.VM.DeadlineTest do
   end
 
   test "the deadline is read from the clock, not fixed when the call starts" do
-    lua = Lua.set_deadline(Lua.new(), 50)
     started = now()
+    lua = Lua.set_deadline(Lua.new(), 50)
 
     assert_raise RuntimeException, ~r/deadline exceeded/, fn ->
       Lua.eval!(lua, "while true do end")
@@ -117,20 +124,22 @@ defmodule Lua.VM.DeadlineTest do
   end
 
   test "pcall traps the error, which comes back at the next check" do
-    lua = Lua.set_deadline(Lua.new(), 20)
-    {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
+    lua = with_run_out(Lua.new())
+    script = "return pcall(function() run_out() while true do end end)"
+    {[false, message], _lua} = Lua.eval!(lua, script)
 
     assert message =~ "deadline exceeded"
 
-    assert_deadline(Lua.set_deadline(Lua.new(), 20), """
+    assert_deadline(lua, """
     local spin = function() while true do end end
+    pcall(function() run_out() spin() end)
     while true do pcall(spin) end
     """)
   end
 
   test "heap effects before the error are kept" do
-    lua = Lua.set_deadline(Lua.new(), 20)
-    {[false, _message], lua} = Lua.eval!(lua, "return pcall(function() seen = 1 while true do end end)")
+    script = "return pcall(function() seen = 1 run_out() while true do end end)"
+    {[false, _message], lua} = Lua.eval!(with_run_out(Lua.new()), script)
     assert {[1], _lua} = lua |> Lua.set_deadline(:infinity) |> Lua.eval!("return seen")
   end
 
@@ -199,7 +208,7 @@ defmodule Lua.VM.DeadlineTest do
     end
 
     test "does not start after a pcall trapped the deadline", %{lua: lua} do
-      assert_deadline(Lua.set_deadline(lua, 20), "pcall(function() while true do end end) effect()")
+      assert_deadline(with_run_out(lua), "pcall(function() run_out() while true do end end) effect()")
       refute_received :ran
     end
   end
@@ -214,13 +223,12 @@ defmodule Lua.VM.DeadlineTest do
 
         for lua <- [Lua.new(), Lua.new(max_instructions: 1_000_000)] do
           lua =
-            Lua.set!(lua, [:slow], fn _args ->
+            Lua.set!(lua, [:slow], fn _args, lua ->
               send(test, :ran)
-              Process.sleep(150)
-              []
+              {[], run_out(lua)}
             end)
 
-          assert_deadline(Lua.set_deadline(lua, 100), unquote(script))
+          assert_deadline(lua, unquote(script))
           assert_received :ran
           refute_received :ran
         end
@@ -230,7 +238,7 @@ defmodule Lua.VM.DeadlineTest do
     test "Lua.call_function/3 checks it too" do
       {[ref], lua} = Lua.eval!(Lua.new(), "return function() return 1 end", decode: false)
 
-      assert {:error, %RuntimeException{} = error, lua} = Lua.call_function(expired(lua), ref, [])
+      assert {:error, %RuntimeException{} = error, lua} = Lua.call_function(run_out(lua), ref, [])
       assert Exception.message(error) =~ "deadline exceeded"
       assert Lua.deadline(lua) == 0
     end

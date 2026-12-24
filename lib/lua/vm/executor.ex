@@ -569,15 +569,18 @@ defmodule Lua.VM.Executor do
     call_value(callable, args, proto, state, line)
   end
 
-  # `:concatenate` slow path. Mirrors the interpreter's three-way fallback:
-  # both-binary → `<>`, both binary-or-number → `concat_coerce/4 . <>`,
-  # otherwise `__concat` metamethod via `try_binary_metamethod/5`.
-  # The dispatcher inlines the binary-binary fast path itself, but defers
-  # the metatable case and the coerce path here so the type-error wording
-  # stays in sync with the interpreter.
+  # `:concatenate` slow path, for every operand pair but two strings, which the
+  # dispatcher joins inline. As in the interpreter, strings and numbers are
+  # joined directly and only another kind of operand consults `__concat`.
   @doc false
   @spec dispatcher_concat(term(), term(), State.t(), term()) ::
           {binary(), State.t()}
+  def dispatcher_concat(left, right, state, proto)
+      when (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) do
+    src = proto.source
+    {concat_checked(concat_coerce(left, nil, src, state), concat_coerce(right, nil, src, state), state), state}
+  end
+
   def dispatcher_concat(left, right, state, proto) do
     src = proto.source
 
@@ -1556,11 +1559,12 @@ defmodule Lua.VM.Executor do
         # Carry the tally into the native callback so a callback that
         # re-enters Lua (pcall, a sort comparator, a gsub function) keeps
         # accumulating against the same budget instead of restarting it.
-        state = state |> stamp_tally(instruction_count) |> check_deadline()
+        state = stamp_tally(state, instruction_count)
 
         {results, state} =
           try do
-            case fun.(args, state) do
+            # Inside the `try`: a passed deadline must restore the position too.
+            case fun.(args, check_deadline(state)) do
               {r, %State{} = s} when is_list(r) ->
                 {r, s}
 
@@ -2029,11 +2033,9 @@ defmodule Lua.VM.Executor do
     left = elem(regs, a)
     right = elem(regs, b)
 
-    # Fast path: when both operands are already binary, the metamethod
-    # dispatch is wasted work — the string metatable typically has no
-    # `__concat` (its purpose is to expose `string.*` indexing). The OOP
-    # benchmark hammered this with `name .. " says " .. sound`. Numbers
-    # also concatenate without metamethods.
+    # Strings and numbers never consult `__concat`, even one set on the string
+    # metatable. Two strings come first, without a coercion: the OOP benchmark
+    # hammers this with `name .. " says " .. sound`.
     cond do
       is_binary(left) and is_binary(right) ->
         regs = put_elem(regs, dest, concat_checked(left, right, state))
@@ -3821,9 +3823,10 @@ defmodule Lua.VM.Executor do
   defp try_length(value, state, default_fn) when is_binary(value), do: {default_fn.(), state}
   defp try_length(value, state, default_fn), do: try_unary_metamethod("__len", value, state, default_fn)
 
+  # As in PUC-Lua, a unary metamethod receives its operand twice.
   defp try_unary_metamethod(metamethod_name, a, state, default_fn) do
     metamethod = lookup_metamethod(a, metamethod_name, state)
-    invoke_metamethod(metamethod, [a], state, default_fn)
+    invoke_metamethod(metamethod, [a, a], state, default_fn)
   end
 
   # Per Lua 5.3 §3.4.4, __eq is only consulted when both operands have the
@@ -3952,8 +3955,9 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  # Lua 5.3 §3.4.1: `a % b = a - floor(a/b)*b`. Only an integer `%` integer with
-  # a zero divisor raises; PUC-Lua reports it as `'n%0'`.
+  # Lua 5.3 §3.4.1: the remainder of the division that rounds the quotient down.
+  # Floats go to `Special.mod/2`. Only an integer `%` integer with a zero divisor
+  # raises; PUC-Lua reports it as `'n%0'`.
   defp safe_modulo(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)
