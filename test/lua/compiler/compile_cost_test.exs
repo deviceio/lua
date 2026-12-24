@@ -35,7 +35,9 @@ defmodule Lua.Compiler.CompileCostTest do
     labels: quote(do: fn n -> repeat(n, &"::l#{&1}:: ") end),
     forward_gotos: quote(do: fn n -> repeat(n, &"goto l#{&1} ::l#{&1}:: ") end),
     labelled_blocks: quote(do: fn n -> repeat(n, &"do ::l#{&1}:: ") <> String.duplicate("end ", n) end),
-    recursive_functions: quote(do: fn n -> repeat(n, &"local function f#{&1}() return f#{&1}() end ") end)
+    recursive_functions: quote(do: fn n -> repeat(n, &"local function f#{&1}() return f#{&1}() end ") end),
+    nested_for_loops: quote(do: fn n -> String.duplicate("for i = 1, 2 do x = i ", n) <> String.duplicate("end ", n) end),
+    nested_while_loops: quote(do: fn n -> String.duplicate("while x do y = x ", n) <> String.duplicate("end ", n) end)
   ]
 
   for {name, shape} <- shapes do

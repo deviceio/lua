@@ -145,9 +145,10 @@ defmodule Lua.Compiler.Peephole do
   @scan_registers 64
 
   # How many instructions one liveness question may scan in a larger function,
-  # where the scans can overlap. Running out answers "still live", which only
-  # leaves a rewrite undone. Without it `return x, x, x, …` costs the square
-  # of its length to compile.
+  # nested ones included, where the scans can overlap. Running out answers
+  # "still live", which only leaves a rewrite undone. Without it
+  # `return x, x, x, …` and deeply nested loops cost the square of their
+  # length to compile.
   @scan_budget 256
   # A budget that counts down from here never reaches zero.
   @unlimited -1
@@ -1086,11 +1087,48 @@ defmodule Lua.Compiler.Peephole do
   defp scan(_instructions, _reg, _prototypes, _escaped, 0), do: :read
 
   defp scan([instr | rest], reg, prototypes, escaped, budget) do
-    cond do
-      reads?(instr, reg, prototypes) -> :read
-      writes?(instr, reg) and not escaped -> :killed
-      writes?(instr, reg) -> {:through, budget}
-      true -> scan(rest, reg, prototypes, escaped or breaks?(instr), budget - 1)
+    case look(instr, reg, prototypes, budget) do
+      :read ->
+        :read
+
+      budget ->
+        cond do
+          writes?(instr, reg) and not escaped -> :killed
+          writes?(instr, reg) -> {:through, budget}
+          true -> scan(rest, reg, prototypes, escaped or breaks?(instr), budget - 1)
+        end
+    end
+  end
+
+  # `reads?/3`, spending one of the budget on each instruction nested in
+  # `instr`. A loop or branch holds a subtree of any size, and counting it as
+  # one instruction lets every question walk everything nested below it.
+  defp look(instr, reg, prototypes, budget) do
+    case bodies(instr) do
+      [] ->
+        if reads?(instr, reg, prototypes), do: :read, else: budget
+
+      bodies ->
+        if reads_here?(instr, reg, prototypes),
+          do: :read,
+          else: Enum.reduce_while(bodies, budget, &look_block(&1, reg, prototypes, &2))
+    end
+  end
+
+  defp look_block(instructions, reg, prototypes, budget) do
+    case look_each(instructions, reg, prototypes, budget) do
+      :read -> {:halt, :read}
+      budget -> {:cont, budget}
+    end
+  end
+
+  defp look_each([], _reg, _prototypes, budget), do: budget
+  defp look_each(_instructions, _reg, _prototypes, 0), do: :read
+
+  defp look_each([instr | rest], reg, prototypes, budget) do
+    case look(instr, reg, prototypes, budget) do
+      :read -> :read
+      budget -> look_each(rest, reg, prototypes, budget - 1)
     end
   end
 
