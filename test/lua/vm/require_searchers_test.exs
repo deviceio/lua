@@ -62,6 +62,16 @@ defmodule Lua.VM.RequireSearchersTest do
       assert message =~ "resulting string too large"
     end
 
+    test "a standard searcher called directly holds its string to the limit" do
+      lua = Lua.new(sandbox: Lua.Sandbox.allow("require"), max_string_bytes: 100)
+      lua = Lua.set_lua_paths(lua, ["nowhere/a/?.lua", "nowhere/b/?.lua"])
+
+      for index <- [1, 2] do
+        assert [false, message] = run(lua, "return pcall(package.searchers[#{index}], ('x'):rep(90))")
+        assert message =~ "resulting string too large"
+      end
+    end
+
     test "are asked in the order the table has them", %{lua: lua} do
       code = """
       package.preload.m = function() return "preload" end

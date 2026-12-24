@@ -905,7 +905,7 @@ defmodule Lua.VM.Stdlib do
          loader when not is_nil(loader) <- Table.get(State.fetch_table!(state, preload_id), modname) do
       {[loader], state}
     else
-      _ -> {["\n\tno field package.preload['#{modname}']"], state}
+      _ -> {[searcher_reason(["\n\tno field package.preload['", modname, "']"], state)], state}
     end
   end
 
@@ -936,8 +936,15 @@ defmodule Lua.VM.Stdlib do
         {[file_loader(modname, file_path, content, state), file_path], state}
 
       {:error, tried} ->
-        {[Enum.map_join(tried, &"\n\tno file '#{&1}'")], state}
+        {[searcher_reason(Enum.map(tried, &["\n\tno file '", &1, "'"]), state)], state}
     end
+  end
+
+  # A script can call a searcher itself, so each holds its own string to the
+  # limit, before building it.
+  defp searcher_reason(reason, state) do
+    Limits.check_string_size!(IO.iodata_length(reason), state.max_string_bytes, state)
+    IO.iodata_to_binary(reason)
   end
 
   defp raise_searcher_argument([]), do: raise(ArgumentError.value_expected("searcher", 1))
