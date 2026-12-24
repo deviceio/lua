@@ -57,7 +57,7 @@ defmodule Lua.VM.RequireConfinementTest do
     end
 
     test "cannot widen the search by replacing the package table", %{lua: lua, outside: outside} do
-      setup = "package = {loaded = {}, preload = {}, path = [[#{outside}/?.lua]]}"
+      setup = "package = {loaded = {}, preload = {}, path = [[#{outside}/?.lua]], searchers = package.searchers}"
 
       assert require_error(lua, "code", setup) =~ "module 'code' not found"
     end
@@ -172,21 +172,29 @@ defmodule Lua.VM.RequireConfinementTest do
       %{open: Lua.new(sandboxed: [])}
     end
 
-    test "there is no package.searchpath, searchers, loaders, loadlib or cpath", %{open: open} do
-      code = "return package.searchpath, package.searchers, package.loaders, package.loadlib, package.cpath"
+    test "there is no package.searchpath, loaders, loadlib or cpath", %{open: open} do
+      code = "return package.searchpath, package.loaders, package.loadlib, package.cpath"
 
-      assert {[nil, nil, nil, nil, nil], _lua} = Lua.eval!(open, code)
+      assert {[nil, nil, nil, nil], _lua} = Lua.eval!(open, code)
     end
 
-    test "require ignores searchers a script installs", %{lua: lua} do
+    test "the file searcher does not search by package.path", %{lua: lua, outside: outside} do
       code = """
-      package.searchers = {function() return function() return "from a searcher" end end}
-      package.loaders = package.searchers
-      return pcall(require, "nothing")
+      package.path = [[#{outside}/?.lua]]
+      return package.searchers[2]("code")
       """
 
-      assert {[false, message], _lua} = Lua.eval!(lua, code)
-      assert message =~ "not found"
+      assert {[reason], _lua} = Lua.eval!(lua, code)
+      assert reason =~ "no file"
+      refute reason =~ outside
+    end
+
+    test "the file searcher does not take a path for a module name", %{lua: lua} do
+      for name <- ["../outside/code", "/etc/hosts", "..", ""] do
+        {[found], _lua} = Lua.eval!(lua, bind("return type(package.searchers[2](...))", name))
+
+        assert found == "string", inspect(name)
+      end
     end
 
     test "there is no loadfile, io, os.remove or os.rename even unsandboxed", %{open: open} do

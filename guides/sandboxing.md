@@ -92,9 +92,9 @@ lua = Lua.new(sandbox: Lua.Sandbox.require_from("priv/lua"))
 such as `"priv/lua/?/init.lua"`, or a list. `Lua.set_lua_paths/2` changes the
 patterns of a state that already exists. With none set, `require` reads no file.
 
-`package.path` shows a script those patterns. Assigning it, `package.cpath` or
-the whole `package` table is accepted and has no effect on where `require`
-looks. A module name cannot contain `/`, `\` or a NUL byte, or have an empty
+`package.path` shows a script those patterns. Assigning it or `package.cpath` is
+accepted and has no effect on where `require` looks, and replacing the whole
+`package` table does not widen the search. A module name cannot contain `/`, `\` or a NUL byte, or have an empty
 part between dots, so it cannot lead out of the directory a pattern names.
 Symlinks inside that directory are followed.
 

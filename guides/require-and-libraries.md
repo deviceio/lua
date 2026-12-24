@@ -36,16 +36,25 @@ arguments, the module's name and the path of the file it was read from, so
 
 | Hook | Supported | Notes |
 | --- | --- | --- |
-| `package.loaded` | yes | `require` returns what is there. |
-| `package.preload` | yes | Looked at before the files. The loader is called with the module name. |
-| `package.searchers`, `package.loaders` | no | `nil`. Assigning a table has no effect. |
+| `package.loaded` | yes | `require` returns what is there. A `false` entry counts as not loaded. |
+| `package.preload` | yes | Looked at first. The loader must be a function; it is called with the module name and `":preload:"`. |
+| `package.searchers` | yes | Holds the preload searcher and the file searcher. `require` asks each in order, and yours too. |
 | `package.path` | read-only in effect | Changing it does not change where `require` looks. |
-| `package.searchpath`, `package.cpath`, `package.loadlib`, `package.config` | no | `nil`. |
+| `package.config` | yes | The Lua 5.3 default. |
+| `package.loaders`, `package.searchpath`, `package.cpath`, `package.loadlib` | no | `nil`. |
+
+As in PUC-Lua, a searcher is called with the module name and returns a loader,
+with an optional second value for it, or a string saying why it found nothing.
+The strings make up the `module 'x' not found` message. A loader's return value
+goes into `package.loaded`; when it returns nothing, what it stored there itself
+is kept, and failing that `true`. There are no C searchers.
+
+The file searcher reads the directories you configured, not `package.path`, so a
+script that calls it, or adds a searcher of its own, reaches nothing it could
+not reach already.
 
 Metamethods on `package.loaded` and `package.preload` are ignored, so an
-`__index` function cannot load modules on demand. And where PUC-Lua keeps what a
-loader stored in `package.loaded` when the loader returns nothing, `require`
-here stores `true` over it, so end your modules with `return`.
+`__index` function cannot load modules on demand. Add a searcher for that.
 
 With the built-in `require`, a circular `require` does not fail: the inner call
 returns `true` instead of the module.
@@ -89,12 +98,43 @@ lua = Lua.set!(lua, ["package", "loaded", "host"], %{shout: fn [s] -> [String.up
 {[shouted], _lua} = Lua.eval!(lua, "return require('host').shout('hi')")
 ```
 
-### You look them up when asked: your own `require`
+### You look them up when asked: a searcher
 
 When there are too many modules to preload, or they belong to a user you only
-know at run time, define `require` yourself. Elixir finds and compiles the
-source; a few lines of Lua cache it and catch cycles. Here the store is a map;
-put your database query where `Map.fetch/2` is.
+know at run time, append a searcher to `package.searchers`. Here the store is a
+map; put your database query where `Map.fetch/2` is.
+
+```elixir
+# searcher
+sources = %{"greeting" => "return { hello = function(name) return 'hello ' .. name end }"}
+
+find_module = fn [name], lua ->
+  case Map.fetch(sources, name) do
+    {:ok, source} ->
+      chunk = "return function(...) " <> source <> "\nend"
+      {[loader], lua} = Lua.eval!(lua, chunk, source: name, decode: false)
+      {loader, lua} = Lua.encode!(lua, loader)
+      {[loader], lua}
+
+    :error ->
+      {["\n\tno module '#{name}' in the store"], lua}
+  end
+end
+
+lua = Lua.new(sandbox: Lua.Sandbox.allow("require"))
+lua = Lua.set!(lua, ["find_module"], find_module)
+{_, lua} = Lua.eval!(lua, "table.insert(package.searchers, find_module) find_module = nil")
+
+{[message], _lua} = Lua.eval!(lua, "return require('greeting').hello('Ada')")
+```
+
+A script that can use `require` can change `package.searchers` too, so do not
+count on your searcher being asked, or being the only one.
+
+### With the default sandbox: your own `require`
+
+To leave `require` and `package` off, define `require` yourself. Elixir finds
+and compiles the source; a few lines of Lua cache it and catch cycles.
 
 ```elixir
 # loader
@@ -239,21 +279,14 @@ There is no `setfenv`, `getfenv` or `module`. Pass the environment to `load`
 | [rxi/json.lua](https://github.com/rxi/json.lua) | 0.1.2 | Works unchanged: encode, decode, errors. |
 | [inspect.lua](https://github.com/kikito/inspect.lua) | 3.1.3 | Works unchanged, including cycles and metatables. |
 | [middleclass](https://github.com/kikito/middleclass) | 4.1.1 | Works unchanged: classes, inheritance, mixins. |
-| [Penlight](https://github.com/lunarmodules/Penlight) | 1.14.0 | Partly, see below. |
+| [Penlight](https://github.com/lunarmodules/Penlight) | 1.14.0 | Loads without shims, see below. |
 
-Penlight's `pl.class` loads unchanged. Modules built on `pl.utils`, such as
-`tablex`, `stringx` and `List`, take the VM for LuaJIT (because of how
-`tostring` prints a built-in function) and need two globals:
+`pl.class` and the modules built on `pl.utils`, such as `tablex`, `stringx` and
+`List`, load as they are:
 
 ```elixir
 # penlight
 lua = Lua.new(sandbox: Lua.Sandbox.require_from(penlight_dir))
-
-{_, lua} =
-  Lua.eval!(lua, ~S"""
-  package.config = "/\n;\n?\n!\n-\n"
-  loadstring = function() end
-  """)
 
 {[joined], _lua} =
   Lua.eval!(lua, """
@@ -262,8 +295,8 @@ lua = Lua.new(sandbox: Lua.Sandbox.require_from(penlight_dir))
   """)
 ```
 
-The stand-in `loadstring` is enough for loading. Functions that compile code,
-such as `utils.string_lambda`, need `Lua.Sandbox.allow("load")` on top. `pl.path`,
+Functions that compile code, such as `utils.string_lambda` and
+`template.substitute`, need `Lua.Sandbox.allow("load")` on top. `pl.path`,
 `pl.dir`, `pl.file` and `pl.app` need LuaFileSystem and do not load, and
 `pl.pretty.read` calls `debug.gethook`, which is unavailable. Other Penlight
 modules were only loaded, or not tried.
