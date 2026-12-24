@@ -32,8 +32,8 @@ defmodule Lua.Compiler.GotoResolution do
   are flattened by codegen into the parent's instruction list, so several
   blocks' labels can share one flat list. Each `{:label, name, level, path}`
   and `{:goto, name, path}` carries the lexical block `path` recorded by scope
-  resolution (innermost-last, unique per `do` block). A label is visible to a
-  goto only when the label's path is a prefix of the goto's path — i.e. the
+  resolution (innermost-first, unique per `do` block). A label is visible to a
+  goto only when the label's path is a suffix of the goto's path — i.e. the
   label sits in the goto's own block or one enclosing it. Among visible
   candidates the nearest after the goto (else the nearest before) is chosen,
   matching the forward `continue` / `break` idioms and the backward-jump loop.

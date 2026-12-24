@@ -19,6 +19,13 @@ defmodule Lua.Parser do
   @type token :: Lexer.token()
   @type parse_result(t) :: {:ok, t, [token()]} | {:error, term()}
 
+  @typedoc """
+  `max_nesting_depth: n` refuses source with more than `n` levels open at once,
+  counting what PUC-Lua counts against its `LUAI_MAXCCALLS` (statements,
+  subexpressions and further assignment targets). The default is `:infinity`.
+  """
+  @type parse_option :: {:max_nesting_depth, pos_integer() | :infinity}
+
   @doc """
   Parses Lua source code into an AST.
 
@@ -34,9 +41,9 @@ defmodule Lua.Parser do
       iex> String.contains?(error_msg, "Parse Error")
       true
   """
-  @spec parse(String.t()) :: {:ok, Chunk.t()} | {:error, String.t()}
-  def parse(code) when is_binary(code) do
-    case parse_to_error(code) do
+  @spec parse(String.t(), [parse_option()]) :: {:ok, Chunk.t()} | {:error, String.t()}
+  def parse(code, opts \\ []) when is_binary(code) do
+    case parse_to_error(code, opts) do
       {:ok, chunk} -> {:ok, chunk}
       {:error, error} -> {:error, Error.format(error, code)}
     end
@@ -62,9 +69,9 @@ defmodule Lua.Parser do
       iex> error.type
       :unexpected_token
   """
-  @spec parse_structured(String.t()) :: {:ok, Chunk.t()} | {:error, [Error.t()]}
-  def parse_structured(code) when is_binary(code) do
-    case parse_to_error(code) do
+  @spec parse_structured(String.t(), [parse_option()]) :: {:ok, Chunk.t()} | {:error, [Error.t()]}
+  def parse_structured(code, opts \\ []) when is_binary(code) do
+    case parse_to_error(code, opts) do
       {:ok, chunk} -> {:ok, chunk}
       {:error, error} -> {:error, [error]}
     end
@@ -73,11 +80,11 @@ defmodule Lua.Parser do
   # Shared parse path producing a converted `Lua.Parser.Error` struct on
   # failure. `parse/1` formats it; `parse_structured/1` returns it. Keeping
   # both on this helper stops the display and structured paths from drifting.
-  @spec parse_to_error(String.t()) :: {:ok, Chunk.t()} | {:error, Error.t()}
-  defp parse_to_error(code) do
+  @spec parse_to_error(String.t(), [parse_option()]) :: {:ok, Chunk.t()} | {:error, Error.t()}
+  defp parse_to_error(code, opts) do
     case Lexer.tokenize(code) do
       {:ok, tokens} ->
-        case parse_chunk(tokens) do
+        case parse_chunk(tokens, opts) do
           {:ok, chunk} -> {:ok, chunk}
           {:error, reason} -> {:error, convert_error(reason, code)}
         end
@@ -110,9 +117,13 @@ defmodule Lua.Parser do
   Node ids are not stamped here; `Lua.Compiler.compile/2` stamps every chunk
   it compiles, including chunks built without the parser. See `Lua.AST.Ids`.
   """
-  @spec parse_chunk([token()]) :: {:ok, Chunk.t()} | {:error, term()}
-  def parse_chunk(tokens) do
-    case parse_block(tokens) do
+  @spec parse_chunk([token()], [parse_option()]) :: {:ok, Chunk.t()} | {:error, term()}
+  def parse_chunk(tokens, opts \\ []) do
+    limit = Keyword.get(opts, :max_nesting_depth, :infinity)
+    # A count that starts below zero never reaches it, so it is unlimited.
+    levels = if limit == :infinity, do: -1, else: limit
+
+    case parse_block(tokens, levels) do
       {:ok, block, rest} ->
         case rest do
           [{:eof, _}] ->
@@ -127,17 +138,27 @@ defmodule Lua.Parser do
             {:error, {:unexpected_token, type, pos, "Expected end of input"}}
         end
 
+      {:error, {:too_many_levels, position}} ->
+        {:error, {:too_many_levels, position, limit}}
+
       {:error, reason} ->
         {:error, reason}
     end
   end
 
+  # Takes one of the nesting levels still available, counted as PUC-Lua counts
+  # them against `LUAI_MAXCCALLS`: each statement, each subexpression and each
+  # further assignment target open at once. Stopping here, on the way down,
+  # also keeps a refused chunk from ever being built.
+  defp enter(tokens, 0), do: {:error, {:too_many_levels, token_position(peek(skip_comments(tokens)))}}
+  defp enter(_tokens, levels), do: {:ok, levels - 1}
+
   # Block parsing (sequence of statements)
-  defp parse_block(tokens) do
-    parse_block_acc(tokens, [])
+  defp parse_block(tokens, levels) do
+    parse_block_acc(tokens, [], levels)
   end
 
-  defp parse_block_acc(tokens, stmts) do
+  defp parse_block_acc(tokens, stmts, levels) do
     case peek(tokens) do
       # Block terminators
       {:keyword, terminator, _} when terminator in [:end, :else, :elseif, :until] ->
@@ -149,7 +170,7 @@ defmodule Lua.Parser do
       # Skip empty statements (semicolons)
       {:delimiter, :semicolon, _} ->
         {_, rest} = consume(tokens)
-        parse_block_acc(rest, stmts)
+        parse_block_acc(rest, stmts, levels)
 
       # Skip orphaned comments at end of block (before terminator)
       {:comment, _, _, _} ->
@@ -166,13 +187,13 @@ defmodule Lua.Parser do
           # Comments followed by semicolons - skip both and continue
           {:delimiter, :semicolon, _} ->
             {_, rest} = consume(tokens_after_comments)
-            parse_block_acc(rest, stmts)
+            parse_block_acc(rest, stmts, levels)
 
           _ ->
             # Not orphaned, parse as normal statement (comments will be collected)
-            case parse_stmt(tokens) do
+            case parse_stmt(tokens, levels) do
               {:ok, stmt, rest} ->
-                parse_block_acc(rest, [stmt | stmts])
+                parse_block_acc(rest, [stmt | stmts], levels)
 
               {:error, reason} ->
                 {:error, reason}
@@ -180,9 +201,9 @@ defmodule Lua.Parser do
         end
 
       _ ->
-        case parse_stmt(tokens) do
+        case parse_stmt(tokens, levels) do
           {:ok, stmt, rest} ->
-            parse_block_acc(rest, [stmt | stmts])
+            parse_block_acc(rest, [stmt | stmts], levels)
 
           {:error, reason} ->
             {:error, reason}
@@ -195,12 +216,17 @@ defmodule Lua.Parser do
   defp skip_orphaned_comments(tokens), do: tokens
 
   # Statement parsing with comment collection
-  defp parse_stmt(tokens) do
+  defp parse_stmt(tokens, levels) do
     # Collect leading comments
     {leading_comments, tokens_after_comments} = Comments.collect_leading_comments(tokens)
 
     # Parse the actual statement
-    case parse_stmt_inner(tokens_after_comments) do
+    parsed =
+      with {:ok, levels} <- enter(tokens_after_comments, levels) do
+        parse_stmt_inner(tokens_after_comments, levels)
+      end
+
+    case parsed do
       {:ok, stmt, rest} ->
         # Check for trailing comment on the same line
         stmt_pos = get_statement_position(stmt)
@@ -215,31 +241,31 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_stmt_inner(tokens) do
+  defp parse_stmt_inner(tokens, levels) do
     case peek(tokens) do
       {:keyword, :return, _} ->
-        parse_return(tokens)
+        parse_return(tokens, levels)
 
       {:keyword, :local, _} ->
-        parse_local(tokens)
+        parse_local(tokens, levels)
 
       {:keyword, :if, _} ->
-        parse_if(tokens)
+        parse_if(tokens, levels)
 
       {:keyword, :while, _} ->
-        parse_while(tokens)
+        parse_while(tokens, levels)
 
       {:keyword, :repeat, _} ->
-        parse_repeat(tokens)
+        parse_repeat(tokens, levels)
 
       {:keyword, :for, _} ->
-        parse_for(tokens)
+        parse_for(tokens, levels)
 
       {:keyword, :function, _} ->
-        parse_function_decl(tokens)
+        parse_function_decl(tokens, levels)
 
       {:keyword, :do, _} ->
-        parse_do(tokens)
+        parse_do(tokens, levels)
 
       {:keyword, :break, _} ->
         parse_break(tokens)
@@ -252,12 +278,12 @@ defmodule Lua.Parser do
 
       _ ->
         # Try to parse as assignment or function call
-        parse_assign_or_call(tokens)
+        parse_assign_or_call(tokens, levels)
     end
   end
 
   # Placeholder implementations for statements (Phase 3)
-  defp parse_return([{:keyword, :return, pos} | rest]) do
+  defp parse_return([{:keyword, :return, pos} | rest], levels) do
     # Comments are whitespace between the `return` keyword and the block
     # terminator, so look past them when deciding whether this is a bare
     # (valueless) return. For terminator/EOF the comment tokens stay in `rest`
@@ -274,7 +300,7 @@ defmodule Lua.Parser do
         {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, drop_semicolon(rest, pos.line)}
 
       _ ->
-        case parse_expr_list(rest) do
+        case parse_expr_list(rest, levels) do
           {:ok, exprs, rest2} ->
             {:ok, %Statement.Return{values: exprs, meta: Meta.new(pos)}, rest2}
 
@@ -284,7 +310,7 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_local([{:keyword, :local, pos} | rest]) do
+  defp parse_local([{:keyword, :local, pos} | rest], levels) do
     case peek(rest) do
       {:keyword, :function, _} ->
         # local function name() ... end
@@ -295,7 +321,7 @@ defmodule Lua.Parser do
             with {:ok, _, rest4} <- expect(rest3, :delimiter, :lparen),
                  {:ok, params, rest5} <- parse_param_list(rest4),
                  {:ok, _, rest6} <- expect(rest5, :delimiter, :rparen),
-                 {:ok, body, rest7} <- parse_block(rest6),
+                 {:ok, body, rest7} <- parse_block(rest6, levels),
                  {:ok, _, rest8} <- expect(rest7, :keyword, :end) do
               {:ok, %Statement.LocalFunc{name: name, params: params, body: body, meta: Meta.new(pos)}, rest8}
             end
@@ -312,7 +338,7 @@ defmodule Lua.Parser do
               {:operator, :assign, _} ->
                 {_, rest3} = consume(rest2)
 
-                case parse_expr_list(rest3) do
+                case parse_expr_list(rest3, levels) do
                   {:ok, values, rest4} ->
                     {:ok, %Statement.Local{names: names, values: values, meta: Meta.new(pos)}, rest4}
 
@@ -334,11 +360,11 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_if([{:keyword, :if, pos} | rest]) do
-    with {:ok, condition, rest2} <- parse_expr(rest),
+  defp parse_if([{:keyword, :if, pos} | rest], levels) do
+    with {:ok, condition, rest2} <- parse_sub(rest, 0, levels),
          {:ok, _, rest3} <- expect(rest2, :keyword, :then),
-         {:ok, then_block, rest4} <- parse_block(rest3),
-         {:ok, elseifs, else_block, rest5} <- parse_elseifs(rest4) do
+         {:ok, then_block, rest4} <- parse_block(rest3, levels),
+         {:ok, elseifs, else_block, rest5} <- parse_elseifs(rest4, levels) do
       case expect(rest5, :keyword, :end) do
         {:ok, _, rest6} ->
           {:ok,
@@ -356,22 +382,22 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_elseifs(tokens) do
+  defp parse_elseifs(tokens, levels) do
     case peek(tokens) do
       {:keyword, :elseif, _} ->
         {_, rest} = consume(tokens)
 
-        with {:ok, condition, rest2} <- parse_expr(rest),
+        with {:ok, condition, rest2} <- parse_sub(rest, 0, levels),
              {:ok, _, rest3} <- expect(rest2, :keyword, :then),
-             {:ok, block, rest4} <- parse_block(rest3),
-             {:ok, more_elseifs, else_block, rest5} <- parse_elseifs(rest4) do
+             {:ok, block, rest4} <- parse_block(rest3, levels),
+             {:ok, more_elseifs, else_block, rest5} <- parse_elseifs(rest4, levels) do
           {:ok, [{condition, block} | more_elseifs], else_block, rest5}
         end
 
       {:keyword, :else, _} ->
         {_, rest} = consume(tokens)
 
-        case parse_block(rest) do
+        case parse_block(rest, levels) do
           {:ok, else_block, rest2} ->
             {:ok, [], else_block, rest2}
 
@@ -384,24 +410,24 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_while([{:keyword, :while, pos} | rest]) do
-    with {:ok, condition, rest2} <- parse_expr(rest),
+  defp parse_while([{:keyword, :while, pos} | rest], levels) do
+    with {:ok, condition, rest2} <- parse_sub(rest, 0, levels),
          {:ok, _, rest3} <- expect(rest2, :keyword, :do),
-         {:ok, body, rest4} <- parse_block(rest3),
+         {:ok, body, rest4} <- parse_block(rest3, levels),
          {:ok, _, rest5} <- expect(rest4, :keyword, :end) do
       {:ok, %Statement.While{condition: condition, body: body, meta: Meta.new(pos)}, rest5}
     end
   end
 
-  defp parse_repeat([{:keyword, :repeat, pos} | rest]) do
-    with {:ok, body, rest2} <- parse_block(rest),
+  defp parse_repeat([{:keyword, :repeat, pos} | rest], levels) do
+    with {:ok, body, rest2} <- parse_block(rest, levels),
          {:ok, _, rest3} <- expect(rest2, :keyword, :until),
-         {:ok, condition, rest4} <- parse_expr(rest3) do
+         {:ok, condition, rest4} <- parse_sub(rest3, 0, levels) do
       {:ok, %Statement.Repeat{body: body, condition: condition, meta: Meta.new(pos)}, rest4}
     end
   end
 
-  defp parse_for([{:keyword, :for, pos} | rest]) do
+  defp parse_for([{:keyword, :for, pos} | rest], levels) do
     case expect(rest, :identifier) do
       {:ok, {_, var, _}, rest2} ->
         case peek(rest2) do
@@ -409,12 +435,12 @@ defmodule Lua.Parser do
             # Numeric for: for var = start, limit, step do ... end
             {_, rest3} = consume(rest2)
 
-            with {:ok, start, rest4} <- parse_expr(rest3),
+            with {:ok, start, rest4} <- parse_sub(rest3, 0, levels),
                  {:ok, _, rest5} <- expect(rest4, :delimiter, :comma),
-                 {:ok, limit, rest6} <- parse_expr(rest5),
-                 {:ok, step, rest7} <- parse_for_step(rest6),
+                 {:ok, limit, rest6} <- parse_sub(rest5, 0, levels),
+                 {:ok, step, rest7} <- parse_for_step(rest6, levels),
                  {:ok, _, rest8} <- expect(rest7, :keyword, :do),
-                 {:ok, body, rest9} <- parse_block(rest8),
+                 {:ok, body, rest9} <- parse_block(rest8, levels),
                  {:ok, _, rest10} <- expect(rest9, :keyword, :end) do
               {:ok,
                %Statement.ForNum{
@@ -429,11 +455,11 @@ defmodule Lua.Parser do
 
           {:delimiter, :comma, _} ->
             # Generic for: for var1, var2 in exprs do ... end
-            parse_generic_for([var], rest2, pos)
+            parse_generic_for([var], rest2, pos, levels)
 
           {:keyword, :in, _} ->
             # Generic for with single variable
-            parse_generic_for([var], rest2, pos)
+            parse_generic_for([var], rest2, pos, levels)
 
           _ ->
             unexpected_token_error(rest2, "Expected '=' or 'in' after for variable")
@@ -444,25 +470,25 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_for_step(tokens) do
+  defp parse_for_step(tokens, levels) do
     case peek(tokens) do
       {:delimiter, :comma, _} ->
         {_, rest} = consume(tokens)
-        parse_expr(rest)
+        parse_sub(rest, 0, levels)
 
       _ ->
         {:ok, nil, tokens}
     end
   end
 
-  defp parse_generic_for(vars, tokens, start_pos) do
+  defp parse_generic_for(vars, tokens, start_pos, levels) do
     case peek(tokens) do
       {:delimiter, :comma, _} ->
         {_, rest} = consume(tokens)
 
         case expect(rest, :identifier) do
           {:ok, {_, var, _}, rest2} ->
-            parse_generic_for(vars ++ [var], rest2, start_pos)
+            parse_generic_for([var | vars], rest2, start_pos, levels)
 
           {:error, reason} ->
             {:error, reason}
@@ -471,13 +497,13 @@ defmodule Lua.Parser do
       {:keyword, :in, _} ->
         {_, rest} = consume(tokens)
 
-        with {:ok, iterators, rest2} <- parse_expr_list(rest),
+        with {:ok, iterators, rest2} <- parse_expr_list(rest, levels),
              {:ok, _, rest3} <- expect(rest2, :keyword, :do),
-             {:ok, body, rest4} <- parse_block(rest3),
+             {:ok, body, rest4} <- parse_block(rest3, levels),
              {:ok, _, rest5} <- expect(rest4, :keyword, :end) do
           {:ok,
            %Statement.ForIn{
-             vars: vars,
+             vars: Enum.reverse(vars),
              iterators: iterators,
              body: body,
              meta: Meta.new(start_pos)
@@ -489,13 +515,13 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_function_decl([{:keyword, :function, pos} | rest]) do
+  defp parse_function_decl([{:keyword, :function, pos} | rest], levels) do
     case parse_function_name(rest) do
       {:ok, name_parts, is_method, rest2} ->
         with {:ok, _, rest3} <- expect(rest2, :delimiter, :lparen),
              {:ok, params, rest4} <- parse_param_list(rest3),
              {:ok, _, rest5} <- expect(rest4, :delimiter, :rparen),
-             {:ok, body, rest6} <- parse_block(rest5),
+             {:ok, body, rest6} <- parse_block(rest5, levels),
              {:ok, _, rest7} <- expect(rest6, :keyword, :end) do
           {:ok,
            %Statement.FuncDecl{
@@ -529,7 +555,7 @@ defmodule Lua.Parser do
 
         case expect(rest, :identifier) do
           {:ok, {_, name, _}, rest2} ->
-            parse_function_name_rest(names ++ [name], rest2)
+            parse_function_name_rest([name | names], rest2)
 
           {:error, reason} ->
             {:error, reason}
@@ -540,19 +566,19 @@ defmodule Lua.Parser do
 
         case expect(rest, :identifier) do
           {:ok, {_, name, _}, rest2} ->
-            {:ok, names ++ [name], true, rest2}
+            {:ok, Enum.reverse([name | names]), true, rest2}
 
           {:error, reason} ->
             {:error, reason}
         end
 
       _ ->
-        {:ok, names, false, tokens}
+        {:ok, Enum.reverse(names), false, tokens}
     end
   end
 
-  defp parse_do([{:keyword, :do, pos} | rest]) do
-    with {:ok, body, rest2} <- parse_block(rest),
+  defp parse_do([{:keyword, :do, pos} | rest], levels) do
+    with {:ok, body, rest2} <- parse_block(rest, levels),
          {:ok, _, rest3} <- expect(rest2, :keyword, :end) do
       {:ok, %Statement.Do{body: body, meta: Meta.new(pos)}, rest3}
     end
@@ -588,21 +614,21 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_assign_or_call(tokens) do
+  defp parse_assign_or_call(tokens, levels) do
     # This is the most complex case - we need to parse a potential lvalue or call
     # Start by parsing an expression (which could be a variable, call, property access, etc.)
     starting_pos = token_position(peek(tokens))
 
-    case parse_expr(tokens) do
+    case parse_operand(tokens, 0, levels) do
       {:ok, expr, rest} ->
         case peek(rest) do
           {:operator, :assign, _} ->
             # It's an assignment
-            parse_assignment([expr], rest)
+            parse_assignment([expr], rest, levels)
 
           {:delimiter, :comma, _} ->
             # Multiple targets, must be assignment
-            parse_assignment_targets([expr], rest)
+            parse_assignment_targets([expr], rest, levels)
 
           _ ->
             # It's a call statement (or error if not a call)
@@ -634,18 +660,22 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_assignment_targets(targets, [{:delimiter, :comma, _} | rest]) do
-    case parse_expr(rest) do
+  defp parse_assignment_targets(targets, [{:delimiter, :comma, _} | rest], levels) do
+    case parse_operand(rest, 0, levels) do
       {:ok, expr, rest2} ->
-        case peek(rest2) do
-          {:delimiter, :comma, _} ->
-            parse_assignment_targets(targets ++ [expr], rest2)
+        # Every target after the first is a level, held until the values have
+        # been read.
+        with {:ok, levels} <- enter(rest, levels) do
+          case peek(rest2) do
+            {:delimiter, :comma, _} ->
+              parse_assignment_targets([expr | targets], rest2, levels)
 
-          {:operator, :assign, _} ->
-            parse_assignment(targets ++ [expr], rest2)
+            {:operator, :assign, _} ->
+              parse_assignment(Enum.reverse(targets, [expr]), rest2, levels)
 
-          _ ->
-            unexpected_token_error(rest2, "Expected '=' or ',' in assignment")
+            _ ->
+              unexpected_token_error(rest2, "Expected '=' or ',' in assignment")
+          end
         end
 
       {:error, reason} ->
@@ -653,10 +683,10 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_assignment(targets, [{:operator, :assign, pos} | rest]) do
+  defp parse_assignment(targets, [{:operator, :assign, pos} | rest], levels) do
     case validate_assign_targets(targets, pos) do
       :ok ->
-        case parse_expr_list(rest) do
+        case parse_expr_list(rest, levels) do
           {:ok, values, rest2} ->
             # Create meta from first target's position
             meta =
@@ -718,14 +748,14 @@ defmodule Lua.Parser do
 
         case expect(rest, :identifier) do
           {:ok, {_, name, _}, rest2} ->
-            parse_name_list_rest(names ++ [name], rest2)
+            parse_name_list_rest([name | names], rest2)
 
           {:error, reason} ->
             {:error, reason}
         end
 
       _ ->
-        {:ok, names, tokens}
+        {:ok, Enum.reverse(names), tokens}
     end
   end
 
@@ -734,11 +764,20 @@ defmodule Lua.Parser do
   Parses an expression with minimum precedence.
   """
   @spec parse_expr([token()], non_neg_integer()) :: parse_result(Expr.t())
-  def parse_expr(tokens, min_prec \\ 0) do
+  def parse_expr(tokens, min_prec \\ 0), do: parse_sub(tokens, min_prec, -1)
+
+  # One subexpression, which is one level of nesting.
+  defp parse_sub(tokens, min_prec, levels) do
+    with {:ok, levels} <- enter(tokens, levels) do
+      parse_operand(tokens, min_prec, levels)
+    end
+  end
+
+  defp parse_operand(tokens, min_prec, levels) do
     # Parse prefix (primary or unary operator)
-    case parse_prefix(tokens) do
+    case parse_prefix(tokens, levels) do
       {:ok, left, rest} ->
-        parse_infix(left, rest, min_prec, suffixable_start?(tokens))
+        parse_infix(left, rest, min_prec, suffixable_start?(tokens), levels)
 
       {:error, reason} ->
         {:error, reason}
@@ -746,12 +785,12 @@ defmodule Lua.Parser do
   end
 
   # Parse prefix expressions (primary expressions and unary operators)
-  defp parse_prefix(tokens) do
+  defp parse_prefix(tokens, levels) do
     case peek(tokens) do
       # Skip comments in expressions
       {:comment, _, _, _} ->
         {_, rest} = consume(tokens)
-        parse_prefix(rest)
+        parse_prefix(rest, levels)
 
       # Literals
       {:keyword, nil, pos} ->
@@ -786,32 +825,32 @@ defmodule Lua.Parser do
 
       # Parenthesized expression
       {:delimiter, :lparen, _} ->
-        parse_paren_expr(tokens)
+        parse_paren_expr(tokens, levels)
 
       # Table constructor
       {:delimiter, :lbrace, _} ->
-        parse_table(tokens)
+        parse_table(tokens, levels)
 
       # Function expression
       {:keyword, :function, _} ->
-        parse_function_expr(tokens)
+        parse_function_expr(tokens, levels)
 
       # Unary operators
       {:keyword, :not, pos} ->
         {_, rest} = consume(tokens)
-        parse_unary(:not, pos, rest)
+        parse_unary(:not, pos, rest, levels)
 
       {:operator, :sub, pos} ->
         {_, rest} = consume(tokens)
-        parse_unary(:sub, pos, rest)
+        parse_unary(:sub, pos, rest, levels)
 
       {:operator, :len, pos} ->
         {_, rest} = consume(tokens)
-        parse_unary(:len, pos, rest)
+        parse_unary(:len, pos, rest, levels)
 
       {:operator, :bxor, pos} ->
         {_, rest} = consume(tokens)
-        parse_unary(:bxor, pos, rest)
+        parse_unary(:bxor, pos, rest, levels)
 
       {:eof, pos} ->
         {:error, {:unexpected_token, :eof, pos, "Expected expression"}}
@@ -824,11 +863,11 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_unary(op, pos, tokens) do
+  defp parse_unary(op, pos, tokens, levels) do
     unop = Pratt.token_to_unop(op)
     prec = Pratt.prefix_binding_power(op)
 
-    case parse_expr(tokens, prec) do
+    case parse_sub(tokens, prec, levels) do
       {:ok, operand, rest} ->
         {:ok, %Expr.UnOp{op: unop, operand: operand, meta: Meta.new(pos)}, rest}
 
@@ -858,15 +897,15 @@ defmodule Lua.Parser do
   # Parse infix expressions (binary operators and postfix). `suffixable?`
   # says whether `left` is a prefix expression that postfix operators may
   # apply to.
-  defp parse_infix(left, tokens, min_prec, suffixable?)
+  defp parse_infix(left, tokens, min_prec, suffixable?, levels)
 
-  defp parse_infix(left, tokens, _min_prec, false = _suffixable?)
+  defp parse_infix(left, tokens, _min_prec, false = _suffixable?, _levels)
        when is_list(tokens) and tokens != [] and
               (elem(hd(tokens), 0) == :string or
                  (elem(hd(tokens), 0) == :delimiter and elem(hd(tokens), 1) in @postfix_delimiters)),
        do: {:ok, left, tokens}
 
-  defp parse_infix(left, tokens, min_prec, _suffixable?) do
+  defp parse_infix(left, tokens, min_prec, _suffixable?, levels) do
     case peek(tokens) do
       {:keyword, op, pos} when op in [:and, :or] ->
         if Pratt.is_binary_op?(op) do
@@ -875,7 +914,7 @@ defmodule Lua.Parser do
               {_, rest} = consume(tokens)
               binop = Pratt.token_to_binop(op)
 
-              case parse_expr(rest, right_bp) do
+              case parse_sub(rest, right_bp, levels) do
                 {:ok, right, rest2} ->
                   new_left = %Expr.BinOp{
                     op: binop,
@@ -884,7 +923,7 @@ defmodule Lua.Parser do
                     meta: Meta.new(pos)
                   }
 
-                  parse_infix(new_left, rest2, min_prec, false)
+                  parse_infix(new_left, rest2, min_prec, false, levels)
 
                 {:error, reason} ->
                   {:error, reason}
@@ -904,7 +943,7 @@ defmodule Lua.Parser do
               {_, rest} = consume(tokens)
               binop = Pratt.token_to_binop(op)
 
-              case parse_expr(rest, right_bp) do
+              case parse_sub(rest, right_bp, levels) do
                 {:ok, right, rest2} ->
                   new_left = %Expr.BinOp{
                     op: binop,
@@ -913,7 +952,7 @@ defmodule Lua.Parser do
                     meta: Meta.new(pos)
                   }
 
-                  parse_infix(new_left, rest2, min_prec, false)
+                  parse_infix(new_left, rest2, min_prec, false, levels)
 
                 {:error, reason} ->
                   {:error, reason}
@@ -928,10 +967,10 @@ defmodule Lua.Parser do
 
       # Postfix: function call
       {:delimiter, :lparen, _} ->
-        case parse_call_args(tokens) do
+        case parse_call_args(tokens, levels) do
           {:ok, args, rest} ->
             new_left = %Expr.Call{func: left, args: args, meta: nil}
-            parse_infix(new_left, rest, min_prec, true)
+            parse_infix(new_left, rest, min_prec, true, levels)
 
           {:error, reason} ->
             {:error, reason}
@@ -942,14 +981,14 @@ defmodule Lua.Parser do
         string_arg = %Expr.String{value: value, meta: Meta.new(pos)}
         {_, rest} = consume(tokens)
         new_left = %Expr.Call{func: left, args: [string_arg], meta: nil}
-        parse_infix(new_left, rest, min_prec, true)
+        parse_infix(new_left, rest, min_prec, true, levels)
 
       # Postfix: function call with table constructor (syntactic sugar)
       {:delimiter, :lbrace, _} ->
-        case parse_table(tokens) do
+        case parse_table(tokens, levels) do
           {:ok, table, rest} ->
             new_left = %Expr.Call{func: left, args: [table], meta: nil}
-            parse_infix(new_left, rest, min_prec, true)
+            parse_infix(new_left, rest, min_prec, true, levels)
 
           {:error, reason} ->
             {:error, reason}
@@ -957,10 +996,10 @@ defmodule Lua.Parser do
 
       # Postfix: indexing
       {:delimiter, :lbracket, _} ->
-        case parse_index(tokens) do
+        case parse_index(tokens, levels) do
           {:ok, key, rest} ->
             new_left = %Expr.Index{table: left, key: key, meta: nil}
-            parse_infix(new_left, rest, min_prec, true)
+            parse_infix(new_left, rest, min_prec, true, levels)
 
           {:error, reason} ->
             {:error, reason}
@@ -973,7 +1012,7 @@ defmodule Lua.Parser do
         case expect(rest, :identifier) do
           {:ok, {_, field, _}, rest2} ->
             new_left = %Expr.Property{table: left, field: field, meta: nil}
-            parse_infix(new_left, rest2, min_prec, true)
+            parse_infix(new_left, rest2, min_prec, true, levels)
 
           {:error, reason} ->
             {:error, reason}
@@ -988,10 +1027,10 @@ defmodule Lua.Parser do
             case rest2 do
               # Regular method call with parentheses
               [{:delimiter, :lparen, _} | _] ->
-                case parse_call_args(rest2) do
+                case parse_call_args(rest2, levels) do
                   {:ok, args, rest3} ->
                     new_left = %Expr.MethodCall{object: left, method: method, args: args, meta: nil}
-                    parse_infix(new_left, rest3, min_prec, true)
+                    parse_infix(new_left, rest3, min_prec, true, levels)
 
                   {:error, reason} ->
                     {:error, reason}
@@ -1001,14 +1040,14 @@ defmodule Lua.Parser do
               [{:string, value, pos} | rest3] ->
                 string_arg = %Expr.String{value: value, meta: Meta.new(pos)}
                 new_left = %Expr.MethodCall{object: left, method: method, args: [string_arg], meta: nil}
-                parse_infix(new_left, rest3, min_prec, true)
+                parse_infix(new_left, rest3, min_prec, true, levels)
 
               # Method call with table constructor (syntactic sugar)
               [{:delimiter, :lbrace, _} | _] ->
-                case parse_table(rest2) do
+                case parse_table(rest2, levels) do
                   {:ok, table, rest3} ->
                     new_left = %Expr.MethodCall{object: left, method: method, args: [table], meta: nil}
-                    parse_infix(new_left, rest3, min_prec, true)
+                    parse_infix(new_left, rest3, min_prec, true, levels)
 
                   {:error, reason} ->
                     {:error, reason}
@@ -1033,8 +1072,8 @@ defmodule Lua.Parser do
   # expressions adjust to exactly one result, so they're wrapped in
   # `Expr.Paren` to mark the boundary. Other inners are semantically
   # transparent and the parens are dropped.
-  defp parse_paren_expr([{:delimiter, :lparen, pos} | rest]) do
-    case parse_expr(rest) do
+  defp parse_paren_expr([{:delimiter, :lparen, pos} | rest], levels) do
+    case parse_sub(rest, 0, levels) do
       {:ok, expr, rest2} ->
         case expect_closing(rest2, :rparen, :lparen, pos) do
           {:ok, rest3} ->
@@ -1058,8 +1097,8 @@ defmodule Lua.Parser do
   defp wrap_paren(inner, _pos), do: inner
 
   # Parse table constructor: { fields }
-  defp parse_table([{:delimiter, :lbrace, pos} | rest]) do
-    case parse_table_fields(rest, [], pos) do
+  defp parse_table([{:delimiter, :lbrace, pos} | rest], levels) do
+    case parse_table_fields(rest, [], pos, levels) do
       {:ok, fields, rest2} ->
         case expect_closing(rest2, :rbrace, :lbrace, pos) do
           {:ok, rest3} ->
@@ -1074,7 +1113,7 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_table_fields(tokens, acc, open_pos) do
+  defp parse_table_fields(tokens, acc, open_pos, levels) do
     # Skip leading comments (and any orphaned trailing comments from a
     # previous field) before deciding whether we've hit the terminator
     # or another field.
@@ -1091,7 +1130,7 @@ defmodule Lua.Parser do
         {:error, {:unclosed_delimiter, :lbrace, open_pos}}
 
       _ ->
-        case parse_table_field(tokens) do
+        case parse_table_field(tokens, levels) do
           {:ok, field, rest} ->
             # Trailing comments can sit between a field and its separator
             # (or the closing brace). Skip them before the punctuation peek.
@@ -1100,11 +1139,11 @@ defmodule Lua.Parser do
             case peek(rest) do
               {:delimiter, :comma, _} ->
                 {_, rest2} = consume(rest)
-                parse_table_fields(rest2, [field | acc], open_pos)
+                parse_table_fields(rest2, [field | acc], open_pos, levels)
 
               {:delimiter, :semicolon, _} ->
                 {_, rest2} = consume(rest)
-                parse_table_fields(rest2, [field | acc], open_pos)
+                parse_table_fields(rest2, [field | acc], open_pos, levels)
 
               {:delimiter, :rbrace, _} ->
                 {:ok, [field | acc], rest}
@@ -1124,16 +1163,16 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_table_field(tokens) do
+  defp parse_table_field(tokens, levels) do
     case peek(tokens) do
       # [expr] = expr (computed key)
       {:delimiter, :lbracket, _} ->
         {_, rest} = consume(tokens)
 
-        with {:ok, key, rest2} <- parse_expr(rest),
+        with {:ok, key, rest2} <- parse_sub(rest, 0, levels),
              {:ok, _, rest3} <- expect(rest2, :delimiter, :rbracket),
              {:ok, _, rest4} <- expect(rest3, :operator, :assign),
-             {:ok, value, rest5} <- parse_expr(rest4) do
+             {:ok, value, rest5} <- parse_sub(rest4, 0, levels) do
           {:ok, {:record, key, value}, rest5}
         end
 
@@ -1145,7 +1184,7 @@ defmodule Lua.Parser do
           {:operator, :assign, _} ->
             {_, rest2} = consume(rest)
 
-            case parse_expr(rest2) do
+            case parse_sub(rest2, 0, levels) do
               {:ok, value, rest3} ->
                 key = %Expr.String{value: name, meta: Meta.new(pos)}
                 {:ok, {:record, key, value}, rest3}
@@ -1156,7 +1195,7 @@ defmodule Lua.Parser do
 
           _ ->
             # Just an expression (list entry)
-            case parse_expr(tokens) do
+            case parse_sub(tokens, 0, levels) do
               {:ok, expr, rest2} ->
                 {:ok, {:list, expr}, rest2}
 
@@ -1167,7 +1206,7 @@ defmodule Lua.Parser do
 
       _ ->
         # Expression (list entry)
-        case parse_expr(tokens) do
+        case parse_sub(tokens, 0, levels) do
           {:ok, expr, rest} ->
             {:ok, {:list, expr}, rest}
 
@@ -1178,11 +1217,11 @@ defmodule Lua.Parser do
   end
 
   # Parse function expression: function(params) body end
-  defp parse_function_expr([{:keyword, :function, pos} | rest]) do
+  defp parse_function_expr([{:keyword, :function, pos} | rest], levels) do
     with {:ok, _, rest2} <- expect(rest, :delimiter, :lparen),
          {:ok, params, rest3} <- parse_param_list(rest2),
          {:ok, _, rest4} <- expect(rest3, :delimiter, :rparen),
-         {:ok, body, rest5} <- parse_block(rest4),
+         {:ok, body, rest5} <- parse_block(rest4, levels),
          {:ok, _, rest6} <- expect(rest5, :keyword, :end) do
       {:ok, %Expr.Function{params: params, body: body, meta: Meta.new(pos)}, rest6}
     end
@@ -1219,13 +1258,13 @@ defmodule Lua.Parser do
   end
 
   # Parse function call arguments: (args)
-  defp parse_call_args([{:delimiter, :lparen, open_pos} | rest]) do
-    parse_expr_list_until(rest, :rparen, :lparen, open_pos)
+  defp parse_call_args([{:delimiter, :lparen, open_pos} | rest], levels) do
+    parse_expr_list_until(rest, :rparen, :lparen, open_pos, levels)
   end
 
   # Parse indexing: [key]
-  defp parse_index([{:delimiter, :lbracket, open_pos} | rest]) do
-    case parse_expr(rest) do
+  defp parse_index([{:delimiter, :lbracket, open_pos} | rest], levels) do
+    case parse_sub(rest, 0, levels) do
       {:ok, key, rest2} ->
         case expect_closing(rest2, :rbracket, :lbracket, open_pos) do
           {:ok, rest3} ->
@@ -1241,12 +1280,12 @@ defmodule Lua.Parser do
   end
 
   # Parse expression list: expr1, expr2, ...
-  defp parse_expr_list(tokens) do
-    parse_expr_list_acc(tokens, [])
+  defp parse_expr_list(tokens, levels) do
+    parse_expr_list_acc(tokens, [], levels)
   end
 
-  defp parse_expr_list_acc(tokens, acc) do
-    case parse_expr(tokens) do
+  defp parse_expr_list_acc(tokens, acc, levels) do
+    case parse_sub(tokens, 0, levels) do
       {:ok, expr, rest} ->
         # Comments can appear between an argument and the comma (e.g.
         # `f(1 -- one\n, 2)` or a trailing line-comment in calls.lua).
@@ -1257,7 +1296,7 @@ defmodule Lua.Parser do
         case peek(skip_comments(rest)) do
           {:delimiter, :comma, _} ->
             {_, rest2} = consume(skip_comments(rest))
-            parse_expr_list_acc(rest2, [expr | acc])
+            parse_expr_list_acc(rest2, [expr | acc], levels)
 
           _ ->
             {:ok, Enum.reverse([expr | acc]), rest}
@@ -1300,6 +1339,7 @@ defmodule Lua.Parser do
   # the opener happens to be the argument's first token (`open_pos ==
   # start_offset`) — the begins-a-non-first-argument case — versus opened
   # mid-element. Always committing it blames the inner opener uniformly.
+  defp committed?({:too_many_levels, _pos}, _tokens), do: true
   defp committed?({:unexpected_end, _message, _pos}, _tokens), do: true
   defp committed?({:bare_expression, _pos, _expr_struct}, _tokens), do: true
   defp committed?({:invalid_assign_target, _pos, _expr_struct}, _tokens), do: true
@@ -1317,7 +1357,7 @@ defmodule Lua.Parser do
   defp error_position({:unexpected_token, _type, pos, _message}), do: pos
   defp error_position(_), do: nil
 
-  defp parse_expr_list_until(tokens, terminator, delimiter, open_pos) do
+  defp parse_expr_list_until(tokens, terminator, delimiter, open_pos, levels) do
     tokens = skip_comments(tokens)
 
     case peek(tokens) do
@@ -1332,7 +1372,7 @@ defmodule Lua.Parser do
         {:error, {:unclosed_delimiter, delimiter, open_pos}}
 
       _ ->
-        case parse_expr_list(tokens) do
+        case parse_expr_list(tokens, levels) do
           {:ok, exprs, rest} ->
             # Trailing comments can sit between the last expression and
             # the terminator (e.g. `f(1, 2 -- note\n)`).
@@ -1500,6 +1540,10 @@ defmodule Lua.Parser do
       Check for missing closing delimiters or keywords like 'end', ')', '}', or ']'.
       """
     )
+  end
+
+  defp convert_error({:too_many_levels, pos, limit}, _code) do
+    Error.new(:invalid_syntax, "too many C levels (limit is #{limit})", pos, suggestion: "Flatten the nested code.")
   end
 
   defp convert_error({:bare_expression, pos, expr_struct}, _code) do

@@ -105,9 +105,17 @@ defmodule Lua.AST.Meta do
   Leading comments appear before the AST node.
   """
   @spec add_leading_comment(t(), comment()) :: t()
-  def add_leading_comment(%__MODULE__{metadata: metadata} = meta, comment) do
+  def add_leading_comment(%__MODULE__{} = meta, comment), do: add_leading_comments(meta, [comment])
+
+  @doc """
+  Adds leading comments, in source order, to a Meta struct.
+  """
+  @spec add_leading_comments(t(), [comment()]) :: t()
+  def add_leading_comments(%__MODULE__{} = meta, []), do: meta
+
+  def add_leading_comments(%__MODULE__{metadata: metadata} = meta, comments) do
     existing = Map.get(metadata, :leading_comments, [])
-    %{meta | metadata: Map.put(metadata, :leading_comments, existing ++ [comment])}
+    %{meta | metadata: Map.put(metadata, :leading_comments, existing ++ comments)}
   end
 
   @doc """

@@ -173,6 +173,27 @@ defmodule Lua do
         iex> message =~ "resulting string too large"
         true
 
+  * `:max_nesting_depth` - (default `:infinity`) refuses source with more than this many
+    levels open at once, counting what PUC-Lua counts against its limit of 200: each
+    statement, each subexpression (an operand in parentheses, the operand of a unary
+    operator, the right operand of a binary one, a table field, a call argument, an index
+    key) and each further target of a multiple assignment. Chains that lean left, such as
+    `a + b + c`, `a.b.c` or `f()()`, and `elseif` branches add none. The parser stops at
+    the first level too many, before it has built the rest of the tree; the source is
+    still tokenized in full. It applies to `Lua.eval!/2`, `Lua.load_chunk!/2`, and to
+    `load` and `require` inside a script, but not to `Lua.parse_chunk/1` or the `~LUA`
+    sigil, which take no state. Accepts a positive integer or `:infinity` for no limit.
+
+        iex> lua = Lua.new(max_nesting_depth: 3)
+        iex> {:error, error} =
+        ...>   try do
+        ...>     Lua.eval!(lua, "return ((1))")
+        ...>   rescue
+        ...>     error in Lua.CompilerException -> {:error, error}
+        ...>   end
+        iex> Exception.message(error) =~ "too many C levels (limit is 3)"
+        true
+
   * `:max_instructions` - (default `:infinity`) caps the number of VM instructions a single
     evaluation may execute. When a script exceeds this budget, a catchable
     `"instruction budget exceeded"` runtime error is raised, giving library consumers a
@@ -399,6 +420,7 @@ defmodule Lua do
         debug: false,
         max_call_depth: :infinity,
         max_string_bytes: Limits.max_string_bytes(),
+        max_nesting_depth: :infinity,
         max_instructions: :infinity,
         max_table_elements: Limits.max_element_count(),
         max_decode_nodes: Limits.max_decode_nodes(),
@@ -414,6 +436,7 @@ defmodule Lua do
     debug = Keyword.fetch!(opts, :debug)
     max_call_depth = validate_max_call_depth!(Keyword.fetch!(opts, :max_call_depth))
     max_string_bytes = validate_max_string_bytes!(Keyword.fetch!(opts, :max_string_bytes))
+    max_nesting_depth = validate_limit!(:max_nesting_depth, Keyword.fetch!(opts, :max_nesting_depth))
     max_instructions = validate_max_instructions!(Keyword.fetch!(opts, :max_instructions))
     max_table_elements = validate_max_table_elements!(Keyword.fetch!(opts, :max_table_elements))
     max_decode_nodes = validate_max_decode_nodes!(Keyword.fetch!(opts, :max_decode_nodes))
@@ -436,6 +459,7 @@ defmodule Lua do
       lua.state
       | max_call_depth: max_call_depth,
         max_string_bytes: max_string_bytes,
+        max_nesting_depth: max_nesting_depth,
         max_instructions: max_instructions,
         max_table_elements: max_table_elements,
         max_decode_nodes: max_decode_nodes,
@@ -944,7 +968,7 @@ defmodule Lua do
   def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
-    case Lua.Parser.parse_structured(script) do
+    case Lua.Parser.parse_structured(script, max_nesting_depth: state.max_nesting_depth) do
       {:ok, ast} ->
         case Lua.Compiler.compile(ast, source: opts[:source]) do
           {:ok, proto} ->
@@ -1110,8 +1134,10 @@ defmodule Lua do
 
   """
   @spec parse_chunk(String.t()) :: {:ok, Lua.Chunk.t()} | {:error, Lua.CompilerException.t()}
-  def parse_chunk(code) do
-    case Lua.Parser.parse_structured(code) do
+  def parse_chunk(code), do: parse_chunk(code, [])
+
+  defp parse_chunk(code, parse_opts) do
+    case Lua.Parser.parse_structured(code, parse_opts) do
       {:ok, ast} ->
         case Lua.Compiler.compile(ast) do
           {:ok, proto} ->
@@ -1142,7 +1168,7 @@ defmodule Lua do
   """
   @spec load_chunk!(t(), String.t() | Lua.Chunk.t()) :: {Lua.Chunk.t(), t()}
   def load_chunk!(%__MODULE__{} = lua, code) when is_binary(code) do
-    case parse_chunk(code) do
+    case parse_chunk(code, max_nesting_depth: lua.state.max_nesting_depth) do
       {:ok, chunk} -> {chunk, lua}
       {:error, %Lua.CompilerException{} = exception} -> raise exception
     end

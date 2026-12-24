@@ -31,6 +31,7 @@ defmodule Lua.Compiler.Scope do
               param_count: 0,
               is_vararg: false,
               upvalue_descriptors: [],
+              upvalue_slots: %{},
               locals: %{}
 
     @type t :: %__MODULE__{
@@ -38,6 +39,7 @@ defmodule Lua.Compiler.Scope do
             param_count: non_neg_integer(),
             is_vararg: boolean(),
             upvalue_descriptors: [term()],
+            upvalue_slots: %{optional(binary()) => non_neg_integer()},
             locals: %{optional(binary()) => non_neg_integer()}
           }
   end
@@ -278,8 +280,10 @@ defmodule Lua.Compiler.Scope do
         state = %{state | locals: Map.put(state.locals, name, reg)}
         # Update next_register
         state = %{state | next_register: reg + 1}
-        {state, regs ++ [reg]}
+        {state, [reg | regs]}
       end)
+
+    reg_list = Enum.reverse(reg_list)
 
     # Store per-statement register assignments in var_map so codegen can find them
     state = %{state | var_map: Map.put(state.var_map, node_key(local_stmt), reg_list)}
@@ -496,11 +500,12 @@ defmodule Lua.Compiler.Scope do
     # its labels and gotos share that list with the enclosing block's. Tag the
     # block with a unique id pushed onto `block_path` so goto resolution can
     # tell a label in this nested block apart from one in the enclosing or a
-    # sibling block (Lua 5.3 §3.3.4). The path is innermost-last; a label is
-    # visible to a goto only when the label's path is a prefix of the goto's.
+    # sibling block (Lua 5.3 §3.3.4). The path is innermost-first, so nested
+    # blocks share their tails; a label is visible to a goto only when the
+    # label's path is a suffix of the goto's.
     saved_block_path = state.block_path
     block_id = state.block_counter
-    state = %{state | block_counter: block_id + 1, block_path: saved_block_path ++ [block_id]}
+    state = %{state | block_counter: block_id + 1, block_path: [block_id | saved_block_path]}
 
     state = resolve_block(body, state)
     state = %{state | block_path: saved_block_path}
@@ -742,36 +747,31 @@ defmodule Lua.Compiler.Scope do
   # Index of the upvalue `function` holds for `name`, or nil. A function has
   # at most one, because the parent-scope snapshot a function resolves
   # against is fixed for its whole body: a name always denotes the same cell.
-  defp upvalue_index(state, function, name) do
-    Enum.find_index(state.functions[function].upvalue_descriptors, fn {_kind, _index, n} -> n == name end)
-  end
+  defp upvalue_index(state, function, name), do: Map.get(state.functions[function].upvalue_slots, name)
 
   # Give `for_function` an upvalue for `descriptor` and return its index.
   #
-  # An identical descriptor provably denotes the same cell — closure creation
-  # resolves `{:parent_local, reg, _}` through the one open-upvalue cell for
-  # `reg`, and `{:parent_upvalue, i, _}` forwards the enclosing closure's
-  # slot `i` — so a function that mentions the same free variable twice
-  # shares a single slot rather than carrying the capture twice. That is what
-  # PUC-Lua does: one slot per upvalue, not one per reference. Deduping on
-  # the whole tuple keeps shadowed same-name captures apart.
-  defp put_upvalue(state, for_function, descriptor) do
+  # One slot per upvalue, not one per reference, as PUC-Lua does. The
+  # descriptors are collected newest first and reversed once the function's
+  # body has been resolved.
+  defp put_upvalue(state, for_function, {_kind, _source, name} = descriptor) do
     func = state.functions[for_function]
-    descriptors = func.upvalue_descriptors
-    {index, descriptors} = insert_upvalue(descriptors, descriptor, 0, [], descriptors)
-    func = %{func | upvalue_descriptors: descriptors}
-    {:ok, index, %{state | functions: Map.put(state.functions, for_function, func)}}
-  end
 
-  # One traversal for both outcomes: a hit yields the position and the
-  # untouched list, a miss appends off the reversed prefix already in hand.
-  # Neither path walks the list twice the way `length/1` plus `++` did.
-  defp insert_upvalue([], descriptor, index, acc, _all), do: {index, Enum.reverse([descriptor | acc])}
+    case func.upvalue_slots do
+      %{^name => index} ->
+        {:ok, index, state}
 
-  defp insert_upvalue([descriptor | _rest], descriptor, index, _acc, all), do: {index, all}
+      slots ->
+        index = map_size(slots)
 
-  defp insert_upvalue([other | rest], descriptor, index, acc, all) do
-    insert_upvalue(rest, descriptor, index + 1, [other | acc], all)
+        func = %{
+          func
+          | upvalue_descriptors: [descriptor | func.upvalue_descriptors],
+            upvalue_slots: Map.put(slots, name, index)
+        }
+
+        {:ok, index, %{state | functions: Map.put(state.functions, for_function, func)}}
+    end
   end
 
   # Shared helper: resolves a function body scope for Expr.Function, Statement.FuncDecl, etc.
@@ -843,7 +843,8 @@ defmodule Lua.Compiler.Scope do
     func_scope = %{
       func_scope
       | max_register: max(func_scope.max_register, state.next_register),
-        locals: state.locals
+        locals: state.locals,
+        upvalue_descriptors: Enum.reverse(func_scope.upvalue_descriptors)
     }
 
     state = %{state | functions: Map.put(state.functions, func_key, func_scope)}

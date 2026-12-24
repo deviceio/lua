@@ -144,6 +144,24 @@ defmodule Lua.Compiler.Peephole do
   # Functions using at most this many registers answer liveness by scanning.
   @scan_registers 64
 
+  # How many instructions one liveness question may scan in a larger function,
+  # where the scans can overlap. Running out answers "still live", which only
+  # leaves a rewrite undone. Without it `return x, x, x, …` and deeply nested
+  # loops cost the square of their length to compile. The budget is kept in
+  # units so that an instruction nested in a loop or branch, which answers for
+  # less, can cost a fraction of one in the block being scanned. A higher cost
+  # per step rewrites more of the same code as an unbounded scan would, and
+  # costs proportionally more on the worst shapes.
+  @step_cost 8
+  @scan_budget 256 * @step_cost
+  # More than any chunk can spend.
+  @unlimited 1_000_000_000_000
+
+  # Parent instructions walked to prove self-calls, across all the children of
+  # one function; and the fewest children proved however large the parent.
+  @self_call_budget 500_000
+  @min_self_calls 8
+
   @doc """
   Optimise a prototype and every prototype nested within it.
 
@@ -299,35 +317,48 @@ defmodule Lua.Compiler.Peephole do
     bindings = binding_sites(parent_blocks)
     siblings = List.to_tuple(prototypes)
 
+    # Proving one child walks the whole parent, so a chunk of thousands of
+    # recursive functions would cost their number times its size. Past the
+    # budget the rest keep the unfused call, which behaves the same.
+    size = Enum.reduce(parent_blocks, 1, fn block, acc -> acc + length(block) end)
+    allowance = max(div(@self_call_budget, size), @min_self_calls)
+
     prototypes
     |> Enum.with_index()
-    |> Enum.map(fn {child, index} ->
-      case self_upvalue(parent_blocks, bindings, siblings, child, index) do
-        {:ok, upvalue_index} ->
+    |> Enum.map_reduce(allowance, fn {child, index}, allowance ->
+      with {:ok, binding, upvalue_index} <- self_reference(bindings, child, index),
+           true <- allowance > 0 do
+        if self_call_only?(parent_blocks, siblings, child, index, binding, upvalue_index) do
           children = List.to_tuple(child.prototypes)
-          %{child | instructions: fuse_self_block(child.instructions, [], upvalue_index, children)}
-
-        :error ->
-          child
+          {%{child | instructions: fuse_self_block(child.instructions, [], upvalue_index, children)}, allowance - 1}
+        else
+          {child, allowance - 1}
+        end
+      else
+        _ -> {child, allowance}
       end
     end)
+    |> elem(0)
   end
 
-  # The child's own upvalue index for its self-reference, when every step of
-  # the proof holds.
-  defp self_upvalue(parent_blocks, bindings, siblings, child, index) do
+  # A child that names the register it is bound to, and where that happens.
+  defp self_reference(bindings, child, index) do
     with false <- child.is_vararg,
          false <- contains_goto?(child.instructions),
-         {:ok, {reg, scratch, after_binding}} <- Map.fetch(bindings, index),
-         {:ok, upvalue_index} <- self_descriptor(child, reg),
-         2 <- count_writes(parent_blocks, reg),
-         true <- scratch_confined?(after_binding, scratch, siblings),
-         true <- callee_only_register?(parent_blocks, siblings, reg, index),
-         true <- callee_only_upvalue?(child, upvalue_index) do
-      {:ok, upvalue_index}
+         {:ok, {reg, _scratch, _after_binding} = binding} <- Map.fetch(bindings, index),
+         {:ok, upvalue_index} <- self_descriptor(child, reg) do
+      {:ok, binding, upvalue_index}
     else
       _ -> :error
     end
+  end
+
+  # Every step of the proof that the self-reference is only ever called.
+  defp self_call_only?(parent_blocks, siblings, child, index, {reg, scratch, after_binding}, upvalue_index) do
+    count_writes(parent_blocks, reg) == 2 and
+      scratch_confined?(after_binding, scratch, siblings) and
+      callee_only_register?(parent_blocks, siblings, reg, index) and
+      callee_only_upvalue?(child, upvalue_index)
   end
 
   # The `local function` binding shape, before and after move elision, keyed
@@ -374,7 +405,7 @@ defmodule Lua.Compiler.Peephole do
   defp scratch_confined?(_after_binding, nil, _prototypes), do: true
 
   defp scratch_confined?(after_binding, scratch, prototypes) do
-    scan(after_binding, scratch, prototypes, false) === :killed
+    scan(after_binding, scratch, prototypes, false, @unlimited) === :killed
   end
 
   # Every read of the bound register in the parent is either part of the
@@ -527,7 +558,7 @@ defmodule Lua.Compiler.Peephole do
   # returns straight through the frame (`-1`), so nothing can observe the
   # difference.
   defp self_call_safe?({:call, base, _arg_count, 0, _hint}, base, future, prototypes) do
-    dead?(base, future, prototypes)
+    dead?(base, future, prototypes, @unlimited)
   end
 
   defp self_call_safe?(_call, _reg, _future, _prototypes), do: true
@@ -761,8 +792,8 @@ defmodule Lua.Compiler.Peephole do
   # scratch register the fused form no longer needs. When the field read
   # writes back into `t` its own write kills the value, so no liveness check
   # is needed.
-  defp fuse({:get_upvalue, table_reg, index}, {:get_field, dest, table_reg, name, hint}, future, {prototypes, _readers}) do
-    if dest == table_reg or dead?(table_reg, future, prototypes) do
+  defp fuse({:get_upvalue, table_reg, index}, {:get_field, dest, table_reg, name, hint}, future, {prototypes, readers}) do
+    if dest == table_reg or dead?(table_reg, future, prototypes, scan_budget(readers)) do
       {:ok, {:get_field_upvalue, dest, index, name, hint}}
     else
       :error
@@ -773,9 +804,9 @@ defmodule Lua.Compiler.Peephole do
          {:get_upvalue, table_reg, index},
          {:set_field, table_reg, name, value_reg, hint},
          future,
-         {prototypes, _readers}
+         {prototypes, readers}
        ) do
-    if value_reg != table_reg and dead?(table_reg, future, prototypes) do
+    if value_reg != table_reg and dead?(table_reg, future, prototypes, scan_budget(readers)) do
       {:ok, {:set_field_upvalue, index, name, value_reg, hint}}
     else
       :error
@@ -999,13 +1030,16 @@ defmodule Lua.Compiler.Peephole do
   # `dead?/3` for a register whose value the instruction being removed is the
   # only one to read. Inside a loop the scan is left to answer: it folds a
   # nested block's reads together, the removed instruction's among them.
-  defp dead_after_sole_reader?(reg, future, :scan, prototypes), do: dead?(reg, future, prototypes)
+  defp dead_after_sole_reader?(reg, future, :scan, prototypes), do: dead?(reg, future, prototypes, @unlimited)
 
   defp dead_after_sole_reader?(reg, future, {counts, open_from}, prototypes) do
     sole? = reg < open_from and Map.get(counts, reg) == 1 and not Enum.any?(future, &match?({:back_edge, _}, &1))
 
-    sole? or dead?(reg, future, prototypes)
+    sole? or dead?(reg, future, prototypes, @scan_budget)
   end
+
+  defp scan_budget(:scan), do: @unlimited
+  defp scan_budget(_readers), do: @scan_budget
 
   # ── Liveness ────────────────────────────────────────────────────────────
 
@@ -1031,31 +1065,84 @@ defmodule Lua.Compiler.Peephole do
   # A `break` reached before the killing write does suppress it, though —
   # the value would survive the block on that path and reach code the outer
   # lists cover.
-  defp dead?(_reg, [], _prototypes), do: true
+  # `budget` is how many more units the scan may spend, shared by all
+  # the lists. `@unlimited` never runs out.
+  defp dead?(_reg, [], _prototypes, _budget), do: true
 
-  defp dead?(reg, [{:back_edge, instructions} | outer], prototypes) do
-    case scan(instructions, reg, prototypes, false) do
+  defp dead?(reg, [{:back_edge, instructions} | outer], prototypes, budget) do
+    case scan(instructions, reg, prototypes, false, budget) do
       :read -> false
-      _killed_or_through -> dead?(reg, outer, prototypes)
+      {:through, budget} -> dead?(reg, outer, prototypes, budget)
+      :killed -> dead?(reg, outer, prototypes, budget)
     end
   end
 
-  defp dead?(reg, [instructions | outer], prototypes) do
-    case scan(instructions, reg, prototypes, false) do
+  defp dead?(reg, [instructions | outer], prototypes, budget) do
+    case scan(instructions, reg, prototypes, false, budget) do
       :read -> false
       :killed -> true
-      :through -> dead?(reg, outer, prototypes)
+      {:through, budget} -> dead?(reg, outer, prototypes, budget)
     end
   end
 
-  defp scan([], _reg, _prototypes, _escaped), do: :through
+  # `:read` also stands for running out of budget: neither lets the register
+  # be called dead.
+  defp scan([], _reg, _prototypes, _escaped, budget), do: {:through, budget}
+  defp scan(_instructions, _reg, _prototypes, _escaped, budget) when budget <= 0, do: :read
 
-  defp scan([instr | rest], reg, prototypes, escaped) do
+  # An unbounded scan has nothing to count, and is most of what a chunk asks.
+  defp scan([instr | rest], reg, prototypes, escaped, budget) when budget > @scan_budget do
     cond do
       reads?(instr, reg, prototypes) -> :read
       writes?(instr, reg) and not escaped -> :killed
-      writes?(instr, reg) -> :through
-      true -> scan(rest, reg, prototypes, escaped or breaks?(instr))
+      writes?(instr, reg) -> {:through, budget}
+      true -> scan(rest, reg, prototypes, escaped or breaks?(instr), budget)
+    end
+  end
+
+  defp scan([instr | rest], reg, prototypes, escaped, budget) do
+    case look(instr, reg, prototypes, budget) do
+      :read ->
+        :read
+
+      budget ->
+        cond do
+          writes?(instr, reg) and not escaped -> :killed
+          writes?(instr, reg) -> {:through, budget}
+          true -> scan(rest, reg, prototypes, escaped or breaks?(instr), budget - @step_cost)
+        end
+    end
+  end
+
+  # `reads?/3`, spending one unit of the budget on each instruction nested in
+  # `instr`. A loop or branch holds a subtree of any size, and counting it as
+  # one instruction lets every question walk everything nested below it.
+  defp look(instr, reg, prototypes, budget) do
+    case bodies(instr) do
+      [] ->
+        if reads?(instr, reg, prototypes), do: :read, else: budget
+
+      bodies ->
+        if reads_here?(instr, reg, prototypes),
+          do: :read,
+          else: Enum.reduce_while(bodies, budget, &look_block(&1, reg, prototypes, &2))
+    end
+  end
+
+  defp look_block(instructions, reg, prototypes, budget) do
+    case look_each(instructions, reg, prototypes, budget) do
+      :read -> {:halt, :read}
+      budget -> {:cont, budget}
+    end
+  end
+
+  defp look_each([], _reg, _prototypes, budget), do: budget
+  defp look_each(_instructions, _reg, _prototypes, budget) when budget <= 0, do: :read
+
+  defp look_each([instr | rest], reg, prototypes, budget) do
+    case look(instr, reg, prototypes, budget) do
+      :read -> :read
+      budget -> look_each(rest, reg, prototypes, budget - 1)
     end
   end
 
