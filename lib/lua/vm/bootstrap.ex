@@ -46,14 +46,6 @@ defmodule Lua.VM.Bootstrap do
   for a release applies: call `reset/0` after loading new code.
   """
 
-  @typep fingerprint :: :static | [{module(), binary()}]
-
-  # Modules whose code shapes a built template without necessarily leaving a
-  # captured closure inside it: struct layouts, table splitting, and default
-  # limits are baked into the stored term at build time, so reloading any of
-  # these must invalidate the template even though no fun in it points there.
-  @template_modules [__MODULE__, Lua, Lua.VM.Limits, Lua.VM.State, Lua.VM.Stdlib, Lua.VM.Table]
-
   # Every key `fetch/2` may be called with, and therefore everything `reset/0`
   # has to erase. Fixed at compile time on purpose: the store stays a known,
   # bounded size, and `reset/0` needs no bookkeeping that a concurrent cold
@@ -131,35 +123,50 @@ defmodule Lua.VM.Bootstrap do
   defp md5s_match?([{module, md5} | rest]), do: module.module_info(:md5) === md5 and md5s_match?(rest)
   defp md5s_match?([]), do: true
 
-  @spec fingerprint(term()) :: fingerprint()
-  defp fingerprint(term) do
-    if @check_reloads and :code.get_mode() == :interactive do
-      term
-      |> fun_modules()
-      |> Enum.concat(@template_modules)
-      |> Enum.uniq()
-      |> Enum.map(fn module -> {module, module.module_info(:md5)} end)
-    else
-      :static
+  # With the check off nothing is fingerprinted, as in a release.
+  if @check_reloads do
+    @typep fingerprint :: :static | [{module(), binary()}]
+
+    # Modules whose code shapes a built template without necessarily leaving a
+    # captured closure inside it: struct layouts, table splitting, and default
+    # limits are baked into the stored term at build time, so reloading any of
+    # these must invalidate the template even though no fun in it points there.
+    @template_modules [__MODULE__, Lua, Lua.VM.Limits, Lua.VM.State, Lua.VM.Stdlib, Lua.VM.Table]
+
+    @spec fingerprint(term()) :: fingerprint()
+    defp fingerprint(term) do
+      case :code.get_mode() do
+        :interactive ->
+          term
+          |> fun_modules()
+          |> Enum.concat(@template_modules)
+          |> Enum.uniq()
+          |> Enum.map(fn module -> {module, module.module_info(:md5)} end)
+
+        _embedded ->
+          :static
+      end
     end
+
+    # Every module reachable through a closure stored anywhere in the term. Runs
+    # once per build, so a plain structural walk is fine.
+    defp fun_modules(fun) when is_function(fun) do
+      {:module, module} = :erlang.fun_info(fun, :module)
+      [module]
+    end
+
+    defp fun_modules(list) when is_list(list), do: Enum.flat_map(list, &fun_modules/1)
+
+    # `:maps.to_list/1` rather than `Enum`: structs are maps here too, and they
+    # are not enumerable.
+    defp fun_modules(map) when is_map(map), do: map |> :maps.to_list() |> fun_modules()
+
+    defp fun_modules(tuple) when is_tuple(tuple) do
+      tuple |> Tuple.to_list() |> fun_modules()
+    end
+
+    defp fun_modules(_other), do: []
+  else
+    defp fingerprint(_term), do: :static
   end
-
-  # Every module reachable through a closure stored anywhere in the term. Runs
-  # once per build, so a plain structural walk is fine.
-  defp fun_modules(fun) when is_function(fun) do
-    {:module, module} = :erlang.fun_info(fun, :module)
-    [module]
-  end
-
-  defp fun_modules(list) when is_list(list), do: Enum.flat_map(list, &fun_modules/1)
-
-  # `:maps.to_list/1` rather than `Enum`: structs are maps here too, and they
-  # are not enumerable.
-  defp fun_modules(map) when is_map(map), do: map |> :maps.to_list() |> fun_modules()
-
-  defp fun_modules(tuple) when is_tuple(tuple) do
-    tuple |> Tuple.to_list() |> fun_modules()
-  end
-
-  defp fun_modules(_other), do: []
 end
