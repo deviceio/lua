@@ -230,7 +230,7 @@ defmodule Mix.Tasks.Lua.Suite do
 
       Mix.shell().info(
         "Total: #{stats.total_lines} skipped lines across #{stats.total_ranges} ranges " <>
-          "in #{file_count} files. #{stats.all_count} files pending initial triage."
+          "in #{file_count} files. #{stats.all_count} files skipped whole."
       )
 
       if stats.categories != %{} do
@@ -278,7 +278,7 @@ defmodule Mix.Tasks.Lua.Suite do
     label = String.pad_trailing(file, width + 2)
 
     if Enum.any?(entries, &(&1.lines == :all)) do
-      Mix.shell().info("  #{label}:all pending triage")
+      Mix.shell().info("  #{label}:all skipped whole")
     else
       lines = Enum.reduce(entries, 0, fn e, acc -> Enum.count(e.lines) + acc end)
 

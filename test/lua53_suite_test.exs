@@ -65,7 +65,7 @@ defmodule Lua.Lua53SuiteTest do
       cond do
         whole_file? ->
           @tag :skip
-          test "#{file} (pending initial triage)" do
+          test "#{file} (skipped whole)" do
             run_lua_file(Path.join(@test_dir, @test_file))
           end
 
