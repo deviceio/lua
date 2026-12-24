@@ -498,7 +498,13 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
     map(expressions(depth, varargs?, max_length: 2), &%Statement.Return{values: &1})
   end
 
-  defp statement(:break, _depth, _varargs?), do: constant(%Statement.Break{})
+  # The parser refuses `break` outside a loop, so each one comes inside its own.
+  defp statement(:break, _depth, _varargs?) do
+    map(with_comments(constant(%Statement.Break{})), fn break ->
+      %Statement.While{condition: var("x"), body: %Block{stmts: [break]}}
+    end)
+  end
+
   defp statement(:goto, _depth, _varargs?), do: map(name(), &%Statement.Goto{label: &1})
   defp statement(:label, _depth, _varargs?), do: map(name(), &%Statement.Label{name: &1})
 

@@ -262,7 +262,7 @@ defmodule Lua.AST.Walker do
     |> Enum.reduce(acc, fn child, acc -> do_reduce(child, acc, reducer) end)
   end
 
-  # Not part of the public API: shared with Lua.Parser.VarargContext.
+  # Not part of the public API: shared with Lua.Parser.ContextCheck.
   @doc false
   @spec children(ast_node) :: [ast_node]
   def children(node) do

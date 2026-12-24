@@ -12,9 +12,9 @@ defmodule Lua.Parser do
   alias Lua.AST.Statement
   alias Lua.Lexer
   alias Lua.Parser.Comments
+  alias Lua.Parser.ContextCheck
   alias Lua.Parser.Error
   alias Lua.Parser.Pratt
-  alias Lua.Parser.VarargContext
 
   @type token :: Lexer.token()
   @type parse_result(t) :: {:ok, t, [token()]} | {:error, term()}
@@ -118,9 +118,9 @@ defmodule Lua.Parser do
           [{:eof, _}] ->
             chunk = Chunk.new(block)
 
-            case VarargContext.check(chunk) do
+            case ContextCheck.check(chunk) do
               :ok -> {:ok, chunk}
-              {:error, pos} -> {:error, {:vararg_outside_vararg_function, pos}}
+              {:error, reason, pos} -> {:error, {reason, pos}}
             end
 
           [{type, _, pos} | _] ->
@@ -1513,6 +1513,15 @@ defmodule Lua.Parser do
       "cannot use '...' outside a vararg function near '...'",
       pos,
       suggestion: "Declare the function with '...' as its last parameter, or pass the values in as arguments."
+    )
+  end
+
+  defp convert_error({:break_outside_loop, pos}, _code) do
+    Error.new(
+      :invalid_syntax,
+      "break outside loop at line #{pos.line}",
+      pos,
+      suggestion: "'break' leaves the innermost loop of the current function. Use 'return' to leave a function."
     )
   end
 

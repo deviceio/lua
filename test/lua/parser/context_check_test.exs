@@ -1,4 +1,4 @@
-defmodule Lua.Parser.VarargContextTest do
+defmodule Lua.Parser.ContextCheckTest do
   use ExUnit.Case, async: true
 
   alias Lua.Parser
@@ -151,6 +151,52 @@ defmodule Lua.Parser.VarargContextTest do
 
     test "a loaded chunk is itself vararg", %{lua: lua} do
       assert {[2], _} = Lua.eval!(lua, ~S|return load("return select('#', ...)")(1, 2)|)
+    end
+  end
+
+  describe "break outside a loop" do
+    for {name, code, line} <- [
+          {"in the main chunk", "break return 1", 1},
+          {"in a block that is not a loop", "local x\nif x then\n  break\nend\n", 3},
+          {"in a do block", "do break end", 1},
+          {"in a function inside a loop", "while true do\n  local function f()\n    break\n  end\nend", 3},
+          {"in a function literal in a loop condition", "while (function() break end)() do end", 1},
+          {"after a loop has closed", "for i = 1, 2 do end\nbreak", 2}
+        ] do
+      @code code
+      @line line
+
+      test "is rejected #{name}" do
+        error = syntax_error(@code)
+
+        assert error.message == "break outside loop at line #{@line}"
+        assert error.position.line == @line
+      end
+    end
+
+    test "is accepted in every kind of loop, through blocks" do
+      code = """
+      while x do if y then do break end end end
+      repeat break until x
+      for i = 1, 2 do if i then break end end
+      for k in pairs(t) do do break end end
+      while x do for i = 1, 2 do break end break end
+      """
+
+      assert {:ok, _} = Parser.parse_structured(code)
+    end
+
+    test "Lua.eval!/2 rejects it before running anything" do
+      assert_raise Lua.CompilerException, ~r/break outside loop at line 1/, fn ->
+        Lua.eval!(Lua.new(), "error('ran') if false then break end")
+      end
+    end
+
+    test "load returns nil and the message" do
+      lua = Lua.new(exclude: [[:load]])
+
+      assert {[nil, message], _} = Lua.eval!(lua, "return load('break')")
+      assert message =~ "break outside loop at line 1"
     end
   end
 end
