@@ -23,6 +23,7 @@ defmodule Lua.AST.PrettyPrinter do
   alias Lua.AST.Expr
   alias Lua.AST.Meta
   alias Lua.AST.Statement
+  alias Lua.Lexer
 
   @type ast_node ::
           Chunk.t()
@@ -539,7 +540,7 @@ defmodule Lua.AST.PrettyPrinter do
     case key do
       %Expr.String{value: s} ->
         # If it's a valid identifier, use shorthand
-        if valid_identifier?(s) do
+        if Lexer.name?(s) do
           s
         else
           "[#{do_print(key, level, indent_size)}]"
@@ -548,15 +549,6 @@ defmodule Lua.AST.PrettyPrinter do
       _ ->
         "[#{do_print(key, level, indent_size)}]"
     end
-  end
-
-  defp valid_identifier?(s) do
-    # Check if string is a valid Lua identifier
-    Regex.match?(~r/\A[a-zA-Z_][a-zA-Z0-9_]*\z/, s) and not lua_keyword?(s)
-  end
-
-  defp lua_keyword?(s) do
-    s in ~w(and break do else elseif end false for function goto if in local nil not or repeat return then true until while)
   end
 
   defp format_func_name(name, _method?) when is_binary(name), do: name

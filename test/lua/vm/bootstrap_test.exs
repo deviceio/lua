@@ -43,8 +43,8 @@ defmodule Lua.VM.BootstrapTest do
       state = Lua.new().state
 
       assert state.g_ref == {:tref, 0}
-      assert state.table_next_id == 12
-      assert map_size(state.tables) == 12
+      assert state.table_next_id == 13
+      assert map_size(state.tables) == 13
     end
 
     test "mutating one VM does not leak into the next" do
@@ -59,7 +59,7 @@ defmodule Lua.VM.BootstrapTest do
 
       assert {[nil], _} = Lua.eval!(fresh, "return planted")
       assert {[nil], _} = Lua.eval!(fresh, "return deeply")
-      assert fresh.state.table_next_id == 12
+      assert fresh.state.table_next_id == 13
     end
 
     test "globals and stdlib tables written from Lua do not leak into the next VM" do

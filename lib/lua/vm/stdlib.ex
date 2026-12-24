@@ -706,7 +706,8 @@ defmodule Lua.VM.Stdlib do
     raise ArgumentError.value_expected("getmetatable", 1)
   end
 
-  # Install package table with loaded and path fields
+  # Install the package table and what `require` works with: `loaded`,
+  # `preload`, `searchers` and the two strings.
   defp install_package_table(state) do
     # Create package.loaded table (initially empty)
     {loaded_tref, state} = State.alloc_table(state)
@@ -714,13 +715,27 @@ defmodule Lua.VM.Stdlib do
     # Create package.preload table (initially empty)
     {preload_tref, state} = State.alloc_table(state)
 
-    # Create package table with loaded, preload, and path fields
+    # The searchers `require` asks, in order. There is no C loader here, so no
+    # searchers for C libraries.
+    {searchers_tref, state} = State.alloc_table(state)
+
+    state =
+      State.update_table(state, searchers_tref, fn searchers ->
+        searchers
+        |> Table.put(1, {:native_func, &preload_searcher/2})
+        |> Table.put(2, {:native_func, &file_searcher/2})
+      end)
+
     package_data = %{
       "loaded" => loaded_tref,
       "preload" => preload_tref,
+      "searchers" => searchers_tref,
       # A copy of `state.module_paths` for scripts to read; `require` does not
       # search by it.
-      "path" => state.module_paths
+      "path" => state.module_paths,
+      # Directory separator, path separator, substitution mark, executable
+      # directory mark and ignore mark, one to a line (Lua 5.3 §6.3).
+      "config" => "/\n;\n?\n!\n-\n"
     }
 
     {package_tref, state} = State.alloc_table(state, package_data)
@@ -735,28 +750,28 @@ defmodule Lua.VM.Stdlib do
 
   # require(modname) — loads a Lua module
   defp lua_require([modname | _], state) when is_binary(modname) do
-    # Get package table
-    {:tref, pkg_id} = State.get_global(state, "package")
-    package = State.fetch_table!(state, pkg_id)
+    package = fetch_package!(state)
 
-    # Get package.loaded table
-    {:tref, loaded_id} = Map.fetch!(package.data, "loaded")
-    loaded_table = State.fetch_table!(state, loaded_id)
+    case Map.get(package.data, "loaded") do
+      {:tref, loaded_id} ->
+        case Table.get(State.fetch_table!(state, loaded_id), modname) do
+          # As in PUC-Lua, `false` counts as not loaded.
+          missing when missing in [nil, false] and is_map_key(state.loading, modname) ->
+            # A module that requires itself, directly or through others, gets
+            # `true` instead of running again without end (e.g. a test file named
+            # `utf8.lua` calling `require'utf8'`).
+            {[true], state}
 
-    # Check if already loaded
-    case Map.get(loaded_table.data, modname) do
-      nil when is_map_key(state.loading, modname) ->
-        # A module that requires itself, directly or through others, gets
-        # `true` instead of running again without end (e.g. a test file named
-        # `utf8.lua` calling `require'utf8'`).
-        {[true], state}
+          missing when missing in [nil, false] ->
+            load_unloaded(modname, package, state)
 
-      nil ->
-        load_unloaded(modname, package, state)
+          result ->
+            # Already loaded, return cached result
+            {[result], state}
+        end
 
-      result ->
-        # Already loaded, return cached result
-        {[result], state}
+      _ ->
+        raise RuntimeError, value: "'package.loaded' must be a table", state: state
     end
   end
 
@@ -768,97 +783,153 @@ defmodule Lua.VM.Stdlib do
   defp load_unloaded(modname, package, state) do
     state = %{state | loading: Map.put(state.loading, modname, true)}
 
-    # First consult package.preload, then fall back to the host's paths.
-    {results, state} =
-      case lookup_preload(modname, package, state) do
-        {:ok, loader} ->
-          load_from_preload(modname, loader, state)
+    {loader, extra, state} = find_loader(modname, package, state)
+    {results, state} = Executor.call_function(loader, [modname, extra], state)
+    {result, state} = store_loaded(state, modname, List.first(results))
 
-        :not_found ->
-          load_module(modname, state)
-      end
-
-    {results, %{state | loading: Map.delete(state.loading, modname)}}
+    {[result], %{state | loading: Map.delete(state.loading, modname)}}
   end
 
-  # Look up `package.preload[modname]`. Returns `{:ok, loader}` if a callable
-  # is registered, `:not_found` otherwise. This is the narrow searcher
-  # equivalent for `package.preload` — we don't yet expose the full
-  # `package.searchers` table.
-  defp lookup_preload(modname, package, state) do
-    case Map.get(package.data, "preload") do
-      {:tref, preload_id} ->
-        preload_table = State.fetch_table!(state, preload_id)
-
-        case Map.get(preload_table.data, modname) do
-          nil -> :not_found
-          loader -> {:ok, loader}
-        end
-
-      _ ->
-        :not_found
+  defp fetch_package!(state) do
+    case State.get_global(state, "package") do
+      {:tref, package_id} -> State.fetch_table!(state, package_id)
+      _ -> raise RuntimeError, value: "'package' must be a table", state: state
     end
   end
 
-  # Call a preload loader (closure or native_func) with the module name and,
-  # as in Lua 5.3, nil, then cache its result, mirroring `parse_and_execute_module`.
-  defp load_from_preload(modname, loader, state) do
-    {results, state} = Executor.call_function(loader, [modname, nil], state)
-
-    result =
-      case results do
-        [value | _] -> value
-        [] -> true
-      end
-
-    state = cache_module_result(state, modname, result)
-    {[result], state}
+  # Asks each of `package.searchers` in turn for a loader, as PUC-Lua does: a
+  # function is the loader, and the value after it is the loader's second
+  # argument; a string says why that searcher found nothing.
+  defp find_loader(modname, package, state) do
+    case Map.get(package.data, "searchers") do
+      {:tref, searchers_id} -> find_loader(modname, searchers_id, 1, [], 0, state)
+      _ -> raise RuntimeError, value: "'package.searchers' must be a table", state: state
+    end
   end
 
-  # Load a module from the paths the host configured. They are read from the
-  # state, which a script cannot write, never from `package.path`.
-  defp load_module(modname, state) do
+  # The table is read again at each step, so a searcher may add to it.
+  defp find_loader(modname, searchers_id, index, reasons, bytes, state) do
+    case Table.get(State.fetch_table!(state, searchers_id), index) do
+      nil ->
+        raise RuntimeError,
+          value: IO.iodata_to_binary(["module '#{modname}' not found:" | Enum.reverse(reasons)]),
+          state: state
+
+      searcher ->
+        {results, state} = Executor.call_function(searcher, [modname], state)
+        found = List.first(results)
+
+        cond do
+          Value.type_name(found) == "function" ->
+            {found, Enum.at(results, 1), state}
+
+          is_binary(found) or is_number(found) ->
+            reason = if is_binary(found), do: found, else: Value.to_string(found)
+            bytes = bytes + byte_size(reason)
+            Limits.check_string_size!(bytes, state.max_string_bytes, state)
+            find_loader(modname, searchers_id, index + 1, [reason | reasons], bytes, state)
+
+          true ->
+            find_loader(modname, searchers_id, index + 1, reasons, bytes, state)
+        end
+    end
+  end
+
+  # The first of `package.searchers`: a loader registered in `package.preload`.
+  defp preload_searcher([modname | _], state) when is_binary(modname) do
+    with {:tref, preload_id} <- Map.get(fetch_package!(state).data, "preload"),
+         loader when not is_nil(loader) <- Table.get(State.fetch_table!(state, preload_id), modname) do
+      {[loader], state}
+    else
+      _ -> {[searcher_reason(["\n\tno field package.preload['", modname, "']"], state)], state}
+    end
+  end
+
+  defp preload_searcher(args, _state), do: raise_searcher_argument(args)
+
+  # The second of `package.searchers`: a Lua file. It looks only in the paths the
+  # host configured. They are read from the state, which a script cannot write,
+  # never from `package.path`, so calling it finds no more than `require` does.
+  # A host that blocked `require` with `Lua.sandbox/2` but left `package` must not
+  # have left a second way to read files.
+  defp file_searcher([modname | _], state) when is_binary(modname) do
+    if require_sandboxed?(state), do: {["\n\trequire is sandboxed"], state}, else: search_files(modname, state)
+  end
+
+  defp file_searcher(args, _state), do: raise_searcher_argument(args)
+
+  # What the host blocked, read from the state, not from the `require` global,
+  # which a script may wrap or replace.
+  defp require_sandboxed?(%{sandbox: {_started_as, paths}}) do
+    Enum.any?(paths, fn path -> Enum.map(path, &to_string/1) in [["require"], ["_G", "require"]] end)
+  end
+
+  defp search_files(modname, state) do
     patterns = String.split(state.module_paths, ";", trim: true)
 
     case find_module_file(modname, patterns) do
       {:ok, file_path, content} ->
-        parse_and_execute_module(modname, file_path, content, state)
+        {[file_loader(modname, file_path, content, state), file_path], state}
 
-      {:error, :not_found} ->
-        raise RuntimeError,
-          value: "module '#{modname}' not found:\n\tno file '#{state.module_paths}'"
+      {:error, tried} ->
+        {[searcher_reason(Enum.map(tried, &["\n\tno file '", &1, "'"]), state)], state}
     end
   end
 
-  # Parse, compile, and execute a module file.
-  defp parse_and_execute_module(modname, file_path, content, state) do
+  # A script can call a searcher itself, so each holds its own string to the
+  # limit, before building it.
+  defp searcher_reason(reason, state) do
+    Limits.check_string_size!(IO.iodata_length(reason), state.max_string_bytes, state)
+    IO.iodata_to_binary(reason)
+  end
+
+  defp raise_searcher_argument([]), do: raise(ArgumentError.value_expected("searcher", 1))
+
+  defp raise_searcher_argument([other | _]) do
+    raise ArgumentError, function_name: "searcher", arg_num: 1, expected: "string", got: Value.type_name(other)
+  end
+
+  # Compiles a module file into the function that runs it, which receives the
+  # loader's arguments as `...`. A file that does not compile fails the search.
+  defp file_loader(modname, file_path, content, state) do
     with {:ok, ast} <- Lua.Parser.parse(content),
-         {:ok, proto} <- Lua.Compiler.compile(ast),
-         # A module chunk receives its name and the file it was read from as `...`.
-         proto = %{proto | varargs: [modname, file_path]},
-         # `require` runs mid-evaluation: inherit the caller's instruction
-         # budget instead of resetting it, so a looping module body counts
-         # against the same `:max_instructions` and the pre-require work is preserved.
-         {:ok, results, state} <- Lua.VM.execute(proto, state, reset_instructions: false) do
-      # Get the return value (or true if no return value)
-      result =
-        case results do
-          [value | _] -> value
-          [] -> true
+         {:ok, proto} <- Lua.Compiler.compile(ast) do
+      {:native_func, &run_module(&1, &2, proto)}
+    else
+      {:error, msg} -> raise_load_error(modname, file_path, msg, state)
+    end
+  end
+
+  defp run_module(args, state, proto) do
+    # `require` runs mid-evaluation: inherit the caller's instruction budget
+    # instead of resetting it, so a looping module body counts against the same
+    # `:max_instructions` and the pre-require work is preserved.
+    {:ok, results, state} = Lua.VM.execute(%{proto | varargs: args}, state, reset_instructions: false)
+    {results, state}
+  end
+
+  defp raise_load_error(modname, file_path, msg, state) do
+    raise RuntimeError,
+      value: "error loading module '#{modname}' from file '#{file_path}':\n#{msg}",
+      state: state
+  end
+
+  # Records what a loader returned, as PUC-Lua does: a value other than nil goes
+  # into `package.loaded`; after that, if there is still nothing there, `true`
+  # does. `require` returns what is there.
+  defp store_loaded(state, modname, value) do
+    case get_package_loaded_ref(state) do
+      {:tref, _} = loaded ->
+        state = if is_nil(value), do: state, else: cache_in_loaded(state, loaded, modname, value)
+
+        case Table.get(State.fetch_table!(state, elem(loaded, 1)), modname) do
+          nil -> {true, cache_in_loaded(state, loaded, modname, true)}
+          stored -> {stored, state}
         end
 
-      state = cache_module_result(state, modname, result)
-      {[result], state}
-    else
-      {:error, msg} ->
-        raise RuntimeError,
-          value: "error loading module '#{modname}' from file '#{file_path}':\n#{msg}"
+      _ ->
+        {if(is_nil(value), do: true, else: value), state}
     end
-  end
-
-  # Cache the module result in package.loaded
-  defp cache_module_result(state, modname, result) do
-    cache_in_loaded(state, get_package_loaded_ref(state), modname, result)
   end
 
   # Cache the module result in an already-resolved package.loaded table
@@ -868,26 +939,32 @@ defmodule Lua.VM.Stdlib do
     end)
   end
 
-  # Get the package.loaded table reference
+  # The package.loaded table reference, or `nil` if a script has removed it
   defp get_package_loaded_ref(state) do
-    with {:tref, pkg_id} <- State.get_global(state, "package"),
-         package = State.fetch_table!(state, pkg_id),
-         {:tref, _loaded_id} = loaded_ref <- Map.fetch!(package.data, "loaded") do
+    with {:tref, package_id} <- State.get_global(state, "package"),
+         {:tref, _} = loaded_ref <- Map.get(State.fetch_table!(state, package_id).data, "loaded") do
       loaded_ref
+    else
+      _ -> nil
     end
   end
 
-  # Find a module file by searching the patterns
+  # Find a module file by searching the patterns. When there is none, returns
+  # the file names that were tried.
   defp find_module_file(modname, patterns) do
-    with {:ok, resolved} <- module_file_name(modname) do
-      Enum.find_value(patterns, {:error, :not_found}, fn pattern ->
-        file_path = String.replace(pattern, "?", resolved)
+    case module_file_name(modname) do
+      {:ok, resolved} ->
+        paths = Enum.map(patterns, &String.replace(&1, "?", resolved))
 
-        case File.read(file_path) do
-          {:ok, content} -> {:ok, file_path, content}
-          {:error, _} -> nil
-        end
-      end)
+        Enum.find_value(paths, {:error, paths}, fn file_path ->
+          case File.read(file_path) do
+            {:ok, content} -> {:ok, file_path, content}
+            {:error, _} -> nil
+          end
+        end)
+
+      :error ->
+        {:error, []}
     end
   end
 
@@ -903,7 +980,7 @@ defmodule Lua.VM.Stdlib do
     if Enum.all?(parts, &(&1 != "" and not String.contains?(&1, ["/", "\\", <<0>>]))) do
       {:ok, Enum.join(parts, "/")}
     else
-      {:error, :not_found}
+      :error
     end
   end
 

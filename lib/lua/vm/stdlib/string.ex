@@ -33,6 +33,7 @@ defmodule Lua.VM.Stdlib.String do
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Executor
+  alias Lua.VM.FloatFormat
   alias Lua.VM.Limits
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Args
@@ -574,11 +575,11 @@ defmodule Lua.VM.Stdlib.String do
       ?d -> format_spec_integer(arg)
       ?i -> format_spec_integer(arg)
       ?u -> format_spec_unsigned(arg)
-      ?f -> format_spec_float(arg, precision || 6)
-      ?e -> format_spec_scientific(arg, precision || 6, :lower)
-      ?E -> format_spec_scientific(arg, precision || 6, :upper)
-      ?g -> format_spec_general(arg, precision || 6, :lower)
-      ?G -> format_spec_general(arg, precision || 6, :upper)
+      ?f -> format_spec_float(arg, precision || 6, flags)
+      ?e -> format_spec_scientific(arg, precision || 6, flags, :lower)
+      ?E -> format_spec_scientific(arg, precision || 6, flags, :upper)
+      ?g -> format_spec_general(arg, precision || 6, flags, :lower)
+      ?G -> format_spec_general(arg, precision || 6, flags, :upper)
       ?x -> format_spec_hex(arg, :lower)
       ?X -> format_spec_hex(arg, :upper)
       ?o -> format_spec_octal(arg)
@@ -615,12 +616,12 @@ defmodule Lua.VM.Stdlib.String do
   defp format_spec_unsigned(val), do: Integer.to_string(as_unsigned64(val))
 
   # C printf writes the infinities and NaN as words.
-  defp format_spec_float(val, _precision) when is_special(val), do: special_string(val, :lower)
+  defp format_spec_float(val, _precision, _flags) when is_special(val), do: special_string(val, :lower)
 
-  defp format_spec_float(val, precision) when is_number(val) do
-    float_val = val / 1
-    fixed_float(float_val, precision)
-  end
+  # The `#` flag keeps the decimal point when no digits follow it.
+  defp format_spec_float(val, 0, flags) when (flags &&& @flag_hash) != 0, do: fixed_float(val / 1, 0) <> "."
+
+  defp format_spec_float(val, precision, _flags), do: fixed_float(val / 1, precision)
 
   # C printf/PUC-Lua case these words by the conversion: "inf" and "nan" for the
   # lowercase specifiers (%e/%g/%a/%f) and "INF" and "NAN" for the uppercase ones.
@@ -727,91 +728,19 @@ defmodule Lua.VM.Stdlib.String do
     end
   end
 
-  defp format_spec_scientific(val, _precision, case_style) when is_special(val), do: special_string(val, case_style)
+  defp format_spec_scientific(val, _precision, _flags, case_style) when is_special(val),
+    do: special_string(val, case_style)
 
-  defp format_spec_scientific(val, precision, case_style) when is_number(val) do
-    str = format_scientific_str(val / 1, precision)
+  defp format_spec_scientific(val, precision, flags, case_style) when is_number(val) do
+    str = FloatFormat.scientific(val / 1, precision, (flags &&& @flag_hash) != 0)
     if case_style == :upper, do: String.upcase(str), else: str
   end
 
-  # Format a float in scientific notation: mantissa e+/-exp with at least 2 digit exponent
-  defp format_scientific_str(float_val, precision) do
-    if float_val == 0.0 do
-      mantissa = float_sign(float_val) <> "0." <> String.duplicate("0", precision)
-      "#{mantissa}e+00"
-    else
-      exp = float_val |> abs() |> :math.log10() |> floor()
-      mantissa = float_val / :math.pow(10, exp)
+  defp format_spec_general(val, _precision, _flags, case_style) when is_special(val), do: special_string(val, case_style)
 
-      # Format the mantissa to the requested precision (round-half-to-even),
-      # then carry into the exponent if rounding pushed |mantissa| to 10.
-      {mantissa_str, exp} = mantissa_with_carry(mantissa, precision, exp)
-
-      exp_sign = if exp >= 0, do: "+", else: "-"
-      exp_str = exp |> abs() |> Integer.to_string() |> String.pad_leading(2, "0")
-      "#{mantissa_str}e#{exp_sign}#{exp_str}"
-    end
-  end
-
-  # Format the mantissa to `precision` decimals; if rounding lifted it to
-  # |mantissa| >= 10 (e.g. 9.999 -> 10.0), divide by ten and bump the exponent.
-  defp mantissa_with_carry(mantissa, precision, exp) do
-    str = fixed_float(mantissa, precision)
-    {mantissa_val, _} = Float.parse(str)
-
-    if abs(mantissa_val) >= 10.0 do
-      {fixed_float(mantissa_val / 10.0, precision), exp + 1}
-    else
-      {str, exp}
-    end
-  end
-
-  defp format_spec_general(val, _precision, case_style) when is_special(val), do: special_string(val, case_style)
-
-  defp format_spec_general(val, precision, case_style) when is_number(val) do
-    float_val = val / 1
-    precision = max(1, precision)
-
-    if float_val == 0.0 do
-      float_sign(float_val) <> "0"
-    else
-      abs_val = abs(float_val)
-      exp = abs_val |> :math.log10() |> floor()
-
-      if exp < -4 or exp >= precision do
-        # Scientific notation with trailing zeros stripped
-        p = precision - 1
-        str = format_scientific_str(float_val, p)
-        str = strip_trailing_zeros_scientific(str)
-        if case_style == :upper, do: String.upcase(str), else: str
-      else
-        # Fixed notation with trailing zeros stripped
-        p = precision - exp - 1
-        p = max(0, p)
-        str = format_spec_float(float_val, p)
-        str = strip_trailing_zeros(str)
-        if case_style == :upper, do: String.upcase(str), else: str
-      end
-    end
-  end
-
-  defp strip_trailing_zeros(str) do
-    if String.contains?(str, ".") do
-      str |> String.trim_trailing("0") |> String.trim_trailing(".")
-    else
-      str
-    end
-  end
-
-  defp strip_trailing_zeros_scientific(str) do
-    case Regex.run(~r/^(.*?)([eE][+-]\d+)$/, str) do
-      [_, mantissa, exp_part] ->
-        mantissa = strip_trailing_zeros(mantissa)
-        "#{mantissa}#{exp_part}"
-
-      _ ->
-        str
-    end
+  defp format_spec_general(val, precision, flags, case_style) when is_number(val) do
+    str = FloatFormat.general(val / 1, precision, (flags &&& @flag_hash) != 0)
+    if case_style == :upper, do: String.upcase(str), else: str
   end
 
   defp format_spec_hex(val, :upper) do

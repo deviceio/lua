@@ -56,6 +56,16 @@ defmodule Lua.Lexer do
     do_tokenize(src, [], src, 1, 0, 0)
   end
 
+  # Whether `name` is a Lua name: what the lexer reads as one identifier, and
+  # not a reserved word.
+  @doc false
+  @spec name?(term()) :: boolean()
+  def name?(<<c, rest::binary>> = name) when c in ?a..?z or c in ?A..?Z or c == ?_ do
+    match?({"", _}, scan_identifier(rest, 1)) and keyword_atom(name) == :error
+  end
+
+  def name?(_other), do: false
+
   # Strip the first line if it looks like a shebang/header directive. Lua's
   # reference loader skips any first line beginning with `#`, but the lexer is
   # also called on free-form snippets where `#` is the length operator, so we
