@@ -1994,10 +1994,7 @@ defmodule Lua.Compiler.IntegrationTest do
       assert {:ok, [1, 2], _state} = VM.execute(proto)
     end
 
-    @tag :skip
     test "multi-assign evaluates all RHS before assigning (swap)" do
-      # Lua semantics require all RHS to be evaluated before any assignment.
-      # This requires snapshotting RHS values into temp registers.
       code = """
       local a, b = 10, 20
       a, b = b, a
@@ -2385,9 +2382,7 @@ defmodule Lua.Compiler.IntegrationTest do
       assert {:ok, [0], _state} = VM.execute(proto)
     end
 
-    @tag :skip
     test "goto inside if-then jumps to label after the if block" do
-      # Requires goto to propagate out of test blocks like break does
       code = """
       local x = 0
       if true then
@@ -2403,9 +2398,7 @@ defmodule Lua.Compiler.IntegrationTest do
       assert {:ok, [0], _state} = VM.execute(proto)
     end
 
-    @tag :skip
     test "goto with label after conditional" do
-      # Requires goto propagation out of test blocks
       code = """
       local x = 0
       local flag = true
@@ -2423,9 +2416,7 @@ defmodule Lua.Compiler.IntegrationTest do
       assert {:ok, [1], _state} = VM.execute(proto)
     end
 
-    @tag :skip
     test "backward goto (jump to earlier label)" do
-      # Requires backward label search
       code = """
       local x = 0
       goto second
