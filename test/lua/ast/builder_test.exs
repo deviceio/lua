@@ -545,4 +545,80 @@ defmodule Lua.AST.BuilderTest do
       assert length(ast.block.stmts) == length(reparsed.block.stmts)
     end
   end
+
+  describe "names" do
+    @bad ["a b", "1x", "end", "nil", "", "a.b", "a-b", "é", "x\n", nil, :x]
+
+    @takers [
+      var: &__MODULE__.build_var/1,
+      method_call: &__MODULE__.build_method_call/1,
+      function_expr: &__MODULE__.build_function_expr/1,
+      local: &__MODULE__.build_local/1,
+      local_func: &__MODULE__.build_local_func/1,
+      local_func_param: &__MODULE__.build_local_func_param/1,
+      func_decl_param: &__MODULE__.build_func_decl_param/1,
+      func_decl_part: &__MODULE__.build_func_decl_part/1,
+      for_num: &__MODULE__.build_for_num/1,
+      for_in: &__MODULE__.build_for_in/1,
+      goto_stmt: &__MODULE__.build_goto/1,
+      label: &__MODULE__.build_label/1
+    ]
+
+    def build_var(name), do: var(name)
+    def build_method_call(name), do: method_call(var("o"), name, [])
+    def build_function_expr(name), do: function_expr([name], [])
+    def build_local(name), do: local(["ok", name], [])
+    def build_local_func(name), do: local_func(name, [], [])
+    def build_local_func_param(name), do: local_func("f", [name], [])
+    def build_func_decl_param(name), do: func_decl("f", [name], [])
+    def build_func_decl_part(name), do: func_decl(["t", name], [], [])
+    def build_for_num(name), do: for_num(name, number(1), number(2), [])
+    def build_for_in(name), do: for_in(["k", name], [var("t")], [])
+    def build_goto(name), do: goto_stmt(name)
+    def build_label(name), do: label(name)
+
+    test "every builder that takes a name rejects what Lua cannot spell" do
+      for {builder, build} <- @takers, name <- @bad do
+        assert_raise ArgumentError, ~r/is not a Lua name/, fn -> build.(name) end
+        assert builder
+      end
+    end
+
+    test "names that only resemble keywords are accepted" do
+      for {_builder, build} <- @takers, name <- ["_", "_ENV", "End", "ends", "x1", "self"] do
+        assert build.(name)
+      end
+    end
+
+    test "the error names the builder and the value" do
+      assert_raise ArgumentError, ~r/Lua\.AST\.Builder\.var: "a b" is not a Lua name/, fn -> var("a b") end
+    end
+
+    test "parameter lists may carry :vararg" do
+      assert %Expr.Function{params: ["a", :vararg]} = function_expr(["a", :vararg], [])
+    end
+
+    test "func_decl splits a dotted string into its path" do
+      assert %Statement.FuncDecl{name: ["a", "b", "c"]} = func_decl("a.b.c", [], [])
+      assert %Statement.FuncDecl{name: ["obj", "m"]} = func_decl("obj.m", [], [], is_method: true)
+    end
+
+    test "func_decl rejects an empty or malformed path" do
+      for bad <- ["", "a.", ".a", "a..b", "a:b", "a.end"] do
+        assert_raise ArgumentError, ~r/is not a Lua name/, fn -> func_decl(bad, [], []) end
+      end
+
+      assert_raise ArgumentError, ~r/a name or a list of names/, fn -> func_decl([], [], []) end
+    end
+
+    test "func_decl needs a table for a method" do
+      assert_raise ArgumentError, ~r/a method needs a table/, fn ->
+        func_decl("m", [], [], is_method: true)
+      end
+    end
+
+    test "property takes any key" do
+      assert %Expr.Property{field: "a b"} = property(var("t"), "a b")
+    end
+  end
 end
