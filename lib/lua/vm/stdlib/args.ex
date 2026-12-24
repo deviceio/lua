@@ -14,7 +14,6 @@ defmodule Lua.VM.Stdlib.Args do
 
   alias Lua.VM.ArgumentError
   alias Lua.VM.Numeric
-  alias Lua.VM.Stdlib.Util
   alias Lua.VM.Value
 
   require Lua.VM.Special
@@ -77,7 +76,7 @@ defmodule Lua.VM.Stdlib.Args do
   @doc "Raises PUC-Lua's `bad argument #n to 'f' (expected expected, got type)`."
   @spec type_error!(term(), pos_integer(), String.t(), String.t()) :: no_return()
   def type_error!(value, n, function_name, expected) do
-    got = if value == @absent, do: "no value", else: Util.typeof(value)
+    got = if value == @absent, do: "no value", else: Value.type_name(value)
 
     raise ArgumentError, function_name: function_name, arg_num: n, expected: expected, got: got
   end

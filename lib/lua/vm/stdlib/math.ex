@@ -103,10 +103,7 @@ defmodule Lua.VM.Stdlib.Math do
     {[if(x === :neg_inf, do: :inf, else: x)], state}
   end
 
-  defp math_abs(args, state) do
-    number = Args.number(args, 1, "math.abs")
-    math_abs([if(is_binary(hd(args)), do: to_float(number), else: number)], state)
-  end
+  defp math_abs(args, state), do: math_abs([rounding_arg(args, 1, "math.abs")], state)
 
   # math.acos(x)
   defp math_acos([x], state) when is_lua_number(x) do
@@ -159,7 +156,7 @@ defmodule Lua.VM.Stdlib.Math do
     {[integral_float_result(Float.ceil(x))], state}
   end
 
-  defp math_ceil(args, state), do: math_ceil([Args.number(args, 1, "math.ceil")], state)
+  defp math_ceil(args, state), do: math_ceil([rounding_arg(args, 1, "math.ceil")], state)
 
   # math.cos(x)
   defp math_cos([x], state) when is_number(x) do
@@ -204,12 +201,18 @@ defmodule Lua.VM.Stdlib.Math do
     {[integral_float_result(Float.floor(x))], state}
   end
 
-  defp math_floor(args, state), do: math_floor([Args.number(args, 1, "math.floor")], state)
+  defp math_floor(args, state), do: math_floor([rounding_arg(args, 1, "math.floor")], state)
 
   # Lua 5.3 §6.7: `math.floor`/`math.ceil` return an integer when the integral
   # result fits the signed 64-bit range, otherwise the (already integral) float.
-  defp to_float(n) when is_integer(n), do: n / 1
-  defp to_float(n), do: n
+  # For a function whose result depends on whether it was given an integer or a
+  # float: a numeric string is not an integer to it, so it is read as a float
+  # (PUC-Lua's `lua_isinteger` then `luaL_checknumber`).
+  defp rounding_arg(args, n, function_name) do
+    number = Args.number(args, n, function_name)
+
+    if is_binary(Enum.at(args, n - 1)) and is_integer(number), do: number / 1, else: number
+  end
 
   defp integral_float_result(f) do
     truncated = trunc(f)
@@ -254,8 +257,8 @@ defmodule Lua.VM.Stdlib.Math do
 
   # Only two integers take the integer branch; a numeric string is a float.
   defp math_fmod(args, state) do
-    x = Args.number(args, 1, "math.fmod")
-    y = Args.number(args, 2, "math.fmod")
+    x = rounding_arg(args, 1, "math.fmod")
+    y = rounding_arg(args, 2, "math.fmod")
 
     case args do
       [a, b | _] when is_integer(a) and is_integer(b) -> math_fmod([a, b], state)
@@ -516,7 +519,7 @@ defmodule Lua.VM.Stdlib.Math do
     end
   end
 
-  defp math_modf(args, state), do: math_modf([Args.number(args, 1, "math.modf")], state)
+  defp math_modf(args, state), do: math_modf([rounding_arg(args, 1, "math.modf")], state)
 
   # math.ult(a, b) — unsigned 64-bit comparison of two integers.
   defp math_ult([a, b | _], state) when is_integer(a) and is_integer(b) do

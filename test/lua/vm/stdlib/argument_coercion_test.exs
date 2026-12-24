@@ -80,6 +80,21 @@ defmodule Lua.VM.Stdlib.ArgumentCoercionTest do
     end
   end
 
+  test "a numeric string is rounded as a float" do
+    for function <- ["floor", "ceil", "abs", "modf"] do
+      assert eval("(math.#{function}('9007199254740993'))") == eval("(math.#{function}(9007199254740993.0))")
+    end
+
+    assert eval("math.fmod('9007199254740993', 10)") == [2.0]
+  end
+
+  test "a userdata is named in the error" do
+    lua = Lua.set!(Lua.new(), [:handle], {:userdata, :anything})
+
+    assert error_of("select(handle)", lua) =~ "number expected, got userdata"
+    assert error_of("string.len(handle)", lua) =~ "string expected, got userdata"
+  end
+
   test "max_string_bytes applies to a coerced value" do
     lua = Lua.new(max_string_bytes: 8)
 
