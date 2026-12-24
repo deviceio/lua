@@ -989,7 +989,7 @@ defmodule Lua.Compiler.Codegen do
   # The scope entries of the targets seen so far, the registers and global
   # names among them, and what else they can change.
   defp new_earlier do
-    %{vars: MapSet.new(), registers: MapSet.new(), globals: MapSet.new(), tables?: false, env?: false}
+    %{vars: MapSet.new(), registers: MapSet.new(), globals: MapSet.new(), tables?: false, env?: false, any?: false}
   end
 
   defp operands_changed?(%Expr.Property{table: table}, earlier, ctx), do: changed_by_earlier?(table, earlier, ctx)
@@ -1033,7 +1033,7 @@ defmodule Lua.Compiler.Codegen do
   # any assigns `_ENV`.
   defp note_target(earlier, %Expr.Var{name: name} = target, ctx) do
     entry = Map.get(ctx.scope.var_map, Scope.node_key(target))
-    earlier = %{earlier | vars: MapSet.put(earlier.vars, entry), env?: earlier.env? or name == "_ENV"}
+    earlier = %{earlier | vars: MapSet.put(earlier.vars, entry), env?: earlier.env? or name == "_ENV", any?: true}
 
     case entry do
       {kind, reg} when kind in [:register, :captured_local] ->
@@ -1047,14 +1047,15 @@ defmodule Lua.Compiler.Codegen do
     end
   end
 
-  defp note_target(earlier, _target, _ctx), do: %{earlier | tables?: true}
+  defp note_target(earlier, _target, _ctx), do: %{earlier | tables?: true, any?: true}
 
   # An operand is unchanged by earlier targets when it is a constant, or a
   # variable none of them assigns. A global is also changed by a store into a
   # table (`_G.x`) and by assigning `_ENV`. Anything else (a call, an index,
   # an operator, which may run a metamethod) is evaluated early whenever an
   # earlier target exists.
-  defp changed_by_earlier?(_expr, %{vars: %MapSet{map: vars}, tables?: false}, _ctx) when map_size(vars) == 0, do: false
+  # The first target has nothing before it.
+  defp changed_by_earlier?(_expr, %{any?: false}, _ctx), do: false
   defp changed_by_earlier?(%Expr.Number{}, _earlier, _ctx), do: false
   defp changed_by_earlier?(%Expr.String{}, _earlier, _ctx), do: false
   defp changed_by_earlier?(%Expr.Bool{}, _earlier, _ctx), do: false
