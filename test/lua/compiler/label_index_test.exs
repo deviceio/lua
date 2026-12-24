@@ -22,7 +22,7 @@ defmodule Lua.Compiler.LabelIndexTest do
         {"a", [3], 8, :sibling}
       ])
 
-    assert LabelIndex.nearest(index, "a", [1], 0) == {:ok, 2, :outer}
+    assert LabelIndex.nearest(index, "a", [1], 0) == {:ok, 4, :enclosing}
     assert LabelIndex.nearest(index, "a", [1], 3) == {:ok, 4, :enclosing}
     assert LabelIndex.nearest(index, "a", [1], 7) == {:ok, 4, :enclosing}
     assert LabelIndex.nearest(index, "a", [], 3) == {:ok, 2, :outer}

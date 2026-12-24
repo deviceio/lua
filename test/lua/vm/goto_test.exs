@@ -219,6 +219,39 @@ defmodule Lua.VM.GotoTest do
       assert_compile_error("if x then goto l else ::l:: end", "no visible label 'l'")
     end
 
+    test "goto in a function literal is checked" do
+      for source <- [
+            "local f = function() goto l end",
+            "return {f = function() goto l end}",
+            "pcall(function() return function() goto l end end)",
+            "repeat until (function() goto l end)()"
+          ] do
+        assert_compile_error(source, "no visible label 'l'")
+      end
+    end
+
+    test "leaving a loop leaves the scope of its variables" do
+      assert_compile_error("for i = 1, 2 do goto l end local a ::l:: return a", "jumps into the scope of local 'a'")
+      assert_compile_error("for k in f do goto l end local a ::l:: return a", "jumps into the scope of local 'a'")
+    end
+
+    test "a label in the goto's own block wins over a later one outside" do
+      source = "local n = 0 do ::l:: n = n + 1 if n < 3 then goto l end end ::l:: return n"
+      assert {[3], _} = Lua.eval!(source)
+    end
+
+    test "a later label in the goto's block hides an outer one of the same name" do
+      for source <- [
+            "::l:: do goto l local a ::l:: return a end",
+            "::l:: do do goto l end local a ::l:: return a end",
+            "while x do ::l:: do if x then goto l end local a ::l:: return a end end"
+          ] do
+        assert_compile_error(source, "jumps into the scope of local 'a'")
+      end
+
+      assert {[1], _} = Lua.eval!("local n = 0 ::l:: n = n + 1 do goto l; n = n + 10 ::l:: end return n")
+    end
+
     test "a sibling block's label does not stand in for the real target" do
       assert_compile_error("do goto l end do ::l:: end local y ::l:: return y", "jumps into the scope of local 'y'")
     end

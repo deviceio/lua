@@ -33,51 +33,43 @@ defmodule Lua.Compiler.LabelIndex do
   end
 
   @doc """
-  The visible label called `name` nearest after position `from`, else the
-  nearest before it.
+  The label a `goto name` at position `from` jumps to: the one in the innermost
+  block around the goto that declares the name.
 
   A label is visible to a goto when the label's block path is a suffix of the
   goto's: the label sits in the goto's own block or one enclosing it (Lua 5.3
   §3.3.4). Nested and sibling `do` blocks flattened into the same instruction
-  list are therefore never considered.
+  list are therefore never considered. When a block holds the name more than
+  once, the nearest label after `from` wins, else the nearest before it.
   """
   @spec nearest(t(), binary(), list(), non_neg_integer()) :: {:ok, non_neg_integer(), term()} | :error
   def nearest(index, name, goto_path, from) do
     case Map.fetch(index, name) do
-      {:ok, blocks} -> walk(goto_path, blocks, map_size(blocks), from, nil, nil)
+      {:ok, blocks} -> walk(goto_path, blocks, from)
       :error -> :error
     end
   end
 
-  # Asks each block around the goto, innermost first, stopping once every block
-  # that declares the name has been seen.
-  defp walk(_path, _blocks, 0, _from, later, earlier), do: found(later || earlier)
-
-  defp walk(path, blocks, unseen, from, later, earlier) do
-    {block, rest} =
-      case path do
-        [block | rest] -> {block, rest}
-        [] -> {nil, nil}
-      end
-
-    {unseen, later, earlier} =
-      case blocks do
-        %{^block => entries} ->
-          split = first_after(entries, from, 0, tuple_size(entries))
-          {unseen - 1, closest_later(later, entries, split), closest_earlier(earlier, entries, split)}
-
-        _ ->
-          {unseen, later, earlier}
-      end
-
-    case rest do
-      nil -> found(later || earlier)
-      rest -> walk(rest, blocks, unseen, from, later, earlier)
+  # Asks each block around the goto, innermost first.
+  defp walk([block | rest], blocks, from) do
+    case blocks do
+      %{^block => entries} -> pick(entries, from)
+      _ -> walk(rest, blocks, from)
     end
   end
 
-  defp found({position, value}), do: {:ok, position, value}
-  defp found(nil), do: :error
+  defp walk([], blocks, from) do
+    case blocks do
+      %{nil => entries} -> pick(entries, from)
+      _ -> :error
+    end
+  end
+
+  defp pick(entries, from) do
+    split = first_after(entries, from, 0, tuple_size(entries))
+    {position, value} = elem(entries, if(split < tuple_size(entries), do: split, else: split - 1))
+    {:ok, position, value}
+  end
 
   # Binary search for the index of the first entry positioned after `from`.
   defp first_after(_entries, _from, low, low), do: low
@@ -92,26 +84,4 @@ defmodule Lua.Compiler.LabelIndex do
       first_after(entries, from, middle + 1, high)
     end
   end
-
-  defp closest_later(best, entries, split) when split < tuple_size(entries) do
-    {position, _value} = candidate = elem(entries, split)
-
-    case best do
-      {best_position, _best_value} when best_position < position -> best
-      _ -> candidate
-    end
-  end
-
-  defp closest_later(best, _entries, _split), do: best
-
-  defp closest_earlier(best, entries, split) when split > 0 do
-    {position, _value} = candidate = elem(entries, split - 1)
-
-    case best do
-      {best_position, _best_value} when best_position > position -> best
-      _ -> candidate
-    end
-  end
-
-  defp closest_earlier(best, _entries, _split), do: best
 end

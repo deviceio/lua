@@ -32,8 +32,58 @@ defmodule Lua.Compiler.GotoValidation do
   """
   @spec validate(Chunk.t()) :: :ok | {:error, String.t()}
   def validate(%Chunk{block: block}) do
-    validate_function(block)
+    with :ok <- validate_function(block) do
+      block |> function_literals([]) |> Enum.reverse() |> validate_literals()
+    end
   end
+
+  # Function declarations are validated where the walk below meets them. A
+  # function literal can sit in any expression, so those are collected first
+  # and each body is validated as a function of its own.
+  defp validate_literals([]), do: :ok
+
+  defp validate_literals([%Expr.Function{body: body} | rest]) do
+    with :ok <- validate_function(body), do: validate_literals(rest)
+  end
+
+  defp function_literals([node | rest], found), do: function_literals(rest, function_literals(node, found))
+  defp function_literals([], found), do: found
+  defp function_literals(nil, found), do: found
+  defp function_literals(%Block{stmts: stmts}, found), do: function_literals(stmts, found)
+
+  defp function_literals(%Expr.Function{body: body} = function, found), do: function_literals(body, [function | found])
+  defp function_literals(%Expr.BinOp{left: left, right: right}, found), do: both(left, right, found)
+  defp function_literals(%Expr.UnOp{operand: operand}, found), do: function_literals(operand, found)
+  defp function_literals(%Expr.Call{func: func, args: args}, found), do: both(func, args, found)
+  defp function_literals(%Expr.MethodCall{object: object, args: args}, found), do: both(object, args, found)
+  defp function_literals(%Expr.Property{table: table}, found), do: function_literals(table, found)
+  defp function_literals(%Expr.Index{table: table, key: key}, found), do: both(table, key, found)
+  defp function_literals(%Expr.Table{fields: fields}, found), do: function_literals(fields, found)
+  defp function_literals(%Expr.Paren{inner: inner}, found), do: function_literals(inner, found)
+
+  defp function_literals(%Statement.Assign{targets: targets, values: values}, found), do: both(targets, values, found)
+  defp function_literals(%Statement.Local{values: values}, found), do: function_literals(values, found)
+  defp function_literals(%Statement.Return{values: values}, found), do: function_literals(values, found)
+  defp function_literals(%Statement.CallStmt{call: call}, found), do: function_literals(call, found)
+  defp function_literals(%Statement.LocalFunc{body: body}, found), do: function_literals(body, found)
+  defp function_literals(%Statement.FuncDecl{body: body}, found), do: function_literals(body, found)
+  defp function_literals(%Statement.Do{body: body}, found), do: function_literals(body, found)
+  defp function_literals(%Statement.While{condition: condition, body: body}, found), do: both(condition, body, found)
+  defp function_literals(%Statement.Repeat{body: body, condition: condition}, found), do: both(body, condition, found)
+  defp function_literals(%Statement.ForIn{iterators: iterators, body: body}, found), do: both(iterators, body, found)
+
+  defp function_literals(%Statement.ForNum{start: start, limit: limit, step: step, body: body}, found),
+    do: function_literals([start, limit, step, body], found)
+
+  defp function_literals(%Statement.If{} = statement, found),
+    do: function_literals([statement.condition, statement.then_block, statement.elseifs, statement.else_block], found)
+
+  # A table field, `{kind, value}` or `{kind, key, value}`, or an elseif.
+  defp function_literals({first, second}, found), do: both(first, second, found)
+  defp function_literals({_kind, key, value}, found), do: both(key, value, found)
+  defp function_literals(_leaf, found), do: found
+
+  defp both(first, second, found), do: function_literals(second, function_literals(first, found))
 
   # ── Per-function validation ──────────────────────────────────────────────
   #
@@ -79,7 +129,10 @@ defmodule Lua.Compiler.GotoValidation do
   # `ctx.nact` is the function-wide active-local count on entry. `ctx.labels`
   # accumulates every label still in scope (its own block plus enclosing
   # ones), keyed by name to `{nact, end?, depth}`; enclosing labels stay
-  # visible so a goto can jump backward out to them.
+  # visible so a goto can jump backward out to them. A block that declares a
+  # name itself hides the enclosing label of that name from its first
+  # statement on: a goto written before the inner label means the inner one,
+  # so it waits for it like any forward goto.
   #
   # `ctx.pending` holds the forward gotos not yet matched: by name, each entry
   # `{seq, nact}`, newest first. `ctx.seq` orders gotos and block exits, and
@@ -108,7 +161,10 @@ defmodule Lua.Compiler.GotoValidation do
     entry_seq = ctx.block_seq
     entry_kind = ctx.block_kind
 
-    with {:ok, ctx} <- walk(stmts, %{ctx | depth: entry_depth + 1, block_seq: ctx.seq, block_kind: kind}) do
+    declared = for %Statement.Label{name: name} <- stmts, do: name
+    inner = %{ctx | labels: Map.drop(ctx.labels, declared), depth: entry_depth + 1, block_seq: ctx.seq, block_kind: kind}
+
+    with {:ok, ctx} <- walk(stmts, inner) do
       # Gotos still pending when this block ends leave it: their locals go out
       # of scope, so clamp each one's active-local count down to this block's
       # entry level (PUC's `leaveblock` does the same). Without the clamp a
@@ -252,26 +308,20 @@ defmodule Lua.Compiler.GotoValidation do
     end
   end
 
-  defp check_statement(%Expr.Function{body: body}, ctx) do
-    with {:ok, _} <- as_ok(validate_function(body)) do
-      {:ok, ctx}
-    end
-  end
-
-  # Everything else is goto-irrelevant, but it may contain a function literal
-  # in an expression position — those are validated when scope resolution
-  # reaches them, so nothing more is needed here.
+  # Everything else is goto-irrelevant. `validate/1` covers the function
+  # literals it may contain.
   defp check_statement(_stmt, ctx), do: {:ok, ctx}
 
   # ── Helpers ──────────────────────────────────────────────────────────────
 
   # The loop variable(s) are in scope for the body. Bump `nact` accordingly
-  # for the body walk, then restore.
+  # for the body walk, then restore. A goto that leaves the loop leaves their
+  # scope too.
   defp check_loop_block(body, vars, ctx) do
     inner = %{ctx | nact: ctx.nact + length(vars), locals: Enum.reverse(vars, ctx.locals)}
 
     with {:ok, inner} <- check_block(body, inner) do
-      {:ok, %{inner | nact: ctx.nact, locals: ctx.locals}}
+      {:ok, %{clamp_pending(inner, ctx.nact) | nact: ctx.nact, locals: ctx.locals}}
     end
   end
 
