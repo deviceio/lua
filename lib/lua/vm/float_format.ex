@@ -90,7 +90,7 @@ defmodule Lua.VM.FloatFormat do
     if exp < 0 do
       "0." <> :binary.copy("0", -exp - 1) <> digits
     else
-      <<whole::binary-size(exp + 1), fraction::binary>> = digits
+      {whole, fraction} = :erlang.split_binary(digits, exp + 1)
       whole <> "." <> fraction
     end
   end
