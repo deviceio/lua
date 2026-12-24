@@ -3952,8 +3952,9 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  # Lua 5.3 §3.4.1: `a % b = a - floor(a/b)*b`. Only an integer `%` integer with
-  # a zero divisor raises; PUC-Lua reports it as `'n%0'`.
+  # Lua 5.3 §3.4.1: the remainder of the division that rounds the quotient down.
+  # Floats go to `Special.mod/2`. Only an integer `%` integer with a zero divisor
+  # raises; PUC-Lua reports it as `'n%0'`.
   defp safe_modulo(a, b, line, source, hint_a, hint_b, state) do
     na = number_or_arith_raise!(a, line, source, hint_a, state)
     nb = number_or_arith_raise!(b, line, source, hint_b, state)

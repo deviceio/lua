@@ -124,14 +124,12 @@ defmodule Lua.VM.Special do
   def mod(a, :inf), do: if(a < 0, do: :inf, else: to_float(a))
   def mod(a, :neg_inf), do: if(a > 0, do: :neg_inf, else: to_float(a))
 
+  # C's `fmod`, moved to the divisor's side of zero when it lands on the
+  # other one, which is PUC-Lua's `luai_nummod`. `a - floor(a / b) * b` would
+  # lose the remainder to rounding once the quotient is large.
   def mod(a, b) do
-    a - Float.floor(a / b) * b
-  rescue
-    # At the edge of the float range the quotient or the product overflows
-    # though the remainder itself fits. `fmod` cannot overflow.
-    ArithmeticError ->
-      remainder = :math.fmod(a, b)
-      if remainder != 0 and remainder < 0 != b < 0, do: remainder + b, else: remainder
+    m = :math.fmod(a, b)
+    if (m > 0 and b < 0) or (m < 0 and b > 0), do: m + b, else: m
   end
 
   @doc "The `^` operator, following C `pow`."
