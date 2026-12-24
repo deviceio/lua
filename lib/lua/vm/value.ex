@@ -80,7 +80,7 @@ defmodule Lua.VM.Value do
   # only deep inside can share.
   def to_string({:native_func, fun} = f) do
     id = if FunctionSize.quick_to_hash?(fun), do: :erlang.phash2(f), else: GC.function_mark(fun)
-    "function: builtin: 0x#{address(id)}"
+    "function: 0x#{address(id)}"
   end
 
   def to_string(other), do: inspect(other)
