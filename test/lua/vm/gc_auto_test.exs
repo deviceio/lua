@@ -128,7 +128,7 @@ defmodule Lua.VM.GCAutoTest do
       before = tables(lua)
       # No collection while the function runs, so what goes is what the entry
       # point's own collection took.
-      lua = %{lua | state: %{lua.state | gc_at: :infinity}}
+      lua = %{lua | state: %{lua.state | gc_at: %Lua.VM.State{}.gc_at}}
 
       assert {:ok, [], after_call} = Lua.call_function(lua, :churn, [])
       assert tables(after_call) == before

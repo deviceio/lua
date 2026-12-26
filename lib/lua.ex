@@ -473,7 +473,7 @@ defmodule Lua do
         max_decode_nodes: max_decode_nodes,
         max_shared_function_words: max_shared_function_words,
         max_function_terms: max_function_terms,
-        gc_at: if(gc_auto?, do: 0, else: :infinity),
+        gc_at: if(gc_auto?, do: 0, else: lua.state.gc_at),
         gc: %{
           lua.state.gc
           | auto?: gc_auto?,

@@ -6,6 +6,8 @@ defmodule Lua.VM.GCInEvalTest do
   """
   use ExUnit.Case, async: true
 
+  alias Lua.VM.State
+
   # Collects at every allocation, with a major collection now and then.
   @eager [gc: :auto, gc_minor_after: 1, gc_major_pause: 100]
 
@@ -93,14 +95,14 @@ defmodule Lua.VM.GCInEvalTest do
   test "nothing is collected during an evaluation by default" do
     {[], lua} = Lua.eval!(Lua.new(), "for i = 1, 100 do local t = {} end")
 
-    assert lua.state.gc_at == :infinity
+    assert lua.state.gc_at == %State{}.gc_at
     assert map_size(lua.state.tables) > 100
   end
 
   # A map with more than 32 keys changes its representation, and every state
   # update and read becomes slower. Reductions do not show it.
   test "the state stays a small map" do
-    assert map_size(%Lua.VM.State{}) <= 32
+    assert map_size(%State{}) <= 32
   end
 
   # How many collections running `chunk` made. Handlers run in the process that

@@ -89,11 +89,13 @@ defmodule Lua.VM.State do
             # require globals to be a real Lua table so `_ENV` reassignment
             # can redirect global access.
             g_ref: nil,
-            # The id that makes a running loop look at collecting. `:infinity`,
-            # which no id reaches, when collection is not automatic. Not in
-            # `gc`: it is read on every return from a native function, and one
-            # key of this struct costs less there than a key of a map inside it.
-            gc_at: :infinity,
+            # The id that makes a running loop look at collecting. 2^58, which
+            # no run allocates up to, when collection is not automatic: an integer
+            # like the ids it is compared with, which the check on every return
+            # does faster than it compares a number with an atom. Not in `gc`: it
+            # is read there, and one key of this struct costs less than a key of a
+            # map inside it. `Lua.VM.Dispatcher` repeats the number.
+            gc_at: 0x0400_0000_0000_0000,
             # The collector's bookkeeping, in one field so that a state which never
             # collects copies one word for it. The write barrier reads `young_from`
             # and `remembered`.
@@ -162,7 +164,7 @@ defmodule Lua.VM.State do
           private: map(),
           multi_return_count: non_neg_integer(),
           g_ref: nil | {:tref, non_neg_integer()},
-          gc_at: non_neg_integer() | :infinity,
+          gc_at: non_neg_integer(),
           gc: %{
             young_from: non_neg_integer(),
             remembered: %{optional(non_neg_integer()) => true},

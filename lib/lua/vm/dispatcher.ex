@@ -170,8 +170,19 @@ defmodule Lua.VM.Dispatcher do
   carrying upvalue cells.
   """
   @spec execute(Prototype.t(), [term()], tuple(), State.t()) :: {[term()], State.t()}
-  def execute(%Prototype{} = proto, args, upvalues, %State{} = state) when is_tuple(upvalues) do
+  # Collection is off (the number is `State`'s default `gc_at`), so there is no
+  # check to keep and the call is a tail call.
+  def execute(%Prototype{} = proto, args, upvalues, %State{gc_at: 0x0400_0000_0000_0000} = state)
+      when is_tuple(upvalues) do
     do_execute_top(proto, args, upvalues, state, state.next_id)
+  end
+
+  # A loop run from inside another one moves the check on to where it will next
+  # collect, and it cannot free what the outer loop made. So the outer loop's
+  # check comes due no later than it did before.
+  def execute(%Prototype{} = proto, args, upvalues, %State{gc_at: outer_at} = state) when is_tuple(upvalues) do
+    {results, state} = do_execute_top(proto, args, upvalues, state, state.next_id)
+    {results, if(state.gc_at <= outer_at, do: state, else: %{state | gc_at: outer_at})}
   end
 
   # As `execute/4`, but the loop frees nothing with an id below `pin`.

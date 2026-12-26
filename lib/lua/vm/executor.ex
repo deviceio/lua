@@ -1517,9 +1517,7 @@ defmodule Lua.VM.Executor do
             instruction_count: instruction_count
         }
 
-        gc_at = state.gc_at
         {results, state} = Dispatcher.execute(callee_proto, args, callee_upvalues, state)
-        state = keep_check_due(state, gc_at)
         instruction_count = state.instruction_count
         state = %{state | call_stack: tl(state.call_stack), call_depth: state.call_depth - 1}
 
