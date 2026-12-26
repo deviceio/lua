@@ -8,8 +8,7 @@ defmodule Lua.GCCheck do
       to the state later is a root here whether or not the collector learns of it.
     * `invariant!/2` - what must hold of a state at any moment.
     * `collected!/4` - what must hold between a state and a collection of it.
-    * `canonical/3` - the reachable graph with cell references renamed, to compare
-      two runs of one program.
+    * `canonical/3` - the reachable graph, to compare two runs of one program.
     * `collect_inside/2` and `stress_natives/2` - a minor collection while Lua code
       is suspended, which the library itself never does. The suspended frames are
       not visible to the collector, so every object that exists beforehand is first
@@ -21,13 +20,14 @@ defmodule Lua.GCCheck do
   alias Lua.VM.State
   alias Lua.VM.Table
 
-  @not_roots [:__struct__, :tables, :upvalue_cells, :userdata, :gc, :call_stack]
+  # `open_upvalues` is a root; its values are bare cell ids, so it is read apart.
+  @not_roots [:__struct__, :tables, :upvalue_cells, :userdata, :gc, :call_stack, :open_upvalues]
 
   # -- references held directly by a term ---------------------------------
-  # `{:c, ref}` is a closure's upvalue cell and must be in the heap. `{:ref, ref}` is
-  # a reference found anywhere else, say in a native function's environment: it
-  # names a cell only if the heap has one under it (a finished `gmatch` iterator
-  # keeps the name of a cell that is gone).
+  # `{:c, id}` is a closure's upvalue cell and must be in the heap. `{:named, id}` is
+  # a cell named anywhere else, say in a native function's environment: it is live
+  # only if the heap has one under it (a finished `gmatch` iterator keeps the name
+  # of a cell that is gone).
   defp refs(term), do: refs(term, [])
   defp refs({:tref, id}, acc) when is_integer(id), do: [{:t, id} | acc]
   defp refs({:udref, id}, acc) when is_integer(id), do: [{:u, id} | acc]
@@ -35,7 +35,7 @@ defmodule Lua.GCCheck do
   defp refs({tag, _proto, upvalues}, acc) when tag in [:lua_closure, :compiled_closure],
     do: Enum.reduce(Tuple.to_list(upvalues), acc, &[{:c, &1} | &2])
 
-  defp refs(ref, acc) when is_reference(ref), do: [{:ref, ref} | acc]
+  defp refs({:upvalue_cell, id}, acc) when is_integer(id), do: [{:named, id} | acc]
   defp refs(fun, acc) when is_function(fun), do: refs(elem(Function.info(fun, :env), 1), acc)
   defp refs(%s{}, acc) when s in [Lua, State], do: acc
   defp refs(map, acc) when is_map(map), do: Enum.reduce(Map.to_list(map), acc, fn {k, v}, a -> refs(v, refs(k, a)) end)
@@ -50,22 +50,25 @@ defmodule Lua.GCCheck do
   end
 
   defp children(state, {:t, id}), do: table_refs(Map.fetch!(state.tables, id))
-  defp children(state, {:c, ref}), do: refs(Map.fetch!(state.upvalue_cells, ref))
+  defp children(state, {:c, id}), do: refs(Map.fetch!(state.upvalue_cells, id))
   defp children(state, {:u, id}), do: refs(Map.fetch!(state.userdata, id))
 
   defp exists?(state, {:t, id}), do: is_map_key(state.tables, id)
   defp exists?(state, {:u, id}), do: is_map_key(state.userdata, id)
-  defp exists?(state, {:c, ref}), do: is_map_key(state.upvalue_cells, ref)
+  defp exists?(state, {:c, id}), do: is_map_key(state.upvalue_cells, id)
 
-  defp roots(state, keep), do: refs([state |> Map.from_struct() |> Map.drop(@not_roots), keep])
+  defp roots(state, keep),
+    do: refs([state |> Map.from_struct() |> Map.drop(@not_roots), keep], open_cells(state.open_upvalues))
+
+  defp open_cells(open_upvalues), do: for({_register, id} <- open_upvalues, do: {:named, id})
 
   @doc "Returns {reachable_set, dangling_list}."
   def reachable(state, keep \\ []), do: walk(roots(state, keep), state, MapSet.new(), [])
   defp walk([], _s, seen, dangling), do: {seen, dangling}
 
-  defp walk([{:ref, ref} | rest], s, seen, dangling) do
-    if is_map_key(s.upvalue_cells, ref),
-      do: walk([{:c, ref} | rest], s, seen, dangling),
+  defp walk([{:named, id} | rest], s, seen, dangling) do
+    if is_map_key(s.upvalue_cells, id),
+      do: walk([{:c, id} | rest], s, seen, dangling),
       else: walk(rest, s, seen, dangling)
   end
 
@@ -83,10 +86,13 @@ defmodule Lua.GCCheck do
     if dangling != [], do: raise("GC: live reference to a freed object: #{inspect(Enum.take(dangling, 5))}")
 
     young? = fn
-      {:t, id} -> id >= s.gc.young_from
-      {:u, id} -> id >= s.gc.userdata_from
-      {kind, ref} when kind in [:c, :ref] -> is_map_key(s.upvalue_cells, ref) and not is_map_key(s.gc.old_cells, ref)
+      {kind, id} when kind in [:c, :named] -> is_map_key(s.upvalue_cells, id) and id >= s.gc.young_from
+      {_kind, id} -> id >= s.gc.young_from
     end
+
+    ids = Enum.flat_map([s.tables, s.upvalue_cells, s.userdata], &Map.keys/1)
+    if ids != Enum.uniq(ids), do: raise("GC: two objects share an id")
+    if Enum.any?(ids, &(&1 >= s.next_id)), do: raise("GC: an object beyond the next id")
 
     for {id, t} <- s.tables, id < s.gc.young_from, not is_map_key(s.gc.remembered, id) do
       case Enum.filter(table_refs(t), young?) do
@@ -95,9 +101,8 @@ defmodule Lua.GCCheck do
       end
     end
 
-    for {ref, _} <- s.gc.old_cells, not is_map_key(s.upvalue_cells, ref), do: raise("GC: old cell missing from the heap")
     for {id, _} <- s.gc.remembered, not is_map_key(s.tables, id), do: raise("GC: remembered table missing from the heap")
-    if s.gc.young_from > s.table_next_id, do: raise("GC: young boundary beyond the next id")
+    if s.gc.young_from > s.next_id, do: raise("GC: young boundary beyond the next id")
     :ok
   end
 
@@ -108,7 +113,7 @@ defmodule Lua.GCCheck do
       same? =
         case n do
           {:t, id} -> Map.fetch(aft.tables, id) === Map.fetch(before.tables, id)
-          {:c, ref} -> Map.fetch(aft.upvalue_cells, ref) === Map.fetch(before.upvalue_cells, ref)
+          {:c, id} -> Map.fetch(aft.upvalue_cells, id) === Map.fetch(before.upvalue_cells, id)
           {:u, id} -> Map.fetch(aft.userdata, id) === Map.fetch(before.userdata, id)
         end
 
@@ -127,13 +132,15 @@ defmodule Lua.GCCheck do
   end
 
   # -- comparing two runs --------------------------------------------------
-  # Table and userdata ids are allocated in the same order with and without a collector, so they
-  # are compared directly. Cell references differ between runs and are renamed in visiting order.
+  # Ids are allocated in the same order with and without a collector, so they are compared
+  # directly.
   # Functions built by `own` are the caller's callbacks. They differ between the two
   # runs by design, so what they close over is not compared.
   def canonical(state, keep, own) do
     fields = state |> Map.from_struct() |> Map.drop(@not_roots) |> Map.drop([:instruction_count, :format_cache])
-    {roots, st} = norm({fields, keep}, %{names: %{}, seen: %{}, out: [], todo: [], s: state, own: own})
+    st = %{seen: %{}, out: [], todo: [], s: state, own: own}
+    st = state.open_upvalues |> Enum.sort() |> Enum.reduce(st, fn {_register, id}, st -> visit_cell(id, st) end)
+    {roots, st} = norm({fields, state.open_upvalues, keep}, st)
     {roots, drain(st)}
   end
 
@@ -146,15 +153,14 @@ defmodule Lua.GCCheck do
       case n do
         {:t, id} -> with %Table{} = t <- Map.get(st.s.tables, id, :freed), do: {t.metatable, Table.to_map(t)}
         {:u, id} -> Map.get(st.s.userdata, id, :freed)
-        {:c, ref} -> Map.get(st.s.upvalue_cells, ref, :freed)
+        {:c, id} -> Map.get(st.s.upvalue_cells, id, :freed)
       end
 
     {v, st} = norm(value, st)
-    drain(%{st | out: [{name(n, st), v} | st.out]})
+    drain(%{st | out: [{n, v} | st.out]})
   end
 
-  defp name({:c, ref}, st), do: {:cell, Map.fetch!(st.names, ref)}
-  defp name(n, _), do: n
+  defp visit_cell(id, st), do: if(is_map_key(st.s.upvalue_cells, id), do: visit({:c, id}, st), else: st)
 
   defp visit(n, st),
     do: if(is_map_key(st.seen, n), do: st, else: %{st | seen: Map.put(st.seen, n, true), todo: st.todo ++ [n]})
@@ -162,14 +168,11 @@ defmodule Lua.GCCheck do
   defp norm({:tref, id} = r, st), do: {r, visit({:t, id}, st)}
   defp norm({:udref, id} = r, st), do: {r, visit({:u, id}, st)}
 
-  defp norm(ref, st) when is_reference(ref) do
-    st = if is_map_key(st.names, ref), do: st, else: %{st | names: Map.put(st.names, ref, map_size(st.names))}
-    {{:cell, st.names[ref]}, if(is_map_key(st.s.upvalue_cells, ref), do: visit({:c, ref}, st), else: st)}
-  end
+  defp norm({:upvalue_cell, id} = r, st) when is_integer(id), do: {r, visit_cell(id, st)}
 
   defp norm({tag, proto, ups}, st) when tag in [:lua_closure, :compiled_closure] do
-    {u, st} = norm(ups, st)
-    {{tag, :erlang.phash2(proto), u}, st}
+    st = ups |> Tuple.to_list() |> Enum.reduce(st, &visit_cell/2)
+    {{tag, :erlang.phash2(proto), ups}, st}
   end
 
   defp norm(fun, st) when is_function(fun) do
@@ -191,7 +194,7 @@ defmodule Lua.GCCheck do
   defp norm(%s{}, st) when s in [Lua, State], do: {:state, st}
 
   defp norm(map, st) when is_map(map) do
-    # Keys that contain cells cannot be ordered across runs; sort on a cell-free image.
+    # Keys that are functions are sorted on an image that does not hold their terms.
     pairs = map |> Map.to_list() |> Enum.sort_by(fn {k, _} -> sort_key(k) end)
 
     {ps, st} =
@@ -216,7 +219,6 @@ defmodule Lua.GCCheck do
   end
 
   defp norm(x, st), do: {x, st}
-  defp sort_key(k) when is_reference(k), do: :ref
   defp sort_key({tag, p, _}) when tag in [:lua_closure, :compiled_closure], do: {tag, :erlang.phash2(p)}
   defp sort_key({:native_func, _}), do: :native
   defp sort_key(k), do: k
@@ -270,18 +272,7 @@ defmodule Lua.GCCheck do
   end
 
   # Makes every existing object old. Frees nothing.
-  defp fence(%State{gc: gc} = s) do
-    %{
-      s
-      | gc: %{
-          gc
-          | young_from: s.table_next_id,
-            remembered: %{},
-            old_cells: Map.new(s.upvalue_cells, fn {ref, _} -> {ref, true} end),
-            userdata_from: s.userdata_next_id
-        }
-    }
-  end
+  defp fence(%State{gc: gc} = s), do: %{s | gc: %{gc | young_from: s.next_id, remembered: %{}}}
 
   defp minor_inside(%State{running: running} = s, keep),
     do: %{GC.collect(%{s | running: false}, [keep], :minor) | running: running}

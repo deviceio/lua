@@ -87,7 +87,7 @@ defmodule Lua.VM.GCTest do
       lua = Lua.gc(lua, mode: :minor)
 
       assert heap_size(lua) == baseline
-      assert lua.state.gc.young_from == lua.state.table_next_id
+      assert lua.state.gc.young_from == lua.state.next_id
       assert lua.state.gc.remembered == %{}
     end
 
@@ -153,7 +153,7 @@ defmodule Lua.VM.GCTest do
     test "first collection is major and sets the pacing threshold" do
       lua = Lua.gc(Lua.new())
       assert lua.state.gc.major_at > 0
-      assert lua.state.gc.young_from == lua.state.table_next_id
+      assert lua.state.gc.young_from == lua.state.next_id
     end
 
     test "does nothing until enough tables have been allocated" do

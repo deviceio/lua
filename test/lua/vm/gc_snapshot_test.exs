@@ -6,7 +6,7 @@ defmodule Lua.VM.GCSnapshotTest do
 
   setup do
     lua = Lua.new()
-    %{lua: lua, base: lua.state.table_next_id}
+    %{lua: lua, base: lua.state.next_id}
   end
 
   defp run(lua, source) do
@@ -112,7 +112,7 @@ defmodule Lua.VM.GCSnapshotTest do
 
   test "a root's count includes what it reaches through a hidden table" do
     lua = Lua.new()
-    base = lua.state.table_next_id
+    base = lua.state.next_id
     {_, lua} = Lua.eval!(lua, "a = {lib = math} math.saved = {}")
 
     assert [%{name: {:global, "a"}, objects: 2}, %{name: {:global, "math"}, objects: 1}] = snap(lua, base).roots
@@ -120,7 +120,7 @@ defmodule Lua.VM.GCSnapshotTest do
 
   test "a returned function still points at what it holds" do
     {[fun], lua} = Lua.eval!(Lua.new(), "local t = {} return function() return t end")
-    base = Lua.new().state.table_next_id
+    base = Lua.new().state.next_id
 
     assert [%{name: :keep, refs: [_ | _]}] = GC.snapshot(lua.state, hide_below: base, keep: [fun]).roots
   end
@@ -136,7 +136,7 @@ defmodule Lua.VM.GCSnapshotTest do
     lua = Lua.new() |> Lua.eval!("c = {}") |> elem(1) |> Lua.gc(mode: :major)
     {[wrapped], lua} = Lua.eval!(lua, "local old = c c = nil return { old }", decode: false)
     lua = Lua.gc(lua, mode: :minor)
-    base = Lua.new().state.table_next_id
+    base = Lua.new().state.next_id
 
     snapshot = GC.snapshot(lua.state, hide_below: base, keep: [wrapped])
 

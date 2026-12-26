@@ -994,8 +994,8 @@ defmodule Lua.VM.DispatcherTest do
         source: "test-synthetic"
       }
 
-      # Forge a cell ref that is *not* present in state.upvalue_cells.
-      dangling = make_ref()
+      # Forge a cell id that is *not* present in state.upvalue_cells.
+      dangling = 1_000_000
       upvalues = {dangling}
       state = State.new()
 
