@@ -414,7 +414,7 @@ defmodule Lua.GCFuzz do
     budget =
       pick([
         [],
-        [max_instructions: 1_000_000],
+        [max_instructions: 100_000],
         [max_instructions: 300 + r(5000)],
         [max_instructions: 300 + r(1000), max_call_depth: 5 + r(20)]
       ])

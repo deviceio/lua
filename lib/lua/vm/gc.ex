@@ -35,6 +35,11 @@ defmodule Lua.VM.GC do
   always major, except on one made to collect automatically (see
   `start_pacing/1`).
 
+  A major collection made while a script runs keeps everything from before
+  the loop that made it. It paces the collections of that run
+  (`gc.run_major_at`) and leaves the threshold of the next full one, between
+  calls, where the last full one put it.
+
   ## Telemetry
 
   Every pass, minor or major, is one `[:lua, :gc]` span. A minor followed by
