@@ -167,8 +167,8 @@ defmodule Lua.VM.GCPropertyTest do
              "local seen = {v = #{n}} local r = callit(function() rawset(#{x}, 'c', {v = seen.v}) return {v = seen.v + 1} end) note(r) note(seen)"
          )
        )},
-      # a collection asked for while Lua is running must be refused
-      {1, constant("local keep = {v = 1} pcall(try_gc) note(keep)")},
+      # a collection asked for while Lua is running keeps what the script holds
+      {1, constant("local keep = {v = 1} try_gc() note(keep)")},
       {1, gen(all(x <- slot(), do: "if rawget(#{x}, 'ud') then local t = unud(#{x}.ud) note(t) end"))}
     ])
   end
@@ -233,10 +233,7 @@ defmodule Lua.VM.GCPropertyTest do
         %URI{host: value} = lua.state.userdata[id]
         {[value], lua}
       end,
-      try_gc: fn _args, lua ->
-        Lua.gc(lua, mode: :major)
-        exit(:collected_while_lua_was_running)
-      end
+      try_gc: fn _args, lua -> {[], if(collect?, do: Lua.gc(lua, mode: :major), else: lua)} end
     }
 
     lua =

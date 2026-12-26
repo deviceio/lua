@@ -20,6 +20,7 @@ defmodule Lua.VM.Executor do
   import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.Dispatcher
+  alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
@@ -97,10 +98,13 @@ defmodule Lua.VM.Executor do
     try do
       state = %{state | open_upvalues: %{}}
 
-      {results, regs, state} =
-        do_execute(instructions, registers, upvalues, proto, state, [], [], 0, state.instruction_count)
+      gc_at = state.gc_at
 
-      {results, regs, %{state | open_upvalues: saved_open_upvalues}}
+      {results, regs, state} =
+        do_execute(instructions, registers, upvalues, proto, state, [], state.next_id, 0, state.instruction_count)
+
+      # Also reached by a callback that runs a chunk, from inside another loop.
+      {results, regs, keep_check_due(%{state | open_upvalues: saved_open_upvalues}, gc_at)}
     rescue
       # Backstop net: any raise site missed by the per-site annotations
       # still ferries out at least this frame's entry state, bounding the
@@ -150,9 +154,58 @@ defmodule Lua.VM.Executor do
   @spec call_function(term(), list(), State.t()) :: {list(), State.t()}
   def call_function(callee, args, state), do: call_resolving_call_metamethod(callee, args, state, 0)
 
+  # For a native function that calls back many times and keeps no table, closure
+  # or userdata that a call made. `floor` is `next_id` from before the first
+  # call, so that a later call may free what an earlier one left behind.
+  @doc false
+  @spec call_callback(term(), list(), State.t(), non_neg_integer()) :: {list(), State.t()}
+  def call_callback(
+        {tag, _, _} = closure,
+        args,
+        %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state,
+        floor
+      )
+      when tag in [:lua_closure, :compiled_closure], do: enter_closure(closure, args, state, floor)
+
+  def call_callback({tag, _, _} = closure, args, %State{call_depth: depth} = state, floor)
+      when tag in [:lua_closure, :compiled_closure] do
+    {results, new_state} = enter_closure(closure, args, State.charge_call!(state), floor)
+    {results, %{new_state | call_depth: depth}}
+  end
+
+  def call_callback(callee, args, state, _floor), do: call_function(callee, args, state)
+
   @doc false
   @spec call_function_uncharged(term(), list(), State.t()) :: {list(), State.t()}
-  def call_function_uncharged({:lua_closure, callee_proto, callee_upvalues}, args, state) do
+  def call_function_uncharged({:compiled_closure, callee_proto, callee_upvalues}, args, state),
+    do: Dispatcher.execute(callee_proto, args, callee_upvalues, state)
+
+  def call_function_uncharged({:lua_closure, _, _} = closure, args, state),
+    do: enter_closure(closure, args, state, state.next_id)
+
+  # The rescue annotates escaping VM exceptions with this call's entry
+  # state (the freshest state any stdlib raise site could have seen), so
+  # protected calls can keep heap effects made before the error without
+  # every bad-argument check threading state into its raise. Innermost
+  # annotation wins — see `annotate_frame_state/2`.
+  def call_function_uncharged({:native_func, fun}, args, state) do
+    state = check_deadline(state)
+
+    case fun.(args, state) do
+      {results, %State{} = new_state} when is_list(results) ->
+        {results, new_state}
+
+      {results, %State{} = new_state} ->
+        {List.wrap(results), new_state}
+    end
+  rescue
+    e -> reraise annotate_frame_state(e, state), __STACKTRACE__
+  end
+
+  # `pin` is the id below which the new loop frees nothing. Inlined so that a
+  # call costs no more for going through here.
+  @compile {:inline, enter_closure: 4}
+  defp enter_closure({:lua_closure, callee_proto, callee_upvalues}, args, %{gc_at: gc_at} = state, pin) do
     callee_regs =
       Tuple.duplicate(nil, max(callee_proto.max_registers, callee_proto.param_count))
 
@@ -187,13 +240,13 @@ defmodule Lua.VM.Executor do
           callee_proto,
           state,
           [],
-          [],
+          pin,
           0,
           state.instruction_count
         )
 
       state = %{state | open_upvalues: saved_open_upvalues}
-      {results, state}
+      {results, keep_check_due(state, gc_at)}
     rescue
       # Backstop net: a raise site missed by the per-site annotations still
       # ferries out at least this frame's entry state, bounding the loss to
@@ -202,33 +255,22 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  def call_function_uncharged({:compiled_closure, callee_proto, callee_upvalues}, args, state) do
+  defp enter_closure({:compiled_closure, callee_proto, callee_upvalues}, args, %{gc_at: gc_at} = state, pin) do
     # Compiled callees route through the dispatcher. The dispatcher manages
     # its own register file setup and vararg routing, and isolates open
     # upvalues by threading them as a dispatch-loop parameter seeded empty
-    # at this boundary — `Dispatcher.execute/4` mirrors the semantics of
+    # at this boundary — `Dispatcher.execute/5` mirrors the semantics of
     # the clause above for the bytecode-encoded path.
-    Dispatcher.execute(callee_proto, args, callee_upvalues, state)
+    {results, state} = Dispatcher.execute(callee_proto, args, callee_upvalues, state, pin)
+    {results, keep_check_due(state, gc_at)}
   end
 
-  # The rescue annotates escaping VM exceptions with this call's entry
-  # state (the freshest state any stdlib raise site could have seen), so
-  # protected calls can keep heap effects made before the error without
-  # every bad-argument check threading state into its raise. Innermost
-  # annotation wins — see `annotate_frame_state/2`.
-  def call_function_uncharged({:native_func, fun}, args, state) do
-    state = check_deadline(state)
-
-    case fun.(args, state) do
-      {results, %State{} = new_state} when is_list(results) ->
-        {results, new_state}
-
-      {results, %State{} = new_state} ->
-        {List.wrap(results), new_state}
-    end
-  rescue
-    e -> reraise annotate_frame_state(e, state), __STACKTRACE__
-  end
+  # A loop run from inside another one moves the check on to where it will next
+  # collect, and it cannot free what the outer loop made. So the outer loop's
+  # check comes due no later than it did before.
+  @compile {:inline, keep_check_due: 2}
+  defp keep_check_due(%{gc_at: at} = state, outer_at) when at <= outer_at, do: state
+  defp keep_check_due(state, outer_at), do: %{state | gc_at: outer_at}
 
   # No release on raise: the trapping pcall restores `call_depth` from its entry state.
   defp charge_and_call(
@@ -489,6 +531,14 @@ defmodule Lua.VM.Executor do
 
   def dispatcher_set_table(value, _key, _value, state, proto, name_hint) do
     raise_index_type_error(value, nil, proto.source, name_hint, state)
+  end
+
+  # A write to a table with no metatable runs no Lua code and makes nothing,
+  # so the caller needs no collection check after it.
+  @doc false
+  @spec dispatcher_raw_set(Table.t(), pos_integer(), term(), term(), State.t()) :: State.t() | no_return()
+  def dispatcher_raw_set(table, id, key, value, state) do
+    store_table(state, id, put_checked(table, key, value, state))
   end
 
   @doc false
@@ -885,7 +935,7 @@ defmodule Lua.VM.Executor do
         first_result = List.first(results)
 
         if first_result == nil do
-          do_execute(rest, regs, upvalues, proto, state, outer_cont, frames, line, instruction_count)
+          check_execute(rest, regs, upvalues, proto, state, outer_cont, frames, line, instruction_count)
         else
           {state, instruction_count} = tick(state, instruction_count)
           regs = put_elem(regs, base + 2, first_result)
@@ -897,6 +947,7 @@ defmodule Lua.VM.Executor do
 
           first_var_reg = List.first(var_regs)
           state = close_open_upvalues_at_or_above(state, first_var_reg)
+          state = gc(state, regs, frames)
 
           loop_exit_cont = [{:loop_exit, rest} | outer_cont]
           body_done = {:cps_generic_for, base, var_regs, body, rest, outer_cont}
@@ -906,7 +957,7 @@ defmodule Lua.VM.Executor do
       # Continuation stack exhausted — check frames for pending function return
       [] ->
         case frames do
-          [] ->
+          pin when is_integer(pin) ->
             {[], regs, finish_instructions(state, instruction_count)}
 
           [frame | rest_frames] ->
@@ -1299,7 +1350,7 @@ defmodule Lua.VM.Executor do
     first_result = List.first(results)
 
     if first_result == nil do
-      do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+      check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       regs = put_elem(regs, base + 2, first_result)
 
@@ -1312,6 +1363,7 @@ defmodule Lua.VM.Executor do
 
       first_var_reg = List.first(var_regs)
       state = close_open_upvalues_at_or_above(state, first_var_reg)
+      state = gc(state, regs, frames)
 
       loop_exit_cont = [{:loop_exit, rest} | cont]
       body_done = {:cps_generic_for, base, var_regs, body, rest, cont}
@@ -1375,7 +1427,7 @@ defmodule Lua.VM.Executor do
       end
 
     regs = put_elem(regs, dest, closure)
-    do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
   # ── call_self — a call whose callee is the running prototype ───────────────
@@ -1680,7 +1732,7 @@ defmodule Lua.VM.Executor do
     varargs = Map.get(proto, :varargs, [])
 
     case frames do
-      [] -> {varargs, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {varargs, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(varargs, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -1702,7 +1754,7 @@ defmodule Lua.VM.Executor do
     results = if total > 0, do: for(i <- 0..(total - 1), do: elem(regs, base + i)), else: []
 
     case frames do
-      [] -> {results, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -1716,7 +1768,7 @@ defmodule Lua.VM.Executor do
     results = [elem(regs, base)]
 
     case frames do
-      [] -> {results, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -1747,7 +1799,7 @@ defmodule Lua.VM.Executor do
       end
 
     case frames do
-      [] -> {results, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -1811,7 +1863,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+      check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -1865,7 +1917,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+      check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -1919,7 +1971,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+      check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -1944,7 +1996,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -1968,7 +2020,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -1992,7 +2044,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -2016,7 +2068,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   # ── String concatenation ───────────────────────────────────────────────────
@@ -2058,7 +2110,7 @@ defmodule Lua.VM.Executor do
           end)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2087,7 +2139,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -2113,7 +2165,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -2139,7 +2191,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -2163,7 +2215,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -2187,7 +2239,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute(
@@ -2210,7 +2262,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   # ── Constant-folded arithmetic ─────────────────────────────────────────────
@@ -2270,7 +2322,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+      check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2323,7 +2375,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+      check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2376,7 +2428,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+      check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2403,7 +2455,7 @@ defmodule Lua.VM.Executor do
           try_equality_metamethod(val_a, val_b, state, fn -> lua_equal(val_a, val_b) end)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2424,7 +2476,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_lt(val_a, val_b, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2445,7 +2497,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_le(val_a, val_b, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2471,7 +2523,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = try_equality_metamethod(val_a, k, state, fn -> lua_equal(val_a, k) end)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2501,7 +2553,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_lt(val_a, k, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2531,7 +2583,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_le(val_a, k, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2563,7 +2615,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_lt(val_b, val_a, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2595,7 +2647,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_le(val_b, val_a, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2617,7 +2669,7 @@ defmodule Lua.VM.Executor do
           try_equality_metamethod(val_a, val_b, state, fn -> lua_equal(val_a, val_b) end)
 
         regs = put_elem(regs, dest, not eq_result)
-        do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2638,7 +2690,7 @@ defmodule Lua.VM.Executor do
     src = proto.source
     {result, new_state} = try_unary_metamethod("__unm", val, state, fn -> safe_negate(val, line, src, hint, state) end)
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   defp do_execute([{:not, dest, source} | rest], regs, upvalues, proto, state, cont, frames, line, instruction_count) do
@@ -2669,7 +2721,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
   # ── new_table ──────────────────────────────────────────────────────────────
@@ -2687,7 +2739,7 @@ defmodule Lua.VM.Executor do
        ) do
     {tref, state} = State.alloc_table(state)
     regs = put_elem(regs, dest, tref)
-    do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+    check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
   # ── get_table ──────────────────────────────────────────────────────────────
@@ -2721,7 +2773,7 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, key, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+                check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
 
           value ->
@@ -2747,14 +2799,14 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, key, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+                check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
         end
 
       _ ->
         {value, state} = index_value(table_val, key, state, line, proto.source, name_hint)
         regs = put_elem(regs, dest, value)
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2774,10 +2826,20 @@ defmodule Lua.VM.Executor do
     table_val = elem(regs, table_reg)
 
     case table_val do
-      {:tref, _} ->
+      {:tref, id} ->
         key = elem(regs, key_reg)
         value = elem(regs, value_reg)
-        state = table_newindex(table_val, key, value, state)
+
+        state =
+          case table_value(state, id) do
+            %{metatable: nil} = table ->
+              dispatcher_raw_set(table, id, key, value, state)
+
+            _ ->
+              state = table_newindex(table_val, key, value, state)
+              gc(state, regs, frames)
+          end
+
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->
@@ -2823,14 +2885,14 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+                check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
         end
 
       _ ->
         {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
         regs = put_elem(regs, dest, value)
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2873,14 +2935,14 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+                check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
         end
 
       _ ->
         {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
         regs = put_elem(regs, dest, value)
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
 
@@ -2903,9 +2965,20 @@ defmodule Lua.VM.Executor do
     table_val = cell_value(state, cell_ref)
 
     case table_val do
-      {:tref, _} ->
+      {:tref, id} ->
         value = elem(regs, value_reg)
-        state = table_newindex(table_val, name, value, state)
+
+        # As `:set_table`: only a write through a metatable needs the check.
+        state =
+          case table_value(state, id) do
+            %{metatable: nil} = table ->
+              dispatcher_raw_set(table, id, name, value, state)
+
+            _ ->
+              state = table_newindex(table_val, name, value, state)
+              gc(state, regs, frames)
+          end
+
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->
@@ -2929,9 +3002,20 @@ defmodule Lua.VM.Executor do
     table_val = elem(regs, table_reg)
 
     case table_val do
-      {:tref, _} ->
+      {:tref, id} ->
         value = elem(regs, value_reg)
-        state = table_newindex(table_val, name, value, state)
+
+        # As `:set_table`: only a write through a metatable needs the check.
+        state =
+          case table_value(state, id) do
+            %{metatable: nil} = table ->
+              dispatcher_raw_set(table, id, name, value, state)
+
+            _ ->
+              state = table_newindex(table_val, name, value, state)
+              gc(state, regs, frames)
+          end
+
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->
@@ -3001,11 +3085,22 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     obj = elem(regs, obj_reg)
-    {func, state} = index_value(obj, method_name, state, line, proto.source, name_hint)
 
-    regs = put_elem(regs, base + 1, obj)
-    regs = put_elem(regs, base, func)
-    do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+    # A method the object holds itself runs no Lua code and makes nothing, so
+    # it needs no collection check.
+    case raw_method(obj, method_name, state) do
+      nil ->
+        {func, state} = index_value(obj, method_name, state, line, proto.source, name_hint)
+
+        regs = put_elem(regs, base + 1, obj)
+        regs = put_elem(regs, base, func)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+
+      func ->
+        regs = put_elem(regs, base + 1, obj)
+        regs = put_elem(regs, base, func)
+        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+    end
   end
 
   # ── Catch-all for unimplemented instructions ───────────────────────────────
@@ -3048,6 +3143,16 @@ defmodule Lua.VM.Executor do
       _ -> State.dangling_table!(state)
     end
   end
+
+  @compile {:inline, raw_method: 3}
+  defp raw_method({:tref, id}, name, state) do
+    case :erlang.map_get(:data, table_value(state, id)) do
+      %{^name => value} -> value
+      _data -> nil
+    end
+  end
+
+  defp raw_method(_obj, _name, _state), do: nil
 
   # `State.put_table/3` without the call when the write barrier has nothing to
   # record, which is every write on a state that was never collected. Anything
@@ -3148,7 +3253,7 @@ defmodule Lua.VM.Executor do
       -1 ->
         # Return-position call (return f()): pass results to the caller's caller
         case rest_frames do
-          [] ->
+          pin when is_integer(pin) ->
             {results, caller_regs, finish_instructions(state, instruction_count)}
 
           [outer_frame | outer_rest_frames] ->
@@ -3237,6 +3342,72 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  # ── Collection while running ────────────────────────────────────────────
+  #
+  # Called after whatever may have allocated, once the result is in a register.
+  # The next instruction, after one that may have allocated. Both ways on are
+  # tail calls, so while no check is due the loop keeps nothing on the stack
+  # across it.
+  @compile {:inline, check_execute: 9}
+  defp check_execute(
+         rest,
+         regs,
+         upvalues,
+         proto,
+         %{next_id: next_id, gc_at: at} = state,
+         cont,
+         frames,
+         line,
+         instruction_count
+       )
+       when next_id >= at do
+    collect_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+  end
+
+  defp check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count) do
+    do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+  end
+
+  defp collect_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count) do
+    open = state.open_upvalues
+    state = GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, open)]) end)
+    do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+  end
+
+  # The check for where the loop goes on to more than the next instruction.
+  @compile {:inline, gc: 3}
+  defp gc(%{next_id: next_id, gc_at: at} = state, regs, frames) when next_id >= at do
+    open = state.open_upvalues
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, open)]) end)
+  end
+
+  defp gc(state, _regs, _frames), do: state
+
+  # The same check before what a native call gave back is returned on. The
+  # results are not in a register, so they are roots of their own.
+  defp gc_returning(%{next_id: next_id, gc_at: at} = state, results, regs, frames) when next_id >= at do
+    open = state.open_upvalues
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, open)]) end)
+  end
+
+  defp gc_returning(state, _results, _regs, _frames), do: state
+
+  defp pin([_frame | rest]), do: pin(rest)
+  defp pin(pin) when is_integer(pin), do: pin
+
+  defp frame_roots([frame | rest], acc) do
+    %{regs: regs, open_upvalues: open} = frame
+    frame_roots(rest, [roots(regs, open) | acc])
+  end
+
+  defp frame_roots(pin, acc) when is_integer(pin), do: acc
+
+  # A running function needs no root for its upvalues or its extra arguments:
+  # its caller still holds it and them in registers, or they are older than
+  # the loop, which keeps everything that old. A tail call that dropped the
+  # caller's frame would end that. An open cell is only here, though.
+  defp roots(regs, open), do: [regs, for({_reg, id} <- open, do: {:upvalue_cell, id})]
+
   # ── continue_after_call — place results for native/metamethod calls ─────────
 
   defp continue_after_call(
@@ -3256,8 +3427,10 @@ defmodule Lua.VM.Executor do
     case result_count do
       -1 ->
         # Results from this native call become the return from the current function
+        state = gc_returning(state, results, regs, frames)
+
         case frames do
-          [] -> {results, regs, finish_instructions(state, instruction_count)}
+          pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
           [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
         end
 
@@ -3268,10 +3441,10 @@ defmodule Lua.VM.Executor do
         regs = write_many_to_regs(regs, base, results_list, count)
 
         state = %{state | multi_return_count: count}
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       0 ->
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       1 ->
         first =
@@ -3283,14 +3456,14 @@ defmodule Lua.VM.Executor do
 
         regs = ensure_regs_capacity(regs, base + 1)
         regs = :erlang.setelement(base + 1, regs, first)
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       n when n > 0 ->
         results_list = List.wrap(results)
         regs = ensure_regs_capacity(regs, base + n)
         regs = write_list_to_regs_n(regs, base, results_list, n)
 
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
 

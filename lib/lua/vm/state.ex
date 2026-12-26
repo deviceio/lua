@@ -3,11 +3,12 @@ defmodule Lua.VM.State do
   Runtime state for the Lua VM.
   """
 
-  import Bitwise
-
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.Table
+
+  @typedoc "A closure variable's id. See `cell_id/1`."
+  @type cell_id :: {non_neg_integer(), reference()}
 
   # Instructions between clock reads while a deadline is set. `Lua.VM.Dispatcher`
   # repeats the number to avoid a compile-time dependency on this module.
@@ -90,16 +91,34 @@ defmodule Lua.VM.State do
             # require globals to be a real Lua table so `_ENV` reassignment
             # can redirect global access.
             g_ref: nil,
+            # The id that makes a running loop look at collecting. 2^58, which
+            # no run allocates up to, when collection is not automatic: an integer
+            # like the ids it is compared with, which the check on every return
+            # does faster than it compares a number with an atom. Not in `gc`: it
+            # is read there, and one key of this struct costs less than a key of a
+            # map inside it. `Lua.VM.Dispatcher` repeats the number.
+            gc_at: 0x0400_0000_0000_0000,
             # The collector's bookkeeping, in one field so that a state which never
             # collects copies one word for it. The write barrier reads `young_from`
             # and `remembered`.
             gc: %{
               young_from: 0,
               remembered: %{},
+              # The private keys put since the last collection.
+              private_written: %{},
+              # How many allocations a running loop leaves between minor
+              # collections, as the last one measured. `minor_after` at least.
+              wait: 0,
               auto?: false,
               minor_after: 1_000,
               major_pause: 200,
-              major_at: 0
+              major_at: 0,
+              run_major_at: 0,
+              run_major_pin: 0,
+              major_id: 0,
+              # The collection a script asked for with `collectgarbage()`, which
+              # waits for the next point that has the roots.
+              requested: nil
             },
             # Memoizes parsed `string.format` templates (format string ->
             # compiled segment list) so a format string reused across calls —
@@ -141,20 +160,27 @@ defmodule Lua.VM.State do
           running: boolean(),
           callback_mark: reference() | nil,
           metatables: map(),
-          upvalue_cells: %{optional(non_neg_integer()) => term()},
+          upvalue_cells: %{optional(cell_id()) => term()},
           tables: %{optional(non_neg_integer()) => Table.t()},
           userdata: %{optional(non_neg_integer()) => term()},
           next_id: non_neg_integer(),
           private: map(),
           multi_return_count: non_neg_integer(),
           g_ref: nil | {:tref, non_neg_integer()},
+          gc_at: non_neg_integer(),
           gc: %{
             young_from: non_neg_integer(),
             remembered: %{optional(non_neg_integer()) => true},
+            private_written: %{optional(term()) => true},
+            wait: non_neg_integer(),
             auto?: boolean(),
             minor_after: pos_integer(),
             major_pause: pos_integer(),
-            major_at: non_neg_integer()
+            major_at: non_neg_integer(),
+            run_major_at: non_neg_integer(),
+            run_major_pin: non_neg_integer(),
+            major_id: non_neg_integer(),
+            requested: nil | :major | :step
           },
           format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil,
@@ -556,7 +582,7 @@ defmodule Lua.VM.State do
 
   The only way to drop a cell outside `Lua.VM.GC`.
   """
-  @spec delete_cell(t(), non_neg_integer()) :: t()
+  @spec delete_cell(t(), cell_id()) :: t()
   def delete_cell(%__MODULE__{upvalue_cells: cells} = state, id) do
     %{state | upvalue_cells: Map.delete(cells, id)}
   end
@@ -566,9 +592,9 @@ defmodule Lua.VM.State do
 
   A closure holds the ids of its cells in its upvalue tuple. Anything else that
   holds one, such as a native function's environment, must hold it as
-  `{:upvalue_cell, id}`: `Lua.VM.GC` cannot tell a bare integer from a number.
+  `{:upvalue_cell, id}`: `Lua.VM.GC` does not follow a bare id.
   """
-  @spec alloc_cell(t(), term()) :: {non_neg_integer(), t()}
+  @spec alloc_cell(t(), term()) :: {cell_id(), t()}
   def alloc_cell(%__MODULE__{next_id: next_id, upvalue_cells: cells} = state, value) do
     id = cell_id(next_id)
     {id, %{state | upvalue_cells: Map.put(cells, id, value), next_id: next_id + 1}}
@@ -577,17 +603,17 @@ defmodule Lua.VM.State do
   @doc """
   The id of the cell made when the state's counter reads `number`.
 
-  The number says how old the cell is. The low bits come from the node, so two
-  states that count alike do not name their cells alike: a function used on a
-  state that did not make it finds nothing, instead of another function's
-  variable.
+  The number says how old the cell is, and no other cell of the state has it.
+  The reference is unique across states, nodes and restarts, so a function used
+  on a state that did not make it finds nothing, instead of another function's
+  variable. Ids order by age: an integer sorts before a reference.
   """
-  @spec cell_id(non_neg_integer()) :: non_neg_integer()
-  def cell_id(number), do: number <<< 28 ||| (:erlang.unique_integer([:positive]) &&& 0xFFFFFFF)
+  @spec cell_id(non_neg_integer()) :: cell_id()
+  def cell_id(number), do: {number, make_ref()}
 
-  @doc "The smallest id a cell numbered `number` or later can have."
-  @spec cell_floor(non_neg_integer()) :: non_neg_integer()
-  def cell_floor(number), do: number <<< 28
+  @doc "Sorts after every cell numbered below `number`, and before all the others."
+  @spec cell_floor(non_neg_integer()) :: {non_neg_integer(), 0}
+  def cell_floor(number), do: {number, 0}
 
   @doc """
   Allocates userdata and returns a reference.
@@ -623,8 +649,17 @@ defmodule Lua.VM.State do
   Stores a private value not exposed to Lua.
   """
   @spec put_private(t(), term(), term()) :: t()
-  def put_private(%__MODULE__{} = state, key, value) do
+  def put_private(%__MODULE__{gc: %{young_from: 0}} = state, key, value) do
     %{state | private: Map.put(state.private, key, value)}
+  end
+
+  # After a collection, `Lua.VM.GC` reads again only what was put since.
+  def put_private(%__MODULE__{gc: gc} = state, key, value) do
+    %{
+      state
+      | private: Map.put(state.private, key, value),
+        gc: %{gc | private_written: Map.put(gc.private_written, key, true)}
+    }
   end
 
   @doc """
@@ -639,7 +674,11 @@ defmodule Lua.VM.State do
   Deletes a private value.
   """
   @spec delete_private(t(), term()) :: t()
-  def delete_private(%__MODULE__{} = state, key) do
-    %{state | private: Map.delete(state.private, key)}
+  def delete_private(%__MODULE__{gc: gc} = state, key) do
+    %{
+      state
+      | private: Map.delete(state.private, key),
+        gc: %{gc | private_written: Map.delete(gc.private_written, key)}
+    }
   end
 end

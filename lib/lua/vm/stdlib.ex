@@ -12,6 +12,7 @@ defmodule Lua.VM.Stdlib do
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
   alias Lua.VM.Executor
+  alias Lua.VM.GC
   alias Lua.VM.Limits
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
@@ -543,7 +544,9 @@ defmodule Lua.VM.Stdlib do
   # if the reader ever returns a non-string non-nil value, mirroring the
   # behavior of Lua 5.3's reference implementation.
   defp load_from_reader(reader, env, state) do
-    case collect_reader_chunks(reader, state, [], 0) do
+    # Only strings come out of the reader, so what one call leaves behind the
+    # next may free.
+    case collect_reader_chunks(reader, state.next_id, state, [], 0) do
       {:ok, source, state} ->
         compile_loaded_chunk(source, env, state)
 
@@ -558,8 +561,8 @@ defmodule Lua.VM.Stdlib do
   defp load_env_arg([_chunkname, _mode, env | _], _state) when env != nil, do: env
   defp load_env_arg(_rest, state), do: State.g_ref(state)
 
-  defp collect_reader_chunks(reader, state, acc, size) do
-    {results, state} = Executor.call_function(reader, [], state)
+  defp collect_reader_chunks(reader, floor, state, acc, size) do
+    {results, state} = Executor.call_callback(reader, [], state, floor)
 
     case results do
       [] ->
@@ -586,7 +589,7 @@ defmodule Lua.VM.Stdlib do
         case Limits.check_source_size(size, state.max_source_bytes) do
           :ok ->
             Limits.check_string_size!(size, state.max_string_bytes)
-            collect_reader_chunks(reader, state, [piece | acc], size)
+            collect_reader_chunks(reader, floor, state, [piece | acc], size)
 
           {:error, msg} ->
             {:error, msg, state}
@@ -1033,16 +1036,29 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
-  # collectgarbage stub — no-op accepting all standard modes
-  # The options of Lua 5.3 and 5.4.
-  defp lua_collectgarbage(args, state) do
+  # Takes the options of Lua 5.3 and 5.4. With `gc: :auto` they answer for the
+  # collector that is running; without it nothing is collected, and they answer
+  # as they always have. A script cannot stop the collector or change its pacing,
+  # which protect the host's memory.
+  defp lua_collectgarbage(args, %State{gc: %{auto?: auto?}} = state) do
     case Args.opt_string(args, 1, "collectgarbage", "collect") do
+      "count" when auto? ->
+        {[GC.estimate_kilobytes(state)], state}
+
       "count" ->
-        # Return plausible memory usage in KB and remainder bytes
         {[0.0, 0], state}
+
+      "collect" when auto? ->
+        {[0], GC.request(state, :major)}
+
+      "step" when auto? ->
+        {[true], GC.request(state, :step)}
 
       "isrunning" ->
         {[true], state}
+
+      "setpause" when auto? ->
+        {[state.gc.major_pause], state}
 
       mode when mode in ~w(collect stop restart step setpause setstepmul generational incremental) ->
         {[0], state}

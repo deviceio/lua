@@ -92,7 +92,8 @@ defmodule Lua.VM.GCTelemetryTest do
 
     {_, events} = GCEvents.capture(fn -> run(lua, "x = {}") end)
 
-    assert [{:start, _, %{trigger: :automatic}}, {:stop, _, %{trigger: :automatic}}] = events
+    assert [{:start, _, _}, {:stop, _, _} | _] = events
+    assert Enum.all?(events, fn {_, _, metadata} -> metadata.trigger == :automatic end)
   end
 
   test "nothing read from the heap is in an event" do

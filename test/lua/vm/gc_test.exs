@@ -1,8 +1,8 @@
 defmodule Lua.VM.GCTest do
   @moduledoc """
   Pins `Lua.gc/2`: what each mode frees and keeps, that the write barrier
-  covers every VM write path, how `:auto` paces itself, and that collection
-  is refused while Lua code is running.
+  covers every VM write path, how `:auto` paces itself, and what collecting
+  from inside a callback frees.
   """
 
   use ExUnit.Case, async: true
@@ -136,6 +136,20 @@ defmodule Lua.VM.GCTest do
       assert_minor_keeps_live(lua)
       lua = Lua.gc(lua, mode: :minor)
       assert {[1], _} = Lua.eval!(lua, "return old.k.v")
+    end
+
+    test "does no work for the numbers of objects already deleted" do
+      lua = Lua.gc(Lua.new(), mode: :major)
+      # Each pass of the outer loop makes an iterator that deletes its own cell.
+      {_, lua} = Lua.eval!(lua, "for i = 1, 100000 do for _ in string.gmatch('a', 'a') do end end")
+      assert lua.state.next_id - lua.state.gc.young_from >= 100_000
+
+      {:reductions, before} = Process.info(self(), :reductions)
+      lua = Lua.gc(lua, mode: :minor)
+      {:reductions, done} = Process.info(self(), :reductions)
+
+      assert done - before < 100_000
+      assert lua.state.gc.young_from == lua.state.next_id
     end
 
     test "keeps the remembered set across a caught error" do
@@ -569,22 +583,29 @@ defmodule Lua.VM.GCTest do
     assert_raise ArgumentError, ~r/:keep must be a list/, fn -> Lua.gc(lua, keep: t) end
   end
 
-  describe "refuses to run while Lua frames are active" do
-    # A script sees only the generic text of a host exception, and a collection that
-    # wrongly runs can make the script fail for another reason. So the callback reports
-    # what it was told.
-    setup do
-      test_pid = self()
-
-      collect = fn _args, lua ->
-        try do
-          {[], Lua.gc(lua, mode: :major)}
-        rescue
-          error in ArgumentError ->
-            send(test_pid, {:refused, Exception.message(error)})
-            reraise error, __STACKTRACE__
-        end
+  describe "table.sort without a comparator under gc: :auto" do
+    test "keeps the values being sorted while __lt empties the table and allocates" do
+      code = """
+      local mt = {}
+      local t = {}
+      for i = 1, 30 do t[i] = setmetatable({k = 31 - i}, mt) end
+      mt.__lt = function(a, b)
+        for i = 1, #t do t[i] = 0 end
+        for i = 1, 100 do local garbage = {i} end
+        return a.k < b.k
       end
+      table.sort(t)
+      for i = 1, 30 do assert(t[i].k == i, i) end
+      return true
+      """
+
+      assert {[true], _} = Lua.eval!(Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100), code)
+    end
+  end
+
+  describe "from inside a callback" do
+    setup do
+      collect = fn _args, lua -> {[], Lua.gc(lua, mode: :major)} end
 
       {_, lua} =
         Lua.new()
@@ -594,45 +615,83 @@ defmodule Lua.VM.GCTest do
       [lua: lua]
     end
 
-    defp assert_refused do
-      assert_received {:refused, message}
-      assert message =~ "must not be called while Lua code is running"
+    test "keeps what the main chunk holds", %{lua: lua} do
+      assert {[42], _} = Lua.eval!(lua, "local t = {v = 42} collect() return t.v")
     end
 
-    test "from a callback in the main chunk", %{lua: lua} do
-      assert_raise Lua.RuntimeException, ~r/must not be called while Lua code is running/, fn ->
-        Lua.eval!(lua, "local t = {v = 42} collect() return t.v")
-      end
+    test "keeps what the functions under it hold", %{lua: lua} do
+      assert {[true, 42, 1], _} =
+               Lua.eval!(lua, "local t = {v = 1} local ok, v = pcall(f) return ok, v, t.v")
 
-      assert_refused()
+      assert {:ok, [42], _} = Lua.call_function(lua, [:f], [])
     end
 
-    test "from a callback inside a pcall'd function", %{lua: lua} do
-      assert {[false, "error in host function"], _} =
-               Lua.eval!(lua, "local t = {v = 42} return pcall(function() collect() end)")
-
-      assert_refused()
-    end
-
-    test "from a callback reached through call_function", %{lua: lua} do
-      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:f], [])
-      assert_refused()
-    end
-
-    test "from a callback that call_function calls directly", %{lua: lua} do
-      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:collect], [])
-      assert_refused()
+    test "can be called by call_function directly", %{lua: lua} do
+      assert {:ok, [], _} = Lua.call_function(lua, [:collect], [])
     end
 
     # Every function compiled from source runs in the dispatcher, so the interpreted
     # kind has to be made from a compiled one.
-    test "from a callback reached through an interpreted function", %{lua: lua} do
+    test "keeps what an interpreted function holds", %{lua: lua} do
       {:compiled_closure, proto, upvalues} = State.get_global(lua.state, "f")
       assert proto.instructions != []
       lua = %{lua | state: State.set_global(lua.state, "f", {:lua_closure, proto, upvalues})}
 
-      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:f], [])
-      assert_refused()
+      assert {:ok, [42], _} = Lua.call_function(lua, [:f], [])
+    end
+
+    test "a minor collection does no work for the numbers of objects already deleted" do
+      test_pid = self()
+
+      measure = fn _args, lua ->
+        {:reductions, before} = Process.info(self(), :reductions)
+        lua = Lua.gc(lua, mode: :minor)
+        {:reductions, done} = Process.info(self(), :reductions)
+        send(test_pid, {:reductions, done - before})
+        {[], lua}
+      end
+
+      lua = Lua.new() |> Lua.set!([:measure], measure) |> Lua.gc(mode: :major)
+
+      assert {[], _} = Lua.eval!(lua, "for i = 1, 100000 do for _ in string.gmatch('a', 'a') do end end measure()")
+      assert_received {:reductions, spent}
+      assert spent < 100_000
+    end
+
+    for mode <- [:auto, :minor, :major] do
+      test "frees what the callback made and no longer wants (#{mode})" do
+        test_pid = self()
+
+        work = fn _args, lua ->
+          {dropped, lua} = Lua.encode!(lua, %{"v" => 1})
+          {kept, lua} = Lua.encode!(lua, %{"v" => 2})
+          lua = Lua.gc(lua, mode: unquote(mode), keep: [kept])
+          send(test_pid, {:after, lua.state, dropped, kept})
+          {[kept], lua}
+        end
+
+        lua = Lua.set!(Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100), [:work], work)
+
+        assert {[2], _} = Lua.eval!(lua, "local t = {} return work().v")
+
+        assert_received {:after, state, {:tref, dropped}, {:tref, kept}}
+        refute Map.has_key?(state.tables, dropped)
+        assert Map.has_key?(state.tables, kept)
+      end
+    end
+
+    test "keeps the results of the callback that called into this one" do
+      outer = fn [function], lua ->
+        {mine, lua} = Lua.encode!(lua, %{"v" => 7})
+        {_, lua} = Lua.call_function!(lua, function, [])
+        {[mine], lua}
+      end
+
+      inner = fn _args, lua -> {[], Lua.gc(lua, mode: :major)} end
+
+      lua = Lua.new() |> Lua.set!([:outer], outer) |> Lua.set!([:inner], inner)
+
+      assert {[7], _} = Lua.eval!(lua, "return outer(function() inner() end).v")
     end
   end
 
@@ -1017,12 +1076,42 @@ defmodule Lua.VM.GCTest do
       end
     end
 
+    test "a state made after the node's integer counter has come round fails the same way" do
+      on_one_scheduler(fn ->
+        mark = :erlang.unique_integer([:positive])
+        {[get], _a} = Lua.eval!(Lua.new(), "local n = 'of A' return function() return n end")
+
+        other = Lua.new()
+        come_round(mark, 0x10000000)
+        {_, b} = Lua.eval!(other, "local secret = 'of B' function keep() return secret end")
+
+        assert {:error, error, _} = Lua.call_function(b, get, [])
+        assert Exception.message(error) =~ "captured variables are"
+      end)
+    end
+
     test "a gmatch iterator finds nothing left to match" do
       {[iterator], _} = Lua.eval!(Lua.new(), "return string.gmatch('a b c', '%a')")
       {_, other} = Lua.eval!(Lua.new(), "local secret = 'other' keep = function() return secret end")
 
       assert {:ok, [nil], _} = Lua.call_function(other, iterator, [])
     end
+  end
+
+  # The low bits of a unique integer repeat once each scheduler has made
+  # millions of them, so the caller has to stay on one. How many depends on the
+  # number of schedulers, and it is never more than 2 to the 28th.
+  defp on_one_scheduler(fun) do
+    {_pid, monitor} = :erlang.spawn_opt(fun, [:monitor, {:scheduler, 1}])
+
+    receive do
+      {:DOWN, ^monitor, :process, _, reason} -> assert reason == :normal
+    end
+  end
+
+  defp come_round(mark, tries) when tries > 0 do
+    if Integer.mod(:erlang.unique_integer([:positive]) - mark, 0x10000000) != 0,
+      do: come_round(mark, tries - 1)
   end
 
   defp on_engine(lua, source, :compiled), do: Lua.eval!(lua, source)

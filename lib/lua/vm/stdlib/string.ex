@@ -1032,22 +1032,36 @@ defmodule Lua.VM.Stdlib.String do
 
   # An exhausted iterator's state is dropped, so a loop over many `gmatch`
   # calls does not grow the state with each one. A missing entry therefore
-  # means there is nothing left to match.
+  # means there is nothing left to match, or, under `gc: :auto`, that a
+  # collection freed an iterator only the host still holds. There the entry is
+  # kept as a marker, so that the two can be told apart, until a collection
+  # takes it with the iterator.
   defp gmatch_advance(s, {:upvalue_cell, id}, %State{upvalue_cells: cells} = state) do
     case cells do
+      %{^id => :exhausted} ->
+        {[nil], Pattern.gmatch_exhausted(state)}
+
       %{^id => iterator} ->
         case Pattern.gmatch_next(s, iterator, state) do
           {nil, _iterator, state} ->
-            {[nil], State.delete_cell(state, id)}
+            {[nil], gmatch_done(state, id)}
 
           {result, iterator, state} ->
             {result, %{state | upvalue_cells: Map.put(state.upvalue_cells, id, iterator)}}
         end
 
+      _ when state.gc.auto? ->
+        State.dangling_cell!(state)
+
       _ ->
         {[nil], Pattern.gmatch_exhausted(state)}
     end
   end
+
+  defp gmatch_done(%State{gc: %{auto?: true}, upvalue_cells: cells} = state, id),
+    do: %{state | upvalue_cells: Map.put(cells, id, :exhausted)}
+
+  defp gmatch_done(state, id), do: State.delete_cell(state, id)
 
   # string.gsub(s, pattern, repl [, n])
   defp string_gsub([s, pattern, repl | rest], state) when is_binary(s) and is_binary(pattern) do
@@ -1071,8 +1085,12 @@ defmodule Lua.VM.Stdlib.String do
           {:lookup, fn [key], st -> Executor.table_index(repl, key, st) end}
 
         match?({:lua_closure, _, _}, repl) or match?({:compiled_closure, _, _}, repl) or match?({:native_func, _}, repl) ->
+          # Only strings come out of a replacement, so what one call leaves
+          # behind the next may free.
+          floor = state.next_id
+
           fn args, st ->
-            {results, st} = Executor.call_function(repl, args, st)
+            {results, st} = Executor.call_callback(repl, args, st, floor)
             result = List.first(results)
             value = if result == nil or result == false, do: false, else: result
             {value, st}

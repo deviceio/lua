@@ -22,6 +22,7 @@ defmodule Lua.VM.Dispatcher do
 
   alias Lua.Compiler.Prototype
   alias Lua.VM.Executor
+  alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Numeric
   alias Lua.VM.RuntimeError
@@ -158,7 +159,7 @@ defmodule Lua.VM.Dispatcher do
   """
   @spec execute(Prototype.t(), [term()], State.t()) :: {[term()], State.t()}
   def execute(%Prototype{} = proto, args, %State{} = state) do
-    do_execute_top(proto, args, {}, state)
+    do_execute_top(proto, args, {}, state, nil)
   end
 
   @doc """
@@ -169,11 +170,36 @@ defmodule Lua.VM.Dispatcher do
   carrying upvalue cells.
   """
   @spec execute(Prototype.t(), [term()], tuple(), State.t()) :: {[term()], State.t()}
-  def execute(%Prototype{} = proto, args, upvalues, %State{} = state) when is_tuple(upvalues) do
-    do_execute_top(proto, args, upvalues, state)
+  # Collection is off (the number is `State`'s default `gc_at`), so there is no
+  # check to keep and the call is a tail call.
+  def execute(%Prototype{} = proto, args, upvalues, %State{gc_at: 0x0400_0000_0000_0000} = state)
+      when is_tuple(upvalues) do
+    do_execute_top(proto, args, upvalues, state, nil)
   end
 
-  defp do_execute_top(proto, args, upvalues, state) do
+  # A loop run from inside another one moves the check on to where it will next
+  # collect, and it cannot free what the outer loop made. So the outer loop's
+  # check comes due no later than it did before.
+  def execute(%Prototype{} = proto, args, upvalues, %State{gc_at: outer_at} = state) when is_tuple(upvalues) do
+    {results, state} = do_execute_top(proto, args, upvalues, state, nil)
+    {results, if(state.gc_at <= outer_at, do: state, else: %{state | gc_at: outer_at})}
+  end
+
+  # As `execute/4`, but the loop frees nothing with an id below `pin`.
+  @doc false
+  @spec execute(Prototype.t(), [term()], tuple(), State.t(), non_neg_integer()) :: {[term()], State.t()}
+  def execute(%Prototype{} = proto, args, upvalues, %State{} = state, pin) when is_tuple(upvalues) do
+    do_execute_top(proto, args, upvalues, state, pin)
+  end
+
+  defp do_execute_top(proto, args, upvalues, state, pin) do
+    # One match, so that everything the loop starts from is found in one pass
+    # over the state, which is measurably cheaper on a small function than
+    # reading them one by one. A `nil` pin is the next id: the loop frees
+    # nothing that was made before it started.
+    %{next_id: next_id, instruction_count: instruction_count, call_stack: call_stack, call_depth: call_depth} = state
+    pin = pin || next_id
+
     regs = init_regs(proto, args)
 
     proto =
@@ -198,10 +224,10 @@ defmodule Lua.VM.Dispatcher do
           proto,
           state,
           [],
-          [],
-          state.instruction_count,
-          state.call_stack,
-          state.call_depth,
+          pin,
+          instruction_count,
+          call_stack,
+          call_depth,
           %{}
         )
 
@@ -333,7 +359,7 @@ defmodule Lua.VM.Dispatcher do
                       )
 
                     regs = :erlang.setelement(dest + 1, regs, value)
-                    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+                    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
                 end
             end
 
@@ -342,7 +368,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_get_field(table_val, name, sync(state, cs, cd, instruction_count), proto, name_hint)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       # Same shape as `@op_get_field`, but the table comes from the
@@ -379,7 +405,7 @@ defmodule Lua.VM.Dispatcher do
                       )
 
                     regs = :erlang.setelement(dest + 1, regs, value)
-                    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+                    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
                 end
             end
 
@@ -388,7 +414,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_get_field(table_val, name, sync(state, cs, cd, instruction_count), proto, name_hint)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       # Mirror of `@op_set_field` sourcing the table from an upvalue cell —
@@ -408,14 +434,17 @@ defmodule Lua.VM.Dispatcher do
                   store_table(state, id, Table.put(table, name, value))
 
                 _ ->
-                  Executor.dispatcher_set_field(
-                    table_val,
-                    name,
-                    value,
-                    sync(state, cs, cd, instruction_count),
-                    proto,
-                    name_hint
-                  )
+                  state =
+                    Executor.dispatcher_set_field(
+                      table_val,
+                      name,
+                      value,
+                      sync(state, cs, cd, instruction_count),
+                      proto,
+                      name_hint
+                    )
+
+                  checked(state, regs, proto, frames, ou)
               end
 
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -465,7 +494,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_binop(:add, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_subtract, dest, a, b, hint_a, hint_b} ->
@@ -495,7 +524,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_binop(:subtract, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_multiply, dest, a, b, hint_a, hint_b} ->
@@ -525,7 +554,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_binop(:multiply, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       # ── Constant-folded arithmetic ──────────────────────────────────
@@ -561,7 +590,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_binop(:add, va, k, sync(state, cs, cd, instruction_count), proto, hint_a, nil)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_subtract_k, dest, a, k, hint_a} ->
@@ -590,7 +619,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_binop(:subtract, va, k, sync(state, cs, cd, instruction_count), proto, hint_a, nil)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_multiply_k, dest, a, k, hint_a} ->
@@ -619,7 +648,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_binop(:multiply, va, k, sync(state, cs, cd, instruction_count), proto, hint_a, nil)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_divide, dest, a, b, hint_a, hint_b} ->
@@ -635,7 +664,7 @@ defmodule Lua.VM.Dispatcher do
           )
 
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_floor_divide, dest, a, b, hint_a, hint_b} ->
         {value, state} =
@@ -650,7 +679,7 @@ defmodule Lua.VM.Dispatcher do
           )
 
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_modulo, dest, a, b, hint_a, hint_b} ->
         {value, state} =
@@ -665,7 +694,7 @@ defmodule Lua.VM.Dispatcher do
           )
 
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_power, dest, a, b, hint_a, hint_b} ->
         {value, state} =
@@ -680,7 +709,7 @@ defmodule Lua.VM.Dispatcher do
           )
 
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_negate, dest, src, hint} ->
         {value, state} =
@@ -693,7 +722,7 @@ defmodule Lua.VM.Dispatcher do
           )
 
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       # ── Bitwise ─────────────────────────────────────────────────────
       #
@@ -723,7 +752,7 @@ defmodule Lua.VM.Dispatcher do
             Executor.dispatcher_bitwise(:band, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
           regs = :erlang.setelement(dest + 1, regs, value)
-          dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+          resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_bitwise_or, dest, a, b, hint_a, hint_b} ->
@@ -738,7 +767,7 @@ defmodule Lua.VM.Dispatcher do
             Executor.dispatcher_bitwise(:bor, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
           regs = :erlang.setelement(dest + 1, regs, value)
-          dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+          resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_bitwise_xor, dest, a, b, hint_a, hint_b} ->
@@ -753,7 +782,7 @@ defmodule Lua.VM.Dispatcher do
             Executor.dispatcher_bitwise(:bxor, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
           regs = :erlang.setelement(dest + 1, regs, value)
-          dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+          resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_shift_left, dest, a, b, hint_a, hint_b} ->
@@ -764,7 +793,7 @@ defmodule Lua.VM.Dispatcher do
           Executor.dispatcher_bitwise(:shl, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_shift_right, dest, a, b, hint_a, hint_b} ->
         va = :erlang.element(a + 1, regs)
@@ -774,13 +803,13 @@ defmodule Lua.VM.Dispatcher do
           Executor.dispatcher_bitwise(:shr, va, vb, sync(state, cs, cd, instruction_count), proto, hint_a, hint_b)
 
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_bitwise_not, dest, src, hint} ->
         val = :erlang.element(src + 1, regs)
         {value, state} = Executor.dispatcher_bnot(val, sync(state, cs, cd, instruction_count), proto, hint)
         regs = :erlang.setelement(dest + 1, regs, value)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       # ── Comparisons ─────────────────────────────────────────────────
 
@@ -800,7 +829,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:less_than, va, vb, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_less_equal, dest, a, b} ->
@@ -819,7 +848,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:less_equal, va, vb, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_greater_than, dest, a, b} ->
@@ -838,7 +867,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:greater_than, va, vb, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_greater_equal, dest, a, b} ->
@@ -859,7 +888,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_cmp(:greater_equal, va, vb, sync(state, cs, cd, instruction_count), proto)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_equal, dest, a, b} ->
@@ -878,7 +907,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:equal, va, vb, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_not_equal, dest, a, b} ->
@@ -897,7 +926,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:not_equal, va, vb, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       # ── Constant-folded comparisons ─────────────────────────────────
@@ -922,7 +951,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:less_than, va, k, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_less_equal_k, dest, a, k} ->
@@ -940,7 +969,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:less_equal, va, k, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_equal_k, dest, a, k} ->
@@ -958,7 +987,7 @@ defmodule Lua.VM.Dispatcher do
           true ->
             {value, state} = Executor.dispatcher_cmp(:equal, va, k, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_not, dest, src} ->
@@ -1515,7 +1544,7 @@ defmodule Lua.VM.Dispatcher do
       {@op_new_table, dest} ->
         {tref, state} = State.alloc_table(state)
         regs = :erlang.setelement(dest + 1, regs, tref)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_get_table, dest, table_reg, key_reg, name_hint} ->
         table_val = :erlang.element(table_reg + 1, regs)
@@ -1543,7 +1572,7 @@ defmodule Lua.VM.Dispatcher do
                       )
 
                     regs = :erlang.setelement(dest + 1, regs, value)
-                    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+                    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
                 end
 
               value ->
@@ -1577,7 +1606,7 @@ defmodule Lua.VM.Dispatcher do
                       )
 
                     regs = :erlang.setelement(dest + 1, regs, value)
-                    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+                    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
                 end
             end
 
@@ -1586,7 +1615,7 @@ defmodule Lua.VM.Dispatcher do
               Executor.dispatcher_get_table(table_val, key, sync(state, cs, cd, instruction_count), proto, name_hint)
 
             regs = :erlang.setelement(dest + 1, regs, value)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       {@op_set_table, table_reg, key_reg, value_reg, name_hint} ->
@@ -1594,10 +1623,23 @@ defmodule Lua.VM.Dispatcher do
         key = :erlang.element(key_reg + 1, regs)
         value = :erlang.element(value_reg + 1, regs)
 
-        state =
-          Executor.dispatcher_set_table(table_val, key, value, sync(state, cs, cd, instruction_count), proto, name_hint)
+        table =
+          case table_val do
+            {:tref, id} -> table_value(state, id, cs, cd, instruction_count)
+            _ -> nil
+          end
 
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        case table do
+          %{metatable: nil} ->
+            {:tref, id} = table_val
+            state = Executor.dispatcher_raw_set(table, id, key, value, sync(state, cs, cd, instruction_count))
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+          _ ->
+            state = sync(state, cs, cd, instruction_count)
+            state = Executor.dispatcher_set_table(table_val, key, value, state, proto, name_hint)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        end
 
       # Mirrors `@op_get_field`'s shape: a tref whose table has no metatable
       # has no `__newindex` to consult, so the write is a direct
@@ -1618,14 +1660,17 @@ defmodule Lua.VM.Dispatcher do
                   store_table(state, id, Table.put(table, name, value))
 
                 _ ->
-                  Executor.dispatcher_set_field(
-                    table_val,
-                    name,
-                    value,
-                    sync(state, cs, cd, instruction_count),
-                    proto,
-                    name_hint
-                  )
+                  state =
+                    Executor.dispatcher_set_field(
+                      table_val,
+                      name,
+                      value,
+                      sync(state, cs, cd, instruction_count),
+                      proto,
+                      name_hint
+                    )
+
+                  checked(state, regs, proto, frames, ou)
               end
 
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -1688,7 +1733,7 @@ defmodule Lua.VM.Dispatcher do
               _ ->
                 {len, state} = Executor.dispatcher_length(value, sync(state, cs, cd, instruction_count), proto)
                 regs = :erlang.setelement(dest + 1, regs, len)
-                dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+                resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
             end
 
           v when is_binary(v) ->
@@ -1698,7 +1743,7 @@ defmodule Lua.VM.Dispatcher do
           _ ->
             {len, state} = Executor.dispatcher_length(value, sync(state, cs, cd, instruction_count), proto)
             regs = :erlang.setelement(dest + 1, regs, len)
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
 
       # ── numeric_for ─────────────────────────────────────────────────
@@ -1790,10 +1835,10 @@ defmodule Lua.VM.Dispatcher do
 
         case results do
           [nil | _] ->
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           [] ->
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           [first | _] ->
             regs = :erlang.setelement(base + 3, regs, first)
@@ -1803,7 +1848,7 @@ defmodule Lua.VM.Dispatcher do
             marker = {:cps_generic_for, base, var_regs, body_bc, line, code, pc + 1}
             loop_exit = {:loop_exit, code, pc + 1}
 
-            dispatch(
+            resume(
               body_bc,
               1,
               regs,
@@ -1885,7 +1930,7 @@ defmodule Lua.VM.Dispatcher do
           end
 
         regs = :erlang.setelement(dest + 1, regs, closure)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       # ── Upvalue access ────────────────────────────────────────────
       #
@@ -2099,18 +2144,40 @@ defmodule Lua.VM.Dispatcher do
       {@op_self, base, obj_reg, method_name, name_hint} ->
         obj = :erlang.element(obj_reg + 1, regs)
 
-        {func, state} =
-          Executor.dispatcher_index_method_target(
-            obj,
-            method_name,
-            sync(state, cs, cd, instruction_count),
-            proto,
-            name_hint
-          )
+        raw =
+          case obj do
+            {:tref, id} ->
+              case :erlang.map_get(:data, table_value(state, id, cs, cd, instruction_count)) do
+                %{^method_name => value} -> value
+                _data -> nil
+              end
 
-        regs = :erlang.setelement(base + 2, regs, obj)
-        regs = :erlang.setelement(base + 1, regs, func)
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            _ ->
+              nil
+          end
+
+        # A method the object holds itself runs no Lua code and makes nothing,
+        # so it needs no collection check.
+        case raw do
+          nil ->
+            {func, state} =
+              Executor.dispatcher_index_method_target(
+                obj,
+                method_name,
+                sync(state, cs, cd, instruction_count),
+                proto,
+                name_hint
+              )
+
+            regs = :erlang.setelement(base + 2, regs, obj)
+            regs = :erlang.setelement(base + 1, regs, func)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+          func ->
+            regs = :erlang.setelement(base + 2, regs, obj)
+            regs = :erlang.setelement(base + 1, regs, func)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        end
 
       # ── Concatenation ─────────────────────────────────────────────
       #
@@ -2131,10 +2198,57 @@ defmodule Lua.VM.Dispatcher do
         else
           {result, state} = Executor.dispatcher_concat(left, right, sync(state, cs, cd, instruction_count), proto)
           regs = :erlang.setelement(dest + 1, regs, result)
-          dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+          resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
     end
   end
+
+  # ── Collection while running ────────────────────────────────────────────
+  #
+  # Every allocation is followed by a check in the loop that made it: after the
+  # two opcodes that allocate, and in `resume`, which is `dispatch` for when
+  # control comes back from outside the loop, where anything may have been made.
+  # That includes every operation that can run a metamethod.
+  @compile {:inline, resume: 12}
+  defp resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
+    if due?(state) do
+      collect_dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    else
+      dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    end
+  end
+
+  defp collect_dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
+    state = collect(state, regs, proto, frames, ou)
+    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+  end
+
+  @compile {:inline, checked: 5}
+  defp checked(state, regs, proto, frames, ou) do
+    if due?(state), do: collect(state, regs, proto, frames, ou), else: state
+  end
+
+  @compile {:inline, due?: 1}
+  defp due?(%{next_id: next_id, gc_at: at}), do: next_id >= at
+
+  defp collect(state, regs, proto, frames, ou) do
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, proto, ou)]) end)
+  end
+
+  defp pin([_frame | rest]), do: pin(rest)
+  defp pin(pin) when is_integer(pin), do: pin
+
+  defp frame_roots([{_code, _pc, regs, _upvalues, proto, _cont, _dest, ou} | rest], acc),
+    do: frame_roots(rest, [roots(regs, proto, ou) | acc])
+
+  defp frame_roots(pin, acc) when is_integer(pin), do: acc
+
+  # A running function needs no root for its upvalues or its extra arguments:
+  # its caller still holds it and them in registers, or they are older than
+  # the loop, which keeps everything that old. A tail call that dropped the
+  # caller's frame would end that. The extra arguments are read all the same,
+  # so that pacing counts them. An open cell is only here.
+  defp roots(regs, proto, ou), do: [regs, proto.varargs, for({_reg, id} <- ou, do: {:upvalue_cell, id})]
 
   # ── End-of-body handling ────────────────────────────────────────────────
 
@@ -2403,10 +2517,10 @@ defmodule Lua.VM.Dispatcher do
 
     case results do
       [nil | _] ->
-        dispatch(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
+        resume(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
 
       [] ->
-        dispatch(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
+        resume(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
 
       [first | _] ->
         instruction_count = tick(state, instruction_count, cs, cd)
@@ -2415,7 +2529,7 @@ defmodule Lua.VM.Dispatcher do
         first_var_reg = :erlang.element(1, var_regs)
         ou = close_upv(ou, first_var_reg)
 
-        dispatch(
+        resume(
           body_bc,
           1,
           regs,
@@ -2465,7 +2579,7 @@ defmodule Lua.VM.Dispatcher do
   #   {:multi, B, -2} → expand all into regs[B..], set multi_return_count.
   #   {:multi, B, n>1} → write n results into regs[B..], pad nil.
 
-  defp return_one(value, state, [], instruction_count, cs, cd, _ou) do
+  defp return_one(value, state, pin, instruction_count, cs, cd, _ou) when is_integer(pin) do
     # Top of this dispatcher sub-evaluation: stamp the loop-carried control
     # parameters back into the state so a caller in the other engine
     # resumes the same budget and the same call stack. A bridge out of the
@@ -2515,7 +2629,7 @@ defmodule Lua.VM.Dispatcher do
   # `:return_proto_varargs`, and the non-compiled-callee branch of
   # `:call_multi`. Mirrors `return_one/7`'s frame-variant handling.
 
-  defp return_multi(results, state, [], instruction_count, cs, cd, _ou) do
+  defp return_multi(results, state, pin, instruction_count, cs, cd, _ou) when is_integer(pin) do
     {results, sync(state, cs, cd, instruction_count)}
   end
 
@@ -2693,7 +2807,7 @@ defmodule Lua.VM.Dispatcher do
 
     {_results, state} = Executor.call_function_uncharged(closure, args, state)
     instruction_count = state.instruction_count
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp call_zero_bridge(
@@ -2719,7 +2833,7 @@ defmodule Lua.VM.Dispatcher do
     {_results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, name_hint, line)
 
     instruction_count = state.instruction_count
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp call_one_bridge(
@@ -2755,7 +2869,7 @@ defmodule Lua.VM.Dispatcher do
     {results, state} = Executor.call_function_uncharged(closure, args, state)
     instruction_count = state.instruction_count
     regs = :erlang.setelement(base + 1, regs, first_result(results))
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp call_one_bridge(
@@ -2783,7 +2897,7 @@ defmodule Lua.VM.Dispatcher do
 
     instruction_count = state.instruction_count
     regs = :erlang.setelement(base + 1, regs, first_result(results))
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp first_result([v | _]), do: v
@@ -3162,7 +3276,7 @@ defmodule Lua.VM.Dispatcher do
          cd,
          ou
        ) do
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp apply_multi_call_result(
@@ -3189,7 +3303,7 @@ defmodule Lua.VM.Dispatcher do
       end
 
     regs = :erlang.setelement(base + 1, regs, first)
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp apply_multi_call_result(
@@ -3198,9 +3312,9 @@ defmodule Lua.VM.Dispatcher do
          results,
          _code,
          _pc,
-         _regs,
+         regs,
          _upvalues,
-         _proto,
+         proto,
          state,
          _cont,
          frames,
@@ -3209,6 +3323,12 @@ defmodule Lua.VM.Dispatcher do
          cd,
          ou
        ) do
+    # The results are not in a register yet, so they are roots of their own.
+    state =
+      if due?(state),
+        do: GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, proto, ou)]) end),
+        else: state
+
     return_multi(results, state, frames, instruction_count, cs, cd, ou)
   end
 
@@ -3231,7 +3351,7 @@ defmodule Lua.VM.Dispatcher do
        ) do
     regs = write_results(regs, base, results)
     state = %{state | multi_return_count: length(results)}
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp apply_multi_call_result(
@@ -3253,7 +3373,7 @@ defmodule Lua.VM.Dispatcher do
        )
        when is_integer(n) and n > 1 do
     regs = write_results_n(regs, base, results, n)
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   # Lazy regs-tuple growth. Used at the points where multi-return

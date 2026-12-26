@@ -12,30 +12,55 @@ defmodule Lua.VM.GC do
   Tables, upvalue cells and userdata are numbered from one counter in
   increasing order, so the objects created since the last collection are
   exactly those numbered `state.gc.young_from` or later. A table or userdata
-  has its number as its id; a cell's id holds it above other bits (see
+  has its number as its id; a cell's id pairs it with a reference (see
   `Lua.VM.State.cell_id/1`). A minor collection traces only those young objects
   and frees the unreachable ones. Its roots are:
 
     * the usual roots (below), traced only as far as young objects;
     * every older table written since the last collection, which
       `Lua.VM.State.put_table/3` records in `gc.remembered`;
+    * every private value put since the last collection, which
+      `Lua.VM.State.put_private/3` records in `gc.private_written`;
     * the value of every older upvalue cell. Cells are scanned rather than
       barriered: their values are shallow.
 
   Anything older is assumed live. An old table, cell or userdata that has
   become garbage is only reclaimed by a major collection, which traces the
-  whole heap. A minor collection's cost is proportional to the young
-  objects, the remembered tables' entries and the number of upvalue cells.
+  whole heap. A userdata payload never changes, so a minor collection does not
+  read an old one again. Its cost is proportional to the young objects, the
+  remembered tables' entries, the number of upvalue cells and userdata, and
+  what the roots hold.
 
   ## Pacing
 
-  `:auto` does nothing until `gc.minor_after` (1,000 by default) tables,
-  cells and userdata have been allocated since the last collection, then
-  runs a minor collection, then a major one once the heap has reached
+  Between calls, `:auto` does nothing until `gc.minor_after` (1,000 by
+  default) tables, cells and userdata have been allocated since the last
+  collection, then runs a minor collection, then a major one once the heap has reached
   `gc.major_pause` percent of what was live after the last major — 200 by
   default, the pause Lua uses. The first `:auto` collection on a state is
   always major, except on one made to collect automatically (see
   `start_pacing/1`).
+
+  While a script runs, a minor collection also waits for as many allocations
+  as the last one had other things to read (`gc.wait`): old closure variables,
+  remembered entries, registers, and the Elixir lists and maps that functions
+  and private values hold. So the cost of each allocation stays bounded,
+  whatever the heap and the host's data weigh. A loop makes the collection
+  only when that many were made inside it. Otherwise a function that is called
+  often would collect on every call, when the loop around it can free what all
+  the calls made.
+
+  A major collection made while a script runs keeps everything from before
+  the loop that made it. It paces the collections of that run
+  (`gc.run_major_at`) and leaves the threshold of the next full one, between
+  calls, where the last full one put it.
+
+  That threshold counts what the loop was made to keep, which a loop further
+  out may be able to free. So a loop further out than the one that made the
+  last full collection (`gc.run_major_pin`) makes its own without waiting for
+  it, once half as much as the heap holds has been allocated since. For the
+  same reason a loop run from inside another never leaves the outer loop's
+  next check later than it was.
 
   ## Telemetry
 
@@ -48,12 +73,18 @@ defmodule Lua.VM.GC do
   ## Safe points
 
   Live registers are threaded through the executor and dispatcher as loop
-  parameters, not stored in `%State{}`. A sweep while Lua frames are active
-  would not see them and would free live tables. `collect/3` therefore only
-  runs when no host entry point is in progress (`running` is false) —
-  i.e. between top-level evaluations — and raises otherwise, including from
-  an Elixir callback that Lua is running. This is also why in-Lua
-  `collectgarbage("collect")` stays a no-op.
+  parameters, not stored in `%State{}`, so only a running loop knows them.
+  `collect/3` therefore runs only when no host entry point is in progress
+  (`running` is false), and raises otherwise.
+
+  While a script runs, the loop itself collects (`step/3`), passing its
+  registers and frames as roots. It looks after whatever may have allocated,
+  and frees nothing older than the `next_id` it was entered with: an older
+  object may be held by Elixir code under the loop. A library function that
+  calls back many times gives each call the same floor, so the calls can
+  collect after each other. `collectgarbage()` has no roots of its own, so it
+  asks the calling loop (`request/2`), and `Lua.gc/2` inside a callback keeps
+  everything older than the callback (`collect_in_callback/4`).
 
   ## Roots
 
@@ -68,6 +99,7 @@ defmodule Lua.VM.GC do
   """
 
   alias Lua.VM.Display
+  alias Lua.VM.Limits
   alias Lua.VM.State
   alias Lua.VM.Table
 
@@ -100,6 +132,16 @@ defmodule Lua.VM.GC do
 
   def collect(%State{running: true}, _keep, _mode, _trigger) do
     raise ArgumentError, "Lua.gc/2 must not be called while Lua code is running"
+  end
+
+  # A script asked for a collection and its evaluation ended before one ran.
+  def collect(%State{gc: %{requested: :major}} = state, keep, :auto, _trigger) do
+    pass(state, keep, :major, :major, :explicit)
+  end
+
+  # A step still makes the full collection that is due, as it does in a loop.
+  def collect(%State{gc: %{requested: :step}} = state, keep, :auto, _trigger) do
+    state |> pass(keep, :minor, :minor, :explicit) |> maybe_major(keep, :explicit)
   end
 
   # Nothing is due, which is how most host entries under `gc: :auto` end. The
@@ -207,6 +249,192 @@ defmodule Lua.VM.GC do
 
   defp redact_frame(frame), do: frame
 
+  # A rough figure for one table, closure variable or userdata.
+  @kilobytes_per_object 0.25
+
+  @doc false
+  # What `collectgarbage("count")` answers: an estimate from the number of
+  # objects on the heap. Their contents and strings are not measured.
+  @spec estimate_kilobytes(State.t()) :: float()
+  def estimate_kilobytes(state), do: heap_size(state) * @kilobytes_per_object
+
+  @doc false
+  # What `collectgarbage("collect")` and `"step"` do. A library function has no
+  # roots, so this leaves the collection to the check the calling loop makes when
+  # the function returns. The script pays one instruction per object on the heap,
+  # and for the entries of its tables as it does for other work a library
+  # function does per element.
+  @spec request(State.t(), :major | :step) :: State.t()
+  def request(%State{} = state, mode) do
+    state = charge_request(state)
+    %{state | gc_at: 0, gc: %{state.gc | requested: mode}}
+  end
+
+  # Counting the entries takes a walk over the tables, so only under a budget.
+  defp charge_request(%State{max_instructions: :infinity} = state), do: state
+
+  defp charge_request(%State{tables: tables} = state) do
+    entries = :maps.fold(fn _id, table, acc -> acc + entry_count(table) end, 0, tables)
+    Limits.charge!(state, heap_size(state) * Limits.work_per_instruction() + entries)
+  end
+
+  defp entry_count(%Table{data: data, arr_n: arr_n}), do: map_size(data) + arr_n
+
+  @doc false
+  # A collection a callback asks for while a script runs. What the script and the
+  # library functions under it hold is older than `pin`, the callback's
+  # `next_id`, so every older object is kept.
+  @spec collect_in_callback(State.t(), non_neg_integer(), [term()], mode()) :: State.t()
+  def collect_in_callback(state, pin, keep, :minor) do
+    pass(state, [young_older(state, pin) | keep], :minor, :minor, :explicit)
+  end
+
+  def collect_in_callback(state, pin, keep, :major) do
+    pinned_major(state, pin, keep, :major, :explicit)
+  end
+
+  def collect_in_callback(%State{gc: gc, next_id: next_id} = state, pin, keep, :auto) do
+    state =
+      if major_threshold(gc) > 0 and next_id - max(gc.young_from, pin) >= gc.minor_after,
+        do: pass(state, [young_older(state, pin) | keep], :minor, :auto, :explicit),
+        else: state
+
+    if major_due?(state), do: pinned_major(state, pin, keep, :auto, :explicit), else: state
+  end
+
+  @doc false
+  # A collection from inside a running loop. `pin` is `next_id` as it was when the
+  # loop was entered: every older object is kept, because Elixir code outside the
+  # loop may refer to it. `roots` returns every value the loop and its frames
+  # hold, and is only called when there is a collection to do.
+  def step(%State{gc: %{requested: requested}} = state, pin, roots) when requested != nil and is_function(roots, 0) do
+    state =
+      case requested do
+        :major -> pinned_major(state, pin, roots.(), :major, :explicit)
+        :step -> collect_running(state, pin, roots.(), :explicit)
+      end
+
+    %{state | gc_at: state.next_id + state.gc.minor_after}
+  end
+
+  def step(%State{gc: gc, next_id: next_id} = state, pin, roots) when is_function(roots, 0) do
+    wait = max(gc.minor_after, gc.wait)
+
+    cond do
+      owed_major?(state, pin) ->
+        roots = roots.()
+        state = pinned_major(state, pin, roots, :auto, :automatic)
+        %{state | gc_at: next_id + max(gc.minor_after, root_size(roots, heap_size(state)))}
+
+      next_id - max(gc.young_from, pin) >= wait ->
+        state = collect_running(state, pin, roots.(), :automatic)
+        %{state | gc_at: next_id + max(gc.minor_after, state.gc.wait)}
+
+      # Too little was made in this loop for it to pay for a collection, so it
+      # asks again once that can have changed. Not sooner: finding `pin` costs
+      # as much as the calls are deep. A loop further out keeps its own,
+      # earlier, check, and may free what this one has to leave.
+      true ->
+        %{state | gc_at: max(gc.young_from, pin) + wait}
+    end
+  end
+
+  # Roots are values, or tuples and lists of them: a frame's registers, a
+  # function's extra arguments.
+  defp root_size([x | rest], n) when is_list(x), do: root_size(rest, root_size(x, n))
+  defp root_size([x | rest], n) when is_tuple(x), do: root_size(rest, n + tuple_size(x))
+  defp root_size([_ | rest], n), do: root_size(rest, n + 1)
+  defp root_size([], n), do: n
+
+  defp collect_running(%State{gc: %{major_at: 0, run_major_at: 0}} = state, pin, roots, trigger) do
+    pinned_major(state, pin, roots, :auto, trigger)
+  end
+
+  defp collect_running(state, pin, roots, trigger) do
+    young = young_older(state, pin)
+    older = length(young)
+    state = pass(state, [young | roots], :minor, :auto, trigger)
+
+    # The objects this loop may not free were read too, but that is not work the
+    # next one repeats.
+    state = update_in(state.gc.wait, &max(&1 - older, 0))
+
+    if major_due?(state), do: pinned_major(state, pin, roots, :auto, trigger), else: state
+  end
+
+  # A loop run from inside this one has collected everything it could, which left
+  # out what this loop made before it, and set the threshold for the next full
+  # collection counting that as well. So this loop collects without waiting for
+  # the threshold, once enough has been made since to pay for it.
+  defp owed_major?(%State{gc: gc, next_id: next_id} = state, pin) do
+    pin < gc.run_major_pin and next_id - gc.major_id >= max(gc.minor_after, div(heap_size(state), 2)) and
+      heap_size(state) >= gc.major_at
+  end
+
+  # A major collection while a script runs keeps everything older than `pin`,
+  # whether or not anything can reach it. So it must not put off the next full
+  # collection: `major_at` stays as the last full one left it, and the threshold
+  # this one works out, which counts what it was made to keep, only paces the
+  # collections of the run.
+  defp pinned_major(%State{gc: %{major_at: major_at}} = state, pin, roots, requested_mode, trigger) do
+    swept = pass(state, [older(state, pin) | roots], :major, requested_mode, trigger)
+
+    gc = %{
+      swept.gc
+      | major_at: major_at,
+        run_major_at: swept.gc.major_at,
+        run_major_pin: pin,
+        major_id: owed_since(state, pin, swept.next_id)
+    }
+
+    %{swept | gc: gc}
+  end
+
+  # What is owed counts from the last collection that reached this far out. One
+  # further in, or the same loop again, leaves the count running: otherwise a call
+  # that collects every time it is made would put off the loop around it forever.
+  defp owed_since(%State{gc: %{run_major_pin: last, major_id: since}}, pin, now) do
+    if last == 0 or pin < last, do: now, else: since
+  end
+
+  defp major_due?(state), do: heap_size(state) >= major_threshold(state.gc)
+
+  defp major_threshold(%{major_at: major_at, run_major_at: run_major_at}), do: max(major_at, run_major_at)
+
+  # The young objects made before the loop was entered.
+  defp young_older(%State{gc: %{young_from: young_from}}, pin) when pin <= young_from, do: []
+
+  defp young_older(%State{gc: %{young_from: young_from}} = state, pin) do
+    from = State.cell_floor(young_from)
+    upto = State.cell_floor(pin)
+
+    Enum.concat([
+      for(id <- numbered(state.tables, young_from, pin), do: {:tref, id}),
+      for(id <- numbered(state.userdata, young_from, pin), do: {:udref, id}),
+      for({id, _} <- state.upvalue_cells, id >= from, id < upto, do: {:upvalue_cell, id})
+    ])
+  end
+
+  # The ids of `map`, keyed by number, from `from` up to but not `upto`. A number
+  # may name another kind of object, or nothing by now, and a run of deleted
+  # cells leaves many that name nothing, so this walks whichever is shorter, the
+  # numbers or the map.
+  defp numbered(map, from, upto) when upto - from <= map_size(map) do
+    for id <- from..(upto - 1)//1, is_map_key(map, id), do: id
+  end
+
+  defp numbered(map, from, upto), do: for({id, _} <- map, id >= from, id < upto, do: id)
+
+  defp older(state, pin) do
+    upto = State.cell_floor(pin)
+
+    [
+      for({id, _} <- state.tables, id < pin, do: {:tref, id}),
+      for({id, _} <- state.upvalue_cells, id < upto, do: {:upvalue_cell, id}),
+      for({id, _} <- state.userdata, id < pin, do: {:udref, id})
+    ]
+  end
+
   # Inlined into the check `gc: :auto` makes at the end of every host entry.
   @compile {:inline, young_count: 1, heap_size: 1, maybe_major: 3}
   defp young_count(%State{gc: gc, next_id: next_id}), do: next_id - gc.young_from
@@ -227,13 +455,10 @@ defmodule Lua.VM.GC do
 
     old_cell_values = for {id, value} <- state.upvalue_cells, id < ctx.cells_from, do: value
 
-    {tables, cells, userdata, _funs} =
-      drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}, %{}})
+    {{tables, cells, userdata, _funs}, read} =
+      drain([minor_roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}, %{}}, 0)
 
-    # An id in this range may name a cell or userdata instead; dropping it from
-    # `tables` then does nothing.
-    dead_tables =
-      for id <- gc.young_from..(state.next_id - 1)//1, not is_map_key(tables, id), do: id
+    dead_tables = dead_tables(state, tables)
 
     dead_cells =
       for {id, _} <- state.upvalue_cells, id >= ctx.cells_from, not is_map_key(cells, id), do: id
@@ -246,12 +471,35 @@ defmodule Lua.VM.GC do
       | tables: Map.drop(state.tables, dead_tables),
         upvalue_cells: Map.drop(state.upvalue_cells, dead_cells),
         userdata: Map.drop(state.userdata, dead_userdata),
-        gc: %{gc | young_from: state.next_id, remembered: %{}}
+        gc: %{
+          gc
+          | young_from: state.next_id,
+            remembered: %{},
+            private_written: %{},
+            requested: nil,
+            # What the next one reads again, judged by what this one did.
+            wait: read + map_size(state.userdata)
+        }
     }
   end
 
+  # The young tables that were not marked. A number may name a cell, userdata or
+  # nothing by now, and a run of deleted cells leaves many that name nothing, so
+  # this walks whichever is shorter, the numbers or the tables. An id that names
+  # no table may be in the list; dropping it does nothing.
+  defp dead_tables(%State{tables: tables, next_id: next_id, gc: %{young_from: from}}, marked)
+       when next_id - from <= map_size(tables) do
+    for id <- from..(next_id - 1)//1, not is_map_key(marked, id), do: id
+  end
+
+  defp dead_tables(%State{tables: tables, gc: %{young_from: from}}, marked) do
+    for {id, _} <- tables, id >= from, not is_map_key(marked, id), do: id
+  end
+
   defp major(state, keep) do
-    {tables, cells, userdata, _funs} = drain([roots(state, keep)], context(state, 0), {%{}, %{}, %{}, %{}})
+    {{tables, cells, userdata, _funs}, _read} =
+      drain([roots(state, keep)], context(state, 0), {%{}, %{}, %{}, %{}}, 0)
+
     live = map_size(tables) + map_size(cells) + map_size(userdata)
 
     %{
@@ -259,7 +507,16 @@ defmodule Lua.VM.GC do
       | tables: tables,
         upvalue_cells: cells,
         userdata: userdata,
-        gc: %{state.gc | young_from: state.next_id, remembered: %{}, major_at: next_major_at(state.gc, live)}
+        gc: %{
+          state.gc
+          | young_from: state.next_id,
+            remembered: %{},
+            private_written: %{},
+            requested: nil,
+            major_at: next_major_at(state.gc, live),
+            run_major_at: 0,
+            run_major_pin: 0
+        }
     }
   end
 
@@ -275,13 +532,22 @@ defmodule Lua.VM.GC do
     }
   end
 
-  defp roots(state, keep) do
+  defp roots(state, keep), do: roots(state, state.private, keep)
+
+  # A private value put before the last collection refers only to objects that
+  # are old by now. Before the first one there is no such thing as old.
+  defp minor_roots(%{gc: %{young_from: 0}} = state, keep), do: roots(state, keep)
+
+  defp minor_roots(%{gc: %{private_written: written}, private: private} = state, keep),
+    do: roots(state, Map.take(private, Map.keys(written)), keep)
+
+  defp roots(state, private, keep) do
     [
       state.g_ref,
       Map.values(state.metatables),
       # Keys and values one by one: the map could pass for a struct, and an
       # entry for a tagged reference, by what its key happens to be.
-      :maps.fold(fn key, value, acc -> [key, value | acc] end, [], state.private),
+      :maps.fold(fn key, value, acc -> [key, value | acc] end, [], private),
       for({_register, id} <- state.open_upvalues, do: {:upvalue_cell, id}),
       keep
     ]
@@ -373,7 +639,7 @@ defmodule Lua.VM.GC do
   end
 
   defp reached(state, refs, hidden) do
-    {tables, cells, userdata, _funs} = drain([refs], context(state, 0), {hidden, %{}, %{}, %{}})
+    {{tables, cells, userdata, _funs}, _read} = drain([refs], context(state, 0), {hidden, %{}, %{}, %{}}, 0)
     {tables, cells, userdata}
   end
 
@@ -469,90 +735,104 @@ defmodule Lua.VM.GC do
 
   # Drain does not enter old objects (`id < young_from`). The remembered set and
   # the old-cell scan supply their young references.
-  defp drain([], _ctx, marks), do: marks
+  #
+  # `n` counts the list elements and map entries read: what a collection pays for
+  # beyond the objects it marks. A marked table's own are not counted, since it
+  # is not read again once it is old.
+  defp drain([], _ctx, marks, n), do: {marks, n}
 
-  defp drain([{:tref, id} | rest], ctx, {tables, cells, userdata, funs} = marks) do
+  defp drain([{:tref, id} | rest], ctx, {tables, cells, userdata, funs} = marks, n) do
     cond do
       id < ctx.young_from or is_map_key(tables, id) ->
-        drain(rest, ctx, marks)
+        drain(rest, ctx, marks, n)
 
       is_map_key(ctx.tables, id) ->
         table = Map.fetch!(ctx.tables, id)
-        drain(table_children(table, rest), ctx, {Map.put(tables, id, table), cells, userdata, funs})
+        drain(push_table(table, rest), ctx, {Map.put(tables, id, table), cells, userdata, funs}, n)
 
       true ->
-        drain(rest, ctx, marks)
+        drain(rest, ctx, marks, n)
     end
   end
 
-  defp drain([{:udref, id} | rest], ctx, {tables, cells, userdata, funs} = marks) do
-    if is_map_key(userdata, id) or not is_map_key(ctx.userdata, id) do
-      drain(rest, ctx, marks)
+  # A payload never changes, so an old one refers to nothing young.
+  defp drain([{:udref, id} | rest], ctx, {tables, cells, userdata, funs} = marks, n) do
+    if id < ctx.young_from or is_map_key(userdata, id) or not is_map_key(ctx.userdata, id) do
+      drain(rest, ctx, marks, n)
     else
       payload = Map.fetch!(ctx.userdata, id)
-      drain([payload | rest], ctx, {tables, cells, Map.put(userdata, id, payload), funs})
+      drain([payload | rest], ctx, {tables, cells, Map.put(userdata, id, payload), funs}, n)
     end
   end
 
-  defp drain([{tag, _proto, upvalues} | rest], ctx, marks) when tag in [:lua_closure, :compiled_closure] do
-    drain_cells(Tuple.to_list(upvalues), rest, ctx, marks)
+  defp drain([{tag, _proto, upvalues} | rest], ctx, marks, n) when tag in [:lua_closure, :compiled_closure] do
+    drain_cells(Tuple.to_list(upvalues), rest, ctx, marks, n)
   end
 
-  defp drain([{:upvalue_cell, id} | rest], ctx, marks), do: drain_cells([id], rest, ctx, marks)
+  defp drain([{:upvalue_cell, id} | rest], ctx, marks, n), do: drain_cells([id], rest, ctx, marks, n)
 
   # A function is entered once. Functions can share others without limit (each of
   # forty can hold the one below twice), so walking every path to one would not
   # finish. One is passed over only when another that captured the very same
   # terms has been entered: walking it would reach nothing new.
-  defp drain([fun | rest], ctx, {tables, cells, userdata, funs} = marks) when is_function(fun) do
+  defp drain([fun | rest], ctx, {tables, cells, userdata, funs} = marks, n) when is_function(fun) do
     case Function.info(fun, :env) do
       {:env, []} ->
-        drain(rest, ctx, marks)
+        drain(rest, ctx, marks, n)
 
       {:env, env} ->
         key = fun_key(fun, env)
         seen = Map.get(funs, key, [])
 
         if Enum.any?(seen, &same_terms?(&1, env)) do
-          drain(rest, ctx, marks)
+          drain(rest, ctx, marks, n)
         else
-          drain([env | rest], ctx, {tables, cells, userdata, Map.put(funs, key, [env | seen])})
+          drain([env | rest], ctx, {tables, cells, userdata, Map.put(funs, key, [env | seen])}, n)
         end
     end
   end
 
-  defp drain([%{__struct__: struct} | rest], ctx, marks) when struct in [Lua, State] do
-    drain(rest, ctx, marks)
+  defp drain([%{__struct__: struct} | rest], ctx, marks, n) when struct in [Lua, State] do
+    drain(rest, ctx, marks, n)
   end
 
-  defp drain([map | rest], ctx, marks) when is_map(map) do
-    drain(:maps.fold(fn k, v, acc -> [k, v | acc] end, rest, map), ctx, marks)
+  defp drain([map | rest], ctx, marks, n) when is_map(map) do
+    drain(push_entries(map, rest), ctx, marks, n + 2 * map_size(map))
   end
 
-  defp drain([[] | rest], ctx, marks), do: drain(rest, ctx, marks)
-  defp drain([[head | tail] | rest], ctx, marks), do: drain([head, tail | rest], ctx, marks)
+  defp drain([[] | rest], ctx, marks, n), do: drain(rest, ctx, marks, n)
+  defp drain([[head | tail] | rest], ctx, marks, n), do: drain([head, tail | rest], ctx, marks, n + 1)
 
-  defp drain([tuple | rest], ctx, marks) when is_tuple(tuple) do
-    drain([Tuple.to_list(tuple) | rest], ctx, marks)
+  defp drain([tuple | rest], ctx, marks, n) when is_tuple(tuple) do
+    drain([Tuple.to_list(tuple) | rest], ctx, marks, n)
   end
 
-  defp drain([_leaf | rest], ctx, marks), do: drain(rest, ctx, marks)
+  defp drain([_leaf | rest], ctx, marks, n), do: drain(rest, ctx, marks, n)
 
   # Marks the cells with these ids, then drains what they hold along with `rest`.
-  defp drain_cells([], rest, ctx, marks), do: drain(rest, ctx, marks)
+  defp drain_cells([], rest, ctx, marks, n), do: drain(rest, ctx, marks, n)
 
-  defp drain_cells([id | ids], rest, ctx, {tables, cells, userdata, funs} = marks) do
+  defp drain_cells([id | ids], rest, ctx, {tables, cells, userdata, funs} = marks, n) do
     cond do
       id < ctx.cells_from or is_map_key(cells, id) ->
-        drain_cells(ids, rest, ctx, marks)
+        drain_cells(ids, rest, ctx, marks, n)
 
       is_map_key(ctx.cells, id) ->
         value = Map.fetch!(ctx.cells, id)
-        drain_cells(ids, [value | rest], ctx, {tables, Map.put(cells, id, value), userdata, funs})
+        drain_cells(ids, [value | rest], ctx, {tables, Map.put(cells, id, value), userdata, funs}, n)
 
       true ->
-        drain_cells(ids, rest, ctx, marks)
+        drain_cells(ids, rest, ctx, marks, n)
     end
+  end
+
+  defp push_entries(map, rest), do: :maps.fold(fn k, v, acc -> [k, v | acc] end, rest, map)
+
+  # A marked table's values go straight onto the work list, uncounted.
+  defp push_table(%Table{arr: :undefined} = table, rest), do: push_entries(table.data, [table.metatable | rest])
+
+  defp push_table(%Table{arr: arr} = table, rest) do
+    push_entries(table.data, [table.metatable | :array.sparse_foldl(fn _i, v, acc -> [v | acc] end, rest, arr)])
   end
 
   # Where to look for a function already entered. A function cannot be a map key
