@@ -40,6 +40,13 @@ defmodule Lua.VM.GC do
   (`gc.run_major_at`) and leaves the threshold of the next full one, between
   calls, where the last full one put it.
 
+  That threshold counts what the loop was made to keep, which a loop further
+  out may be able to free. So a loop further out than the one that made the
+  last full collection (`gc.run_major_pin`) makes its own without waiting for
+  it, once half as much as the heap holds has been allocated since. For the
+  same reason a loop run from inside another never leaves the outer loop's
+  next check later than it was.
+
   ## Telemetry
 
   Every pass, minor or major, is one `[:lua, :gc]` span. A minor followed by
@@ -281,6 +288,11 @@ defmodule Lua.VM.GC do
 
   def step(%State{gc: gc, next_id: next_id} = state, pin, roots) when is_function(roots, 0) do
     cond do
+      owed_major?(state, pin) ->
+        roots = roots.()
+        state = pinned_major(state, pin, roots, :auto, :automatic)
+        %{state | gc_at: next_id + max(gc.minor_after, root_size(roots, heap_size(state)))}
+
       next_id - max(gc.young_from, pin) >= gc.minor_after ->
         roots = roots.()
 
@@ -334,6 +346,15 @@ defmodule Lua.VM.GC do
     if major_due?(state), do: pinned_major(state, pin, roots, :auto, trigger), else: state
   end
 
+  # A loop run from inside this one has collected everything it could, which left
+  # out what this loop made before it, and set the threshold for the next full
+  # collection counting that as well. So this loop collects without waiting for
+  # the threshold, once enough has been made since to pay for it.
+  defp owed_major?(%State{gc: gc, next_id: next_id} = state, pin) do
+    pin < gc.run_major_pin and next_id - gc.major_id >= max(gc.minor_after, div(heap_size(state), 2)) and
+      heap_size(state) >= gc.major_at
+  end
+
   # A major collection while a script runs keeps everything older than `pin`,
   # whether or not anything can reach it. So it must not put off the next full
   # collection: `major_at` stays as the last full one left it, and the threshold
@@ -341,7 +362,8 @@ defmodule Lua.VM.GC do
   # collections of the run.
   defp pinned_major(%State{gc: %{major_at: major_at}} = state, pin, roots, requested_mode, trigger) do
     swept = pass(state, [older(state, pin) | roots], :major, requested_mode, trigger)
-    %{swept | gc: %{swept.gc | major_at: major_at, run_major_at: swept.gc.major_at}}
+    gc = %{swept.gc | major_at: major_at, run_major_at: swept.gc.major_at, run_major_pin: pin, major_id: swept.next_id}
+    %{swept | gc: gc}
   end
 
   defp major_due?(state), do: heap_size(state) >= major_threshold(state.gc)
@@ -420,7 +442,8 @@ defmodule Lua.VM.GC do
             remembered: %{},
             requested: nil,
             major_at: next_major_at(state.gc, live),
-            run_major_at: 0
+            run_major_at: 0,
+            run_major_pin: 0
         }
     }
   end

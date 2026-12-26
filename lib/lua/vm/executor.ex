@@ -197,7 +197,7 @@ defmodule Lua.VM.Executor do
   end
 
   # `pin` is the id below which the new loop frees nothing.
-  defp enter_closure({:lua_closure, callee_proto, callee_upvalues}, args, state, pin) do
+  defp enter_closure({:lua_closure, callee_proto, callee_upvalues}, args, %{gc_at: gc_at} = state, pin) do
     callee_regs =
       Tuple.duplicate(nil, max(callee_proto.max_registers, callee_proto.param_count))
 
@@ -238,7 +238,7 @@ defmodule Lua.VM.Executor do
         )
 
       state = %{state | open_upvalues: saved_open_upvalues}
-      {results, state}
+      {results, keep_check_due(state, gc_at)}
     rescue
       # Backstop net: a raise site missed by the per-site annotations still
       # ferries out at least this frame's entry state, bounding the loss to
@@ -247,14 +247,22 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  defp enter_closure({:compiled_closure, callee_proto, callee_upvalues}, args, state, pin) do
+  defp enter_closure({:compiled_closure, callee_proto, callee_upvalues}, args, %{gc_at: gc_at} = state, pin) do
     # Compiled callees route through the dispatcher. The dispatcher manages
     # its own register file setup and vararg routing, and isolates open
     # upvalues by threading them as a dispatch-loop parameter seeded empty
     # at this boundary — `Dispatcher.execute/5` mirrors the semantics of
     # the clause above for the bytecode-encoded path.
-    Dispatcher.execute(callee_proto, args, callee_upvalues, state, pin)
+    {results, state} = Dispatcher.execute(callee_proto, args, callee_upvalues, state, pin)
+    {results, keep_check_due(state, gc_at)}
   end
+
+  # A loop run from inside another one moves the check on to where it will next
+  # collect, and it cannot free what the outer loop made. So the outer loop's
+  # check comes due no later than it did before.
+  @compile {:inline, keep_check_due: 2}
+  defp keep_check_due(%{gc_at: at} = state, outer_at) when at <= outer_at, do: state
+  defp keep_check_due(state, outer_at), do: %{state | gc_at: outer_at}
 
   # No release on raise: the trapping pcall restores `call_depth` from its entry state.
   defp charge_and_call(
@@ -1327,6 +1335,7 @@ defmodule Lua.VM.Executor do
     first_result = List.first(results)
 
     if first_result == nil do
+      state = gc(state, regs, upvalues, proto, frames)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       regs = put_elem(regs, base + 2, first_result)
@@ -1340,6 +1349,7 @@ defmodule Lua.VM.Executor do
 
       first_var_reg = List.first(var_regs)
       state = close_open_upvalues_at_or_above(state, first_var_reg)
+      state = gc(state, regs, upvalues, proto, frames)
 
       loop_exit_cont = [{:loop_exit, rest} | cont]
       body_done = {:cps_generic_for, base, var_regs, body, rest, cont}
@@ -1493,7 +1503,9 @@ defmodule Lua.VM.Executor do
             instruction_count: instruction_count
         }
 
+        gc_at = state.gc_at
         {results, state} = Dispatcher.execute(callee_proto, args, callee_upvalues, state)
+        state = keep_check_due(state, gc_at)
         instruction_count = state.instruction_count
         state = %{state | call_stack: tl(state.call_stack), call_depth: state.call_depth - 1}
 
@@ -3081,6 +3093,7 @@ defmodule Lua.VM.Executor do
 
     regs = put_elem(regs, base + 1, obj)
     regs = put_elem(regs, base, func)
+    state = gc(state, regs, upvalues, proto, frames)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 

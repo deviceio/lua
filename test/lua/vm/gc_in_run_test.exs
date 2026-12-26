@@ -457,6 +457,56 @@ defmodule Lua.VM.GCInRunTest do
     end
   end
 
+  describe "what a loop made before a loop inside it collected" do
+    # The inner loop keeps what is older than it, so only the outer one can free
+    # what a call leaves behind.
+    @work "local function work() for j = 1, 1500 do local t = {} end end"
+
+    @nestings [
+      {"pcall", "#{@work} local function main() for i = 1, 1000 do pcall(work) end return live() end return main()"},
+      {"a plain call", "#{@work} local function main() for i = 1, 1000 do work() end return live() end return main()"},
+      {"string.gsub",
+       "#{@work} local function main() for i = 1, 1000 do string.gsub('a', 'a', work) end return live() end return main()"},
+      {"pcall inside pcall",
+       "#{@work} local function mid() pcall(work) end local function main() for i = 1, 1000 do pcall(mid) end return live() end return main()"}
+    ]
+
+    for engine <- [:compiled, :interpreted], {name, source} <- @nestings do
+      test "#{engine}: does not build up: #{name}" do
+        source = chunk(unquote(source), unquote(engine))
+
+        assert {[live], _lua} = Lua.eval!(with_live(Lua.new(gc: :auto)), source)
+        assert live < 5_000
+      end
+    end
+  end
+
+  describe "after a method lookup or an iterator call that allocates" do
+    @allocating """
+    local function alloc() local t = {} end
+    local function method() return 1 end
+    local p = setmetatable({}, {__index = function() alloc() return method end})
+    local g = setmetatable({}, {__call = function() alloc() end})
+    local once = setmetatable({}, {__call = function() alloc() return true end})
+    """
+
+    @loops [
+      {"a method", "p:m()"},
+      {"an iterator that ends at once", "for a in g do end"},
+      {"an iterator left by break", "for a in once do break end"}
+    ]
+
+    for engine <- [:compiled, :interpreted], {name, body} <- @loops do
+      test "#{engine}: the loop looks at collecting: #{name}" do
+        source =
+          "#{@allocating} local function main() for i = 1, 20000 do #{unquote(body)} end return live() end return main()"
+
+        assert {[live], _lua} = Lua.eval!(with_live(Lua.new(gc: :auto)), chunk(source, unquote(engine)))
+        assert live < 5_000
+      end
+    end
+  end
+
   describe "how often a loop collects" do
     # Work that is not in the heap still has to be paid for by allocations, or a
     # collection costs far more than what made it due.
