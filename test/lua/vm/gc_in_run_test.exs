@@ -481,6 +481,41 @@ defmodule Lua.VM.GCInRunTest do
     end
   end
 
+  describe "what a loop made before a chunk its callback ran" do
+    test "does not build up" do
+      chunk = "for j = 1, 1500 do local t = {} end"
+
+      lua =
+        [gc: :auto]
+        |> Lua.new()
+        |> with_live()
+        |> Lua.set!([:again], fn _args, lua ->
+          {_, lua} = Lua.eval!(lua, chunk)
+          {[], lua}
+        end)
+
+      source = "local function main() for i = 1, 500 do again() end return live() end return main()"
+
+      assert {[live], _lua} = Lua.eval!(lua, source)
+      assert live < 5_000
+    end
+  end
+
+  describe "a step the host asks for" do
+    test "makes the full collection that is due" do
+      lua = Lua.new(gc: :auto, gc_minor_after: 1_000_000)
+      {_, lua} = Lua.eval!(lua, "old = {} for i = 1, 200 do old[i] = {} end")
+      lua = Lua.gc(lua, mode: :minor)
+      {_, lua} = Lua.eval!(lua, "old = nil")
+      lua = %{lua | state: %{lua.state | gc: %{lua.state.gc | major_at: 1}}}
+      before = map_size(lua.state.tables)
+
+      {_, lua} = Lua.call_function!(lua, [:collectgarbage], ["step"])
+
+      assert map_size(lua.state.tables) <= before - 200
+    end
+  end
+
   describe "after a method lookup or an iterator call that allocates" do
     @allocating """
     local function alloc() local t = {} end

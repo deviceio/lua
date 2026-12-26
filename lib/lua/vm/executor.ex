@@ -98,10 +98,13 @@ defmodule Lua.VM.Executor do
     try do
       state = %{state | open_upvalues: %{}}
 
+      gc_at = state.gc_at
+
       {results, regs, state} =
         do_execute(instructions, registers, upvalues, proto, state, [], state.next_id, 0, state.instruction_count)
 
-      {results, regs, %{state | open_upvalues: saved_open_upvalues}}
+      # Also reached by a callback that runs a chunk, from inside another loop.
+      {results, regs, keep_check_due(%{state | open_upvalues: saved_open_upvalues}, gc_at)}
     rescue
       # Backstop net: any raise site missed by the per-site annotations
       # still ferries out at least this frame's entry state, bounding the

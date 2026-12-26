@@ -120,9 +120,13 @@ defmodule Lua.VM.GC do
   end
 
   # A script asked for a collection and its evaluation ended before one ran.
-  def collect(%State{gc: %{requested: requested}} = state, keep, :auto, _trigger) when requested != nil do
-    mode = if requested == :major, do: :major, else: :minor
-    pass(state, keep, mode, mode, :explicit)
+  def collect(%State{gc: %{requested: :major}} = state, keep, :auto, _trigger) do
+    pass(state, keep, :major, :major, :explicit)
+  end
+
+  # A step still makes the full collection that is due, as it does in a loop.
+  def collect(%State{gc: %{requested: :step}} = state, keep, :auto, _trigger) do
+    state |> pass(keep, :minor, :minor, :explicit) |> maybe_major(keep, :explicit)
   end
 
   # Nothing is due, which is how most host entries under `gc: :auto` end. The
