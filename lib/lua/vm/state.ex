@@ -3,11 +3,12 @@ defmodule Lua.VM.State do
   Runtime state for the Lua VM.
   """
 
-  import Bitwise
-
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.Table
+
+  @typedoc "A closure variable's id. See `cell_id/1`."
+  @type cell_id :: {non_neg_integer(), reference()}
 
   # Instructions between clock reads while a deadline is set. `Lua.VM.Dispatcher`
   # repeats the number to avoid a compile-time dependency on this module.
@@ -157,7 +158,7 @@ defmodule Lua.VM.State do
           running: boolean(),
           callback_mark: reference() | nil,
           metatables: map(),
-          upvalue_cells: %{optional(non_neg_integer()) => term()},
+          upvalue_cells: %{optional(cell_id()) => term()},
           tables: %{optional(non_neg_integer()) => Table.t()},
           userdata: %{optional(non_neg_integer()) => term()},
           next_id: non_neg_integer(),
@@ -579,7 +580,7 @@ defmodule Lua.VM.State do
 
   The only way to drop a cell outside `Lua.VM.GC`.
   """
-  @spec delete_cell(t(), non_neg_integer()) :: t()
+  @spec delete_cell(t(), cell_id()) :: t()
   def delete_cell(%__MODULE__{upvalue_cells: cells} = state, id) do
     %{state | upvalue_cells: Map.delete(cells, id)}
   end
@@ -589,9 +590,9 @@ defmodule Lua.VM.State do
 
   A closure holds the ids of its cells in its upvalue tuple. Anything else that
   holds one, such as a native function's environment, must hold it as
-  `{:upvalue_cell, id}`: `Lua.VM.GC` cannot tell a bare integer from a number.
+  `{:upvalue_cell, id}`: `Lua.VM.GC` does not follow a bare id.
   """
-  @spec alloc_cell(t(), term()) :: {non_neg_integer(), t()}
+  @spec alloc_cell(t(), term()) :: {cell_id(), t()}
   def alloc_cell(%__MODULE__{next_id: next_id, upvalue_cells: cells} = state, value) do
     id = cell_id(next_id)
     {id, %{state | upvalue_cells: Map.put(cells, id, value), next_id: next_id + 1}}
@@ -600,17 +601,17 @@ defmodule Lua.VM.State do
   @doc """
   The id of the cell made when the state's counter reads `number`.
 
-  The number says how old the cell is. The low bits come from the node, so two
-  states that count alike do not name their cells alike: a function used on a
-  state that did not make it finds nothing, instead of another function's
-  variable.
+  The number says how old the cell is, and no other cell of the state has it.
+  The reference is unique across states, nodes and restarts, so a function used
+  on a state that did not make it finds nothing, instead of another function's
+  variable. Ids order by age: an integer sorts before a reference.
   """
-  @spec cell_id(non_neg_integer()) :: non_neg_integer()
-  def cell_id(number), do: number <<< 28 ||| (:erlang.unique_integer([:positive]) &&& 0xFFFFFFF)
+  @spec cell_id(non_neg_integer()) :: cell_id()
+  def cell_id(number), do: {number, make_ref()}
 
-  @doc "The smallest id a cell numbered `number` or later can have."
-  @spec cell_floor(non_neg_integer()) :: non_neg_integer()
-  def cell_floor(number), do: number <<< 28
+  @doc "Sorts after every cell numbered below `number`, and before all the others."
+  @spec cell_floor(non_neg_integer()) :: {non_neg_integer(), 0}
+  def cell_floor(number), do: {number, 0}
 
   @doc """
   Allocates userdata and returns a reference.
