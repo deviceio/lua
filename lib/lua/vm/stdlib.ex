@@ -543,7 +543,9 @@ defmodule Lua.VM.Stdlib do
   # if the reader ever returns a non-string non-nil value, mirroring the
   # behavior of Lua 5.3's reference implementation.
   defp load_from_reader(reader, env, state) do
-    case collect_reader_chunks(reader, state, [], 0) do
+    # Only strings come out of the reader, so what one call leaves behind the
+    # next may free.
+    case collect_reader_chunks(reader, state.next_id, state, [], 0) do
       {:ok, source, state} ->
         compile_loaded_chunk(source, env, state)
 
@@ -558,8 +560,8 @@ defmodule Lua.VM.Stdlib do
   defp load_env_arg([_chunkname, _mode, env | _], _state) when env != nil, do: env
   defp load_env_arg(_rest, state), do: State.g_ref(state)
 
-  defp collect_reader_chunks(reader, state, acc, size) do
-    {results, state} = Executor.call_function(reader, [], state)
+  defp collect_reader_chunks(reader, floor, state, acc, size) do
+    {results, state} = Executor.call_callback(reader, [], state, floor)
 
     case results do
       [] ->
@@ -580,7 +582,7 @@ defmodule Lua.VM.Stdlib do
         # syntax error, so we surface it as a catchable runtime error
         # (caught by `pcall`) instead of a quiet load failure.
         Limits.check_string_size!(size + byte_size(piece), state.max_string_bytes)
-        collect_reader_chunks(reader, state, [piece | acc], size + byte_size(piece))
+        collect_reader_chunks(reader, floor, state, [piece | acc], size + byte_size(piece))
 
       [bad | _] ->
         {:error, "reader function must return a string (got #{Value.type_name(bad)})", state}

@@ -44,8 +44,10 @@ defmodule Lua do
   # which does not collect can tell from this small struct and skip the look into
   # the VM state on every call. Whatever puts a state in a new `%Lua{}` sets it.
   # `measured` is set on the `%Lua{}` a callback is handed: what was found when
-  # the callback itself was measured, for measuring what it wraps.
-  defstruct [:state, debug: false, gc_auto?: false, measured: nil]
+  # the callback itself was measured, for measuring what it wraps. So is
+  # `floor`, `state.next_id` as the callback was called: every object the running
+  # script and the library functions under it hold is older.
+  defstruct [:state, debug: false, gc_auto?: false, measured: nil, floor: nil]
 
   @default_sandbox [
     [:io, :stdin],
@@ -1996,7 +1998,13 @@ defmodule Lua do
       raise ArgumentError, ":mode must be :auto, :minor or :major, got: #{inspect(mode)}"
     end
 
-    %{lua | state: GC.collect(state, keep, mode)}
+    case lua do
+      %{state: %State{running: true}, floor: floor} when is_integer(floor) ->
+        %{lua | state: GC.collect_in_callback(state, floor, keep, mode)}
+
+      _ ->
+        %{lua | state: GC.collect(state, keep, mode)}
+    end
   end
 
   # Note: These functions are called from load_api and always go through set!/3's
@@ -2134,7 +2142,12 @@ defmodule Lua do
          # Marks the state this call hands out, and so every state made from it,
          # for `ProtectedCall.leave_callback/3`.
          callback_mark = make_ref()
-         lua = %{wrap(%{state | callback_mark: callback_mark}) | measured: FunctionSize.hint(func, size)}
+
+         lua = %{
+           wrap(%{state | callback_mark: callback_mark})
+           | measured: FunctionSize.hint(func, size),
+             floor: state.next_id
+         }
 
          try do
            case func.(args, lua) do

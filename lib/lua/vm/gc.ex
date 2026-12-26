@@ -206,6 +206,30 @@ defmodule Lua.VM.GC do
   defp redact_frame(frame), do: frame
 
   @doc false
+  # A collection a callback asks for while a script runs. What the script and the
+  # library functions under it hold is older than `pin`, the callback's
+  # `next_id`, so every older object is kept.
+  @spec collect_in_callback(State.t(), non_neg_integer(), [term()], mode()) :: State.t()
+  def collect_in_callback(state, pin, keep, :minor) do
+    pass(state, [young_older(state, pin) | keep], :minor, :minor, :explicit)
+  end
+
+  def collect_in_callback(state, pin, keep, :major) do
+    pass(state, [older(state, pin) | keep], :major, :major, :explicit)
+  end
+
+  def collect_in_callback(%State{gc: gc, next_id: next_id} = state, pin, keep, :auto) do
+    state =
+      if gc.major_at > 0 and next_id - max(gc.young_from, pin) >= gc.minor_after,
+        do: pass(state, [young_older(state, pin) | keep], :minor, :auto, :explicit),
+        else: state
+
+    if heap_size(state) >= state.gc.major_at,
+      do: pass(state, [older(state, pin) | keep], :major, :auto, :explicit),
+      else: state
+  end
+
+  @doc false
   # A collection from inside a running loop. `pin` is `next_id` as it was when the
   # loop was entered: every older object is kept, because Elixir code outside the
   # loop may refer to it. `roots` returns every value the loop and its frames
@@ -218,7 +242,10 @@ defmodule Lua.VM.GC do
         # What the next collection cannot avoid, judged by this one. Waiting at
         # least as many allocations before it bounds the cost of each, whatever
         # the size of the heap.
-        work = map_size(state.upvalue_cells) + map_size(state.userdata) + remembered_size(state) + length(roots)
+        work =
+          map_size(state.upvalue_cells) + map_size(state.userdata) + map_size(state.private) +
+            remembered_size(state) + root_size(roots, 0)
+
         state = collect_running(state, pin, roots)
         %{state | gc_at: next_id + max(gc.minor_after, work)}
 
@@ -231,6 +258,13 @@ defmodule Lua.VM.GC do
         state
     end
   end
+
+  # Roots are values, or tuples and lists of them: a frame's registers, a
+  # function's extra arguments.
+  defp root_size([x | rest], n) when is_list(x), do: root_size(rest, root_size(x, n))
+  defp root_size([x | rest], n) when is_tuple(x), do: root_size(rest, n + tuple_size(x))
+  defp root_size([_ | rest], n), do: root_size(rest, n + 1)
+  defp root_size([], n), do: n
 
   # A collection scans every entry of every table written since the last one, so
   # a loop filling one large table pays for all of it each time.

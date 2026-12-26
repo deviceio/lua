@@ -1,8 +1,8 @@
 defmodule Lua.VM.GCTest do
   @moduledoc """
   Pins `Lua.gc/2`: what each mode frees and keeps, that the write barrier
-  covers every VM write path, how `:auto` paces itself, and that collection
-  is refused while Lua code is running.
+  covers every VM write path, how `:auto` paces itself, and what collecting
+  from inside a callback frees.
   """
 
   use ExUnit.Case, async: true
@@ -569,22 +569,9 @@ defmodule Lua.VM.GCTest do
     assert_raise ArgumentError, ~r/:keep must be a list/, fn -> Lua.gc(lua, keep: t) end
   end
 
-  describe "refuses to run while Lua frames are active" do
-    # A script sees only the generic text of a host exception, and a collection that
-    # wrongly runs can make the script fail for another reason. So the callback reports
-    # what it was told.
+  describe "from inside a callback" do
     setup do
-      test_pid = self()
-
-      collect = fn _args, lua ->
-        try do
-          {[], Lua.gc(lua, mode: :major)}
-        rescue
-          error in ArgumentError ->
-            send(test_pid, {:refused, Exception.message(error)})
-            reraise error, __STACKTRACE__
-        end
-      end
+      collect = fn _args, lua -> {[], Lua.gc(lua, mode: :major)} end
 
       {_, lua} =
         Lua.new()
@@ -594,45 +581,65 @@ defmodule Lua.VM.GCTest do
       [lua: lua]
     end
 
-    defp assert_refused do
-      assert_received {:refused, message}
-      assert message =~ "must not be called while Lua code is running"
+    test "keeps what the main chunk holds", %{lua: lua} do
+      assert {[42], _} = Lua.eval!(lua, "local t = {v = 42} collect() return t.v")
     end
 
-    test "from a callback in the main chunk", %{lua: lua} do
-      assert_raise Lua.RuntimeException, ~r/must not be called while Lua code is running/, fn ->
-        Lua.eval!(lua, "local t = {v = 42} collect() return t.v")
-      end
+    test "keeps what the functions under it hold", %{lua: lua} do
+      assert {[true, 42, 1], _} =
+               Lua.eval!(lua, "local t = {v = 1} local ok, v = pcall(f) return ok, v, t.v")
 
-      assert_refused()
+      assert {:ok, [42], _} = Lua.call_function(lua, [:f], [])
     end
 
-    test "from a callback inside a pcall'd function", %{lua: lua} do
-      assert {[false, "error in host function"], _} =
-               Lua.eval!(lua, "local t = {v = 42} return pcall(function() collect() end)")
-
-      assert_refused()
-    end
-
-    test "from a callback reached through call_function", %{lua: lua} do
-      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:f], [])
-      assert_refused()
-    end
-
-    test "from a callback that call_function calls directly", %{lua: lua} do
-      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:collect], [])
-      assert_refused()
+    test "can be called by call_function directly", %{lua: lua} do
+      assert {:ok, [], _} = Lua.call_function(lua, [:collect], [])
     end
 
     # Every function compiled from source runs in the dispatcher, so the interpreted
     # kind has to be made from a compiled one.
-    test "from a callback reached through an interpreted function", %{lua: lua} do
+    test "keeps what an interpreted function holds", %{lua: lua} do
       {:compiled_closure, proto, upvalues} = State.get_global(lua.state, "f")
       assert proto.instructions != []
       lua = %{lua | state: State.set_global(lua.state, "f", {:lua_closure, proto, upvalues})}
 
-      assert {:error, %Lua.RuntimeException{}, _} = Lua.call_function(lua, [:f], [])
-      assert_refused()
+      assert {:ok, [42], _} = Lua.call_function(lua, [:f], [])
+    end
+
+    for mode <- [:auto, :minor, :major] do
+      test "frees what the callback made and no longer wants (#{mode})" do
+        test_pid = self()
+
+        work = fn _args, lua ->
+          {dropped, lua} = Lua.encode!(lua, %{"v" => 1})
+          {kept, lua} = Lua.encode!(lua, %{"v" => 2})
+          lua = Lua.gc(lua, mode: unquote(mode), keep: [kept])
+          send(test_pid, {:after, lua.state, dropped, kept})
+          {[kept], lua}
+        end
+
+        lua = Lua.set!(Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100), [:work], work)
+
+        assert {[2], _} = Lua.eval!(lua, "local t = {} return work().v")
+
+        assert_received {:after, state, {:tref, dropped}, {:tref, kept}}
+        refute Map.has_key?(state.tables, dropped)
+        assert Map.has_key?(state.tables, kept)
+      end
+    end
+
+    test "keeps the results of the callback that called into this one" do
+      outer = fn [function], lua ->
+        {mine, lua} = Lua.encode!(lua, %{"v" => 7})
+        {_, lua} = Lua.call_function!(lua, function, [])
+        {[mine], lua}
+      end
+
+      inner = fn _args, lua -> {[], Lua.gc(lua, mode: :major)} end
+
+      lua = Lua.new() |> Lua.set!([:outer], outer) |> Lua.set!([:inner], inner)
+
+      assert {[7], _} = Lua.eval!(lua, "return outer(function() inner() end).v")
     end
   end
 

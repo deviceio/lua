@@ -115,6 +115,9 @@ defmodule Lua.VM.GCAutoTest do
     test "after call_function/3 and call_function!/3" do
       lua = eval(eager(), "function churn() #{@garbage} end")
       before = tables(lua)
+      # No collection while the function runs, so what goes is what the entry
+      # point's own collection took.
+      lua = %{lua | state: %{lua.state | gc_at: :infinity}}
 
       assert {:ok, [], after_call} = Lua.call_function(lua, :churn, [])
       assert tables(after_call) == before
