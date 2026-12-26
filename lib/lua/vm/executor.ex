@@ -20,6 +20,7 @@ defmodule Lua.VM.Executor do
   import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.Dispatcher
+  alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
@@ -98,7 +99,7 @@ defmodule Lua.VM.Executor do
       state = %{state | open_upvalues: %{}}
 
       {results, regs, state} =
-        do_execute(instructions, registers, upvalues, proto, state, [], [], 0, state.instruction_count)
+        do_execute(instructions, registers, upvalues, proto, state, [], state.next_id, 0, state.instruction_count)
 
       {results, regs, %{state | open_upvalues: saved_open_upvalues}}
     rescue
@@ -187,7 +188,7 @@ defmodule Lua.VM.Executor do
           callee_proto,
           state,
           [],
-          [],
+          state.next_id,
           0,
           state.instruction_count
         )
@@ -885,6 +886,7 @@ defmodule Lua.VM.Executor do
         first_result = List.first(results)
 
         if first_result == nil do
+          state = gc(state, regs, upvalues, proto, frames)
           do_execute(rest, regs, upvalues, proto, state, outer_cont, frames, line, instruction_count)
         else
           {state, instruction_count} = tick(state, instruction_count)
@@ -897,6 +899,7 @@ defmodule Lua.VM.Executor do
 
           first_var_reg = List.first(var_regs)
           state = close_open_upvalues_at_or_above(state, first_var_reg)
+          state = gc(state, regs, upvalues, proto, frames)
 
           loop_exit_cont = [{:loop_exit, rest} | outer_cont]
           body_done = {:cps_generic_for, base, var_regs, body, rest, outer_cont}
@@ -906,7 +909,7 @@ defmodule Lua.VM.Executor do
       # Continuation stack exhausted — check frames for pending function return
       [] ->
         case frames do
-          [] ->
+          pin when is_integer(pin) ->
             {[], regs, finish_instructions(state, instruction_count)}
 
           [frame | rest_frames] ->
@@ -1374,6 +1377,7 @@ defmodule Lua.VM.Executor do
       end
 
     regs = put_elem(regs, dest, closure)
+    state = gc(state, regs, upvalues, proto, frames)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
@@ -1679,7 +1683,7 @@ defmodule Lua.VM.Executor do
     varargs = Map.get(proto, :varargs, [])
 
     case frames do
-      [] -> {varargs, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {varargs, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(varargs, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -1701,7 +1705,7 @@ defmodule Lua.VM.Executor do
     results = if total > 0, do: for(i <- 0..(total - 1), do: elem(regs, base + i)), else: []
 
     case frames do
-      [] -> {results, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -1715,7 +1719,7 @@ defmodule Lua.VM.Executor do
     results = [elem(regs, base)]
 
     case frames do
-      [] -> {results, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -1746,7 +1750,7 @@ defmodule Lua.VM.Executor do
       end
 
     case frames do
-      [] -> {results, regs, finish_instructions(state, instruction_count)}
+      pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
       [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
     end
   end
@@ -2695,6 +2699,7 @@ defmodule Lua.VM.Executor do
        ) do
     {tref, state} = State.alloc_table(state)
     regs = put_elem(regs, dest, tref)
+    state = gc(state, regs, upvalues, proto, frames)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
@@ -3156,7 +3161,7 @@ defmodule Lua.VM.Executor do
       -1 ->
         # Return-position call (return f()): pass results to the caller's caller
         case rest_frames do
-          [] ->
+          pin when is_integer(pin) ->
             {results, caller_regs, finish_instructions(state, instruction_count)}
 
           [outer_frame | outer_rest_frames] ->
@@ -3245,6 +3250,34 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  # ── Collection while running ────────────────────────────────────────────
+  #
+  # Called after whatever may have allocated, once the result is in a register.
+  @compile {:inline, gc: 5}
+  defp gc(%{next_id: next_id, gc: %{at: at}} = state, regs, upvalues, proto, frames) when next_id >= at do
+    {pin, roots} = frame_roots(frames, [roots(regs, upvalues, proto, state.open_upvalues)])
+    GC.step(state, pin, roots)
+  end
+
+  defp gc(state, _regs, _upvalues, _proto, _frames), do: state
+
+  # The top-level chunk has no upvalues and passes `[]`.
+  defp cells_root(upvalues) when is_tuple(upvalues), do: {:lua_closure, nil, upvalues}
+  defp cells_root([]), do: []
+
+  defp frame_roots([frame | rest], acc) do
+    %{regs: regs, upvalues: upvalues, proto: proto, open_upvalues: open} = frame
+    frame_roots(rest, [roots(regs, upvalues, proto, open) | acc])
+  end
+
+  defp frame_roots(pin, acc) when is_integer(pin), do: {pin, acc}
+
+  # The upvalues are wrapped as a closure so that tracing reads them as cells.
+  defp roots(regs, upvalues, proto, open) do
+    cells = for({_reg, id} <- open, do: {:upvalue_cell, id})
+    [regs, cells_root(upvalues), Map.get(proto, :varargs, []), cells]
+  end
+
   # ── continue_after_call — place results for native/metamethod calls ─────────
 
   defp continue_after_call(
@@ -3265,7 +3298,7 @@ defmodule Lua.VM.Executor do
       -1 ->
         # Results from this native call become the return from the current function
         case frames do
-          [] -> {results, regs, finish_instructions(state, instruction_count)}
+          pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
           [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)
         end
 
@@ -3276,9 +3309,11 @@ defmodule Lua.VM.Executor do
         regs = write_many_to_regs(regs, base, results_list, count)
 
         state = %{state | multi_return_count: count}
+        state = gc(state, regs, upvalues, proto, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       0 ->
+        state = gc(state, regs, upvalues, proto, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       1 ->
@@ -3291,6 +3326,7 @@ defmodule Lua.VM.Executor do
 
         regs = ensure_regs_capacity(regs, base + 1)
         regs = :erlang.setelement(base + 1, regs, first)
+        state = gc(state, regs, upvalues, proto, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       n when n > 0 ->
@@ -3298,6 +3334,7 @@ defmodule Lua.VM.Executor do
         regs = ensure_regs_capacity(regs, base + n)
         regs = write_list_to_regs_n(regs, base, results_list, n)
 
+        state = gc(state, regs, upvalues, proto, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end

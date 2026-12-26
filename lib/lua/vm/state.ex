@@ -92,6 +92,9 @@ defmodule Lua.VM.State do
             # and `remembered`.
             gc: %{
               young_from: 0,
+              # The id that makes a running loop look at collecting. `:infinity`,
+              # which no id reaches, when collection is not automatic.
+              at: :infinity,
               remembered: %{},
               auto?: false,
               minor_after: 1_000,
@@ -146,6 +149,7 @@ defmodule Lua.VM.State do
           g_ref: nil | {:tref, non_neg_integer()},
           gc: %{
             young_from: non_neg_integer(),
+            at: non_neg_integer() | :infinity,
             remembered: %{optional(non_neg_integer()) => true},
             auto?: boolean(),
             minor_after: pos_integer(),

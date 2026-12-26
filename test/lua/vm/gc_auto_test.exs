@@ -123,7 +123,7 @@ defmodule Lua.VM.GCAutoTest do
       assert tables(after_bang) == before
     end
 
-    test "not while a callback has Lua running, including through nested calls" do
+    test "inside a callback it keeps what the outer script holds, through nested calls" do
       parent = self()
 
       lua =
@@ -146,16 +146,15 @@ defmodule Lua.VM.GCAutoTest do
         end)
 
       assert_received {:inside, inside}
-      assert tables(inside) > tables(lua) + 100
+      assert tables(inside) >= tables(lua) + 51
       assert Enum.all?(events, fn {_, _, metadata} -> metadata.trigger == :automatic end)
-      assert Enum.count(events, &match?({:start, _, %{mode: :minor}}, &1)) == 1
     end
 
     @tag :tmp_dir
-    test "not when require re-enters the VM", %{tmp_dir: dir} do
+    test "a collection inside require keeps what the outer script holds", %{tmp_dir: dir} do
       File.write!(Path.join(dir, "churn.lua"), "#{@garbage} return { made = true }")
 
-      # a major pause this long leaves one pass for each collection
+      # a major pause this long leaves only minor collections
       lua = Lua.new(sandboxed: [], gc: :auto, gc_minor_after: 1, gc_major_pause: 100_000)
       lua = Lua.set_lua_paths(lua, Path.join(dir, "?.lua"))
 
@@ -169,7 +168,7 @@ defmodule Lua.VM.GCAutoTest do
         end)
 
       assert results == [2, true]
-      assert [:start, :stop] == Enum.map(events, &elem(&1, 0))
+      assert Enum.all?(events, fn {_, _, metadata} -> metadata.trigger == :automatic end)
       assert tables(eval(lua, "x = 1")) <= tables(lua)
     end
 
@@ -302,7 +301,7 @@ defmodule Lua.VM.GCAutoTest do
   end
 
   describe "states the host keeps" do
-    test "one captured inside a callback is never collected" do
+    test "one captured inside a callback keeps everything it held" do
       parent = self()
 
       lua =
@@ -314,10 +313,9 @@ defmodule Lua.VM.GCAutoTest do
       eval(lua, "local held = {} capture()")
       assert_received {:captured, captured}
 
-      {later, events} = GCEvents.capture(fn -> captured |> eval(@garbage) |> eval(@garbage) end)
+      later = captured |> eval(@garbage) |> eval(@garbage)
 
-      assert events == []
-      assert tables(later) == tables(captured) + 200
+      assert Map.keys(captured.state.tables) -- Map.keys(later.state.tables) == []
     end
 
     test "an older copy still holds what it held" do

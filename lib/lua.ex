@@ -465,7 +465,13 @@ defmodule Lua do
         max_decode_nodes: max_decode_nodes,
         max_shared_function_words: max_shared_function_words,
         max_function_terms: max_function_terms,
-        gc: %{lua.state.gc | auto?: gc_auto?, minor_after: gc_minor_after, major_pause: gc_major_pause}
+        gc: %{
+          lua.state.gc
+          | auto?: gc_auto?,
+            at: if(gc_auto?, do: 0, else: :infinity),
+            minor_after: gc_minor_after,
+            major_pause: gc_major_pause
+        }
     }
 
     %{lua | debug: debug, gc_auto?: gc_auto?, state: if(gc_auto?, do: GC.start_pacing(state), else: state)}

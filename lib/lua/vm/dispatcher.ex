@@ -22,6 +22,7 @@ defmodule Lua.VM.Dispatcher do
 
   alias Lua.Compiler.Prototype
   alias Lua.VM.Executor
+  alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Numeric
   alias Lua.VM.RuntimeError
@@ -198,7 +199,7 @@ defmodule Lua.VM.Dispatcher do
           proto,
           state,
           [],
-          [],
+          state.next_id,
           state.instruction_count,
           state.call_stack,
           state.call_depth,
@@ -1515,6 +1516,7 @@ defmodule Lua.VM.Dispatcher do
       {@op_new_table, dest} ->
         {tref, state} = State.alloc_table(state)
         regs = :erlang.setelement(dest + 1, regs, tref)
+        state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
         dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_get_table, dest, table_reg, key_reg, name_hint} ->
@@ -1790,10 +1792,10 @@ defmodule Lua.VM.Dispatcher do
 
         case results do
           [nil | _] ->
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           [] ->
-            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           [first | _] ->
             regs = :erlang.setelement(base + 3, regs, first)
@@ -1803,7 +1805,7 @@ defmodule Lua.VM.Dispatcher do
             marker = {:cps_generic_for, base, var_regs, body_bc, line, code, pc + 1}
             loop_exit = {:loop_exit, code, pc + 1}
 
-            dispatch(
+            resume(
               body_bc,
               1,
               regs,
@@ -1885,6 +1887,7 @@ defmodule Lua.VM.Dispatcher do
           end
 
         regs = :erlang.setelement(dest + 1, regs, closure)
+        state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
         dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       # ── Upvalue access ────────────────────────────────────────────
@@ -2135,6 +2138,37 @@ defmodule Lua.VM.Dispatcher do
         end
     end
   end
+
+  # ── Collection while running ────────────────────────────────────────────
+  #
+  # Every allocation is followed by a check in the loop that made it: after the
+  # two opcodes that allocate, and in `resume`, which is `dispatch` for when
+  # control comes back from outside the loop, where anything may have been made.
+  defp resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
+    state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
+    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+  end
+
+  @compile {:inline, due?: 1}
+  defp due?(%{next_id: next_id, gc: %{at: at}}), do: next_id >= at
+
+  defp collect(state, regs, upvalues, proto, frames, ou) do
+    {pin, roots} = frame_roots(frames, [roots(regs, upvalues, proto, ou)])
+    GC.step(state, pin, roots)
+  end
+
+  # The top-level chunk has no upvalues and passes `[]`.
+  defp cells_root(upvalues) when is_tuple(upvalues), do: {:compiled_closure, nil, upvalues}
+  defp cells_root([]), do: []
+
+  defp frame_roots([{_code, _pc, regs, upvalues, proto, _cont, _dest, ou} | rest], acc),
+    do: frame_roots(rest, [roots(regs, upvalues, proto, ou) | acc])
+
+  defp frame_roots(pin, acc) when is_integer(pin), do: {pin, acc}
+
+  # The upvalues are wrapped as a closure so that tracing reads them as cells.
+  defp roots(regs, upvalues, proto, ou),
+    do: [regs, cells_root(upvalues), proto.varargs, for({_reg, id} <- ou, do: {:upvalue_cell, id})]
 
   # ── End-of-body handling ────────────────────────────────────────────────
 
@@ -2403,10 +2437,10 @@ defmodule Lua.VM.Dispatcher do
 
     case results do
       [nil | _] ->
-        dispatch(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
+        resume(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
 
       [] ->
-        dispatch(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
+        resume(outer_code, outer_pc, regs, upvalues, proto, state, rest_cont, frames, instruction_count, cs, cd, ou)
 
       [first | _] ->
         instruction_count = tick(state, instruction_count, cs, cd)
@@ -2415,7 +2449,7 @@ defmodule Lua.VM.Dispatcher do
         first_var_reg = :erlang.element(1, var_regs)
         ou = close_upv(ou, first_var_reg)
 
-        dispatch(
+        resume(
           body_bc,
           1,
           regs,
@@ -2465,7 +2499,7 @@ defmodule Lua.VM.Dispatcher do
   #   {:multi, B, -2} → expand all into regs[B..], set multi_return_count.
   #   {:multi, B, n>1} → write n results into regs[B..], pad nil.
 
-  defp return_one(value, state, [], instruction_count, cs, cd, _ou) do
+  defp return_one(value, state, pin, instruction_count, cs, cd, _ou) when is_integer(pin) do
     # Top of this dispatcher sub-evaluation: stamp the loop-carried control
     # parameters back into the state so a caller in the other engine
     # resumes the same budget and the same call stack. A bridge out of the
@@ -2515,7 +2549,7 @@ defmodule Lua.VM.Dispatcher do
   # `:return_proto_varargs`, and the non-compiled-callee branch of
   # `:call_multi`. Mirrors `return_one/7`'s frame-variant handling.
 
-  defp return_multi(results, state, [], instruction_count, cs, cd, _ou) do
+  defp return_multi(results, state, pin, instruction_count, cs, cd, _ou) when is_integer(pin) do
     {results, sync(state, cs, cd, instruction_count)}
   end
 
@@ -2693,7 +2727,7 @@ defmodule Lua.VM.Dispatcher do
 
     {_results, state} = Executor.call_function_uncharged(closure, args, state)
     instruction_count = state.instruction_count
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp call_zero_bridge(
@@ -2719,7 +2753,7 @@ defmodule Lua.VM.Dispatcher do
     {_results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, name_hint, line)
 
     instruction_count = state.instruction_count
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp call_one_bridge(
@@ -2755,7 +2789,7 @@ defmodule Lua.VM.Dispatcher do
     {results, state} = Executor.call_function_uncharged(closure, args, state)
     instruction_count = state.instruction_count
     regs = :erlang.setelement(base + 1, regs, first_result(results))
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp call_one_bridge(
@@ -2783,7 +2817,7 @@ defmodule Lua.VM.Dispatcher do
 
     instruction_count = state.instruction_count
     regs = :erlang.setelement(base + 1, regs, first_result(results))
-    dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp first_result([v | _]), do: v
@@ -3161,7 +3195,7 @@ defmodule Lua.VM.Dispatcher do
          cd,
          ou
        ) do
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp apply_multi_call_result(
@@ -3188,7 +3222,7 @@ defmodule Lua.VM.Dispatcher do
       end
 
     regs = :erlang.setelement(base + 1, regs, first)
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp apply_multi_call_result(
@@ -3230,7 +3264,7 @@ defmodule Lua.VM.Dispatcher do
        ) do
     regs = write_results(regs, base, results)
     state = %{state | multi_return_count: length(results)}
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   defp apply_multi_call_result(
@@ -3252,7 +3286,7 @@ defmodule Lua.VM.Dispatcher do
        )
        when is_integer(n) and n > 1 do
     regs = write_results_n(regs, base, results, n)
-    dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   # Lazy regs-tuple growth. Used at the points where multi-return

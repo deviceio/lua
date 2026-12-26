@@ -205,6 +205,50 @@ defmodule Lua.VM.GC do
 
   defp redact_frame(frame), do: frame
 
+  @doc false
+  # A collection from inside a running loop. `pin` is `next_id` as it was when the
+  # loop was entered: every older object is kept, because Elixir code outside the
+  # loop may refer to it. `roots` is every value the loop and its frames hold.
+  def step(%State{gc: gc, next_id: next_id} = state, pin, roots) do
+    own = next_id - max(gc.young_from, pin)
+
+    if own < gc.minor_after do
+      %{state | gc: %{gc | at: next_id + gc.minor_after - own}}
+    else
+      # What no collection can avoid. Waiting at least as many allocations before
+      # the next one bounds the cost of each, whatever the size of the heap.
+      work = map_size(state.upvalue_cells) + map_size(gc.remembered) + length(roots)
+      state = collect_running(state, pin, roots)
+      %{state | gc: %{state.gc | at: next_id + max(gc.minor_after, work)}}
+    end
+  end
+
+  defp collect_running(%State{gc: %{major_at: 0}} = state, pin, roots) do
+    pass(state, [older(state, pin) | roots], :major, :auto, :automatic)
+  end
+
+  defp collect_running(state, pin, roots) do
+    state = pass(state, [young_older(state, pin) | roots], :minor, :auto, :automatic)
+
+    if heap_size(state) >= state.gc.major_at,
+      do: pass(state, [older(state, pin) | roots], :major, :auto, :automatic),
+      else: state
+  end
+
+  # The young objects made before the loop was entered. An id names one kind of
+  # object, and tracing passes over a reference to a kind it does not name.
+  defp young_older(%State{gc: %{young_from: young_from}}, pin) do
+    for id <- young_from..(pin - 1)//1, do: [{:tref, id}, {:udref, id}, {:upvalue_cell, id}]
+  end
+
+  defp older(state, pin) do
+    [
+      for({id, _} <- state.tables, id < pin, do: {:tref, id}),
+      for({id, _} <- state.upvalue_cells, id < pin, do: {:upvalue_cell, id}),
+      for({id, _} <- state.userdata, id < pin, do: {:udref, id})
+    ]
+  end
+
   # Inlined into the check `gc: :auto` makes at the end of every host entry.
   @compile {:inline, young_count: 1, heap_size: 1, maybe_major: 3}
   defp young_count(%State{gc: gc, next_id: next_id}), do: next_id - gc.young_from
