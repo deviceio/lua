@@ -230,10 +230,7 @@ defmodule Lua.VM.GC do
     {tables, cells, userdata, _funs} =
       drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}, %{}})
 
-    # An id in this range may name a cell or userdata instead; dropping it from
-    # `tables` then does nothing.
-    dead_tables =
-      for id <- gc.young_from..(state.next_id - 1)//1, not is_map_key(tables, id), do: id
+    dead_tables = dead_tables(state, tables)
 
     dead_cells =
       for {id, _} <- state.upvalue_cells, id >= ctx.cells_from, not is_map_key(cells, id), do: id
@@ -248,6 +245,19 @@ defmodule Lua.VM.GC do
         userdata: Map.drop(state.userdata, dead_userdata),
         gc: %{gc | young_from: state.next_id, remembered: %{}}
     }
+  end
+
+  # The young tables that were not marked. A number may name a cell, userdata or
+  # nothing by now, and a run of deleted cells leaves many that name nothing, so
+  # this walks whichever is shorter, the numbers or the tables. An id that names
+  # no table may be in the list; dropping it does nothing.
+  defp dead_tables(%State{tables: tables, next_id: next_id, gc: %{young_from: from}}, marked)
+       when next_id - from <= map_size(tables) do
+    for id <- from..(next_id - 1)//1, not is_map_key(marked, id), do: id
+  end
+
+  defp dead_tables(%State{tables: tables, gc: %{young_from: from}}, marked) do
+    for {id, _} <- tables, id >= from, not is_map_key(marked, id), do: id
   end
 
   defp major(state, keep) do

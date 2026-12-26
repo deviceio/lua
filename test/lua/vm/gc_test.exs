@@ -138,6 +138,20 @@ defmodule Lua.VM.GCTest do
       assert {[1], _} = Lua.eval!(lua, "return old.k.v")
     end
 
+    test "does no work for the numbers of objects already deleted" do
+      lua = Lua.gc(Lua.new(), mode: :major)
+      # Each pass of the outer loop makes an iterator that deletes its own cell.
+      {_, lua} = Lua.eval!(lua, "for i = 1, 100000 do for _ in string.gmatch('a', 'a') do end end")
+      assert lua.state.next_id - lua.state.gc.young_from >= 100_000
+
+      {:reductions, before} = Process.info(self(), :reductions)
+      lua = Lua.gc(lua, mode: :minor)
+      {:reductions, done} = Process.info(self(), :reductions)
+
+      assert done - before < 100_000
+      assert lua.state.gc.young_from == lua.state.next_id
+    end
+
     test "keeps the remembered set across a caught error" do
       {_, lua} = Lua.eval!(Lua.new(), "old = {} function boom() old.k = {v = 1} error('x') end")
       lua = Lua.gc(lua, mode: :major)
