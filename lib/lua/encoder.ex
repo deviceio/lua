@@ -85,10 +85,19 @@ defprotocol Lua.Encoder do
   reasonable. Convert a `MapSet` or a `Range` yourself, with `MapSet.to_list/1`
   or `Enum.to_list/1` for instance.
 
-  ## Arguments
+  ## Getting values back
 
-  This protocol only covers values going into the VM. Arguments of a `deflua`
-  function arrive encoded, and are decoded explicitly with `Lua.decode!/2`.
+  This protocol only covers values going into the VM, and a table does not
+  remember which struct it came from. To read one back, name the struct with
+  `Lua.decode!/3`:
+
+      user = Lua.decode!(lua, ref, into: User)
+      users = Lua.decode!(lua, ref, into: [User])
+
+  Arguments of a `deflua` function arrive encoded, so decode them in the body
+  the same way. See `Lua.Decoder` for the targets and for `from_lua/1`, which
+  parses what `to_lua/1` wrote, such as a date string. A field left out with
+  `only:` or `except:` is not restored: it comes back as the struct's default.
   """
 
   @doc """
