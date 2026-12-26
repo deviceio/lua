@@ -158,8 +158,7 @@ defmodule Lua.SuiteRunner do
 
       with {:ok, ast} <- Lua.Parser.parse(code),
            {:ok, proto} <- Lua.Compiler.compile(ast, source: chunk_name) do
-        env_cell = make_ref()
-        vm = %{vm | upvalue_cells: Map.put(vm.upvalue_cells, env_cell, env)}
+        {env_cell, vm} = Lua.VM.State.alloc_cell(vm, env)
         closure = {:lua_closure, proto, {env_cell}}
         {[closure], %{lua | state: vm}}
       else

@@ -3,6 +3,8 @@ defmodule Lua.VM.State do
   Runtime state for the Lua VM.
   """
 
+  import Bitwise
+
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.Table
@@ -76,9 +78,10 @@ defmodule Lua.VM.State do
             upvalue_cells: %{},
             open_upvalues: %{},
             tables: %{},
-            table_next_id: 0,
             userdata: %{},
-            userdata_next_id: 0,
+            # One counter numbers tables, upvalue cells and userdata, so
+            # everything allocated after a given point has a higher id.
+            next_id: 0,
             private: %{},
             multi_return_count: 0,
             # The `_G` table reference. Globals storage lives in this table's
@@ -95,8 +98,6 @@ defmodule Lua.VM.State do
               auto?: false,
               minor_after: 1_000,
               major_pause: 200,
-              old_cells: %{},
-              userdata_from: 0,
               major_at: 0
             },
             # Memoizes parsed `string.format` templates (format string ->
@@ -138,11 +139,10 @@ defmodule Lua.VM.State do
           running: boolean(),
           callback_mark: reference() | nil,
           metatables: map(),
-          upvalue_cells: map(),
+          upvalue_cells: %{optional(non_neg_integer()) => term()},
           tables: %{optional(non_neg_integer()) => Table.t()},
-          table_next_id: non_neg_integer(),
           userdata: %{optional(non_neg_integer()) => term()},
-          userdata_next_id: non_neg_integer(),
+          next_id: non_neg_integer(),
           private: map(),
           multi_return_count: non_neg_integer(),
           g_ref: nil | {:tref, non_neg_integer()},
@@ -152,8 +152,6 @@ defmodule Lua.VM.State do
             auto?: boolean(),
             minor_after: pos_integer(),
             major_pause: pos_integer(),
-            old_cells: %{optional(reference()) => true},
-            userdata_from: non_neg_integer(),
             major_at: non_neg_integer()
           },
           format_cache: %{optional(binary()) => list()},
@@ -339,14 +337,14 @@ defmodule Lua.VM.State do
 
   | kept from `raised` (heap)              | restored from `entry` (control) |
   |----------------------------------------|---------------------------------|
-  | `tables`, `table_next_id`              | `call_stack`, `call_depth`        |
-  | `userdata`, `userdata_next_id`         | `open_upvalues`                 |
+  | `tables`, `userdata`, `next_id`        | `call_stack`, `call_depth`        |
+  | `upvalue_cells`                          | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           | `loading`                       |
   | `gc`, `sandbox`                        | `callback_mark`                 |
 
-  The collector's bookkeeping in `gc` (`young_from`, `remembered` and
-  `old_cells`) describes the heap, so it travels with the heap fields.
+  The collector's bookkeeping in `gc` (`young_from` and `remembered`)
+  describes the heap, so it travels with the heap fields.
   Restoring any of it from `entry` could disagree with `raised.tables` and let
   the next minor collection free objects that are still live.
 
@@ -373,9 +371,8 @@ defmodule Lua.VM.State do
     %{
       entry
       | tables: raised.tables,
-        table_next_id: raised.table_next_id,
         userdata: raised.userdata,
-        userdata_next_id: raised.userdata_next_id,
+        next_id: raised.next_id,
         metatables: raised.metatables,
         upvalue_cells: raised.upvalue_cells,
         private: raised.private,
@@ -457,12 +454,12 @@ defmodule Lua.VM.State do
   """
   @spec alloc_table(t(), map()) :: {{:tref, non_neg_integer()}, t()}
   def alloc_table(state, data \\ %{}) do
-    id = state.table_next_id
+    id = state.next_id
     # Use Table.from_data so the iteration `order` list mirrors the
     # initial map's keys. Stdlib tables (math, string, etc.) are built
     # via this path with non-empty data and need a sane iteration order.
     table = Table.from_data(data)
-    state = %{state | tables: Map.put(state.tables, id, table), table_next_id: id + 1}
+    state = %{state | tables: Map.put(state.tables, id, table), next_id: id + 1}
     {{:tref, id}, state}
   end
 
@@ -530,7 +527,8 @@ defmodule Lua.VM.State do
 
   A collection removes one that only the host could still reach: the function
   was held by the host alone, so nothing marked what it closed over. A function
-  taken from another state has none here either.
+  taken from another state names whatever this state keeps under the same id, as
+  a table reference does, so this is raised only when it keeps no cell there.
   """
   @spec dangling_cell!(t()) :: no_return()
   def dangling_cell!(%__MODULE__{} = state), do: dangling!(state, "a function whose captured variables are")
@@ -554,13 +552,40 @@ defmodule Lua.VM.State do
   @doc """
   Removes an upvalue cell that nothing will read again.
 
-  The only way to drop a cell outside `Lua.VM.GC`: the collector reads every
-  cell it has promoted, so a promoted one must leave its records too.
+  The only way to drop a cell outside `Lua.VM.GC`.
   """
-  @spec delete_cell(t(), reference()) :: t()
-  def delete_cell(%__MODULE__{upvalue_cells: cells, gc: gc} = state, ref) do
-    %{state | upvalue_cells: Map.delete(cells, ref), gc: %{gc | old_cells: Map.delete(gc.old_cells, ref)}}
+  @spec delete_cell(t(), non_neg_integer()) :: t()
+  def delete_cell(%__MODULE__{upvalue_cells: cells} = state, id) do
+    %{state | upvalue_cells: Map.delete(cells, id)}
   end
+
+  @doc """
+  Allocates an upvalue cell holding `value`, returning `{id, new_state}`.
+
+  A closure holds the ids of its cells in its upvalue tuple. Anything else that
+  holds one, such as a native function's environment, must hold it as
+  `{:upvalue_cell, id}`: `Lua.VM.GC` cannot tell a bare integer from a number.
+  """
+  @spec alloc_cell(t(), term()) :: {non_neg_integer(), t()}
+  def alloc_cell(%__MODULE__{next_id: next_id, upvalue_cells: cells} = state, value) do
+    id = cell_id(next_id)
+    {id, %{state | upvalue_cells: Map.put(cells, id, value), next_id: next_id + 1}}
+  end
+
+  @doc """
+  The id of the cell made when the state's counter reads `number`.
+
+  The number says how old the cell is. The low bits come from the node, so two
+  states that count alike do not name their cells alike: a function used on a
+  state that did not make it finds nothing, instead of another function's
+  variable.
+  """
+  @spec cell_id(non_neg_integer()) :: non_neg_integer()
+  def cell_id(number), do: number <<< 28 ||| (:erlang.unique_integer([:positive]) &&& 0xFFFFFFF)
+
+  @doc "The smallest id a cell numbered `number` or later can have."
+  @spec cell_floor(non_neg_integer()) :: non_neg_integer()
+  def cell_floor(number), do: number <<< 28
 
   @doc """
   Allocates userdata and returns a reference.
@@ -570,12 +595,12 @@ defmodule Lua.VM.State do
   """
   @spec alloc_userdata(t(), term()) :: {{:udref, non_neg_integer()}, t()}
   def alloc_userdata(state, value) do
-    id = state.userdata_next_id
+    id = state.next_id
 
     state = %{
       state
       | userdata: Map.put(state.userdata, id, value),
-        userdata_next_id: id + 1
+        next_id: id + 1
     }
 
     {{:udref, id}, state}

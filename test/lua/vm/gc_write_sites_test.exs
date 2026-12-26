@@ -24,8 +24,6 @@ defmodule Lua.VM.GCWriteSitesTest do
   #     young by definition.
   #   * unwind_to carries the heap and the collector's records out of a failed call
   #     together, so they stay consistent with each other.
-  #   * delete_cell removes a cell nothing else can read, from the heap and from
-  #     the collector's records at once.
   #   * Lua.new sets the pacing options on a state nothing has collected.
   #
   # `upvalue_cells` is not listed: a minor collection treats every old cell as a
@@ -42,8 +40,7 @@ defmodule Lua.VM.GCWriteSitesTest do
     gc: [
       {"lua.ex", :new},
       {"lua/vm/state.ex", :put_table},
-      {"lua/vm/state.ex", :unwind_to},
-      {"lua/vm/state.ex", :delete_cell}
+      {"lua/vm/state.ex", :unwind_to}
     ]
   }
 

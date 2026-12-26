@@ -3023,9 +3023,10 @@ defmodule Lua.VM.Dispatcher do
     {cell_ref, state, open_upvalues} =
       case :maps.get(reg, open_upvalues, nil) do
         nil ->
-          new_ref = make_ref()
+          number = state.next_id
+          new_ref = State.cell_id(number)
           value = :erlang.element(reg + 1, regs)
-          state = %{state | upvalue_cells: Map.put(state.upvalue_cells, new_ref, value)}
+          state = %{state | upvalue_cells: Map.put(state.upvalue_cells, new_ref, value), next_id: number + 1}
           {new_ref, state, :maps.put(reg, new_ref, open_upvalues)}
 
         existing_cell ->

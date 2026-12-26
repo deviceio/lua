@@ -596,8 +596,7 @@ defmodule Lua.VM.Stdlib do
       # holding `env` so `load_env` sources it (instead of `_G`), the chunk's
       # global writes route through `env`, and `debug.getupvalue`/`setupvalue`
       # can read and mutate it.
-      env_cell = make_ref()
-      state = %{state | upvalue_cells: Map.put(state.upvalue_cells, env_cell, env)}
+      {env_cell, state} = State.alloc_cell(state, env)
 
       # When the bytecode compiler accepts the loaded chunk, surface
       # it as a `:compiled_closure` so the dispatcher takes over.

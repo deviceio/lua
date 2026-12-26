@@ -9,17 +9,18 @@ defmodule Lua.VM.GC do
 
   ## Generations
 
-  Table ids are allocated in increasing order, so the tables created since
-  the last collection are exactly those with `id >= state.gc.young_from`.
-  A minor collection traces only those young tables, and the upvalue cells
-  created since the last collection, and frees the unreachable ones. Its
-  roots are:
+  Tables, upvalue cells and userdata are numbered from one counter in
+  increasing order, so the objects created since the last collection are
+  exactly those numbered `state.gc.young_from` or later. A table or userdata
+  has its number as its id; a cell's id holds it above other bits (see
+  `Lua.VM.State.cell_id/1`). A minor collection traces only those young objects
+  and frees the unreachable ones. Its roots are:
 
     * the usual roots (below), traced only as far as young objects;
     * every older table written since the last collection, which
       `Lua.VM.State.put_table/3` records in `gc.remembered`;
     * the value of every older upvalue cell. Cells are scanned rather than
-      barriered: their ids are unordered and their values are shallow.
+      barriered: their values are shallow.
 
   Anything older is assumed live. An old table, cell or userdata that has
   become garbage is only reclaimed by a major collection, which traces the
@@ -109,22 +110,14 @@ defmodule Lua.VM.GC do
           tables: tables,
           upvalue_cells: cells,
           userdata: userdata,
-          table_next_id: table_next_id,
-          userdata_next_id: userdata_next_id,
-          gc: %{
-            major_at: major_at,
-            minor_after: minor_after,
-            young_from: young_from,
-            old_cells: old_cells,
-            userdata_from: userdata_from
-          }
+          next_id: next_id,
+          gc: %{major_at: major_at, minor_after: minor_after, young_from: young_from}
         } = state,
         _keep,
         :auto,
         _trigger
       )
-      when table_next_id - young_from + (map_size(cells) - map_size(old_cells)) + (userdata_next_id - userdata_from) <
-             minor_after and map_size(tables) + map_size(cells) + map_size(userdata) < major_at do
+      when next_id - young_from < minor_after and map_size(tables) + map_size(cells) + map_size(userdata) < major_at do
     state
   end
 
@@ -216,15 +209,7 @@ defmodule Lua.VM.GC do
 
   # Inlined into the check `gc: :auto` makes at the end of every host entry.
   @compile {:inline, young_count: 1, heap_size: 1, maybe_major: 3}
-  defp young_count(%State{gc: gc} = state) do
-    state.table_next_id - gc.young_from +
-      (map_size(state.upvalue_cells) - map_size(gc.old_cells)) +
-      (state.userdata_next_id - gc.userdata_from)
-  end
-
-  # `old_cells` records only which cells are old. Keeping their values as well would
-  # hold each one until the next collection, after the script had dropped it.
-  defp cell_set(cells), do: :maps.map(fn _ref, _value -> true end, cells)
+  defp young_count(%State{gc: gc, next_id: next_id}), do: next_id - gc.young_from
 
   defp heap_size(state), do: map_size(state.tables) + map_size(state.upvalue_cells) + map_size(state.userdata)
 
@@ -233,47 +218,40 @@ defmodule Lua.VM.GC do
   end
 
   defp minor(%State{gc: gc} = state, keep) do
-    ctx = context(state, gc.young_from, gc.old_cells)
+    ctx = context(state, gc.young_from)
 
     remembered =
       Enum.reduce(gc.remembered, [], fn {id, true}, acc ->
         table_children(Map.fetch!(state.tables, id), acc)
       end)
 
-    old_cell_values = for {ref, _} <- gc.old_cells, do: Map.fetch!(state.upvalue_cells, ref)
+    old_cell_values = for {id, value} <- state.upvalue_cells, id < ctx.cells_from, do: value
 
     {tables, cells, userdata, _funs} =
       drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}, %{}})
 
+    # An id in this range may name a cell or userdata instead; dropping it from
+    # `tables` then does nothing.
     dead_tables =
-      for id <- gc.young_from..(state.table_next_id - 1)//1, not is_map_key(tables, id), do: id
+      for id <- gc.young_from..(state.next_id - 1)//1, not is_map_key(tables, id), do: id
 
     dead_cells =
-      for {ref, _} <- state.upvalue_cells,
-          not is_map_key(gc.old_cells, ref),
-          not is_map_key(cells, ref),
-          do: ref
+      for {id, _} <- state.upvalue_cells, id >= ctx.cells_from, not is_map_key(cells, id), do: id
 
     dead_userdata =
-      for {id, _} <- state.userdata, id >= gc.userdata_from, not is_map_key(userdata, id), do: id
+      for {id, _} <- state.userdata, id >= gc.young_from, not is_map_key(userdata, id), do: id
 
     %{
       state
       | tables: Map.drop(state.tables, dead_tables),
         upvalue_cells: Map.drop(state.upvalue_cells, dead_cells),
         userdata: Map.drop(state.userdata, dead_userdata),
-        gc: %{
-          gc
-          | young_from: state.table_next_id,
-            remembered: %{},
-            old_cells: Map.merge(gc.old_cells, cell_set(cells)),
-            userdata_from: state.userdata_next_id
-        }
+        gc: %{gc | young_from: state.next_id, remembered: %{}}
     }
   end
 
   defp major(state, keep) do
-    {tables, cells, userdata, _funs} = drain([roots(state, keep)], context(state, 0, %{}), {%{}, %{}, %{}, %{}})
+    {tables, cells, userdata, _funs} = drain([roots(state, keep)], context(state, 0), {%{}, %{}, %{}, %{}})
     live = map_size(tables) + map_size(cells) + map_size(userdata)
 
     %{
@@ -281,26 +259,19 @@ defmodule Lua.VM.GC do
       | tables: tables,
         upvalue_cells: cells,
         userdata: userdata,
-        gc: %{
-          state.gc
-          | young_from: state.table_next_id,
-            remembered: %{},
-            old_cells: cell_set(cells),
-            userdata_from: state.userdata_next_id,
-            major_at: next_major_at(state.gc, live)
-        }
+        gc: %{state.gc | young_from: state.next_id, remembered: %{}, major_at: next_major_at(state.gc, live)}
     }
   end
 
   defp next_major_at(gc, live), do: max(div(live * gc.major_pause, 100), live + gc.minor_after)
 
-  defp context(state, young_from, old_cells) do
+  defp context(state, young_from) do
     %{
       tables: state.tables,
       cells: state.upvalue_cells,
       userdata: state.userdata,
       young_from: young_from,
-      old_cells: old_cells
+      cells_from: State.cell_floor(young_from)
     }
   end
 
@@ -311,7 +282,7 @@ defmodule Lua.VM.GC do
       # Keys and values one by one: the map could pass for a struct, and an
       # entry for a tagged reference, by what its key happens to be.
       :maps.fold(fn key, value, acc -> [key, value | acc] end, [], state.private),
-      Map.values(state.open_upvalues),
+      for({_register, id} <- state.open_upvalues, do: {:upvalue_cell, id}),
       keep
     ]
   end
@@ -324,13 +295,13 @@ defmodule Lua.VM.GC do
   # A read-only picture of the heap. It collects nothing and changes nothing.
   #
   #   * `:hide_below` - tables with a smaller id are left out, which is how a
-  #     caller hides the standard library (`state.table_next_id` right after
+  #     caller hides the standard library (`state.next_id` right after
   #     `Lua.new/1`).
   #   * `:keep` - extra roots, as for `Lua.gc/2`.
   #   * `:max_nodes` - above this many objects only the totals and roots are
   #     returned.
   #
-  # An object is `{:table, id}`, `{:userdata, id}` or `{:cell, reference}`.
+  # An object is `{:table, id}`, `{:userdata, id}` or `{:cell, id}`.
   @spec snapshot(State.t(), keyword()) :: map()
   def snapshot(%State{} = state, opts \\ []) do
     hide_below = Keyword.get(opts, :hide_below, 0)
@@ -343,7 +314,7 @@ defmodule Lua.VM.GC do
 
     objects =
       for(id <- Map.keys(state.tables), id >= hide_below, do: {:table, id}) ++
-        for(ref <- Map.keys(state.upvalue_cells), do: {:cell, ref}) ++
+        for(id <- Map.keys(state.upvalue_cells), do: {:cell, id}) ++
         for(id <- Map.keys(state.userdata), do: {:userdata, id})
 
     counts =
@@ -402,7 +373,7 @@ defmodule Lua.VM.GC do
   end
 
   defp reached(state, refs, hidden) do
-    {tables, cells, userdata, _funs} = drain([refs], context(state, 0, %{}), {hidden, %{}, %{}, %{}})
+    {tables, cells, userdata, _funs} = drain([refs], context(state, 0), {hidden, %{}, %{}, %{}})
     {tables, cells, userdata}
   end
 
@@ -410,9 +381,8 @@ defmodule Lua.VM.GC do
   defp reached?({_, cells, _}, {:cell, ref}), do: is_map_key(cells, ref)
   defp reached?({_, _, userdata}, {:userdata, id}), do: is_map_key(userdata, id)
 
-  defp generation(%{gc: gc}, {:table, id}), do: if(id >= gc.young_from, do: :young, else: :old)
-  defp generation(%{gc: gc}, {:userdata, id}), do: if(id >= gc.userdata_from, do: :young, else: :old)
-  defp generation(%{gc: gc}, {:cell, ref}), do: if(is_map_key(gc.old_cells, ref), do: :old, else: :young)
+  defp generation(%{gc: gc}, {:cell, id}), do: if(id >= State.cell_floor(gc.young_from), do: :young, else: :old)
+  defp generation(%{gc: gc}, {_kind, id}), do: if(id >= gc.young_from, do: :young, else: :old)
 
   defp remembered?(%{gc: gc}, {:table, id}), do: is_map_key(gc.remembered, id)
   defp remembered?(_state, _object), do: false
@@ -430,7 +400,7 @@ defmodule Lua.VM.GC do
     array ++ Enum.sort(data) ++ meta
   end
 
-  defp entries(state, {:cell, ref}), do: [{:value, Map.fetch!(state.upvalue_cells, ref)}]
+  defp entries(state, {:cell, id}), do: [{:value, Map.fetch!(state.upvalue_cells, id)}]
   defp entries(state, {:userdata, id}), do: [{:value, Map.fetch!(state.userdata, id)}]
 
   # The objects a value refers to itself, without following any of them.
@@ -439,11 +409,10 @@ defmodule Lua.VM.GC do
   defp direct(_state, {:tref, id}, _depth, acc), do: [{:table, id} | acc]
   defp direct(_state, {:udref, id}, _depth, acc), do: [{:userdata, id} | acc]
 
-  defp direct(state, {tag, _proto, upvalues}, depth, acc) when tag in [:lua_closure, :compiled_closure],
-    do: direct(state, upvalues, depth, acc)
+  defp direct(state, {tag, _proto, upvalues}, _depth, acc) when tag in [:lua_closure, :compiled_closure],
+    do: Enum.reduce(Tuple.to_list(upvalues), acc, &direct_cell(state, &1, &2))
 
-  defp direct(state, ref, _depth, acc) when is_reference(ref),
-    do: if(is_map_key(state.upvalue_cells, ref), do: [{:cell, ref} | acc], else: acc)
+  defp direct(state, {:upvalue_cell, id}, _depth, acc), do: direct_cell(state, id, acc)
 
   defp direct(_state, _value, 0, acc), do: acc
 
@@ -455,6 +424,8 @@ defmodule Lua.VM.GC do
   # A `Lua.eval!/3` result kept by the host wraps its reference in a struct.
   defp direct(state, map, depth, acc) when is_map(map), do: direct(state, Map.values(map), depth - 1, acc)
   defp direct(_state, _value, _depth, acc), do: acc
+
+  defp direct_cell(state, id, acc), do: if(is_map_key(state.upvalue_cells, id), do: [{:cell, id} | acc], else: acc)
 
   # Each global that holds something, and the `keep` values, with how many of
   # the objects not hidden each one reaches.
@@ -496,8 +467,8 @@ defmodule Lua.VM.GC do
     Enum.count(Map.keys(tables), &(&1 >= hide_below and &1 != g_id)) + map_size(cells) + map_size(userdata)
   end
 
-  # Drain does not enter old objects (`id < young_from` or in `old_cells`).
-  # The remembered set and the old-cell scan supply their young references.
+  # Drain does not enter old objects (`id < young_from`). The remembered set and
+  # the old-cell scan supply their young references.
   defp drain([], _ctx, marks), do: marks
 
   defp drain([{:tref, id} | rest], ctx, {tables, cells, userdata, funs} = marks) do
@@ -524,22 +495,10 @@ defmodule Lua.VM.GC do
   end
 
   defp drain([{tag, _proto, upvalues} | rest], ctx, marks) when tag in [:lua_closure, :compiled_closure] do
-    drain([upvalues | rest], ctx, marks)
+    drain_cells(Tuple.to_list(upvalues), rest, ctx, marks)
   end
 
-  defp drain([ref | rest], ctx, {tables, cells, userdata, funs} = marks) when is_reference(ref) do
-    cond do
-      is_map_key(cells, ref) or is_map_key(ctx.old_cells, ref) ->
-        drain(rest, ctx, marks)
-
-      is_map_key(ctx.cells, ref) ->
-        value = Map.fetch!(ctx.cells, ref)
-        drain([value | rest], ctx, {tables, Map.put(cells, ref, value), userdata, funs})
-
-      true ->
-        drain(rest, ctx, marks)
-    end
-  end
+  defp drain([{:upvalue_cell, id} | rest], ctx, marks), do: drain_cells([id], rest, ctx, marks)
 
   # A function is entered once. Functions can share others without limit (each of
   # forty can hold the one below twice), so walking every path to one would not
@@ -578,6 +537,23 @@ defmodule Lua.VM.GC do
   end
 
   defp drain([_leaf | rest], ctx, marks), do: drain(rest, ctx, marks)
+
+  # Marks the cells with these ids, then drains what they hold along with `rest`.
+  defp drain_cells([], rest, ctx, marks), do: drain(rest, ctx, marks)
+
+  defp drain_cells([id | ids], rest, ctx, {tables, cells, userdata, funs} = marks) do
+    cond do
+      id < ctx.cells_from or is_map_key(cells, id) ->
+        drain_cells(ids, rest, ctx, marks)
+
+      is_map_key(ctx.cells, id) ->
+        value = Map.fetch!(ctx.cells, id)
+        drain_cells(ids, [value | rest], ctx, {tables, Map.put(cells, id, value), userdata, funs})
+
+      true ->
+        drain_cells(ids, rest, ctx, marks)
+    end
+  end
 
   # Where to look for a function already entered. A function cannot be a map key
   # itself: hashing one walks everything it captured, by every path, and cannot
