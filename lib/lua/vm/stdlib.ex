@@ -905,9 +905,16 @@ defmodule Lua.VM.Stdlib do
   # loader's arguments as `...`. A file that does not compile, or is over
   # `max_source_bytes`, fails the search.
   defp file_loader(modname, file_path, content, state) do
-    with :ok <- Limits.check_source_size(byte_size(content), state.max_source_bytes),
-         state = Limits.charge_compile!(state, content),
-         {:ok, ast} <- Lua.Parser.parse(content, max_nesting_depth: state.max_nesting_depth),
+    case Limits.check_source_size(byte_size(content), state.max_source_bytes) do
+      :ok -> compile_module(modname, file_path, content, Limits.charge_compile!(state, content))
+      {:error, msg} -> raise_load_error(modname, file_path, msg, state)
+    end
+  end
+
+  # Takes the state already charged, so a module that does not compile keeps the
+  # charge on the error it raises.
+  defp compile_module(modname, file_path, content, state) do
+    with {:ok, ast} <- Lua.Parser.parse(content, max_nesting_depth: state.max_nesting_depth),
          {:ok, proto} <- Lua.Compiler.compile(ast) do
       {{:native_func, &run_module(&1, &2, proto)}, state}
     else

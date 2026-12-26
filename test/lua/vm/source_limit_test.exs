@@ -192,6 +192,25 @@ defmodule Lua.VM.SourceLimitTest do
       assert rescued(fn -> Lua.eval!(enough, "for i = 1, 100 do require('mod') end") end) == :ok
     end
 
+    @tag :tmp_dir
+    test "source that does not compile is charged each time it is tried", %{tmp_dir: dir} do
+      File.write!(Path.join(dir, "broken.lua"), String.pad_trailing("this is not lua", 1_000))
+
+      for attempt <- ["pcall(require, 'broken')", "load(source)"] do
+        lua =
+          [max_instructions: 10_000]
+          |> new()
+          |> Lua.set_lua_paths(Path.join(dir, "?.lua"))
+          |> Lua.set!([:source], String.pad_trailing("this is not lua", 1_000))
+
+        # Each try costs 4_000, so two fit and the third does not.
+        assert rescued(fn -> Lua.eval!(lua, "#{attempt} #{attempt} for i = 1, 100 do end") end) == :ok
+
+        assert rescued(fn -> Lua.eval!(lua, "#{attempt} #{attempt} #{attempt} for i = 1, 100 do end") end) =~
+                 "instruction budget exceeded"
+      end
+    end
+
     test "the deadline is checked before a script compiles" do
       lua =
         []
