@@ -38,6 +38,9 @@ defmodule Lua.VM.Limits do
   # Sixteen units cost about the CPU of one Lua loop iteration.
   @work_per_instruction 16
 
+  # Instructions charged per byte of source a running script compiles.
+  @instructions_per_source_byte 4
+
   # 5 million nodes of roughly 5–10 words each: a few hundred MB for a
   # consumer walking the expanded result.
   @max_decode_nodes 5_000_000
@@ -87,6 +90,28 @@ defmodule Lua.VM.Limits do
       _overdrawn -> State.tick!(state, max - 1)
     end
   end
+
+  @doc """
+  Charges for compiling `source`, before the compile starts, when a running
+  script asks for one. The deadline is checked first: a compile cannot be
+  interrupted.
+
+  One source byte costs #{@instructions_per_source_byte} instructions. A byte of ordinary code takes about
+  100 reductions to compile and a byte of a dense table constructor about 500,
+  so a script compiling in a loop does about as much work per instruction as one
+  running ordinary code.
+  """
+  @spec charge_compile!(State.t(), binary()) :: State.t()
+  def charge_compile!(state, source) do
+    state = State.check_deadline!(state)
+    charge!(state, byte_size(source) * @instructions_per_source_byte * @work_per_instruction)
+  end
+
+  @doc "Whether source of `bytes` bytes is within `max_bytes`, or why it is not."
+  @spec check_source_size(non_neg_integer(), pos_integer() | :infinity) :: :ok | {:error, String.t()}
+  def check_source_size(_bytes, :infinity), do: :ok
+  def check_source_size(bytes, max_bytes) when bytes <= max_bytes, do: :ok
+  def check_source_size(_bytes, max_bytes), do: {:error, "source exceeds max_source_bytes (#{max_bytes} bytes)"}
 
   @doc "Like `charge!/2`, one unit per element of `list`."
   @spec charge_elements!(State.t(), list()) :: State.t()
