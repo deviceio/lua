@@ -13,6 +13,7 @@ defmodule Lua.MixProject do
   @public_modules [
     Lua,
     Lua.API,
+    Lua.Encoder,
     Lua.Sandbox,
     Lua.Table,
     Lua.Chunk,
@@ -71,7 +72,7 @@ defmodule Lua.MixProject do
           "Lua.VM.InternalError"
         ],
         groups_for_modules: [
-          Core: [Lua, Lua.API, Lua.Sandbox, Lua.Table, Lua.Chunk],
+          Core: [Lua, Lua.API, Lua.Encoder, Lua.Sandbox, Lua.Table, Lua.Chunk],
           Errors: [
             Lua.RuntimeException,
             Lua.CompilerException,

@@ -44,11 +44,11 @@ defmodule Lua.PcallHostErrorTest do
     end
 
     deflua unencoded_map() do
-      %{token: "hunter2"}
+      %{token: "hunter2", at: {1, 2}}
     end
 
     deflua unencoded_struct() do
-      ~D[2020-01-02]
+      %URI{userinfo: "hunter2"}
     end
 
     deflua unencoded_pairs() do
@@ -56,7 +56,7 @@ defmodule Lua.PcallHostErrorTest do
     end
 
     deflua unencoded_map_with_state(), _state do
-      %{token: "hunter2"}
+      %{token: "hunter2", at: {1, 2}}
     end
 
     deflua only_table(table) do
@@ -144,11 +144,15 @@ defmodule Lua.PcallHostErrorTest do
   end
 
   describe "a deflua returning an unencoded map, struct or list of pairs" do
+    @held "deflua functions must return encoded data, got a table holding a value that cannot be encoded"
     @unencoded [
-      {"unencoded_map", "maps must be explicitly encoded to tables using Lua.encode!/2"},
-      {"unencoded_struct", "maps must be explicitly encoded to tables using Lua.encode!/2"},
+      {"unencoded_map", @held},
+      {"unencoded_struct",
+       "cannot encode URI struct into a Lua value: it has no Lua.Encoder implementation. Derive one naming " <>
+         "the fields Lua may see (`@derive {Lua.Encoder, only: [...]}` above its defstruct), implement it " <>
+         "with `defimpl Lua.Encoder, for: URI`, or convert it to a plain map first."},
       {"unencoded_pairs", "keyword lists must be explicitly encoded to tables using Lua.encode!/2"},
-      {"unencoded_map_with_state", "maps must be explicitly encoded to tables using Lua.encode!/2"}
+      {"unencoded_map_with_state", @held}
     ]
 
     for {name, hint} <- @unencoded do

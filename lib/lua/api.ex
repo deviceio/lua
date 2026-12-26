@@ -86,16 +86,63 @@ defmodule Lua.API do
   Keep in mind that if you want to work with values passed to `deflua` functions,
   they still need to be decoded first.
 
+  ## Return values
+
+  A function may return any value `Lua.encode!/2` accepts, and it is encoded
+  for you, so maps, lists, functions and structs which implement `Lua.Encoder`
+  can be returned as they are:
+
+      deflua config, do: %{name: "Ada", tags: ["admin"]}
+
+  A list which you return is the list of the function's results, one Lua value
+  each, the way `return a, b` is in Lua. Wrap a list to return it as one table:
+
+      # two values: local a, b = pair()
+      deflua pair, do: [%{id: 1}, %{id: 2}]
+
+      # one table: local users = users()
+      deflua users, do: [[%{id: 1}, %{id: 2}]]
+
+  A function which takes the state returns `{values, lua}`, or only `values`
+  when it changed nothing:
+
+      deflua current_user(), state do
+        {%{name: "Ada"}, Lua.set!(state, [:seen], true)}
+      end
+
+  Each call builds a new table from what you return. To hand a script the same
+  table twice, encode it once with `Lua.encode!/2` and return the reference.
+
+  A returned keyword list raises: encode it with `Lua.encode!/2` to say that it
+  is a table. So does a value which cannot be encoded, such as a tuple or a
+  struct without a `Lua.Encoder` implementation, and a map with such a term as
+  a key.
+
+  A table or function which is already a Lua value, such as an argument, can be
+  returned on its own, as in `[table, "ok"]`. Inside a map or list it raises.
+
+  Arguments are not converted. A table passed to your function arrives as a
+  reference, which `Lua.decode!/2` turns into Elixir data:
+
+      deflua total(items), state do
+        state |> Lua.decode!(items) |> Enum.map(fn {_, n} -> n end) |> Enum.sum()
+      end
+
   ## Errors
 
   Call `runtime_exception!/1` or return `{:error, reason}` to give `pcall` a
   readable error. Other exceptions reach `pcall` as `"error in host function"`.
 
+  The `reason` is encoded like a returned value, so a map arrives as a table,
+  an atom as a string, and a struct as its `Lua.Encoder` implementation says.
+  A reason which cannot be encoded reaches `pcall` as
+  `"error in host function"`. The host finds the reason as you returned it on
+  `exception.original.value`.
+
   > #### Warning {: .warning}
   >
-  > The `reason` in `{:error, reason}` is handed to the script as is, and
-  > `tostring` prints it. Do not put private host values in it, such as a
-  > changeset, a database error or a struct holding credentials. The message
+  > A script can read and print what you put in a `reason`. Do not put private
+  > host values in it, such as a password in a string or a map. The message
   > given to `runtime_exception!/1` reaches the script the same way.
   """
 
@@ -226,6 +273,12 @@ defmodule Lua.API do
       end
 
   Specifying the `when` clause and guards last will result in a confusing error message.
+
+  ## Return values
+
+  What a `deflua` returns is encoded for Lua, as described in
+  [Return values](#module-return-values). Arguments are not decoded: use
+  `Lua.decode!/2` on the ones you need as Elixir data.
 
   ## Variadic functions
 

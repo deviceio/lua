@@ -9,7 +9,9 @@ defmodule Lua.VM.ProtectedCall do
   # data, with `"error in host function"`.
   #
   # `error_value/1` clause ordering is load-bearing:
-  # 1. `error()`'s §6.1-prefixed string view (`RuntimeError.lua_value`).
+  # 1. A Lua-facing view in `RuntimeError.lua_value`: the encoded reason of a
+  #    host function's `{:error, reason}`, tagged so that nil counts, or
+  #    `error()`'s §6.1-prefixed string.
   # 2. Raw passthrough on KEY PRESENCE — `value: nil` (from `error()`) and
   #    `value: false` must match here so the boundary returns nil/false like
   #    PUC-Lua, never an `is_nil`-guarded fallthrough to the next clause.
@@ -32,6 +34,9 @@ defmodule Lua.VM.ProtectedCall do
   # on each wrapper it builds, so they only have to see past wrappers a host
   # built by hand, and a fixed bound keeps unwinding linear in the callback depth.
   @original_depth 4
+
+  # What a script gets for a host failure whose own message it may not see.
+  def host_error_message, do: @host_error_message
 
   def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
 
@@ -196,6 +201,7 @@ defmodule Lua.VM.ProtectedCall do
 
   defp carried_tally(_exception, _depth), do: 0
 
+  def error_value(%{lua_value: {:encoded_reason, seen}}), do: seen
   def error_value(%{lua_value: lv}) when not is_nil(lv), do: lv
   def error_value(%{value: value}), do: value
   def error_value(%ArgumentError{} = e), do: ArgumentError.raw_message(e)
