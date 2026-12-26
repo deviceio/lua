@@ -11,8 +11,10 @@ defmodule Lua.VM.GC do
 
   Tables, upvalue cells and userdata are numbered from one counter in
   increasing order, so the objects created since the last collection are
-  exactly those with `id >= state.gc.young_from`. A minor collection traces
-  only those young objects and frees the unreachable ones. Its roots are:
+  exactly those numbered `state.gc.young_from` or later. A table or userdata
+  has its number as its id; a cell's id holds it above other bits (see
+  `Lua.VM.State.cell_id/1`). A minor collection traces only those young objects
+  and frees the unreachable ones. Its roots are:
 
     * the usual roots (below), traced only as far as young objects;
     * every older table written since the last collection, which
@@ -223,7 +225,7 @@ defmodule Lua.VM.GC do
         table_children(Map.fetch!(state.tables, id), acc)
       end)
 
-    old_cell_values = for {id, value} <- state.upvalue_cells, id < gc.young_from, do: value
+    old_cell_values = for {id, value} <- state.upvalue_cells, id < ctx.cells_from, do: value
 
     {tables, cells, userdata, _funs} =
       drain([roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}, %{}})
@@ -234,7 +236,7 @@ defmodule Lua.VM.GC do
       for id <- gc.young_from..(state.next_id - 1)//1, not is_map_key(tables, id), do: id
 
     dead_cells =
-      for {id, _} <- state.upvalue_cells, id >= gc.young_from, not is_map_key(cells, id), do: id
+      for {id, _} <- state.upvalue_cells, id >= ctx.cells_from, not is_map_key(cells, id), do: id
 
     dead_userdata =
       for {id, _} <- state.userdata, id >= gc.young_from, not is_map_key(userdata, id), do: id
@@ -264,7 +266,13 @@ defmodule Lua.VM.GC do
   defp next_major_at(gc, live), do: max(div(live * gc.major_pause, 100), live + gc.minor_after)
 
   defp context(state, young_from) do
-    %{tables: state.tables, cells: state.upvalue_cells, userdata: state.userdata, young_from: young_from}
+    %{
+      tables: state.tables,
+      cells: state.upvalue_cells,
+      userdata: state.userdata,
+      young_from: young_from,
+      cells_from: State.cell_floor(young_from)
+    }
   end
 
   defp roots(state, keep) do
@@ -373,6 +381,7 @@ defmodule Lua.VM.GC do
   defp reached?({_, cells, _}, {:cell, ref}), do: is_map_key(cells, ref)
   defp reached?({_, _, userdata}, {:userdata, id}), do: is_map_key(userdata, id)
 
+  defp generation(%{gc: gc}, {:cell, id}), do: if(id >= State.cell_floor(gc.young_from), do: :young, else: :old)
   defp generation(%{gc: gc}, {_kind, id}), do: if(id >= gc.young_from, do: :young, else: :old)
 
   defp remembered?(%{gc: gc}, {:table, id}), do: is_map_key(gc.remembered, id)
@@ -534,7 +543,7 @@ defmodule Lua.VM.GC do
 
   defp drain_cells([id | ids], rest, ctx, {tables, cells, userdata, funs} = marks) do
     cond do
-      id < ctx.young_from or is_map_key(cells, id) ->
+      id < ctx.cells_from or is_map_key(cells, id) ->
         drain_cells(ids, rest, ctx, marks)
 
       is_map_key(ctx.cells, id) ->

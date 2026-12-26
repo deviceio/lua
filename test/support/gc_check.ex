@@ -86,13 +86,14 @@ defmodule Lua.GCCheck do
     if dangling != [], do: raise("GC: live reference to a freed object: #{inspect(Enum.take(dangling, 5))}")
 
     young? = fn
-      {kind, id} when kind in [:c, :named] -> is_map_key(s.upvalue_cells, id) and id >= s.gc.young_from
+      {kind, id} when kind in [:c, :named] -> is_map_key(s.upvalue_cells, id) and id >= State.cell_floor(s.gc.young_from)
       {_kind, id} -> id >= s.gc.young_from
     end
 
-    ids = Enum.flat_map([s.tables, s.upvalue_cells, s.userdata], &Map.keys/1)
-    if ids != Enum.uniq(ids), do: raise("GC: two objects share an id")
-    if Enum.any?(ids, &(&1 >= s.next_id)), do: raise("GC: an object beyond the next id")
+    cell_numbers = Enum.map(Map.keys(s.upvalue_cells), &number/1)
+    numbers = Enum.flat_map([s.tables, s.userdata], &Map.keys/1) ++ cell_numbers
+    if numbers != Enum.uniq(numbers), do: raise("GC: two objects share a number")
+    if Enum.any?(numbers, &(&1 >= s.next_id)), do: raise("GC: an object beyond the next id")
 
     for {id, t} <- s.tables, id < s.gc.young_from, not is_map_key(s.gc.remembered, id) do
       case Enum.filter(table_refs(t), young?) do
@@ -133,14 +134,16 @@ defmodule Lua.GCCheck do
 
   # -- comparing two runs --------------------------------------------------
   # Ids are allocated in the same order with and without a collector, so they are compared
-  # directly.
+  # directly. A cell's id also has bits that differ from state to state, so what is compared
+  # is its number.
   # Functions built by `own` are the caller's callbacks. They differ between the two
   # runs by design, so what they close over is not compared.
   def canonical(state, keep, own) do
     fields = state |> Map.from_struct() |> Map.drop(@not_roots) |> Map.drop([:instruction_count, :format_cache])
     st = %{seen: %{}, out: [], todo: [], s: state, own: own}
     st = state.open_upvalues |> Enum.sort() |> Enum.reduce(st, fn {_register, id}, st -> visit_cell(id, st) end)
-    {roots, st} = norm({fields, state.open_upvalues, keep}, st)
+    open = Map.new(state.open_upvalues, fn {register, id} -> {register, number(id)} end)
+    {roots, st} = norm({fields, open, keep}, st)
     {roots, drain(st)}
   end
 
@@ -157,8 +160,11 @@ defmodule Lua.GCCheck do
       end
 
     {v, st} = norm(value, st)
+    n = with {:c, id} <- n, do: {:c, number(id)}
     drain(%{st | out: [{n, v} | st.out]})
   end
+
+  defp number(id), do: div(id, State.cell_floor(1))
 
   defp visit_cell(id, st), do: if(is_map_key(st.s.upvalue_cells, id), do: visit({:c, id}, st), else: st)
 
@@ -168,11 +174,11 @@ defmodule Lua.GCCheck do
   defp norm({:tref, id} = r, st), do: {r, visit({:t, id}, st)}
   defp norm({:udref, id} = r, st), do: {r, visit({:u, id}, st)}
 
-  defp norm({:upvalue_cell, id} = r, st) when is_integer(id), do: {r, visit_cell(id, st)}
+  defp norm({:upvalue_cell, id}, st) when is_integer(id), do: {{:upvalue_cell, number(id)}, visit_cell(id, st)}
 
   defp norm({tag, proto, ups}, st) when tag in [:lua_closure, :compiled_closure] do
     st = ups |> Tuple.to_list() |> Enum.reduce(st, &visit_cell/2)
-    {{tag, :erlang.phash2(proto), ups}, st}
+    {{tag, :erlang.phash2(proto), Enum.map(Tuple.to_list(ups), &number/1)}, st}
   end
 
   defp norm(fun, st) when is_function(fun) do
