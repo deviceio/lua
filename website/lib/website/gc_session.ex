@@ -180,7 +180,7 @@ defmodule Website.GcSession do
       limits: limits,
       lua: lua,
       # Every table that exists now belongs to the standard library.
-      hide_below: lua.state.table_next_id,
+      hide_below: lua.state.next_id,
       held: [],
       keep?: false,
       runs: 0,
@@ -435,7 +435,7 @@ defmodule Website.GcSession do
     {view, state}
   end
 
-  # Cells are identified by references, which mean nothing to a reader.
+  # Cell ids are shared with tables and userdata, so they are renumbered from 1.
   # Names of collected cells are dropped, so they do not pile up run after run.
   defp name_cells(state, nodes) do
     cells = state.lua.state.upvalue_cells
