@@ -1017,12 +1017,41 @@ defmodule Lua.VM.GCTest do
       end
     end
 
+    test "a state made after the node's integer counter has come round fails the same way" do
+      on_one_scheduler(fn ->
+        mark = :erlang.unique_integer([:positive])
+        {[get], _a} = Lua.eval!(Lua.new(), "local n = 'of A' return function() return n end")
+
+        other = Lua.new()
+        come_round(mark, 20_000_000)
+        {_, b} = Lua.eval!(other, "local secret = 'of B' function keep() return secret end")
+
+        assert {:error, error, _} = Lua.call_function(b, get, [])
+        assert Exception.message(error) =~ "captured variables are"
+      end)
+    end
+
     test "a gmatch iterator finds nothing left to match" do
       {[iterator], _} = Lua.eval!(Lua.new(), "return string.gmatch('a b c', '%a')")
       {_, other} = Lua.eval!(Lua.new(), "local secret = 'other' keep = function() return secret end")
 
       assert {:ok, [nil], _} = Lua.call_function(other, iterator, [])
     end
+  end
+
+  # The low bits of a unique integer repeat once each scheduler has made
+  # millions of them, so the caller has to stay on one.
+  defp on_one_scheduler(fun) do
+    {_pid, monitor} = :erlang.spawn_opt(fun, [:monitor, {:scheduler, 1}])
+
+    receive do
+      {:DOWN, ^monitor, :process, _, reason} -> assert reason == :normal
+    end
+  end
+
+  defp come_round(mark, tries) when tries > 0 do
+    if Integer.mod(:erlang.unique_integer([:positive]) - mark, 0x10000000) != 0,
+      do: come_round(mark, tries - 1)
   end
 
   defp on_engine(lua, source, :compiled), do: Lua.eval!(lua, source)

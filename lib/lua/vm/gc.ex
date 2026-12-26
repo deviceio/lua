@@ -12,7 +12,7 @@ defmodule Lua.VM.GC do
   Tables, upvalue cells and userdata are numbered from one counter in
   increasing order, so the objects created since the last collection are
   exactly those numbered `state.gc.young_from` or later. A table or userdata
-  has its number as its id; a cell's id holds it above other bits (see
+  has its number as its id; a cell's id pairs it with a reference (see
   `Lua.VM.State.cell_id/1`). A minor collection traces only those young objects
   and frees the unreachable ones. Its roots are:
 
