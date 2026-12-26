@@ -18,6 +18,8 @@ defmodule Lua.Decoder do
       as strings. Other keys are dropped. A field the table does not have keeps
       the struct's default, and a missing `@enforce_keys` field raises. A
       sequence such as `{1, 2}` has no named fields and raises.
+      Field values are not checked: each is whatever the script wrote. Validate
+      with `from_lua/1` when that matters.
     * A module that defines `from_lua/1`, struct or not. See
       [Taking over with from_lua/1](#module-taking-over-with-from_lua-1).
     * `:map` - a map with every key of the table. A sequence becomes a map from
