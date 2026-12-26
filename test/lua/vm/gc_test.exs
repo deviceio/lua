@@ -583,6 +583,26 @@ defmodule Lua.VM.GCTest do
     assert_raise ArgumentError, ~r/:keep must be a list/, fn -> Lua.gc(lua, keep: t) end
   end
 
+  describe "table.sort without a comparator under gc: :auto" do
+    test "keeps the values being sorted while __lt empties the table and allocates" do
+      code = """
+      local mt = {}
+      local t = {}
+      for i = 1, 30 do t[i] = setmetatable({k = 31 - i}, mt) end
+      mt.__lt = function(a, b)
+        for i = 1, #t do t[i] = 0 end
+        for i = 1, 100 do local garbage = {i} end
+        return a.k < b.k
+      end
+      table.sort(t)
+      for i = 1, 30 do assert(t[i].k == i, i) end
+      return true
+      """
+
+      assert {[true], _} = Lua.eval!(Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100), code)
+    end
+  end
+
   describe "from inside a callback" do
     setup do
       collect = fn _args, lua -> {[], Lua.gc(lua, mode: :major)} end
