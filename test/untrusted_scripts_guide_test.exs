@@ -56,6 +56,7 @@ defmodule UntrustedScriptsGuideTest do
              "# event struct",
              "# host functions",
              "# notify",
+             "# report struct",
              "# isolated",
              "# run isolated"
            ]
@@ -108,11 +109,24 @@ defmodule UntrustedScriptsGuideTest do
   # defined now would do nothing. A separate VM loads the protocol unconsolidated,
   # as `iex` does with a module typed into it.
   test "a derived struct shows the named fields only" do
+    assert print_in_new_vm("event struct") == inspect(shown("event struct")) <> "\n"
+  end
+
+  # The struct is derived in the block, so it runs in a separate VM too. What it
+  # shows names that struct, so it is compared as text, over several lines.
+  test "a script's result is read into a struct" do
+    [_, shown] = String.split(block("report struct"), "\n#=> ")
+
+    assert print_in_new_vm("report struct") == String.replace(shown, ~r/^# /m, "") <> "\n"
+  end
+
+  defp print_in_new_vm(name) do
     paths = Enum.flat_map([Lua, :telemetry], &["-pa", &1 |> ebin() |> to_string()])
-    code = "{seen, _} = Code.eval_string(#{inspect(block("event struct"), limit: :infinity)}); IO.inspect(seen)"
+    source = inspect(block(name), limit: :infinity, printable_limit: :infinity)
+    code = "{value, _} = Code.eval_string(#{source}); IO.inspect(value, limit: :infinity, width: 80)"
 
     assert {output, 0} = System.cmd("elixir", paths ++ ["-e", code])
-    assert output == inspect(shown("event struct")) <> "\n"
+    output
   end
 
   defp ebin(:telemetry), do: :telemetry |> :code.lib_dir() |> Path.join("ebin")
