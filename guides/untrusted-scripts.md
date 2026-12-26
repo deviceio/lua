@@ -230,10 +230,9 @@ use:
 
 * **Time.** `Lua.deadline/1` on the returned state is `0` once the deadline has
   passed. A script cannot fake this.
-* **Everything else.** The `:value` of the exception is what the script's
-  `pcall` would get. For a limit it is a fixed text:
-  `instruction budget exceeded`, `deadline exceeded`, or one of the size texts
-  in `@size_limits`. A script can raise the same text with
+* **Everything else.** For a limit, the `:value` of the exception is a fixed
+  text, the same one the script's `pcall` gets: `instruction budget exceeded`,
+  `deadline exceeded`, or one of the texts in `@size_limits`. A script can raise the same text with
   `error("instruction budget exceeded", 0)`. So use it to count and to log, and
   treat both answers as the tenant's failure.
 
@@ -296,7 +295,8 @@ defmodule Tenants do
   def init(options) do
     {:ok,
      %{
-       runner: Keyword.get(options, :runner, &Tenant.call/2),
+       # Runs a tenant's code. Gets the state and a function of the state.
+       runner: Keyword.get(options, :runner, fn lua, fun -> fun.(lua) end),
        new: Keyword.get(options, :new, &Tenant.new/0),
        states: %{}
      }}
@@ -304,9 +304,11 @@ defmodule Tenants do
 
   @impl GenServer
   def handle_call({:add, tenant, source}, _from, server) do
-    case Tenant.load(server.new.(), source) do
+    Logger.metadata(tenant: tenant)
+
+    case server.runner.(server.new.(), &load(&1, source)) do
       {:ok, lua} -> {:reply, :ok, put_in(server.states[tenant], lua)}
-      {:error, error} -> {:reply, {:error, error}, server}
+      {error, _lua} -> {:reply, error, server}
     end
   end
 
@@ -315,11 +317,19 @@ defmodule Tenants do
 
     case server.states do
       %{^tenant => lua} ->
-        {reply, lua} = server.runner.(lua, event)
+        {reply, lua} = server.runner.(lua, &Tenant.call(&1, event))
         {:reply, reply, put_in(server.states[tenant], lua)}
 
       _ ->
         {:reply, {:error, :unknown_tenant}, server}
+    end
+  end
+
+  # Loading runs the script's top level, so it goes through the runner too.
+  defp load(lua, source) do
+    case Tenant.load(lua, source) do
+      {:ok, lua} -> {:ok, lua}
+      error -> {error, lua}
     end
   end
 end
@@ -438,9 +448,6 @@ for _ <- 1..2_000, do: Tenants.event(server, "initech", %{user: "ada", total: 30
 [{"initech", collections, freed}] = :ets.lookup(stats, "initech")
 ```
 
-The collection after `add` is not counted under a tenant, because the metadata
-is not set yet at that point.
-
 There are no events for evaluation. To time calls and count failures, wrap your
 own call in `:telemetry.span/3`.
 
@@ -541,8 +548,9 @@ The limits above are checked by the VM, inside your process. They do not bound:
   function of yours
 * work a host function drops (see below)
 
-For those, run each call in a process that you can kill. This runner keeps the
-state in the server and copies it to a task for each event:
+For those, run the code in a process that you can kill. Loading a script runs
+its top level, so it needs the same treatment as an event. This runner keeps
+the state in the server and copies it to a task each time:
 
 ```elixir
 # isolated
@@ -550,7 +558,7 @@ defmodule Isolated do
   @heap_bytes 100 * 1024 * 1024
   @timeout_ms 500
 
-  def call(supervisor, lua, event) do
+  def run(supervisor, lua, fun) do
     metadata = Logger.metadata()
 
     task =
@@ -564,7 +572,7 @@ defmodule Isolated do
           include_shared_binaries: true
         })
 
-        Tenant.call(lua, event)
+        fun.(lua)
       end)
 
     case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
@@ -583,7 +591,7 @@ OTP 27 or later.
 ```elixir
 # run isolated
 {:ok, supervisor} = Task.Supervisor.start_link()
-{:ok, server} = Tenants.start_link(runner: &Isolated.call(supervisor, &1, &2))
+{:ok, server} = Tenants.start_link(runner: &Isolated.run(supervisor, &1, &2))
 
 :ok =
   Tenants.add(server, "globex", """
@@ -600,6 +608,10 @@ OTP 27 or later.
   end
   """)
 
+# A script that floods as it loads is stopped too.
+{:error, :memory_limit, _} =
+  Tenants.add(server, "hooli", "local s = string.rep('x', 1000000) kept = {} for i = 1, 10000 do kept[i] = s .. i end")
+
 {:ok, [1]} = Tenants.event(server, "globex", %{flood: false})
 {:error, :memory_limit, _} = Tenants.event(server, "globex", %{flood: true})
 
@@ -607,7 +619,8 @@ Tenants.event(server, "globex", %{flood: false})
 #=> {:ok, [2]}
 ```
 
-What survives a kill is the state as it was before that event. Everything the
+What survives a kill is the state as it was before that call. A tenant whose
+script was killed while loading is not added. For an event, everything the
 killed call did to its copy is gone: globals, private storage, the outbox.
 `count` was raised during the flood, and the next event still says `2`. Effects
 outside the state, such as a message your function already sent, are not undone.

@@ -160,6 +160,21 @@ defmodule UntrustedScriptsGuideTest do
       assert {[1000], _} = Lua.eval!(lua, "local t = {} for i = 1, 1000 do t[i] = i end return #t")
     end
 
+    test "a collection while loading counts for the tenant being added" do
+      stats = :ets.new(:gc_stats, [:public])
+      apply(GCStats, :attach, [stats])
+
+      new = fn -> apply(Tenant, :new, [[gc_minor_after: 1]]) end
+      {:ok, server} = apply(Tenants, :start_link, [[new: new]])
+
+      for tenant <- ["first", "second"] do
+        :ok = apply(Tenants, :add, [server, tenant, "local t = {} function handle() end"])
+        assert [{^tenant, 1, _freed}] = :ets.lookup(stats, tenant)
+      end
+
+      :telemetry.detach({GCStats, stats})
+    end
+
     test "an unknown tenant is refused" do
       {:ok, server} = apply(Tenants, :start_link, [])
 
