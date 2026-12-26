@@ -366,8 +366,23 @@ defmodule Lua.VM.GC do
   # collections of the run.
   defp pinned_major(%State{gc: %{major_at: major_at}} = state, pin, roots, requested_mode, trigger) do
     swept = pass(state, [older(state, pin) | roots], :major, requested_mode, trigger)
-    gc = %{swept.gc | major_at: major_at, run_major_at: swept.gc.major_at, run_major_pin: pin, major_id: swept.next_id}
+
+    gc = %{
+      swept.gc
+      | major_at: major_at,
+        run_major_at: swept.gc.major_at,
+        run_major_pin: pin,
+        major_id: owed_since(state, pin, swept.next_id)
+    }
+
     %{swept | gc: gc}
+  end
+
+  # What is owed counts from the last collection that reached this far out. One
+  # further in, or the same loop again, leaves the count running: otherwise a call
+  # that collects every time it is made would put off the loop around it forever.
+  defp owed_since(%State{gc: %{run_major_pin: last, major_id: since}}, pin, now) do
+    if last == 0 or pin < last, do: now, else: since
   end
 
   defp major_due?(state), do: heap_size(state) >= major_threshold(state.gc)

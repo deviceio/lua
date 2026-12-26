@@ -481,6 +481,28 @@ defmodule Lua.VM.GCInRunTest do
     end
   end
 
+  describe "what a loop made before a call that asks for a collection" do
+    @asks [
+      "collectgarbage()",
+      "collectgarbage() collectgarbage()",
+      "collectgarbage('step')"
+    ]
+
+    for engine <- [:compiled, :interpreted], ask <- @asks do
+      test "#{engine}: does not build up: #{ask}" do
+        source =
+          chunk(
+            "local function main() for i = 1, 4000 do local t = {} pcall(function() #{unquote(ask)} end) end " <>
+              "return live() end return main()",
+            unquote(engine)
+          )
+
+        assert {[live], _lua} = Lua.eval!(with_live(Lua.new(gc: :auto, gc_minor_after: 100)), source)
+        assert live < 1_000
+      end
+    end
+  end
+
   describe "what a loop made before a chunk its callback ran" do
     test "does not build up" do
       chunk = "for j = 1, 1500 do local t = {} end"
