@@ -974,4 +974,63 @@ defmodule Lua.VM.GCTest do
       end
     end
   end
+
+  describe "a function used on a state that did not make it" do
+    # Nothing here collects. The two states count their objects alike, so only
+    # how a cell is named keeps one's function off the other's variables.
+    for engine <- [:compiled, :interpreted] do
+      @tag engine: engine
+      test "#{engine}: reads and writes none of that state's variables", %{engine: engine} do
+        {[get, set], _a} =
+          on_engine(Lua.new(), "local n = 'of A' return function() return n end, function(v) n = v end", engine)
+
+        {_, b} = on_engine(Lua.new(), "local secret = 'of B' function keep() return secret end", engine)
+
+        assert {:error, error, _} = Lua.call_function(b, get, [])
+        assert Exception.message(error) =~ "captured variables are"
+
+        # A write has nothing to read first, so it lands where no one looks.
+        {:ok, [], b} = Lua.call_function(b, set, ["written"])
+        assert {:ok, ["of B"], _} = Lua.call_function(b, "keep", [])
+      end
+
+      @tag engine: engine
+      test "#{engine}: a function whose state was dropped fails instead of naming a later variable", %{engine: engine} do
+        lua =
+          Lua.set!(Lua.new(), [:dropped], fn [make], lua ->
+            {[made | _], _dropped} = Lua.call_function!(lua, make, [])
+            {[made], lua}
+          end)
+
+        source = """
+        local function make() local secret = 'mine' return function() return secret end end
+        local get = dropped(make)
+        local other = 'not yours'
+        local function hold() return other end
+        return pcall(get)
+        """
+
+        {[ok, message], _} = on_engine(lua, source, engine)
+
+        assert ok == false
+        assert message =~ "captured variables are"
+      end
+    end
+
+    test "a gmatch iterator finds nothing left to match" do
+      {[iterator], _} = Lua.eval!(Lua.new(), "return string.gmatch('a b c', '%a')")
+      {_, other} = Lua.eval!(Lua.new(), "local secret = 'other' keep = function() return secret end")
+
+      assert {:ok, [nil], _} = Lua.call_function(other, iterator, [])
+    end
+  end
+
+  defp on_engine(lua, source, :compiled), do: Lua.eval!(lua, source)
+
+  defp on_engine(lua, source, :interpreted) do
+    {:ok, ast} = Lua.Parser.parse(source)
+    {:ok, proto} = Lua.Compiler.compile(ast, source: "test.lua", bytecode: false)
+    {:ok, results, state} = Lua.VM.execute(proto, lua.state)
+    {results, %{lua | state: state}}
+  end
 end
