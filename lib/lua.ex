@@ -330,8 +330,10 @@ defmodule Lua do
     Lua is running on it, and also while a script runs. During a run a loop
     frees only what was made after it was entered, so everything your Elixir
     code already holds is left alone. Not all garbage can be found that way:
-    what is made inside many short calls back into Lua, such as `pcall` or a
-    metamethod, can wait until the evaluation ends.
+    what many short calls of `pcall` or a metamethod leave behind waits for
+    the loop around them to collect it, and what `table.unpack` reads through
+    `__index`, or a deep recursion through `pcall` makes, waits until the
+    library function returns.
   * `:gc_minor_after` - (default 1,000) how many new tables, cells and userdata
     make the next collection worth running. Higher collects less often and
     holds more garbage in between.
@@ -356,7 +358,8 @@ defmodule Lua do
   private storage. A call here is anything that runs Lua, such as `eval!/3` or
   `call_function/3`. Write your code to this rule even where a reference
   happens to live longer; "What you can rely on" in `gc/2` has the whole of
-  it. A reference held only by your Elixir code may be freed:
+  it, including the one thing a callback must know about calling `gc/2`
+  itself. A reference held only by your Elixir code may be freed:
 
       iex> lua = Lua.new(gc: :auto, gc_minor_after: 1, gc_major_pause: 100)
       iex> {[table], lua} = Lua.eval!(lua, "return {1, 2}", decode: false)
@@ -1866,7 +1869,15 @@ defmodule Lua do
     1. A reference you hold when a call begins is valid until that call
        returns, including inside the callbacks it runs. What a call returns
        is valid when you get it.
-    2. After that it stays valid only if Lua can still reach it (from a
+    2. Inside a callback, everything the callback holds stays valid until it
+       returns: its arguments, what it read or made, and what the calls it
+       made returned or raised. An automatic collection never frees any of
+       these. Only this function, called inside the callback, can: it frees
+       what was made during this callback that Lua can no longer reach and
+       that is not in `:keep`, and keeps everything older than the callback.
+       Once the callback has returned, rule 3 applies to what it made, even
+       while the script that called it is still running.
+    3. After a call returns, a reference stays valid only if Lua can still reach it (from a
        global, say, or from what one of your callbacks captured), or it is in
        private storage, or you passed it to this function in `:keep`.
        Anything else may be freed. `:keep` covers only the collection it is
@@ -1874,19 +1885,20 @@ defmodule Lua do
        no `:keep`: with `gc: :auto`, store what you want to keep. This
        function is not a call in the sense above, and may free at once
        whatever this rule does not protect.
-    3. A collection never reuses an id, so a reference to something freed does
+    4. A collection never reuses an id, so a reference to something freed does
        not come to mean another value. Reading or writing a freed table,
        reading freed userdata and reading a freed function's captured
        variables raise an error that says so. Not every use is checked,
        though: a freed reference can be passed along, stored or asked its
-       type, a function can assign to a freed captured variable, and a held
-       `string.gmatch` iterator just reports no more matches. Do not count on
-       an error to find a lost reference.
-    4. Older copies of a state keep working: a collection leaves the state it
+       type, and a function can assign to a freed captured variable. Calling a
+       freed `string.gmatch` iterator raises under `gc: :auto`, and on a
+       `:manual` state just reports no more matches. Do not count on an error
+       to find a lost reference.
+    5. Older copies of a state keep working: a collection leaves the state it
        was given as it was. A reference, though, means something only with the
        state it came from, or one derived from that state. Used with an older
        state it can silently read as another value.
-    5. A callback must return the state it was given, or one derived from it.
+    6. A callback must return the state it was given, or one derived from it.
        Returning one kept from an earlier callback or call is not supported
        and is not checked: it may raise, or silently give the script a
        different table.
@@ -1900,17 +1912,29 @@ defmodule Lua do
 
   Weak tables are not supported: a table whose metatable sets `__mode` is
   traced as a strong table, so its entries are never cleared. A `__gc`
-  metamethod is never called, even when its table is freed. Lua code cannot
-  trigger a collection either, since `collectgarbage()` stays a no-op. It
-  also differs from the 5.3 manual: `"count"` returns `0.0, 0` whatever the
-  heap holds, `"step"` returns `0` rather than a boolean, `"isrunning"` is
-  `true` even after `"stop"`, and an unknown option is accepted rather than
-  raising an error.
+  metamethod is never called, even when its table is freed.
 
-  Must be called between evaluations, not from inside an Elixir callback
-  that Lua is running. A `%Lua{}` that leaves a callback by `throw`, or by
-  any route other than the callback returning, still counts as running and
-  can never be collected; go on with the state you had before the call.
+  ## From a script
+
+  Under `gc: :auto`, `collectgarbage()` (or `"collect"`) collects as soon as it
+  returns, and `"step"` does the next collection that would be due, answering
+  `true`. Both reach only what the running loop may free (see `new/1`), and
+  cost the script one instruction of `:max_instructions` for every object on
+  the heap. `"count"` estimates kilobytes from the number of objects, counting
+  neither their contents nor strings. `"stop"`, `"restart"`, `"setpause"` and
+  `"setstepmul"` are accepted and do nothing: the collector protects the host's
+  memory, so a script cannot switch it off.
+
+  Without `gc: :auto` a script cannot collect: `collectgarbage()` does nothing
+  and `"count"` returns `0.0, 0`.
+
+  ## Where it may be called
+
+  Between evaluations, or inside an Elixir callback, with the `%Lua{}` the
+  callback was given or one derived from it. A `%Lua{}` that leaves a callback
+  by `throw`, or by any route other than the callback returning, still counts
+  as running and can never be collected in full; go on with the state you had
+  before the call.
 
   A collection runs in the calling process and nothing bounds how long it
   takes. A major one grows with the live heap, and `:max_instructions` does
@@ -1954,8 +1978,8 @@ defmodule Lua do
   tables written since then.
 
   All three events carry `:mode` (`:minor` or `:major`, what the pass is),
-  `:requested_mode` (`:auto`, `:minor` or `:major`), `:trigger` (`:automatic`
-  or `:explicit`) and `:telemetry_span_context`. `:exception` adds `:kind`,
+  `:requested_mode` (`:auto`, `:minor` or `:major`), `:trigger` (`:automatic`,
+  or `:explicit` for this function and a script's `collectgarbage()`) and `:telemetry_span_context`. `:exception` adds `:kind`,
   `:reason` and `:stacktrace`; so that no heap contents reach a handler,
   `:reason` is only the exception's module and the stacktrace holds arities in
   place of arguments. A collection raising is a bug in this library.

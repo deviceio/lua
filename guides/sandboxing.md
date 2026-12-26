@@ -565,9 +565,10 @@ enforced by the BEAM, around the call.
 
 A state you keep and run many scripts on also holds on to everything they
 allocated. `Lua.new(gc: :auto)` frees what is no longer reachable, between calls
-and while a script runs (see `Lua.new/1` for what it cannot free during a run
-and for the rule about references your Elixir code holds). It puts no limit on
-memory, so it replaces none of the above.
+and while a script runs (see `Lua.new/1` for what it cannot free during a run,
+and `Lua.gc/2` for the rules about references your Elixir code and your
+callbacks hold). A script cannot switch it off. It puts no limit on memory, so
+it replaces none of the above.
 
 For those hard limits, run the script in a **separate, monitored process** with
 a timeout and a heap ceiling:

@@ -431,6 +431,17 @@ defmodule Lua.VM.GCInRunTest do
     end
   end
 
+  defp hand_back(:kept_state, agent, _make, _args, lua), do: {[1], Agent.get_and_update(agent, &{&1 || lua, &1 || lua})}
+
+  defp hand_back(returns, _agent, make, _args, lua) do
+    {[table], _dropped} = Lua.eval!(lua, make, decode: false)
+
+    case returns do
+      :earlier_state -> {[Lua.unwrap(table)], lua}
+      :values_only -> [Lua.unwrap(table)]
+    end
+  end
+
   describe "a callback that hands back something other than the state it was given" do
     @make "return {v = 'result'}"
 
@@ -441,16 +452,7 @@ defmodule Lua.VM.GCInRunTest do
         run = fn options ->
           {:ok, agent} = Agent.start_link(fn -> nil end)
 
-          callback = fn _, lua ->
-            case unquote(returns) do
-              :kept_state ->
-                {[1], Agent.get_and_update(agent, &{&1 || lua, &1 || lua})}
-
-              other ->
-                {[t], _dropped} = Lua.eval!(lua, @make, decode: false)
-                if other == :earlier_state, do: {[Lua.unwrap(t)], lua}, else: [Lua.unwrap(t)]
-            end
-          end
+          callback = &hand_back(unquote(returns), agent, @make, &1, &2)
 
           lua = Lua.set!(Lua.new([sandboxed: []] ++ options), [:cb], callback)
 

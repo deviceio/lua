@@ -46,12 +46,18 @@ defmodule Lua.VM.GC do
   ## Safe points
 
   Live registers are threaded through the executor and dispatcher as loop
-  parameters, not stored in `%State{}`. A sweep while Lua frames are active
-  would not see them and would free live tables. `collect/3` therefore only
-  runs when no host entry point is in progress (`running` is false) —
-  i.e. between top-level evaluations — and raises otherwise, including from
-  an Elixir callback that Lua is running. This is also why in-Lua
-  `collectgarbage("collect")` stays a no-op.
+  parameters, not stored in `%State{}`, so only a running loop knows them.
+  `collect/3` therefore runs only when no host entry point is in progress
+  (`running` is false), and raises otherwise.
+
+  While a script runs, the loop itself collects (`step/3`), passing its
+  registers and frames as roots. It looks after whatever may have allocated,
+  and frees nothing older than the `next_id` it was entered with: an older
+  object may be held by Elixir code under the loop. A library function that
+  calls back many times gives each call the same floor, so the calls can
+  collect after each other. `collectgarbage()` has no roots of its own, so it
+  asks the calling loop (`request/2`), and `Lua.gc/2` inside a callback keeps
+  everything older than the callback (`collect_in_callback/4`).
 
   ## Roots
 
