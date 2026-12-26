@@ -1062,7 +1062,7 @@ defmodule Lua.VM.GCTest do
         {[get], _a} = Lua.eval!(Lua.new(), "local n = 'of A' return function() return n end")
 
         other = Lua.new()
-        come_round(mark, 20_000_000)
+        come_round(mark, 0x10000000)
         {_, b} = Lua.eval!(other, "local secret = 'of B' function keep() return secret end")
 
         assert {:error, error, _} = Lua.call_function(b, get, [])
@@ -1079,7 +1079,8 @@ defmodule Lua.VM.GCTest do
   end
 
   # The low bits of a unique integer repeat once each scheduler has made
-  # millions of them, so the caller has to stay on one.
+  # millions of them, so the caller has to stay on one. How many depends on the
+  # number of schedulers, and it is never more than 2 to the 28th.
   defp on_one_scheduler(fun) do
     {_pid, monitor} = :erlang.spawn_opt(fun, [:monitor, {:scheduler, 1}])
 

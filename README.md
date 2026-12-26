@@ -136,7 +136,9 @@ lua = Lua.new() |> Lua.load_api(UserAPI)
 ```
 
 Arguments are not decoded for you: a table arrives as a reference, which
-`Lua.decode!/2` turns into Elixir data.
+`Lua.decode!/2` turns into Elixir data, or `Lua.decode!/3` with `into:` into a
+struct, list or map you name. See
+[Getting values back](https://hexdocs.pm/lua/Lua.Encoder.html#module-getting-values-back).
 
 ### Infinity and NaN
 

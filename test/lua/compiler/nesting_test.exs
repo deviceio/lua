@@ -121,8 +121,15 @@ defmodule Lua.Compiler.NestingTest do
     assert error.message == "too many C levels (limit is 2)"
   end
 
-  test "there is no limit by default" do
-    assert {:ok, _chunk} = compile(Lua.new(), nested(:parens, 1_000))
+  test "the limit is 200 by default" do
+    assert {:ok, _chunk} = compile(Lua.new(), nested(:parens, 198))
+
+    assert {:error, message} = compile(Lua.new(), nested(:parens, 199))
+    assert message =~ "too many C levels (limit is 200)"
+  end
+
+  test ":infinity turns the limit off" do
+    assert {:ok, _chunk} = compile(Lua.new(max_nesting_depth: :infinity), nested(:parens, 1_000))
   end
 
   test "rejects a limit that is not a positive integer or :infinity" do

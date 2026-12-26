@@ -454,7 +454,7 @@ defmodule Lua.VM.Executor do
   @doc false
   @spec dispatcher_cmp(atom(), term(), term(), State.t(), term()) :: {term(), State.t()}
   def dispatcher_cmp(:less_than, a, b, state, proto) do
-    try_binary_metamethod("__lt", a, b, state, fn -> safe_compare_lt(a, b, nil, proto.source, state) end)
+    compare_lt(a, b, state, nil, proto.source)
   end
 
   def dispatcher_cmp(:less_equal, a, b, state, proto) do
@@ -463,7 +463,7 @@ defmodule Lua.VM.Executor do
 
   def dispatcher_cmp(:greater_than, a, b, state, proto) do
     # Lua 5.3 §3.4.4: a > b dispatches __lt with swapped operands.
-    try_binary_metamethod("__lt", b, a, state, fn -> safe_compare_lt(b, a, nil, proto.source, state) end)
+    compare_lt(b, a, state, nil, proto.source)
   end
 
   def dispatcher_cmp(:greater_equal, a, b, state, proto) do
@@ -2473,10 +2473,7 @@ defmodule Lua.VM.Executor do
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       true ->
-        src = proto.source
-
-        {result, new_state} =
-          try_binary_metamethod("__lt", val_a, val_b, state, fn -> safe_compare_lt(val_a, val_b, line, src, state) end)
+        {result, new_state} = compare_lt(val_a, val_b, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
         check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
@@ -2553,10 +2550,7 @@ defmodule Lua.VM.Executor do
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       true ->
-        src = proto.source
-
-        {result, new_state} =
-          try_binary_metamethod("__lt", val_a, k, state, fn -> safe_compare_lt(val_a, k, line, src, state) end)
+        {result, new_state} = compare_lt(val_a, k, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
         check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
@@ -2617,11 +2611,8 @@ defmodule Lua.VM.Executor do
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       true ->
-        src = proto.source
-
         # Lua 5.3 §3.4.4: a > b is translated to b < a, which dispatches __lt.
-        {result, new_state} =
-          try_binary_metamethod("__lt", val_b, val_a, state, fn -> safe_compare_lt(val_b, val_a, line, src, state) end)
+        {result, new_state} = compare_lt(val_b, val_a, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
         check_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
@@ -3961,6 +3952,16 @@ defmodule Lua.VM.Executor do
     invoke_metamethod(metamethod, [a, b], state, default_fn)
   end
 
+  # a < b on operands that are not both numbers or both strings. Also the
+  # order `table.sort` uses when it has no comparator.
+  @doc false
+  @spec compare_lt(term(), term(), State.t(), non_neg_integer() | nil, binary() | nil) :: {boolean(), State.t()}
+  def compare_lt(a, b, state, line \\ nil, source \\ nil) do
+    metamethod = lookup_metamethod(a, "__lt", state) || lookup_metamethod(b, "__lt", state)
+
+    invoke_comparison_metamethod(metamethod, [a, b], state, fn -> safe_compare_lt(a, b, line, source, state) end)
+  end
+
   # Lua 5.3 §3.4.4: a <= b is dispatched to __le when present on either
   # operand. If neither operand has __le, the operation falls back to
   # `not (b < a)` — i.e. it consults __lt with the operands swapped and
@@ -3976,13 +3977,13 @@ defmodule Lua.VM.Executor do
 
           lt ->
             {lt_result, new_state} =
-              invoke_metamethod(lt, [b, a], state, fn -> safe_compare_lt(b, a, line, source, state) end)
+              invoke_comparison_metamethod(lt, [b, a], state, fn -> safe_compare_lt(b, a, line, source, state) end)
 
-            {not Value.truthy?(lt_result), new_state}
+            {not lt_result, new_state}
         end
 
       le ->
-        invoke_metamethod(le, [a, b], state, fn -> safe_compare_le(a, b, line, source, state) end)
+        invoke_comparison_metamethod(le, [a, b], state, fn -> safe_compare_le(a, b, line, source, state) end)
     end
   end
 
@@ -4014,11 +4015,11 @@ defmodule Lua.VM.Executor do
         nil ->
           case lookup_metamethod(b, "__eq", state) do
             nil -> {default_fn.(), state}
-            eq -> invoke_metamethod(eq, [a, b], state, default_fn)
+            eq -> invoke_comparison_metamethod(eq, [a, b], state, default_fn)
           end
 
         eq ->
-          invoke_metamethod(eq, [a, b], state, default_fn)
+          invoke_comparison_metamethod(eq, [a, b], state, default_fn)
       end
     else
       {default_fn.(), state}
@@ -4027,6 +4028,12 @@ defmodule Lua.VM.Executor do
 
   defp eq_metamethod_eligible?({:tref, _}, {:tref, _}), do: true
   defp eq_metamethod_eligible?(_, _), do: false
+
+  # Lua 5.3 §2.4: the result of __eq, __lt and __le is converted to a boolean.
+  defp invoke_comparison_metamethod(metamethod, args, state, default_fn) do
+    {result, new_state} = invoke_metamethod(metamethod, args, state, default_fn)
+    {Value.truthy?(result), new_state}
+  end
 
   # Invokes a metamethod (native or Lua closure) with the given args, falling
   # back to default_fn when the metamethod is missing or unsupported. Delegates

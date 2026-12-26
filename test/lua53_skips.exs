@@ -135,12 +135,7 @@ collector_control =
       [207..209],
       :semantic,
       "table.sort does not raise 'invalid order function' for an inconsistent comparator"
-    ) ++
-      skip.(
-        [306..308],
-        :semantic,
-        "table.sort without a comparator does not use __lt and raises 'attempt to compare table with table'"
-      ),
+    ),
   "strings.lua" =>
     skip.([201..201], :stdlib, "string.format %s does not call __tostring") ++
       skip.([203..204], :stdlib, "string.format %s does not use __name") ++

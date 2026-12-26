@@ -175,7 +175,7 @@ defmodule Lua do
         iex> message =~ "resulting string too large"
         true
 
-  * `:max_nesting_depth` - (default `:infinity`) refuses source with more than this many
+  * `:max_nesting_depth` - (default `200`, PUC-Lua's own limit) refuses source with more than this many
     levels open at once, counting what PUC-Lua counts against its limit of 200: each
     statement, each subexpression (an operand in parentheses, the operand of a unary
     operator, the right operand of a binary one, a table field, a call argument, an index
@@ -184,7 +184,8 @@ defmodule Lua do
     the first level too many, before it has built the rest of the tree; the source is
     still tokenized in full. It applies to `Lua.eval!/2`, `Lua.load_chunk!/2`, and to
     `load` and `require` inside a script, but not to `Lua.parse_chunk/1` or the `~LUA`
-    sigil, which take no state. Accepts a positive integer or `:infinity` for no limit.
+    sigil, which take no state. Accepts a positive integer or `:infinity`. Pass
+    `max_nesting_depth: :infinity` to turn the limit off.
 
         iex> lua = Lua.new(max_nesting_depth: 3)
         iex> {:error, error} =
@@ -195,6 +196,19 @@ defmodule Lua do
         ...>   end
         iex> Exception.message(error) =~ "too many C levels (limit is 3)"
         true
+
+  * `:max_source_bytes` - (default `:infinity`) refuses source longer than this many bytes,
+    before it is lexed or compiled. It applies to `Lua.eval!/2` and `Lua.load_chunk!/2`,
+    which raise `Lua.CompilerException`; to `load` inside a script, which returns
+    `nil, message`; and to `require`, which raises a Lua error. A `load` reader is stopped at
+    the first piece that passes the limit, before the pieces are joined. It does not apply to
+    `Lua.parse_chunk/1` or the `~LUA` sigil, which take no state, or to a chunk that is
+    already compiled. Accepts a positive integer or `:infinity` for no limit.
+
+        iex> lua = Lua.new(max_source_bytes: 32, sandboxed: [])
+        iex> {[result, message], _lua} = Lua.eval!(lua, "return load(('x'):rep(33))")
+        iex> {result, message}
+        {nil, "source exceeds max_source_bytes (32 bytes)"}
 
   * `:max_instructions` - (default `:infinity`) caps the number of VM instructions a single
     evaluation may execute. When a script exceeds this budget, a catchable
@@ -262,6 +276,13 @@ defmodule Lua do
     `debug.traceback`. Following a chain of `__index` or `__newindex` tables costs one unit
     a table, charged in whole instructions. Once the budget is spent, no such work gets
     through, however small.
+
+    Compiling inside a running script is charged as well: 4 instructions for each byte of
+    source given to `load`, and of a module file when `require` or a package searcher loads
+    it. The charge is made before the compile starts, so a budget that cannot afford the
+    source refuses it uncompiled, and the deadline is checked then too. A module already in
+    `package.loaded` costs nothing. Compiling the script you hand to `Lua.eval!/2` or
+    `Lua.load_chunk!/2` is not charged; bound that with `:max_source_bytes`.
 
         iex> lua = Lua.new(max_instructions: 1000)
         iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(function() while true do end end)")
@@ -428,7 +449,8 @@ defmodule Lua do
         debug: false,
         max_call_depth: :infinity,
         max_string_bytes: Limits.max_string_bytes(),
-        max_nesting_depth: :infinity,
+        max_nesting_depth: 200,
+        max_source_bytes: :infinity,
         max_instructions: :infinity,
         max_table_elements: Limits.max_element_count(),
         max_decode_nodes: Limits.max_decode_nodes(),
@@ -445,6 +467,7 @@ defmodule Lua do
     max_call_depth = validate_max_call_depth!(Keyword.fetch!(opts, :max_call_depth))
     max_string_bytes = validate_max_string_bytes!(Keyword.fetch!(opts, :max_string_bytes))
     max_nesting_depth = validate_limit!(:max_nesting_depth, Keyword.fetch!(opts, :max_nesting_depth))
+    max_source_bytes = validate_limit!(:max_source_bytes, Keyword.fetch!(opts, :max_source_bytes))
     max_instructions = validate_max_instructions!(Keyword.fetch!(opts, :max_instructions))
     max_table_elements = validate_max_table_elements!(Keyword.fetch!(opts, :max_table_elements))
     max_decode_nodes = validate_max_decode_nodes!(Keyword.fetch!(opts, :max_decode_nodes))
@@ -468,6 +491,7 @@ defmodule Lua do
       | max_call_depth: max_call_depth,
         max_string_bytes: max_string_bytes,
         max_nesting_depth: max_nesting_depth,
+        max_source_bytes: max_source_bytes,
         max_instructions: max_instructions,
         max_table_elements: max_table_elements,
         max_decode_nodes: max_decode_nodes,
@@ -982,6 +1006,10 @@ defmodule Lua do
   def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
+    with {:error, msg} <- Limits.check_source_size(byte_size(script), state.max_source_bytes) do
+      raise Lua.CompilerException, msg
+    end
+
     case Lua.Parser.parse_structured(script, max_nesting_depth: state.max_nesting_depth) do
       {:ok, ast} ->
         case Lua.Compiler.compile(ast, source: opts[:source]) do
@@ -1182,6 +1210,10 @@ defmodule Lua do
   """
   @spec load_chunk!(t(), String.t() | Lua.Chunk.t()) :: {Lua.Chunk.t(), t()}
   def load_chunk!(%__MODULE__{} = lua, code) when is_binary(code) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(code), lua.state.max_source_bytes) do
+      raise Lua.CompilerException, msg
+    end
+
     case parse_chunk(code, max_nesting_depth: lua.state.max_nesting_depth) do
       {:ok, chunk} -> {chunk, lua}
       {:error, %Lua.CompilerException{} = exception} -> raise exception
@@ -1581,6 +1613,11 @@ defmodule Lua do
       iex> Lua.decode!(lua, encoded)
       [{"a", 1}]
 
+  A table comes back as a list of `{key, value}` pairs, so this does not undo
+  encoding: a struct is not rebuilt, and atom keys come back as strings. To get
+  a struct, a list or a map instead, use `decode!/3`. See
+  [Getting values back](`m:Lua.Encoder#module-getting-values-back`).
+
   A shared table is decoded once and its term reused wherever it appears again.
   A reference back to a table still being decoded is left as its `{:tref, id}`.
 
@@ -1600,6 +1637,63 @@ defmodule Lua do
       reraise Lua.RuntimeException,
               ArgumentError.exception("Failed to decode #{inspect(value)}" <> decode_reason(e)),
               __STACKTRACE__
+  end
+
+  @doc """
+  Decodes a Lua value into what `:into` names: a struct, a list of structs, a map
+  or a list.
+
+      iex> {[ref], lua} = Lua.eval!(Lua.new(), "return {first = 1, last = 9, step = 1}", decode: false)
+      iex> Lua.decode!(lua, ref, into: {Range, only: [:first, :last, :step]})
+      1..9//1
+      iex> Lua.decode!(lua, ref, into: :map)
+      %{"first" => 1, "last" => 9, "step" => 1}
+
+  A script can set only the fields a struct's `Lua.Encoder` derive exposes, or
+  those named with `into: {module, only: fields}`; the rest keep their defaults.
+  A module can define `from_lua/1` to parse or validate. See `Lua.Decoder` for
+  the targets and their rules.
+
+  `:max_decode_nodes` applies as it does to `decode!/2`. Without `:into` this is
+  `decode!/2`.
+
+  ## Where values come from
+
+  `Lua.call_function/3` returns a table as a reference, which this reads:
+
+      iex> {[], lua} = Lua.eval!(Lua.new(), "function scores() return {90, 85} end")
+      iex> {:ok, [ref], lua} = Lua.call_function(lua, [:scores], [])
+      iex> Lua.decode!(lua, ref, into: :list)
+      [90, 85]
+
+  `eval!` decodes its results already. Pass `decode: false` to read them here, or
+  give the decoded value to `Lua.Decoder.cast!/2`:
+
+      iex> {[ref], lua} = Lua.eval!(Lua.new(), "return {{x = 1}, {x = 2}}", decode: false)
+      iex> Lua.decode!(lua, ref, into: [:map])
+      [%{"x" => 1}, %{"x" => 2}]
+      iex> {[value], _lua} = Lua.eval!(Lua.new(), "return {{x = 1}, {x = 2}}")
+      iex> Lua.Decoder.cast!(value, [:map])
+      [%{"x" => 1}, %{"x" => 2}]
+
+  Arguments of a `deflua` function arrive as references, so read them in the body:
+
+      iex> defmodule Totals do
+      ...>   use Lua.API
+      ...>
+      ...>   deflua sum(numbers), state do
+      ...>     Enum.sum(Lua.decode!(state, numbers, into: :list))
+      ...>   end
+      ...> end
+      iex> lua = Lua.load_api(Lua.new(), Totals)
+      iex> {[6], _lua} = Lua.eval!(lua, "return sum({1, 2, 3})")
+  """
+  @spec decode!(t(), term(), [{:into, Lua.Decoder.target()}]) :: term()
+  def decode!(%__MODULE__{} = lua, value, opts) when is_list(opts) do
+    case Keyword.validate!(opts, [:into]) do
+      [] -> decode!(lua, value)
+      [into: target] -> Lua.Decoder.decode!(lua, value, target)
+    end
   end
 
   @doc """

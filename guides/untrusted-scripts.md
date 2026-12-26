@@ -1,0 +1,673 @@
+# Running untrusted scripts
+
+This guide is for an Elixir application that runs scripts written by someone
+else, such as a customer or an AI agent, inside a process that lives a long
+time. It covers what a script can reach, what it can spend, how to keep the
+memory flat, how to watch it, how to pass data, and what still needs a process
+of its own.
+
+[Security and sandboxing](sandboxing.md) has the detail behind much of it.
+
+One example runs through the guide. Each tenant has a handler script and a
+`%Lua{}` of its own. A `GenServer` keeps the states and runs the tenant's
+handler on every event, thousands of times. Here is a handler. It counts the
+events of each user, and reports the large ones:
+
+```elixir
+# script
+tenant_script = """
+seen = {}
+
+function handle(event)
+  seen[event.user] = (seen[event.user] or 0) + 1
+
+  if host and event.total > 100 then
+    host.notify({user = event.user, total = event.total})
+  end
+
+  return {user = event.user, count = seen[event.user]}
+end
+"""
+```
+
+## What a script can reach
+
+A script sees the Lua standard library, minus what the sandbox closes, plus
+what you add. `Lua.new/0` closes the `io` library, the `os` functions that
+touch the machine, `require`, `package`, `load`, `dofile`, and most of
+`debug`. A closed function raises when it is called:
+
+```elixir
+# default sandbox
+{refused, _lua} =
+  Lua.eval!(Lua.new(), """
+  local ok, message = pcall(os.getenv, "HOME")
+  return ok, message
+  """)
+
+refused
+#=> [false, "Lua runtime error: os.getenv(_) is sandboxed"]
+```
+
+`Lua.Sandbox` builds another selection. `default/0` is the one above. `none/0`
+allows nothing, `only/1` allows what you name, and `trusted/0` allows
+everything. Never use `trusted/0` for a script you did not write. Start narrow
+and add one function at a time:
+
+```elixir
+# narrow sandbox
+alias Lua.Sandbox
+
+sandbox = Sandbox.only([:base, :string, :table, :math]) |> Sandbox.allow("os.time")
+
+{results, _lua} =
+  Lua.eval!(Lua.new(sandbox: sandbox), "return type(os.time()), pcall(os.clock)")
+
+results
+#=> ["number", false, "Lua runtime error: os.clock() is sandboxed"]
+```
+
+To let a script `require` modules that you ship, use
+`Lua.Sandbox.require_from/2`. It allows `require` and nothing else new, and
+reads only from the directories you name. `package.path` cannot widen them.
+`script_dir` here is a directory of yours:
+
+```elixir
+# require from
+lua = Lua.new(sandbox: Lua.Sandbox.require_from(script_dir))
+
+{[greeting], _lua} = Lua.eval!(lua, "return require('greet').hello('Ada')")
+
+greeting
+#=> "hello Ada"
+```
+
+`require` and [libraries](require-and-libraries.md) have their own guide.
+
+`print` is allowed by default, and writes to your application's standard
+output. Replace it if a script should not be able to fill your logs:
+
+```elixir
+# print
+lua = Lua.set!(Lua.new(), [:print], fn _args -> [] end)
+
+{[], _lua} = Lua.eval!(lua, "print('dropped')")
+```
+
+The sandbox says nothing about what your own functions do, or about what two
+pieces of Lua code in one state can do to each other. Give each tenant its own
+state. See
+[What the sandbox does not protect](sandboxing.md#what-the-sandbox-does-not-protect).
+
+## What a script can spend
+
+Most limits are options of `Lua.new/1`. Several are off unless you set them:
+
+| Limit | Default | Bounds |
+| :---- | :------ | :----- |
+| `:max_instructions` | no limit | work in one call |
+| `Lua.set_deadline/2` | no deadline | time one call may take |
+| `:max_call_depth` | no limit | recursion |
+| `:max_string_bytes` | 256 MiB | the size of one string |
+| `:max_table_elements` | 1,000,000 | what one library call reads or writes in a table |
+| `:max_decode_nodes` | 5,000,000 | what `Lua.decode!/2` builds from one value |
+| `:max_nesting_depth` | no limit | nesting of the source the parser accepts |
+
+`Lua` has no limit on the size of the source. Check `byte_size/1` yourself
+before you hand a script over. Compiling is not covered by the instruction
+budget or the deadline.
+
+Here are the limits of the example, and the two functions that run a tenant's
+code. Choose the numbers from the largest script and event you expect:
+
+```elixir
+# tenant
+defmodule Tenant do
+  @max_source_bytes 32 * 1024
+  @deadline_ms 100
+
+  # Errors a script gets for asking for something too big.
+  @size_limits [
+    "resulting string too large",
+    "stack overflow",
+    "string slice too long",
+    "too many results",
+    "too many results to unpack"
+  ]
+
+  @options [
+    max_instructions: 100_000,
+    max_call_depth: 200,
+    max_string_bytes: 1024 * 1024,
+    max_table_elements: 100_000,
+    max_decode_nodes: 100_000,
+    max_nesting_depth: 200,
+    gc: :auto
+  ]
+
+  def new(options \\ []), do: Lua.new(Keyword.merge(@options, options))
+
+  def load(_lua, source) when byte_size(source) > @max_source_bytes do
+    {:error, :source_too_large}
+  end
+
+  def load(lua, source) do
+    lua = Lua.set_deadline(lua, @deadline_ms)
+    {_results, lua} = Lua.eval!(lua, source, source: "handler")
+    {:ok, lua}
+  rescue
+    error in [Lua.CompilerException, Lua.RuntimeException] -> {:error, error}
+  end
+
+  # Returns the reply and the state to keep.
+  def call(lua, event) do
+    lua = Lua.set_deadline(lua, @deadline_ms)
+
+    case Lua.call_function(lua, [:handle], [event]) do
+      {:ok, results, lua} -> {decode(lua, results), lua}
+      {:error, error, lua} -> {{:error, reason(error, lua), Exception.message(error)}, lua}
+    end
+  end
+
+  defp decode(lua, results) do
+    {:ok, Enum.map(results, &to_elixir(lua, &1))}
+  rescue
+    error in Lua.RuntimeException -> {:error, :bad_result, Exception.message(error)}
+  end
+
+  defp to_elixir(lua, value) do
+    case Lua.decode!(lua, value) do
+      table when is_list(table) -> Lua.Table.deep_cast(table)
+      other -> other
+    end
+  end
+
+  defp reason(error, lua) do
+    cond do
+      Lua.deadline(lua) == 0 -> :out_of_time
+      error.value == "instruction budget exceeded" -> :out_of_instructions
+      error.value in @size_limits -> :too_big
+      true -> :script_error
+    end
+  end
+end
+```
+
+`call/2` sets the deadline before every call, because a deadline that has
+passed stays passed until you set a new one. The instruction budget needs no
+reset: each `Lua.call_function/3` from the host starts with a full one.
+
+`Lua.call_function/3` does not raise when the script fails. It returns the
+error and the state, with the writes the script made before it failed. Keep
+that state:
+
+```elixir
+# wrong or out of budget
+{:ok, lua} = Tenant.load(Tenant.new(), tenant_script)
+
+{{:ok, [%{"count" => 1}]}, lua} = Tenant.call(lua, %{user: "ada", total: 30})
+
+# The event has no user, so the script is wrong.
+{{:error, :script_error, wrong}, lua} = Tenant.call(lua, %{total: 30})
+
+{:ok, looping} = Tenant.load(Tenant.new(), "function handle() while true do end end")
+{{:error, :out_of_instructions, spent}, _looping} = Tenant.call(looping, %{})
+
+{:error, :source_too_large} = Tenant.load(Tenant.new(), String.duplicate(" ", 100_000))
+
+deeply_nested = "return " <> String.duplicate("(", 500) <> "1" <> String.duplicate(")", 500)
+{:error, %Lua.CompilerException{}} = Tenant.load(Tenant.new(), deeply_nested)
+
+{wrong, spent}
+#=> {"Lua runtime error: table index is nil", "Lua runtime error: instruction budget exceeded"}
+```
+
+### The script wrong, or out of room
+
+Both arrive as a `Lua.RuntimeException`. A limit error has the same `:kind` as
+the script's own `error()`, so the kind does not tell them apart. What you can
+use:
+
+* **Time.** `Lua.deadline/1` on the returned state is `0` once the deadline has
+  passed. A script cannot fake this.
+* **Everything else.** For a limit, the `:value` of the exception is a fixed
+  text, the same one the script's `pcall` gets: `instruction budget exceeded`,
+  `deadline exceeded`, or one of the texts in `@size_limits`. A script can raise the same text with
+  `error("instruction budget exceeded", 0)`. So use it to count and to log, and
+  treat both answers as the tenant's failure.
+
+Errors from a few library functions, such as `range too large`, come as
+argument errors. The example counts them as `:script_error`.
+
+A script can catch every one of these with `pcall`:
+
+```elixir
+# caught by the script
+{:ok, lua} =
+  Tenant.load(Tenant.new(), """
+  function handle()
+    local ok, message = pcall(function() while true do end end)
+    return ok, message
+  end
+  """)
+
+{reply, _lua} = Tenant.call(lua, %{})
+
+reply
+#=> {:ok, [false, "instruction budget exceeded"]}
+```
+
+Catching it does not buy more work. The next loop turn or function call after
+an exhausted budget or a passed deadline raises again. A script can still
+return a value in between, so a call that succeeds may have hit a limit.
+
+### What these limits do not count
+
+* **The `..` operator.** It is held to `:max_string_bytes` per string, but the
+  bytes it copies are not charged to `:max_instructions`. A loop that keeps
+  large strings uses far more memory than the budget suggests.
+* **The size of a table.** `:max_table_elements` limits library calls. A loop
+  of `t[i] = i` grows a table past it, up to the instruction budget.
+* **Your functions.** Neither the budget nor the deadline interrupts Elixir
+  code that is already running.
+* **The total.** No option bounds the memory of a state.
+
+Only a process limit bounds memory. See
+[When you still need a process](#when-you-still-need-a-process).
+
+## Memory over time
+
+A state that keeps running code keeps every table it ever made until it is
+collected. `Tenant` sets `gc: :auto`, which collects after `eval!/3`,
+`call_function/3` or `call_function!/3` hands the state back. Now the states
+can live in a `GenServer`:
+
+```elixir
+# server
+defmodule Tenants do
+  use GenServer
+
+  def start_link(options \\ []), do: GenServer.start_link(__MODULE__, options)
+  def add(server, tenant, source), do: GenServer.call(server, {:add, tenant, source})
+  def event(server, tenant, event), do: GenServer.call(server, {:event, tenant, event})
+
+  @impl GenServer
+  def init(options) do
+    {:ok,
+     %{
+       # Runs a tenant's code. Gets the state and a function of the state.
+       runner: Keyword.get(options, :runner, fn lua, fun -> fun.(lua) end),
+       new: Keyword.get(options, :new, &Tenant.new/0),
+       states: %{}
+     }}
+  end
+
+  @impl GenServer
+  def handle_call({:add, tenant, source}, _from, server) do
+    Logger.metadata(tenant: tenant)
+
+    case server.runner.(server.new.(), &load(&1, source)) do
+      {:ok, lua} -> {:reply, :ok, put_in(server.states[tenant], lua)}
+      {error, _lua} -> {:reply, error, server}
+    end
+  end
+
+  def handle_call({:event, tenant, event}, _from, server) do
+    Logger.metadata(tenant: tenant)
+
+    case server.states do
+      %{^tenant => lua} ->
+        {reply, lua} = server.runner.(lua, &Tenant.call(&1, event))
+        {:reply, reply, put_in(server.states[tenant], lua)}
+
+      _ ->
+        {:reply, {:error, :unknown_tenant}, server}
+    end
+  end
+
+  # Loading runs the script's top level, so it goes through the runner too.
+  defp load(lua, source) do
+    case Tenant.load(lua, source) do
+      {:ok, lua} -> {:ok, lua}
+      error -> {error, lua}
+    end
+  end
+end
+```
+
+```elixir
+# many events
+{:ok, server} = Tenants.start_link()
+:ok = Tenants.add(server, "acme", tenant_script)
+
+replies =
+  for _ <- 1..2_000 do
+    Tenants.event(server, "acme", %{user: "ada", total: 30})
+  end
+
+List.last(replies)
+#=> {:ok, [%{"count" => 2000, "user" => "ada"}]}
+```
+
+One server runs one event at a time, so a slow tenant delays the others. Start
+one server per tenant if that matters.
+
+Two options say how often to collect:
+
+* `:gc_minor_after` (default 1,000) is how many new tables, closure variables
+  and userdata make a collection worth running. A higher number collects less
+  often and holds more garbage in between.
+* `:gc_major_pause` (default 200) is a percentage. A full collection runs when
+  the heap reaches this share of what survived the last one.
+
+`Lua.gc/2` collects when you say so, for a state left at `gc: :manual`.
+
+<!-- COLLECTION-TIMING: replace the paragraph below when collection can run during an evaluation. -->
+Collection runs between calls from your application, not while a script is
+running. Everything one call allocates stays until that call returns.
+<!-- /COLLECTION-TIMING -->
+
+Garbage is what the script can no longer reach. A table it keeps in a global,
+such as `seen` above, stays. A script that adds a new key on every event grows
+its state, and only your own limit stops that.
+
+A collection runs in the calling process. Nothing bounds how long it takes, and
+`:max_instructions` and the deadline do not count it. A full one grows with the
+live data. It also needs memory of its own, which matters under a heap limit.
+
+### Holding a reference
+
+The example calls `handle` by name and decodes the results at once, so it holds
+nothing that a collection could free. If your code keeps a reference to a table,
+function or userdata, from `decode: false` or `Lua.encode!/2`, these are the
+rules that `Lua.gc/2` states. A *call* is anything that runs Lua.
+
+1. A reference you hold when a call begins is valid until that call returns,
+   including inside its callbacks. What a call returns is valid when you get it.
+2. After that, it stays valid only if Lua can still reach it, or it is in
+   private storage, or you pass it to `Lua.gc/2` in `:keep`. `:keep` covers only
+   that one collection. An automatic collection takes no `:keep`, so with
+   `gc: :auto`, store what you want to keep. `Lua.gc/2` is not a call in this
+   sense, and may free at once what this rule does not protect.
+3. A collection never reuses an id. Reading or writing a freed table, and
+   reading freed userdata or a freed function's captured variables, raise. Not
+   every use is checked, so do not count on an error.
+4. Older copies of a state keep working. A reference means something only with
+   the state it came from, or one derived from it. Used with an older state, it
+   can silently read as another value.
+5. A callback must return the state it was given, or one derived from it.
+
+```elixir
+# keep
+{[config], lua} = Lua.eval!(Lua.new(), "return {name = 'Ada'}", decode: false)
+
+lua = Lua.gc(lua, mode: :major, keep: [config])
+
+Lua.decode!(lua, config)
+#=> [{"name", "Ada"}]
+```
+
+Weak tables and `__gc` are not supported, and a script cannot start a
+collection: `collectgarbage()` does nothing.
+
+## Watching it
+
+The library emits telemetry for the collector only: `[:lua, :gc, :start]`,
+`:stop` and `:exception`. Each collection pass is one span. The `:stop`
+measurements include `:duration`, `:freed` and `:heap_after`, and the sizes are
+numbers of objects, not bytes. `Lua.gc/2` lists them all.
+
+The events do not say which tenant was collected. A handler runs in the process
+that is collecting, so it can read that process's `Logger` metadata, which
+`Tenants` sets:
+
+```elixir
+# telemetry
+defmodule GCStats do
+  def attach(table) do
+    :telemetry.attach({__MODULE__, table}, [:lua, :gc, :stop], &__MODULE__.handle/4, table)
+  end
+
+  def handle(_event, %{freed: freed}, _metadata, table) do
+    tenant = Logger.metadata()[:tenant]
+    :ets.update_counter(table, tenant, [{2, 1}, {3, freed}], {tenant, 0, 0})
+  end
+end
+```
+
+```elixir
+# count collections
+stats = :ets.new(:gc_stats, [:public])
+:ok = GCStats.attach(stats)
+
+{:ok, server} = Tenants.start_link()
+:ok = Tenants.add(server, "initech", tenant_script)
+
+for _ <- 1..2_000, do: Tenants.event(server, "initech", %{user: "ada", total: 30})
+
+[{"initech", collections, freed}] = :ets.lookup(stats, "initech")
+```
+
+There are no events for evaluation. To time calls and count failures, wrap your
+own call in `:telemetry.span/3`.
+
+## Passing data
+
+### Into a script
+
+Arguments to `Lua.call_function/3` are encoded for you. A struct needs a
+`Lua.Encoder` implementation. Derive one and name the fields a script may see.
+A new field then stays hidden until you add it:
+
+```elixir
+# event struct
+defmodule Event do
+  @derive {Lua.Encoder, only: [:user, :total]}
+  defstruct [:user, :total, :card_token]
+end
+
+{_, lua} = Lua.eval!(Lua.new(), "function peek(e) return e.user, e.card_token end")
+
+{:ok, seen, _lua} =
+  Lua.call_function(lua, [:peek], [struct(Event, user: "ada", total: 30, card_token: "secret")])
+
+seen
+#=> ["ada", nil]
+```
+
+### Functions a script may call
+
+A `deflua` function is something a script can do with your application's
+authority. It always works, whatever the sandbox says. Check its arguments.
+Tables arrive as references: decode them with `Lua.decode!/2`, and
+`Lua.Table.deep_cast/1` turns the result into maps and lists.
+
+```elixir
+# host functions
+defmodule HostApi do
+  use Lua.API, scope: "host"
+
+  deflua notify(note), state do
+    if !is_table(note), do: runtime_exception!("host.notify takes a table")
+
+    note = state |> Lua.decode!(note) |> Lua.Table.deep_cast()
+    {:ok, outbox} = Lua.get_private(state, :outbox)
+
+    {[], Lua.put_private(state, :outbox, [note | outbox])}
+  end
+end
+```
+
+The function writes to private storage, which a script cannot read. Give each
+new state the functions and an empty outbox:
+
+```elixir
+# notify
+new = fn ->
+  Tenant.new()
+  |> Lua.put_private(:outbox, [])
+  |> Lua.load_api(HostApi)
+end
+
+{:ok, server} = Tenants.start_link(new: new)
+:ok = Tenants.add(server, "acme", tenant_script)
+
+{:ok, [reply]} = Tenants.event(server, "acme", %{user: "ada", total: 500})
+
+outbox_state = :sys.get_state(server).states["acme"]
+{:ok, outbox} = Lua.get_private(outbox_state, :outbox)
+
+{reply, outbox}
+#=> {%{"count" => 1, "user" => "ada"}, [%{"total" => 500, "user" => "ada"}]}
+```
+
+`:sys.get_state/1` is here to look inside the example. A real server would send
+the outbox from its callback and empty it.
+
+What a script reads from an exception matters too. An exception raised in a
+`deflua` function reaches the script's `pcall` as `"error in host function"`.
+Its message reaches your application unchanged, so it may hold private data: do
+not show it to the tenant. A message given to `runtime_exception!/1` reaches the
+script.
+
+### Getting data back
+
+`Lua.decode!/2` turns a table into a list of pairs, and `deep_cast/1` turns that
+into a list when the keys are `1..n`, and a map otherwise. An empty table is an
+empty map. The script chooses the shape, so match on what you expect before you
+use it. `:max_decode_nodes` bounds how much one decode can build.
+
+<!-- DECODE-INTO: add decoding into structs here once it is released. -->
+
+## When you still need a process
+
+The limits above are checked by the VM, inside your process. They do not bound:
+
+* the memory of a state, or of one call
+* the time spent compiling, collecting, or inside one library call or one
+  function of yours
+* work a host function drops (see below)
+
+For those, run the code in a process that you can kill. Loading a script runs
+its top level, so it needs the same treatment as an event. This runner keeps
+the state in the server and copies it to a task each time:
+
+```elixir
+# isolated
+defmodule Isolated do
+  @heap_bytes 100 * 1024 * 1024
+  @timeout_ms 500
+
+  def run(supervisor, lua, fun) do
+    metadata = Logger.metadata()
+
+    task =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        Logger.metadata(metadata)
+
+        Process.flag(:max_heap_size, %{
+          size: div(@heap_bytes, :erlang.system_info(:wordsize)),
+          kill: true,
+          error_logger: true,
+          include_shared_binaries: true
+        })
+
+        fun.(lua)
+      end)
+
+    case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {reply, new_lua}} -> {reply, new_lua}
+      {:exit, :killed} -> {{:error, :memory_limit, "killed"}, lua}
+      {:exit, _reason} -> {{:error, :crashed, "crashed"}, lua}
+      nil -> {{:error, :timeout, "timed out"}, lua}
+    end
+  end
+end
+```
+
+`include_shared_binaries` counts large strings against the limit. It needs
+OTP 27 or later.
+
+```elixir
+# run isolated
+{:ok, supervisor} = Task.Supervisor.start_link()
+{:ok, server} = Tenants.start_link(runner: &Isolated.run(supervisor, &1, &2))
+
+:ok =
+  Tenants.add(server, "globex", """
+  count = 0
+
+  function handle(event)
+    count = count + 1
+    if event.flood then
+      local s = string.rep('x', 1000000)
+      local kept = {}
+      for i = 1, 10000 do kept[i] = s .. i end
+    end
+    return count
+  end
+  """)
+
+# A script that floods as it loads is stopped too.
+{:error, :memory_limit, _} =
+  Tenants.add(server, "hooli", "local s = string.rep('x', 1000000) kept = {} for i = 1, 10000 do kept[i] = s .. i end")
+
+{:ok, [1]} = Tenants.event(server, "globex", %{flood: false})
+{:error, :memory_limit, _} = Tenants.event(server, "globex", %{flood: true})
+
+Tenants.event(server, "globex", %{flood: false})
+#=> {:ok, [2]}
+```
+
+What survives a kill is the state as it was before that call. A tenant whose
+script was killed while loading is not added. For an event, everything the
+killed call did to its copy is gone: globals, private storage, the outbox.
+`count` was raised during the flood, and the next event still says `2`. Effects
+outside the state, such as a message your function already sent, are not undone.
+A collection that was running emits `:start` and no `:stop`.
+
+The price is that the whole state is copied to the task and back on every event.
+The cost grows with the state. Copying also loses sharing: a state that holds
+one large function in many places can become far larger in the other process
+([issue 522](https://github.com/tv-labs/lua/issues/522)). Measure with your own
+scripts, and leave room in the heap limit for the state, the call and a
+collection. Keep the timeout of `GenServer.call/3` above the task's.
+
+### Host functions that run Lua
+
+A function of yours that calls back into the script has to follow these rules,
+or the limits weaken:
+
+* Return the state that the nested call returned. A function that returns the
+  state it was given instead drops the instructions the nested call ran
+  ([issue 471](https://github.com/tv-labs/lua/issues/471)).
+* If you rescue an error from `Lua.call_function!/3` and raise your own, keep
+  the rescued one: `reraise/2`, or `raise Lua.RuntimeException, error`. A new
+  exception built from a message drops the instructions of the failed call, and
+  so does returning after a rescue
+  ([issue 494](https://github.com/tv-labs/lua/issues/494)).
+* Do not hand the `:value` of a rescued error back to the script with the state
+  you had. A table in it can turn into an unrelated table
+  ([issue 513](https://github.com/tv-labs/lua/issues/513)). Use
+  `Lua.call_function/3`, which returns the state the value belongs to.
+* Do not keep the `%Lua{}` from inside a function to run later. It does not get
+  a fresh budget ([issue 480](https://github.com/tv-labs/lua/issues/480)). Use
+  the state a call returned.
+
+See [Budgets and host functions](sandboxing.md#budgets-and-host-functions).
+
+## Checklist
+
+* One state per tenant.
+* The default sandbox or a narrower one. No `Lua.Sandbox.trusted/0`.
+* `byte_size/1` check on the source.
+* `:max_instructions`, `:max_call_depth`, `:max_string_bytes` and
+  `:max_nesting_depth` set.
+* `Lua.set_deadline/2` before every call.
+* `gc: :auto`, or `Lua.gc/2` on a schedule of your own.
+* The state from the last call kept, after errors too.
+* Every `deflua` function checks its arguments, and returns the state.
+* Exception messages kept from tenants.
+* A process with `:max_heap_size` and a timeout, if a tenant must not be able to
+  take the node down.
+* Telemetry on collections, and your own around calls.
