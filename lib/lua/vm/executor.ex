@@ -3010,10 +3010,20 @@ defmodule Lua.VM.Executor do
     table_val = cell_value(state, cell_ref)
 
     case table_val do
-      {:tref, _} ->
+      {:tref, id} ->
         value = elem(regs, value_reg)
-        state = table_newindex(table_val, name, value, state)
-        state = gc(state, regs, frames)
+
+        # As `:set_table`: only a write through a metatable needs the check.
+        state =
+          case table_value(state, id) do
+            %{metatable: nil} = table ->
+              dispatcher_raw_set(table, id, name, value, state)
+
+            _ ->
+              state = table_newindex(table_val, name, value, state)
+              gc(state, regs, frames)
+          end
+
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->
@@ -3037,10 +3047,20 @@ defmodule Lua.VM.Executor do
     table_val = elem(regs, table_reg)
 
     case table_val do
-      {:tref, _} ->
+      {:tref, id} ->
         value = elem(regs, value_reg)
-        state = table_newindex(table_val, name, value, state)
-        state = gc(state, regs, frames)
+
+        # As `:set_table`: only a write through a metatable needs the check.
+        state =
+          case table_value(state, id) do
+            %{metatable: nil} = table ->
+              dispatcher_raw_set(table, id, name, value, state)
+
+            _ ->
+              state = table_newindex(table_val, name, value, state)
+              gc(state, regs, frames)
+          end
+
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->
@@ -3110,12 +3130,23 @@ defmodule Lua.VM.Executor do
          instruction_count
        ) do
     obj = elem(regs, obj_reg)
-    {func, state} = index_value(obj, method_name, state, line, proto.source, name_hint)
 
-    regs = put_elem(regs, base + 1, obj)
-    regs = put_elem(regs, base, func)
-    state = gc(state, regs, frames)
-    do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+    # A method the object holds itself runs no Lua code and makes nothing, so
+    # it needs no collection check.
+    case raw_method(obj, method_name, state) do
+      nil ->
+        {func, state} = index_value(obj, method_name, state, line, proto.source, name_hint)
+
+        regs = put_elem(regs, base + 1, obj)
+        regs = put_elem(regs, base, func)
+        state = gc(state, regs, frames)
+        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+
+      func ->
+        regs = put_elem(regs, base + 1, obj)
+        regs = put_elem(regs, base, func)
+        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+    end
   end
 
   # ── Catch-all for unimplemented instructions ───────────────────────────────
@@ -3158,6 +3189,16 @@ defmodule Lua.VM.Executor do
       _ -> State.dangling_table!(state)
     end
   end
+
+  @compile {:inline, raw_method: 3}
+  defp raw_method({:tref, id}, name, state) do
+    case :erlang.map_get(:data, table_value(state, id)) do
+      %{^name => value} -> value
+      _data -> nil
+    end
+  end
+
+  defp raw_method(_obj, _name, _state), do: nil
 
   # `State.put_table/3` without the call when the write barrier has nothing to
   # record, which is every write on a state that was never collected. Anything

@@ -391,12 +391,14 @@ defmodule Lua.VM.Stdlib.Table do
 
   # `Enum.sort/2` cannot thread state through the comparator. A stable merge
   # sort does, and stays within the `sort_comparisons/1` calls charged above.
-  defp sort_values(values, comp, state) do
-    # The sort holds only `values`, all made before this line.
-    floor = state.next_id
-    compare = fn a, b, st -> Executor.call_callback(comp, [a, b], st, floor) end
+  defp sort_values(values, comp, %{gc: %{auto?: false}} = state) do
+    merge_sort(values, length(values), comp, state)
+  end
 
-    merge_sort(values, length(values), compare, state)
+  defp sort_values(values, comp, state) do
+    # The sort holds only `values`, all made before this line, so a comparison
+    # may free what an earlier one left behind.
+    merge_sort(values, length(values), {:floored, comp, state.next_id}, state)
   end
 
   defp merge_sort(values, count, _comp, state) when count < 2, do: {values, state}
@@ -419,8 +421,13 @@ defmodule Lua.VM.Stdlib.Table do
     end
   end
 
+  defp invoke_compare({:floored, comp, floor}, a, b, state) do
+    {results, state} = Executor.call_callback(comp, [a, b], state, floor)
+    {!!List.first(results), state}
+  end
+
   defp invoke_compare(comp, a, b, state) do
-    {results, state} = comp.(a, b, state)
+    {results, state} = Executor.call_function(comp, [a, b], state)
     {!!List.first(results), state}
   end
 

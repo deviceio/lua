@@ -2139,18 +2139,40 @@ defmodule Lua.VM.Dispatcher do
       {@op_self, base, obj_reg, method_name, name_hint} ->
         obj = :erlang.element(obj_reg + 1, regs)
 
-        {func, state} =
-          Executor.dispatcher_index_method_target(
-            obj,
-            method_name,
-            sync(state, cs, cd, instruction_count),
-            proto,
-            name_hint
-          )
+        raw =
+          case obj do
+            {:tref, id} ->
+              case :erlang.map_get(:data, table_value(state, id, cs, cd, instruction_count)) do
+                %{^method_name => value} -> value
+                _data -> nil
+              end
 
-        regs = :erlang.setelement(base + 2, regs, obj)
-        regs = :erlang.setelement(base + 1, regs, func)
-        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+            _ ->
+              nil
+          end
+
+        # A method the object holds itself runs no Lua code and makes nothing,
+        # so it needs no collection check.
+        case raw do
+          nil ->
+            {func, state} =
+              Executor.dispatcher_index_method_target(
+                obj,
+                method_name,
+                sync(state, cs, cd, instruction_count),
+                proto,
+                name_hint
+              )
+
+            regs = :erlang.setelement(base + 2, regs, obj)
+            regs = :erlang.setelement(base + 1, regs, func)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+          func ->
+            regs = :erlang.setelement(base + 2, regs, obj)
+            regs = :erlang.setelement(base + 1, regs, func)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        end
 
       # ── Concatenation ─────────────────────────────────────────────
       #
