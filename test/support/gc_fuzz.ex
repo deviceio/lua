@@ -406,7 +406,7 @@ defmodule Lua.GCFuzz do
   first difference.
   """
   def compare(seed) do
-    :rand.seed(:exsss, {seed, 271_828, 7})
+    :rand.seed(:exsss, {seed, 161_803, 7})
     Process.put(:k, 0)
 
     sources = for _ <- 1..r(4), do: "return function()\n" <> block([], 3, 3 + r(6)) <> "\nreturn #log end"
