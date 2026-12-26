@@ -39,6 +39,42 @@ defmodule Lua.TableTest do
       assert_table(big_table)
     end
 
+    test "a 33-item sequence is written in index order" do
+      pairs = Map.to_list(Map.new(1..33, &{&1, &1 * 10}))
+
+      source = Lua.Table.as_string(pairs)
+
+      assert source == "{" <> Enum.map_join(1..33, ", ", &"#{&1 * 10}") <> "}"
+      assert {[ret], _lua} = Lua.eval!("return " <> source)
+      assert Lua.Table.as_list(ret) == Enum.map(1..33, &(&1 * 10))
+    end
+
+    test "a table with a hole keeps every key" do
+      {[table], _lua} = Lua.eval!("return {1, 2, nil, 4}")
+
+      assert assert_table(table) == "{[1] = 1, [2] = 2, [4] = 4}"
+    end
+
+    test "a table with mixed keys keeps every key, in a stable order" do
+      {[table], _lua} = Lua.eval!("return {1, 2, nil, 4, x = 1, a = 2}")
+
+      assert assert_table(table) == "{[1] = 1, [2] = 2, [4] = 4, a = 2, x = 1}"
+      assert Lua.Table.as_string(Enum.reverse(table)) == Lua.Table.as_string(table)
+    end
+
+    test "nested tables follow the same rules" do
+      {[table], _lua} = Lua.eval!("return {{2, 3}, {1, nil, 3}, {y = {1, x = 2}}}")
+
+      assert assert_table(table) == "{{2, 3}, {[1] = 1, [3] = 3}, {y = {[1] = 1, x = 2}}}"
+    end
+
+    test "keys that are not names are bracketed" do
+      {[table], _lua} =
+        Lua.eval!(~S|return {["end"] = 1, [true] = 2, ["a\"b\\c\n"] = 3, ["é"] = 4}|)
+
+      assert_table(table)
+    end
+
     test "it can handle lists of values" do
       list = ["a", "b", "c", "d"]
       assert_table(list, [{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}])
