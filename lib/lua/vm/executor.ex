@@ -199,7 +199,9 @@ defmodule Lua.VM.Executor do
     e -> reraise annotate_frame_state(e, state), __STACKTRACE__
   end
 
-  # `pin` is the id below which the new loop frees nothing.
+  # `pin` is the id below which the new loop frees nothing. Inlined so that a
+  # call costs no more for going through here.
+  @compile {:inline, enter_closure: 4}
   defp enter_closure({:lua_closure, callee_proto, callee_upvalues}, args, %{gc_at: gc_at} = state, pin) do
     callee_regs =
       Tuple.duplicate(nil, max(callee_proto.max_registers, callee_proto.param_count))

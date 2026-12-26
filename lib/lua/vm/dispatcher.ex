@@ -2160,7 +2160,7 @@ defmodule Lua.VM.Dispatcher do
   # That includes every operation that can run a metamethod.
   @compile {:inline, resume: 12}
   defp resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
-    state = checked(state, regs, upvalues, proto, frames, ou)
+    state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
     dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
