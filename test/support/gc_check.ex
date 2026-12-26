@@ -35,7 +35,7 @@ defmodule Lua.GCCheck do
   defp refs({tag, _proto, upvalues}, acc) when tag in [:lua_closure, :compiled_closure],
     do: Enum.reduce(Tuple.to_list(upvalues), acc, &[{:c, &1} | &2])
 
-  defp refs({:upvalue_cell, id}, acc) when is_integer(id), do: [{:named, id} | acc]
+  defp refs({:upvalue_cell, id}, acc) when is_tuple(id), do: [{:named, id} | acc]
   defp refs(fun, acc) when is_function(fun), do: refs(elem(Function.info(fun, :env), 1), acc)
   defp refs(%s{}, acc) when s in [Lua, State], do: acc
   defp refs(map, acc) when is_map(map), do: Enum.reduce(Map.to_list(map), acc, fn {k, v}, a -> refs(v, refs(k, a)) end)
@@ -134,7 +134,7 @@ defmodule Lua.GCCheck do
 
   # -- comparing two runs --------------------------------------------------
   # Ids are allocated in the same order with and without a collector, so they are compared
-  # directly. A cell's id also has bits that differ from state to state, so what is compared
+  # directly. A cell's id also has a part that differs from state to state, so what is compared
   # is its number.
   # Functions built by `own` are the caller's callbacks. They differ between the two
   # runs by design, so what they close over is not compared.
@@ -164,7 +164,7 @@ defmodule Lua.GCCheck do
     drain(%{st | out: [{n, v} | st.out]})
   end
 
-  defp number(id), do: div(id, State.cell_floor(1))
+  defp number({number, _ref}), do: number
 
   defp visit_cell(id, st), do: if(is_map_key(st.s.upvalue_cells, id), do: visit({:c, id}, st), else: st)
 
@@ -174,7 +174,7 @@ defmodule Lua.GCCheck do
   defp norm({:tref, id} = r, st), do: {r, visit({:t, id}, st)}
   defp norm({:udref, id} = r, st), do: {r, visit({:u, id}, st)}
 
-  defp norm({:upvalue_cell, id}, st) when is_integer(id), do: {{:upvalue_cell, number(id)}, visit_cell(id, st)}
+  defp norm({:upvalue_cell, id}, st) when is_tuple(id), do: {{:upvalue_cell, number(id)}, visit_cell(id, st)}
 
   defp norm({tag, proto, ups}, st) when tag in [:lua_closure, :compiled_closure] do
     st = ups |> Tuple.to_list() |> Enum.reduce(st, &visit_cell/2)
