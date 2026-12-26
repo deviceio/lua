@@ -351,10 +351,11 @@ defmodule Lua.VM.GC do
   end
 
   defp collect_running(state, pin, roots, trigger) do
-    older = max(pin - state.gc.young_from, 0)
-    state = pass(state, [young_older(state, pin) | roots], :minor, :auto, trigger)
+    young = young_older(state, pin)
+    older = length(young)
+    state = pass(state, [young | roots], :minor, :auto, trigger)
 
-    # The numbers this loop may not free were read too, but that is not work the
+    # The objects this loop may not free were read too, but that is not work the
     # next one repeats.
     state = update_in(state.gc.wait, &max(&1 - older, 0))
 
@@ -400,20 +401,29 @@ defmodule Lua.VM.GC do
 
   defp major_threshold(%{major_at: major_at, run_major_at: run_major_at}), do: max(major_at, run_major_at)
 
-  # The young objects made before the loop was entered. A number names one kind
-  # of object, and tracing passes over a reference to a kind it does not name. A
-  # cell's id cannot be told from its number, so the cells are picked out.
+  # The young objects made before the loop was entered.
   defp young_older(%State{gc: %{young_from: young_from}}, pin) when pin <= young_from, do: []
 
   defp young_older(%State{gc: %{young_from: young_from}} = state, pin) do
     from = State.cell_floor(young_from)
     upto = State.cell_floor(pin)
 
-    [
-      for(id <- young_from..(pin - 1), do: [{:tref, id}, {:udref, id}]),
+    Enum.concat([
+      for(id <- numbered(state.tables, young_from, pin), do: {:tref, id}),
+      for(id <- numbered(state.userdata, young_from, pin), do: {:udref, id}),
       for({id, _} <- state.upvalue_cells, id >= from, id < upto, do: {:upvalue_cell, id})
-    ]
+    ])
   end
+
+  # The ids of `map`, keyed by number, from `from` up to but not `upto`. A number
+  # may name another kind of object, or nothing by now, and a run of deleted
+  # cells leaves many that name nothing, so this walks whichever is shorter, the
+  # numbers or the map.
+  defp numbered(map, from, upto) when upto - from <= map_size(map) do
+    for id <- from..(upto - 1)//1, is_map_key(map, id), do: id
+  end
+
+  defp numbered(map, from, upto), do: for({id, _} <- map, id >= from, id < upto, do: id)
 
   defp older(state, pin) do
     upto = State.cell_floor(pin)
@@ -448,7 +458,7 @@ defmodule Lua.VM.GC do
     {{tables, cells, userdata, _funs}, read} =
       drain([minor_roots(state, keep), remembered, old_cell_values], ctx, {%{}, %{}, %{}, %{}}, 0)
 
-    dead_tables = dead_tables(state, tables)
+    dead_tables = for id <- numbered(state.tables, gc.young_from, state.next_id), not is_map_key(tables, id), do: id
 
     dead_cells =
       for {id, _} <- state.upvalue_cells, id >= ctx.cells_from, not is_map_key(cells, id), do: id
@@ -471,19 +481,6 @@ defmodule Lua.VM.GC do
             wait: read + map_size(state.userdata)
         }
     }
-  end
-
-  # The young tables that were not marked. A number may name a cell, userdata or
-  # nothing by now, and a run of deleted cells leaves many that name nothing, so
-  # this walks whichever is shorter, the numbers or the tables. An id that names
-  # no table may be in the list; dropping it does nothing.
-  defp dead_tables(%State{tables: tables, next_id: next_id, gc: %{young_from: from}}, marked)
-       when next_id - from <= map_size(tables) do
-    for id <- from..(next_id - 1)//1, not is_map_key(marked, id), do: id
-  end
-
-  defp dead_tables(%State{tables: tables, gc: %{young_from: from}}, marked) do
-    for {id, _} <- tables, id >= from, not is_map_key(marked, id), do: id
   end
 
   defp major(state, keep) do

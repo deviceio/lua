@@ -620,6 +620,24 @@ defmodule Lua.VM.GCTest do
       assert {:ok, [42], _} = Lua.call_function(lua, [:f], [])
     end
 
+    test "a minor collection does no work for the numbers of objects already deleted" do
+      test_pid = self()
+
+      measure = fn _args, lua ->
+        {:reductions, before} = Process.info(self(), :reductions)
+        lua = Lua.gc(lua, mode: :minor)
+        {:reductions, done} = Process.info(self(), :reductions)
+        send(test_pid, {:reductions, done - before})
+        {[], lua}
+      end
+
+      lua = Lua.new() |> Lua.set!([:measure], measure) |> Lua.gc(mode: :major)
+
+      assert {[], _} = Lua.eval!(lua, "for i = 1, 100000 do for _ in string.gmatch('a', 'a') do end end measure()")
+      assert_received {:reductions, spent}
+      assert spent < 100_000
+    end
+
     for mode <- [:auto, :minor, :major] do
       test "frees what the callback made and no longer wants (#{mode})" do
         test_pid = self()
