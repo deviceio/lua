@@ -1776,6 +1776,8 @@ defmodule Lua do
     opts = Keyword.validate!(opts, [:scope, :data])
     funcs = :functions |> module.__info__() |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     scope = opts[:scope] || module.scope()
+    # What errors name: the path the script calls, not the module's own scope.
+    path = List.wrap(scope)
 
     lua = ensure_scope!(lua, scope)
 
@@ -1785,9 +1787,9 @@ defmodule Lua do
 
         func =
           if variadic? do
-            wrap_variadic_function(module, name, with_state?)
+            wrap_variadic_function(module, path, name, with_state?)
           else
-            wrap_function(module, name, arities, with_state?)
+            wrap_function(module, path, name, arities, with_state?)
           end
 
         set!(lua, List.wrap(scope) ++ [to_string(name)], func)
@@ -2087,41 +2089,41 @@ defmodule Lua do
   # Note: These functions are called from load_api and always go through set!/3's
   # arity-2 clause, which wraps the state as %Lua{} before calling. So `lua` is
   # already a %Lua{} struct — do NOT call wrap() again.
-  defp wrap_variadic_function(module, function_name, with_state?) do
+  defp wrap_variadic_function(module, scope, function_name, with_state?) do
     if with_state? do
       fn args, lua ->
-        execute_function(module, function_name, [args, lua], lua)
+        execute_function(module, scope, function_name, [args, lua], lua)
       end
     else
       fn args, lua ->
-        execute_function(module, function_name, [args], lua)
+        execute_function(module, scope, function_name, [args], lua)
       end
     end
   end
 
   # credo:disable-for-lines:25
-  defp wrap_function(module, function_name, arities, with_state?) do
+  defp wrap_function(module, scope, function_name, arities, with_state?) do
     if with_state? do
       fn args, lua ->
         if (length(args) + 1) in arities do
-          execute_function(module, function_name, args ++ [lua], lua)
+          execute_function(module, scope, function_name, args ++ [lua], lua)
         else
           arities = Enum.map(arities, &(&1 - 1))
 
           raise Lua.RuntimeException,
             function: function_name,
-            scope: module.scope(),
+            scope: scope,
             message: "expected #{Enum.join(arities, " or ")} arguments, got #{length(args)}"
         end
       end
     else
       fn args, lua ->
         if length(args) in arities do
-          execute_function(module, function_name, args, lua)
+          execute_function(module, scope, function_name, args, lua)
         else
           raise Lua.RuntimeException,
             function: function_name,
-            scope: module.scope(),
+            scope: scope,
             message: "expected #{Enum.join(arities, " or ")} arguments, got #{length(args)}"
         end
       end
@@ -2132,24 +2134,24 @@ defmodule Lua do
   # starting with one is a list of return values and not a list of pairs.
   @encoded_pair_tags [:tref, :udref, :native_func, :userdata]
 
-  defp execute_function(module, function_name, args, lua) do
+  defp execute_function(module, scope, function_name, args, lua) do
     case apply(module, function_name, args) do
       # Table-like keyword list
       [{tag, _} | _rest] when tag not in @encoded_pair_tags ->
-        raise_unencoded_table!("keyword lists", function_name, module.scope())
+        raise_unencoded_table!("keyword lists", function_name, scope)
 
       %Lua{} ->
         raise Lua.RuntimeException,
               ArgumentError.exception(
-                "#{callback_label(module.scope(), function_name)} failed, " <>
+                "#{callback_label(scope, function_name)} failed, " <>
                   "it returned the Lua state alone, return {values, lua}"
               )
 
       {:error, reason} ->
-        raise_reason!(reason, lua, nil, function_name, module.scope())
+        raise_reason!(reason, lua, nil, function_name, scope)
 
       {:error, reason, %Lua{} = returned_lua} ->
-        raise_reason!(reason, returned_lua, returned_lua.state, function_name, module.scope())
+        raise_reason!(reason, returned_lua, returned_lua.state, function_name, scope)
 
       # `wrap_callback/5` encodes what is returned here. `{:userdata, term}` is
       # one value, even when the term is a `%Lua{}`.
@@ -2159,10 +2161,25 @@ defmodule Lua do
       data ->
         {data, lua}
     end
+  rescue
+    e in [Lua.RuntimeException] ->
+      reraise relabel(e, __STACKTRACE__, module, function_name, scope), __STACKTRACE__
   catch
     thrown_value ->
       {:error, "Value thrown during function '#{function_name}' execution: #{inspect(thrown_value)}"}
   end
+
+  # `runtime_exception!/1` only knows the module's own scope. An error raised in
+  # this module under this function's name is this call's own, and gets the
+  # loaded one. Any other keeps what it says: a nested call has named it already.
+  defp relabel(%Lua.RuntimeException{original: original} = exception, [{module, _, _, _} | _], module, name, scope)
+       when is_list(original) do
+    if original[:function] == name and original[:scope] == module.scope(),
+      do: %{exception | original: Keyword.put(original, :scope, scope)},
+      else: exception
+  end
+
+  defp relabel(exception, _stacktrace, _module, _name, _scope), do: exception
 
   defp ensure_scope!(lua, []) do
     lua
