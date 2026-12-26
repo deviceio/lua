@@ -380,6 +380,8 @@ defmodule Lua.VM.GCInRunTest do
     @metamethods [
       {"__index", "for i = 1, #{@count} do local x = p.k end"},
       {"__newindex", "for i = 1, #{@count} do p.k = i end"},
+      {"__index by key", "for i = 1, #{@count} do local x = p[i] end"},
+      {"__newindex by key", "for i = 1, #{@count} do p[i] = i end"},
       {"__add", "for i = 1, #{@count} do local x = p + 1 end"},
       {"__unm", "for i = 1, #{@count} do local x = -p end"},
       {"__eq", "for i = 1, #{@count} do local x = p == q end"},

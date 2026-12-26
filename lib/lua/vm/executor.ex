@@ -530,6 +530,14 @@ defmodule Lua.VM.Executor do
     raise_index_type_error(value, nil, proto.source, name_hint, state)
   end
 
+  # A write to a table with no metatable runs no Lua code and makes nothing,
+  # so the caller needs no collection check after it.
+  @doc false
+  @spec dispatcher_raw_set(Table.t(), pos_integer(), term(), term(), State.t()) :: State.t() | no_return()
+  def dispatcher_raw_set(table, id, key, value, state) do
+    store_table(state, id, put_checked(table, key, value, state))
+  end
+
   @doc false
   @spec dispatcher_set_field(term(), binary(), term(), State.t(), term(), term()) ::
           State.t() | no_return()
@@ -2860,11 +2868,20 @@ defmodule Lua.VM.Executor do
     table_val = elem(regs, table_reg)
 
     case table_val do
-      {:tref, _} ->
+      {:tref, id} ->
         key = elem(regs, key_reg)
         value = elem(regs, value_reg)
-        state = table_newindex(table_val, key, value, state)
-        state = gc(state, regs, upvalues, proto, frames)
+
+        state =
+          case table_value(state, id) do
+            %{metatable: nil} = table ->
+              dispatcher_raw_set(table, id, key, value, state)
+
+            _ ->
+              state = table_newindex(table_val, key, value, state)
+              gc(state, regs, upvalues, proto, frames)
+          end
+
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->

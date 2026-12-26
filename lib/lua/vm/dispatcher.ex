@@ -1606,10 +1606,23 @@ defmodule Lua.VM.Dispatcher do
         key = :erlang.element(key_reg + 1, regs)
         value = :erlang.element(value_reg + 1, regs)
 
-        state =
-          Executor.dispatcher_set_table(table_val, key, value, sync(state, cs, cd, instruction_count), proto, name_hint)
+        table =
+          case table_val do
+            {:tref, id} -> table_value(state, id, cs, cd, instruction_count)
+            _ -> nil
+          end
 
-        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        case table do
+          %{metatable: nil} ->
+            {:tref, id} = table_val
+            state = Executor.dispatcher_raw_set(table, id, key, value, sync(state, cs, cd, instruction_count))
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+          _ ->
+            state = sync(state, cs, cd, instruction_count)
+            state = Executor.dispatcher_set_table(table_val, key, value, state, proto, name_hint)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        end
 
       # Mirrors `@op_get_field`'s shape: a tref whose table has no metatable
       # has no `__newindex` to consult, so the write is a direct
