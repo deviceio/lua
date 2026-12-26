@@ -663,6 +663,7 @@ SafeLua.run(lua, untrusted_source)
 The default sandbox blocks the OS/filesystem/loader surface, the built-in
 guards turn allocation bombs into catchable errors, `:max_call_depth`
 bounds recursion, `:max_instructions` bounds CPU work deterministically
-inside the VM, and `SafeLua.run/2` adds a wall-clock timeout and a total
+inside the VM (the collections `gc: :auto` makes on its own are not charged to
+it: their work grows with what the script allocates), and `SafeLua.run/2` adds a wall-clock timeout and a total
 memory ceiling — with the host process surviving every one of those
 failures.

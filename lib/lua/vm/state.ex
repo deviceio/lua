@@ -3,6 +3,8 @@ defmodule Lua.VM.State do
   Runtime state for the Lua VM.
   """
 
+  import Bitwise
+
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.Table
@@ -588,9 +590,25 @@ defmodule Lua.VM.State do
   `{:upvalue_cell, id}`: `Lua.VM.GC` cannot tell a bare integer from a number.
   """
   @spec alloc_cell(t(), term()) :: {non_neg_integer(), t()}
-  def alloc_cell(%__MODULE__{next_id: id, upvalue_cells: cells} = state, value) do
-    {id, %{state | upvalue_cells: Map.put(cells, id, value), next_id: id + 1}}
+  def alloc_cell(%__MODULE__{next_id: next_id, upvalue_cells: cells} = state, value) do
+    id = cell_id(next_id)
+    {id, %{state | upvalue_cells: Map.put(cells, id, value), next_id: next_id + 1}}
   end
+
+  @doc """
+  The id of the cell made when the state's counter reads `number`.
+
+  The number says how old the cell is. The low bits come from the node, so two
+  states that count alike do not name their cells alike: a function used on a
+  state that did not make it finds nothing, instead of another function's
+  variable.
+  """
+  @spec cell_id(non_neg_integer()) :: non_neg_integer()
+  def cell_id(number), do: number <<< 28 ||| (:erlang.unique_integer([:positive]) &&& 0xFFFFFFF)
+
+  @doc "The smallest id a cell numbered `number` or later can have."
+  @spec cell_floor(non_neg_integer()) :: non_neg_integer()
+  def cell_floor(number), do: number <<< 28
 
   @doc """
   Allocates userdata and returns a reference.

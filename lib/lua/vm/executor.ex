@@ -1390,14 +1390,15 @@ defmodule Lua.VM.Executor do
         {:parent_local, reg, _name}, {cells, state} ->
           case :maps.get(reg, state.open_upvalues, nil) do
             nil ->
-              cell_ref = state.next_id
+              number = state.next_id
+              cell_ref = State.cell_id(number)
               value = elem(regs, reg)
 
               state = %{
                 state
                 | upvalue_cells: Map.put(state.upvalue_cells, cell_ref, value),
                   open_upvalues: Map.put(state.open_upvalues, reg, cell_ref),
-                  next_id: cell_ref + 1
+                  next_id: number + 1
               }
 
               {[cell_ref | cells], state}
