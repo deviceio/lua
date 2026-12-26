@@ -64,6 +64,15 @@ defmodule Lua.VM.GCInEvalTest do
       end
     end
 
+    test "#{engine}: collections grow rarer as a table being filled grows" do
+      for source <- [
+            "local a = {} for i = 1, 100000 do a[i] = {} end",
+            "local a = {} for i = 1, 100000 do a['k' .. i] = {} end"
+          ] do
+        assert collections(chunk(source, unquote(engine))) < 40, source
+      end
+    end
+
     test "#{engine}: values a callback got from earlier calls stay valid" do
       lua =
         Lua.set!(Lua.new(@eager), [:cb], fn _, lua ->
@@ -92,6 +101,27 @@ defmodule Lua.VM.GCInEvalTest do
   # update and read becomes slower. Reductions do not show it.
   test "the state stays a small map" do
     assert map_size(%Lua.VM.State{}) <= 32
+  end
+
+  # How many collections running `chunk` made. Handlers run in the process that
+  # emits, and other tests collect at the same time.
+  defp collections(chunk) do
+    handler = make_ref()
+
+    :telemetry.attach(handler, [:lua, :gc, :stop], &__MODULE__.count_collection/4, self())
+
+    try do
+      Lua.eval!(Lua.new(gc: :auto), chunk)
+    after
+      :telemetry.detach(handler)
+    end
+
+    {:messages, messages} = Process.info(self(), :messages)
+    Enum.count(messages, &(&1 == :collected))
+  end
+
+  def count_collection(_event, _measurements, _metadata, test) do
+    if self() == test, do: send(test, :collected)
   end
 
   defp chunk(source, :compiled) do

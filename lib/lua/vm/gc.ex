@@ -215,10 +215,10 @@ defmodule Lua.VM.GC do
       next_id - max(gc.young_from, pin) >= gc.minor_after ->
         roots = roots.()
 
-        # What no collection can avoid. Waiting at least as many allocations
-        # before the next one bounds the cost of each, whatever the size of the
-        # heap.
-        work = map_size(state.upvalue_cells) + map_size(gc.remembered) + length(roots)
+        # What the next collection cannot avoid, judged by this one. Waiting at
+        # least as many allocations before it bounds the cost of each, whatever
+        # the size of the heap.
+        work = map_size(state.upvalue_cells) + map_size(state.userdata) + remembered_size(state) + length(roots)
         state = collect_running(state, pin, roots)
         %{state | gc_at: next_id + max(gc.minor_after, work)}
 
@@ -230,6 +230,19 @@ defmodule Lua.VM.GC do
       true ->
         state
     end
+  end
+
+  # A collection scans every entry of every table written since the last one, so
+  # a loop filling one large table pays for all of it each time.
+  defp remembered_size(%State{gc: %{remembered: remembered}, tables: tables}) do
+    :maps.fold(
+      fn id, true, acc ->
+        %Table{data: data, arr_n: arr_n} = Map.fetch!(tables, id)
+        acc + map_size(data) + arr_n
+      end,
+      0,
+      remembered
+    )
   end
 
   defp collect_running(%State{gc: %{major_at: 0}} = state, pin, roots) do
