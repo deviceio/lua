@@ -31,6 +31,26 @@ defmodule Lua.LoadApiScopeTest do
     deflua call(name), state do
       {Lua.call_function!(state, String.split(name, "."), []), state}
     end
+
+    deflua evaluate(code), state do
+      Lua.eval!(state, code)
+    end
+
+    deflua from_helper() do
+      helper()
+    end
+
+    defp helper, do: runtime_exception!("not today")
+  end
+
+  # Shares a scope and a function name with `Docs`.
+  defmodule OtherDocs do
+    @moduledoc false
+    use Lua.API, scope: "docs"
+
+    deflua evaluate() do
+      runtime_exception!("from the other module")
+    end
   end
 
   setup do
@@ -71,10 +91,29 @@ defmodule Lua.LoadApiScopeTest do
     assert host_message(lua, "return refuse()") =~ "Lua runtime error: refuse() failed, "
   end
 
+  # `Lua.eval!/2` passes the nested exception through as it is, and
+  # `Lua.call_function!/3` wraps it.
+  test "another module's error is not renamed to the caller's path", %{lua: lua} do
+    lua = Lua.load_api(lua, OtherDocs)
+
+    for script <- [~s|other.evaluate("docs.evaluate()")|, ~s|other.call("docs.evaluate")|] do
+      expected = "docs.evaluate() failed, from the other module"
+
+      assert host_message(lua, "return " <> script) =~ expected
+      assert pcall_message(lua, "return pcall(function() return #{script} end)") =~ expected
+    end
+  end
+
+  test "runtime_exception! in a private helper names the module's scope and the helper", %{lua: lua} do
+    assert host_message(lua, "return other.from_helper()") =~ "docs.helper() failed, not today"
+  end
+
   test "an error from a nested call keeps the path of that call", %{lua: lua} do
     lua = Lua.load_api(lua, Docs)
 
     assert host_message(lua, "return other.call('docs.refuse')") =~ "docs.refuse() failed, not today"
     assert host_message(lua, "return docs.call('other.refuse')") =~ "other.refuse() failed, not today"
+    assert host_message(lua, ~s|return other.evaluate("docs.refuse()")|) =~ "docs.refuse() failed, not today"
+    assert host_message(lua, ~s|return docs.evaluate("other.refuse()")|) =~ "other.refuse() failed, not today"
   end
 end

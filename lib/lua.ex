@@ -2163,23 +2163,23 @@ defmodule Lua do
     end
   rescue
     e in [Lua.RuntimeException] ->
-      reraise relabel(e, module.scope(), scope), __STACKTRACE__
+      reraise relabel(e, __STACKTRACE__, module, function_name, scope), __STACKTRACE__
   catch
     thrown_value ->
       {:error, "Value thrown during function '#{function_name}' execution: #{inspect(thrown_value)}"}
   end
 
-  # `runtime_exception!/1` only knows the module's own scope. The mark keeps an
-  # outer call from renaming an error which a nested one has named already.
-  defp relabel(%Lua.RuntimeException{original: original} = exception, module_scope, scope)
-       when is_list(original) and not is_map_key(exception, :__lua_labeled__) do
-    original =
-      if original[:scope] == module_scope, do: Keyword.put(original, :scope, scope), else: original
-
-    Map.put(%{exception | original: original}, :__lua_labeled__, true)
+  # `runtime_exception!/1` only knows the module's own scope. An error raised in
+  # this module under this function's name is this call's own, and gets the
+  # loaded one. Any other keeps what it says: a nested call has named it already.
+  defp relabel(%Lua.RuntimeException{original: original} = exception, [{module, _, _, _} | _], module, name, scope)
+       when is_list(original) do
+    if original[:function] == name and original[:scope] == module.scope(),
+      do: %{exception | original: Keyword.put(original, :scope, scope)},
+      else: exception
   end
 
-  defp relabel(exception, _module_scope, _scope), do: exception
+  defp relabel(exception, _stacktrace, _module, _name, _scope), do: exception
 
   defp ensure_scope!(lua, []) do
     lua
