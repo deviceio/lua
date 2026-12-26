@@ -268,7 +268,7 @@ deliberate non-goal rather than a missing feature:
   `package.path`), and `Lua.load_file!/2` loads a Lua file from the host.
 - **Coroutines**, **weak tables** and **`__gc` finalizers**, and the **full
   `debug` library** (most of what there is of it is sandboxed by default). Garbage collection is opt-in (`Lua.new(gc: :auto)`, or
-  `Lua.gc/2` by hand) and runs only between host calls.
+  `Lua.gc/2` by hand, which runs only between host calls).
   `collectgarbage()` inside a script is still a no-op.
 
 For the live Lua 5.3 official test-suite pass count and the rationale behind

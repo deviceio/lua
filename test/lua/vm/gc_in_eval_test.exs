@@ -71,7 +71,7 @@ defmodule Lua.VM.GCInEvalTest do
   test "nothing is collected during an evaluation by default" do
     {[], lua} = Lua.eval!(Lua.new(), "for i = 1, 100 do local t = {} end")
 
-    assert lua.state.gc.at == :infinity
+    assert lua.state.gc_at == :infinity
     assert map_size(lua.state.tables) > 100
   end
 

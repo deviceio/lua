@@ -2144,13 +2144,14 @@ defmodule Lua.VM.Dispatcher do
   # Every allocation is followed by a check in the loop that made it: after the
   # two opcodes that allocate, and in `resume`, which is `dispatch` for when
   # control comes back from outside the loop, where anything may have been made.
+  @compile {:inline, resume: 12}
   defp resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
     state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
     dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
   @compile {:inline, due?: 1}
-  defp due?(%{next_id: next_id, gc: %{at: at}}), do: next_id >= at
+  defp due?(%{next_id: next_id, gc_at: at}), do: next_id >= at
 
   defp collect(state, regs, upvalues, proto, frames, ou) do
     {pin, roots} = frame_roots(frames, [roots(regs, upvalues, proto, ou)])

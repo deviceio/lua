@@ -564,9 +564,10 @@ table in a loop). A hard limit on time, and any limit on total memory, have to b
 enforced by the BEAM, around the call.
 
 A state you keep and run many scripts on also holds on to everything they
-allocated. `Lua.new(gc: :auto)` frees what is no longer reachable between calls
-(see `Lua.new/1` for the rule about references your Elixir code holds). It does
-not limit memory inside a single evaluation, so it replaces none of the above.
+allocated. `Lua.new(gc: :auto)` frees what is no longer reachable, between calls
+and while a script runs (see `Lua.new/1` for what it cannot free during a run
+and for the rule about references your Elixir code holds). It puts no limit on
+memory, so it replaces none of the above.
 
 For those hard limits, run the script in a **separate, monitored process** with
 a timeout and a heap ceiling:

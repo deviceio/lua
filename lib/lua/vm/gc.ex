@@ -213,13 +213,13 @@ defmodule Lua.VM.GC do
     own = next_id - max(gc.young_from, pin)
 
     if own < gc.minor_after do
-      %{state | gc: %{gc | at: next_id + gc.minor_after - own}}
+      %{state | gc_at: next_id + gc.minor_after - own}
     else
       # What no collection can avoid. Waiting at least as many allocations before
       # the next one bounds the cost of each, whatever the size of the heap.
       work = map_size(state.upvalue_cells) + map_size(gc.remembered) + length(roots)
       state = collect_running(state, pin, roots)
-      %{state | gc: %{state.gc | at: next_id + max(gc.minor_after, work)}}
+      %{state | gc_at: next_id + max(gc.minor_after, work)}
     end
   end
 

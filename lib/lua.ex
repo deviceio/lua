@@ -325,8 +325,11 @@ defmodule Lua do
 
   * `:gc` - (default `:manual`) `:auto` collects whenever `eval!/3`,
     `call_function/3` or `call_function!/3` hands the state back and no other
-    Lua is running on it. A state that lives for one evaluation gains nothing
-    from it.
+    Lua is running on it, and also while a script runs. During a run a loop
+    frees only what was made after it was entered, so everything your Elixir
+    code already holds is left alone. Not all garbage can be found that way:
+    what is made inside many short calls back into Lua, such as `pcall` or a
+    metamethod, can wait until the evaluation ends.
   * `:gc_minor_after` - (default 1,000) how many new tables, cells and userdata
     make the next collection worth running. Higher collects less often and
     holds more garbage in between.
@@ -465,10 +468,10 @@ defmodule Lua do
         max_decode_nodes: max_decode_nodes,
         max_shared_function_words: max_shared_function_words,
         max_function_terms: max_function_terms,
+        gc_at: if(gc_auto?, do: 0, else: :infinity),
         gc: %{
           lua.state.gc
           | auto?: gc_auto?,
-            at: if(gc_auto?, do: 0, else: :infinity),
             minor_after: gc_minor_after,
             major_pause: gc_major_pause
         }
@@ -1832,8 +1835,8 @@ defmodule Lua do
   Frees tables, closure cells and userdata that Lua can no longer reach.
 
   A long-lived state that keeps running code grows without bound unless it
-  is collected. `Lua.new(gc: :auto)` collects between evaluations for you;
-  this is the manual lever, for a state left at `:manual` or for choosing
+  is collected. `Lua.new(gc: :auto)` collects for you, between and during
+  evaluations; this is the manual lever, for a state left at `:manual` or for choosing
   when a collection happens.
 
   ## What it costs

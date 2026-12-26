@@ -21,7 +21,7 @@ defmodule Lua.GCCheck do
   alias Lua.VM.Table
 
   # `open_upvalues` is a root; its values are bare cell ids, so it is read apart.
-  @not_roots [:__struct__, :tables, :upvalue_cells, :userdata, :gc, :call_stack, :open_upvalues]
+  @not_roots [:__struct__, :tables, :upvalue_cells, :userdata, :gc, :gc_at, :call_stack, :open_upvalues]
 
   # -- references held directly by a term ---------------------------------
   # `{:c, id}` is a closure's upvalue cell and must be in the heap. `{:named, id}` is

@@ -3254,7 +3254,7 @@ defmodule Lua.VM.Executor do
   #
   # Called after whatever may have allocated, once the result is in a register.
   @compile {:inline, gc: 5}
-  defp gc(%{next_id: next_id, gc: %{at: at}} = state, regs, upvalues, proto, frames) when next_id >= at do
+  defp gc(%{next_id: next_id, gc_at: at} = state, regs, upvalues, proto, frames) when next_id >= at do
     {pin, roots} = frame_roots(frames, [roots(regs, upvalues, proto, state.open_upvalues)])
     GC.step(state, pin, roots)
   end
