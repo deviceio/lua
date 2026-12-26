@@ -7,19 +7,32 @@ defmodule Lua.Decoder do
   and no script string is turned into an atom.
 
       defmodule User do
+        @derive {Lua.Encoder, only: [:id, :name]}
         defstruct [:id, :name, role: "member"]
       end
 
       user = Lua.decode!(lua, ref, into: User)
 
+  ## Which fields a script can set
+
+  A struct accepts exactly the fields its `Lua.Encoder` derive exposes, so with
+  `only: [:id, :name]` a table that carries `role = "admin"` leaves `role` at
+  `"member"`. A struct that does not derive it needs `into: {User, only: [:id,
+  :name]}` or `from_lua/1`, and nothing is guessed, because all of its fields
+  would include the ones, such as `role = "admin"`, that a script must not set.
+
   ## Targets
 
-    * A struct module. The struct's own field names are looked up in the table,
-      as strings. Other keys are dropped. A field the table does not have keeps
-      the struct's default, and a missing `@enforce_keys` field raises. A
-      sequence such as `{1, 2}` has no named fields and raises.
-      Field values are not checked: each is whatever the script wrote. Validate
-      with `from_lua/1` when that matters.
+    * A struct module that derives `Lua.Encoder`. The names of the exposed
+      fields are looked up in the table, as strings. Other keys are dropped. A
+      field that is not exposed, or that the table does not have, keeps the
+      struct's default. A missing `@enforce_keys` field raises, so a struct with
+      an enforced key that is not exposed needs `from_lua/1`. A sequence such as
+      `{1, 2}` has no named fields and raises. Field values are not checked:
+      each is whatever the script wrote. Validate with `from_lua/1` when that
+      matters.
+    * `{module, only: fields}` - the same, with the fields named here. It works
+      for any struct without `from_lua/1`, and replaces what a derive exposes.
     * A module that defines `from_lua/1`, struct or not. See
       [Taking over with from_lua/1](#module-taking-over-with-from_lua-1).
     * `:map` - a map with every key of the table. A sequence becomes a map from
@@ -33,7 +46,9 @@ defmodule Lua.Decoder do
 
   Every failure raises `Lua.RuntimeException`, which names the target and the
   reason. An `:into` value that is none of the targets above raises
-  `ArgumentError`.
+  `ArgumentError`. So does a struct whose fields are not named by a derive or
+  by `only:`, and `only:` naming a module that has `from_lua/1` or a field the
+  struct does not have.
 
   ## Field values
 
@@ -60,7 +75,8 @@ defmodule Lua.Decoder do
   ## Taking over with from_lua/1
 
   Define `from_lua/1` to parse or validate. It is used in place of the field by
-  field reading, so `@enforce_keys` and defaults are then up to it.
+  field reading, so `@enforce_keys`, defaults and which fields a script can set
+  are then up to it.
 
   It receives the whole value as described under
   [Field values](#module-field-values): usually a map with string keys, a list
@@ -87,7 +103,7 @@ defmodule Lua.Decoder do
 
   A struct read field by field holds plain maps and lists. To have a field be a
   struct, or a list of structs, define `from_lua/1` on the parent and call
-  `cast!/2` on those fields.
+  `cast!/2` on those fields. Here `User` is the struct above.
 
       defmodule Team do
         @behaviour Lua.Decoder
@@ -113,7 +129,7 @@ defmodule Lua.Decoder do
   alias Lua.Table
 
   @typedoc "What to read a decoded value as."
-  @type target :: module() | :map | :list | [target()]
+  @type target :: module() | {module(), [only: [atom()]]} | :map | :list | [target()]
 
   @doc """
   Reads a value as the module that defines it. See
@@ -137,7 +153,7 @@ defmodule Lua.Decoder do
       %{1 => 10, 2 => 20}
 
       iex> {[result], _lua} = Lua.eval!("return {first = 1, last = 9, step = 2}")
-      iex> Lua.Decoder.cast!(result, Range)
+      iex> Lua.Decoder.cast!(result, {Range, only: [:first, :last, :step]})
       1..9//2
   """
   @spec cast!(term(), target()) :: term()
@@ -165,15 +181,61 @@ defmodule Lua.Decoder do
   defp resolve!(:list), do: :list
   defp resolve!([target]), do: {:list, resolve!(target)}
 
+  defp resolve!({module, [only: only]} = target) when is_atom(module) and is_list(only) do
+    cond do
+      from_lua?(module) ->
+        raise ArgumentError,
+              "cannot decode into #{inspect(target)}: #{inspect(module)} has from_lua/1, " <>
+                "which decides the fields itself, so only: would be ignored"
+
+      struct?(module) ->
+        known = fields(module)
+
+        case only -- Enum.map(known, &elem(&1, 0)) do
+          [] ->
+            {:struct, module, Enum.filter(known, fn {field, _, _} -> field in only end)}
+
+          unknown ->
+            raise ArgumentError,
+                  "cannot decode into #{inspect(target)}: only: names #{inspect(unknown)}, " <>
+                    "which the struct does not have"
+        end
+
+      true ->
+        bad_target!(target)
+    end
+  end
+
   defp resolve!(module) when is_atom(module) do
     cond do
-      Code.ensure_loaded?(module) and function_exported?(module, :from_lua, 1) -> {:from_lua, module}
-      function_exported?(module, :__struct__, 0) -> {:struct, module, fields(module)}
+      from_lua?(module) -> {:from_lua, module}
+      struct?(module) -> {:struct, module, exposed_fields!(module)}
       true -> bad_target!(module)
     end
   end
 
   defp resolve!(other), do: bad_target!(other)
+
+  defp from_lua?(module), do: Code.ensure_loaded?(module) and function_exported?(module, :from_lua, 1)
+
+  defp struct?(module), do: Code.ensure_loaded?(module) and function_exported?(module, :__struct__, 0)
+
+  # The fields the struct's `Lua.Encoder` derive shows a script are the ones a
+  # script may set. A hand-written implementation does not say which those are.
+  defp exposed_fields!(module) do
+    impl = Lua.Encoder.impl_for(module.__struct__())
+
+    if impl && Code.ensure_loaded?(impl) && function_exported?(impl, :__fields__, 0) do
+      exposed = impl.__fields__()
+
+      Enum.filter(fields(module), fn {field, _, _} -> field in exposed end)
+    else
+      raise ArgumentError,
+            "cannot decode into #{inspect(module)}: a script could set any of its fields. Derive " <>
+              "Lua.Encoder with only: or except:, pass into: {#{inspect(module)}, only: [...]}, " <>
+              "or define from_lua/1"
+    end
+  end
 
   # Each field with the string it is looked up as and its default, worked out
   # once per call. `__exception__` marks a struct, it is not one of its fields.
@@ -185,8 +247,8 @@ defmodule Lua.Decoder do
 
   defp bad_target!(target) do
     raise ArgumentError,
-          "cannot decode into #{inspect(target)}: expected a struct module, a module with " <>
-            "from_lua/1, :map, :list or a one element list of those"
+          "cannot decode into #{inspect(target)}: expected a struct module, {module, only: fields}, " <>
+            "a module with from_lua/1, :map, :list or a one element list of those"
   end
 
   # A table as `Lua.decode!/2` returns it is a list of pairs. No element of a

@@ -12,18 +12,54 @@ defmodule Lua.Test.Decoder do
 
   defmodule User do
     @moduledoc false
+    @derive {Lua.Encoder, only: [:id, :name, :role]}
     defstruct [:id, :name, role: "member"]
   end
 
   defmodule Strict do
     @moduledoc false
+    @derive {Lua.Encoder, only: [:id, :name, :note]}
     @enforce_keys [:id, :name]
     defstruct [:id, :name, :note]
   end
 
   defmodule Failure do
     @moduledoc false
+    @derive {Lua.Encoder, except: [:code]}
     defexception [:message, code: 0]
+  end
+
+  defmodule Guarded do
+    @moduledoc false
+    @derive {Lua.Encoder, only: [:id, :name]}
+    defstruct [:id, :name, tags: [], role: "member"]
+  end
+
+  defmodule Hidden do
+    @moduledoc false
+    @derive {Lua.Encoder, except: [:role]}
+    defstruct [:id, role: "member"]
+  end
+
+  defmodule Locked do
+    @moduledoc false
+    @derive {Lua.Encoder, only: [:id]}
+    @enforce_keys [:token]
+    defstruct [:id, :token]
+  end
+
+  defmodule Underived do
+    @moduledoc false
+    defstruct [:id, role: "member"]
+  end
+
+  defmodule HandWritten do
+    @moduledoc false
+    defstruct [:id, role: "member"]
+
+    defimpl Lua.Encoder do
+      def to_lua(%{id: id}), do: %{id: id}
+    end
   end
 
   defmodule Event do

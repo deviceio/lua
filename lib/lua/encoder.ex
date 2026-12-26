@@ -95,9 +95,11 @@ defprotocol Lua.Encoder do
       users = Lua.decode!(lua, ref, into: [User])
 
   Arguments of a `deflua` function arrive encoded, so decode them in the body
-  the same way. See `Lua.Decoder` for the targets and for `from_lua/1`, which
-  parses what `to_lua/1` wrote, such as a date string. A field left out with
-  `only:` or `except:` is not restored: it comes back as the struct's default.
+  the same way. A script can set only the fields that `only:` or `except:`
+  exposes: every other field comes back as the struct's default, whatever the
+  table holds. See `Lua.Decoder` for the targets, for structs that do not derive
+  this protocol, and for `from_lua/1`, which parses what `to_lua/1` wrote, such
+  as a date string.
   """
 
   @doc """
@@ -114,6 +116,10 @@ defimpl Lua.Encoder, for: Any do
     quote do
       defimpl Lua.Encoder, for: unquote(module) do
         def to_lua(struct), do: Map.take(struct, unquote(fields))
+
+        # `Lua.decode!/3` lets a script set these fields and no others.
+        @doc false
+        def __fields__, do: unquote(fields)
       end
     end
   end

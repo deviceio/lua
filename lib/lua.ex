@@ -1596,14 +1596,15 @@ defmodule Lua do
   or a list.
 
       iex> {[ref], lua} = Lua.eval!(Lua.new(), "return {first = 1, last = 9, step = 1}", decode: false)
-      iex> Lua.decode!(lua, ref, into: Range)
+      iex> Lua.decode!(lua, ref, into: {Range, only: [:first, :last, :step]})
       1..9//1
       iex> Lua.decode!(lua, ref, into: :map)
       %{"first" => 1, "last" => 9, "step" => 1}
 
-  A struct reads its own field names from the table and drops the other keys. A
-  module can define `from_lua/1` to parse or validate. See `Lua.Decoder` for the
-  targets and their rules.
+  A script can set only the fields a struct's `Lua.Encoder` derive exposes, or
+  those named with `into: {module, only: fields}`; the rest keep their defaults.
+  A module can define `from_lua/1` to parse or validate. See `Lua.Decoder` for
+  the targets and their rules.
 
   `:max_decode_nodes` applies as it does to `decode!/2`. Without `:into` this is
   `decode!/2`.

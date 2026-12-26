@@ -4,10 +4,15 @@ defmodule Lua.DecoderTest do
 
   alias Lua.Test.Decoder.Event
   alias Lua.Test.Decoder.Failure
+  alias Lua.Test.Decoder.Guarded
+  alias Lua.Test.Decoder.HandWritten
+  alias Lua.Test.Decoder.Hidden
+  alias Lua.Test.Decoder.Locked
   alias Lua.Test.Decoder.Probe
   alias Lua.Test.Decoder.Record
   alias Lua.Test.Decoder.Strict
   alias Lua.Test.Decoder.Team
+  alias Lua.Test.Decoder.Underived
   alias Lua.Test.Decoder.User
 
   doctest Lua.Decoder
@@ -86,6 +91,89 @@ defmodule Lua.DecoderTest do
       assert message("return true", User) =~ "got a boolean"
       assert message("return nil", User) =~ "got nil"
       assert message("return print", User) =~ "got a function"
+    end
+  end
+
+  describe "which fields a script can set" do
+    @forged "{id = 1, name = 'n', tags = {'t'}, role = 'admin'}"
+
+    test "only: on the derive is the allowlist, however the struct is reached" do
+      expected = %Guarded{id: 1, name: "n"}
+
+      assert read("return #{@forged}", Guarded) == expected
+      assert read("return {#{@forged}}", [Guarded]) == [expected]
+
+      {[value], _lua} = Lua.eval!("return #{@forged}")
+      assert Lua.Decoder.cast!(value, Guarded) == expected
+
+      {[list], _lua} = Lua.eval!("return {#{@forged}}")
+      assert Lua.Decoder.cast!(list, [Guarded]) == [expected]
+    end
+
+    test "except: on the derive hides the named fields" do
+      assert read("return #{@forged}", Hidden) == %Hidden{id: 1}
+    end
+
+    test "a hidden enforced key raises and is not taken from the script" do
+      assert message("return {id = 1, token = 'forged'}", Locked) =~ ":token"
+    end
+
+    test "a struct that does not say raises, however it is reached" do
+      for module <- [Underived, HandWritten, Range],
+          target <- [module, [module], [[module]]] do
+        error = assert_raise ArgumentError, fn -> read("return {}", target) end
+
+        assert error.message =~ "Derive Lua.Encoder"
+        assert error.message =~ "into: {#{inspect(module)}, only: [...]}"
+        assert error.message =~ "from_lua/1"
+        assert_raise ArgumentError, ~r/Derive Lua.Encoder/, fn -> Lua.Decoder.cast!(%{}, target) end
+      end
+    end
+
+    test "only: in the target names the fields" do
+      script = "return {id = 1, role = 'admin'}"
+
+      for module <- [Underived, HandWritten] do
+        expected = struct(module, id: 1)
+
+        assert read(script, {module, only: [:id]}) == expected
+        assert read("return {{id = 1, role = 'admin'}}", [{module, only: [:id]}]) == [expected]
+
+        {[value], _lua} = Lua.eval!(script)
+        assert Lua.Decoder.cast!(value, {module, only: [:id]}) == expected
+      end
+
+      assert read(script, {Underived, only: []}) == %Underived{}
+    end
+
+    test "only: in the target replaces what the derive exposes" do
+      assert read("return #{@forged}", {Guarded, only: [:id]}) == %Guarded{id: 1}
+      assert read("return #{@forged}", {Guarded, only: [:role]}) == %Guarded{role: "admin"}
+    end
+
+    test "only: that cannot be honoured raises ArgumentError" do
+      for {target, reason} <- [
+            {{Underived, only: [:rol]}, "which the struct does not have"},
+            {{Underived, only: [:__struct__]}, "which the struct does not have"},
+            {{Failure, only: [:__exception__]}, "which the struct does not have"},
+            {{Event, only: [:name]}, "has from_lua/1"},
+            {{Underived, except: [:role]}, "expected a struct module"},
+            {{String, only: []}, "expected a struct module"}
+          ] do
+        error = assert_raise ArgumentError, fn -> read("return {}", target) end
+
+        assert error.message =~ reason
+      end
+    end
+
+    property "a script cannot set a field outside the allowlist" do
+      check all(role <- binary(), id <- integer(), name <- string(:printable)) do
+        lua = Lua.set!(Lua.new(), [:user], %Guarded{id: id, name: name, role: "host only"})
+        lua = Lua.set!(lua, [:forged], role)
+        {[ref], lua} = Lua.eval!(lua, "user.role = forged user.tags = {forged} return user", decode: false)
+
+        assert Lua.decode!(lua, ref, into: Guarded) == %Guarded{id: id, name: name}
+      end
     end
   end
 
