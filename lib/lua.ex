@@ -1567,6 +1567,10 @@ defmodule Lua do
       iex> Lua.decode!(lua, encoded)
       [{"a", 1}]
 
+  Decoding does not undo encoding (a struct is not rebuilt, and atom keys come
+  back as strings); see
+  [Getting values back](`m:Lua.Encoder#module-getting-values-back`).
+
   A shared table is decoded once and its term reused wherever it appears again.
   A reference back to a table still being decoded is left as its `{:tref, id}`.
 
