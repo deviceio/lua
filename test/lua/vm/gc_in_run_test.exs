@@ -407,6 +407,56 @@ defmodule Lua.VM.GCInRunTest do
     end
   end
 
+  describe "what a library function gives back in return position" do
+    # `return native()` hands its result on without putting it in a register, and
+    # the loop calling the function does nothing else that would look.
+    @helpers [
+      {"a library function", "local function f() return table.pack(1) end"},
+      {"a library function, through two functions",
+       "local function g() return table.pack(1) end local function f() return g() end"}
+    ]
+
+    for engine <- [:compiled, :interpreted], {name, helper} <- @helpers do
+      test "#{engine}: is freed: #{name}" do
+        source = "#{unquote(helper)} for i = 1, 20000 do f() end return live()"
+
+        assert {[live], _lua} = Lua.eval!(with_live(Lua.new(gc: :auto)), chunk(source, unquote(engine)))
+        assert live < 5_000
+      end
+    end
+
+    for engine <- [:compiled, :interpreted] do
+      test "#{engine}: collects when the script asked for it" do
+        source = """
+        local function collect() return collectgarbage() end
+        local function run()
+          for i = 1, 100 do local t = {} end
+          local before = live()
+          collect()
+          return before - live()
+        end
+        return run()
+        """
+
+        assert {[freed], _lua} = Lua.eval!(with_live(Lua.new(gc: :auto)), chunk(source, unquote(engine)))
+        assert freed > 50
+      end
+
+      test "#{engine}: keeps what is returned" do
+        source = """
+        local function f(i) return table.pack(i) end
+        local function g(i) return f(i) end
+        local kept = {}
+        for i = 1, 200 do kept[i] = g(i) end
+        for i = 1, 200 do assert(kept[i][1] == i) end
+        return g(7)[1]
+        """
+
+        assert {[7], _lua} = Lua.eval!(Lua.new(@eager), chunk(source, unquote(engine)))
+      end
+    end
+  end
+
   describe "how often a loop collects" do
     # Work that is not in the heap still has to be paid for by allocations, or a
     # collection costs far more than what made it due.

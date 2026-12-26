@@ -102,6 +102,7 @@ defmodule Lua.VM.State do
               minor_after: 1_000,
               major_pause: 200,
               major_at: 0,
+              run_major_at: 0,
               # The collection a script asked for with `collectgarbage()`, which
               # waits for the next point that has the roots.
               requested: nil
@@ -160,6 +161,7 @@ defmodule Lua.VM.State do
             minor_after: pos_integer(),
             major_pause: pos_integer(),
             major_at: non_neg_integer(),
+            run_major_at: non_neg_integer(),
             requested: nil | :major | :step
           },
           format_cache: %{optional(binary()) => list()},

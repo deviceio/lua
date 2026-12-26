@@ -3324,6 +3324,15 @@ defmodule Lua.VM.Executor do
 
   defp gc(state, _regs, _upvalues, _proto, _frames), do: state
 
+  # The same check before what a native call gave back is returned on. The
+  # results are not in a register, so they are roots of their own.
+  defp gc_returning(%{next_id: next_id, gc_at: at} = state, results, regs, upvalues, proto, frames) when next_id >= at do
+    open = state.open_upvalues
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, upvalues, proto, open)]) end)
+  end
+
+  defp gc_returning(state, _results, _regs, _upvalues, _proto, _frames), do: state
+
   defp pin([_frame | rest]), do: pin(rest)
   defp pin(pin) when is_integer(pin), do: pin
 
@@ -3363,6 +3372,8 @@ defmodule Lua.VM.Executor do
     case result_count do
       -1 ->
         # Results from this native call become the return from the current function
+        state = gc_returning(state, results, regs, upvalues, proto, frames)
+
         case frames do
           pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
           [frame | rest_frames] -> do_frame_return(results, regs, state, frame, rest_frames, line, instruction_count)

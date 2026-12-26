@@ -247,18 +247,16 @@ defmodule Lua.VM.GC do
   end
 
   def collect_in_callback(state, pin, keep, :major) do
-    pass(state, [older(state, pin) | keep], :major, :major, :explicit)
+    pinned_major(state, pin, keep, :major, :explicit)
   end
 
   def collect_in_callback(%State{gc: gc, next_id: next_id} = state, pin, keep, :auto) do
     state =
-      if gc.major_at > 0 and next_id - max(gc.young_from, pin) >= gc.minor_after,
+      if major_threshold(gc) > 0 and next_id - max(gc.young_from, pin) >= gc.minor_after,
         do: pass(state, [young_older(state, pin) | keep], :minor, :auto, :explicit),
         else: state
 
-    if heap_size(state) >= state.gc.major_at,
-      do: pass(state, [older(state, pin) | keep], :major, :auto, :explicit),
-      else: state
+    if major_due?(state), do: pinned_major(state, pin, keep, :auto, :explicit), else: state
   end
 
   @doc false
@@ -269,7 +267,7 @@ defmodule Lua.VM.GC do
   def step(%State{gc: %{requested: requested}} = state, pin, roots) when requested != nil and is_function(roots, 0) do
     state =
       case requested do
-        :major -> pass(state, [older(state, pin) | roots.()], :major, :major, :explicit)
+        :major -> pinned_major(state, pin, roots.(), :major, :explicit)
         :step -> collect_running(state, pin, roots.(), :explicit)
       end
 
@@ -321,17 +319,29 @@ defmodule Lua.VM.GC do
     )
   end
 
-  defp collect_running(%State{gc: %{major_at: 0}} = state, pin, roots, trigger) do
-    pass(state, [older(state, pin) | roots], :major, :auto, trigger)
+  defp collect_running(%State{gc: %{major_at: 0, run_major_at: 0}} = state, pin, roots, trigger) do
+    pinned_major(state, pin, roots, :auto, trigger)
   end
 
   defp collect_running(state, pin, roots, trigger) do
     state = pass(state, [young_older(state, pin) | roots], :minor, :auto, trigger)
 
-    if heap_size(state) >= state.gc.major_at,
-      do: pass(state, [older(state, pin) | roots], :major, :auto, trigger),
-      else: state
+    if major_due?(state), do: pinned_major(state, pin, roots, :auto, trigger), else: state
   end
+
+  # A major collection while a script runs keeps everything older than `pin`,
+  # whether or not anything can reach it. So it must not put off the next full
+  # collection: `major_at` stays as the last full one left it, and the threshold
+  # this one works out, which counts what it was made to keep, only paces the
+  # collections of the run.
+  defp pinned_major(%State{gc: %{major_at: major_at}} = state, pin, roots, requested_mode, trigger) do
+    swept = pass(state, [older(state, pin) | roots], :major, requested_mode, trigger)
+    %{swept | gc: %{swept.gc | major_at: major_at, run_major_at: swept.gc.major_at}}
+  end
+
+  defp major_due?(state), do: heap_size(state) >= major_threshold(state.gc)
+
+  defp major_threshold(%{major_at: major_at, run_major_at: run_major_at}), do: max(major_at, run_major_at)
 
   # The young objects made before the loop was entered. An id names one kind of
   # object, and tracing passes over a reference to a kind it does not name.
@@ -404,7 +414,8 @@ defmodule Lua.VM.GC do
           | young_from: state.next_id,
             remembered: %{},
             requested: nil,
-            major_at: next_major_at(state.gc, live)
+            major_at: next_major_at(state.gc, live),
+            run_major_at: 0
         }
     }
   end

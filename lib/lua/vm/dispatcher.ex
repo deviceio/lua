@@ -3253,9 +3253,9 @@ defmodule Lua.VM.Dispatcher do
          results,
          _code,
          _pc,
-         _regs,
-         _upvalues,
-         _proto,
+         regs,
+         upvalues,
+         proto,
          state,
          _cont,
          frames,
@@ -3264,6 +3264,12 @@ defmodule Lua.VM.Dispatcher do
          cd,
          ou
        ) do
+    # The results are not in a register yet, so they are roots of their own.
+    state =
+      if due?(state),
+        do: GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, upvalues, proto, ou)]) end),
+        else: state
+
     return_multi(results, state, frames, instruction_count, cs, cd, ou)
   end
 

@@ -30,6 +30,17 @@ defmodule Lua.VM.GCAutoTest do
     Lua.RuntimeException -> true
   end
 
+  # A collection made while a script runs keeps everything from before the run,
+  # so it must not stand in for one that does not.
+  describe "garbage from earlier evaluations" do
+    test "is freed although each run collects while it runs" do
+      lua = eager()
+      lua = Enum.reduce(1..50, lua, fn _, lua -> eval(lua, "for i = 1, 3000 do local x = {} end") end)
+
+      assert tables(lua) < 10_000
+    end
+  end
+
   describe "options" do
     test "the default is manual, and nothing is ever collected" do
       lua = Lua.new()
