@@ -12,6 +12,7 @@ defmodule Lua.VM.Stdlib do
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
   alias Lua.VM.Executor
+  alias Lua.VM.GC
   alias Lua.VM.Limits
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
@@ -1009,16 +1010,29 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
-  # collectgarbage stub — no-op accepting all standard modes
-  # The options of Lua 5.3 and 5.4.
-  defp lua_collectgarbage(args, state) do
+  # Takes the options of Lua 5.3 and 5.4. With `gc: :auto` they answer for the
+  # collector that is running; without it nothing is collected, and they answer
+  # as they always have. A script cannot stop the collector or change its pacing,
+  # which protect the host's memory.
+  defp lua_collectgarbage(args, %State{gc: %{auto?: auto?}} = state) do
     case Args.opt_string(args, 1, "collectgarbage", "collect") do
+      "count" when auto? ->
+        {[GC.estimate_kilobytes(state)], state}
+
       "count" ->
-        # Return plausible memory usage in KB and remainder bytes
         {[0.0, 0], state}
+
+      "collect" when auto? ->
+        {[0], GC.request(state, :major)}
+
+      "step" when auto? ->
+        {[true], GC.request(state, :step)}
 
       "isrunning" ->
         {[true], state}
+
+      "setpause" when auto? ->
+        {[state.gc.major_pause], state}
 
       mode when mode in ~w(collect stop restart step setpause setstepmul generational incremental) ->
         {[0], state}

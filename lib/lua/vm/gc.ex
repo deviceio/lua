@@ -66,6 +66,7 @@ defmodule Lua.VM.GC do
   """
 
   alias Lua.VM.Display
+  alias Lua.VM.Limits
   alias Lua.VM.State
   alias Lua.VM.Table
 
@@ -98,6 +99,12 @@ defmodule Lua.VM.GC do
 
   def collect(%State{running: true}, _keep, _mode, _trigger) do
     raise ArgumentError, "Lua.gc/2 must not be called while Lua code is running"
+  end
+
+  # A script asked for a collection and its evaluation ended before one ran.
+  def collect(%State{gc: %{requested: requested}} = state, keep, :auto, _trigger) when requested != nil do
+    mode = if requested == :major, do: :major, else: :minor
+    pass(state, keep, mode, mode, :explicit)
   end
 
   # Nothing is due, which is how most host entries under `gc: :auto` end. The
@@ -205,6 +212,25 @@ defmodule Lua.VM.GC do
 
   defp redact_frame(frame), do: frame
 
+  # A rough figure for one table, closure variable or userdata.
+  @kilobytes_per_object 0.25
+
+  @doc false
+  # What `collectgarbage("count")` answers: an estimate from the number of
+  # objects on the heap. Their contents and strings are not measured.
+  @spec estimate_kilobytes(State.t()) :: float()
+  def estimate_kilobytes(state), do: heap_size(state) * @kilobytes_per_object
+
+  @doc false
+  # What `collectgarbage("collect")` and `"step"` do. A library function has no
+  # roots, so this leaves the collection to the check the calling loop makes when
+  # the function returns. The script pays one instruction per object on the heap.
+  @spec request(State.t(), :major | :step) :: State.t()
+  def request(%State{} = state, mode) do
+    state = Limits.charge!(state, heap_size(state) * Limits.work_per_instruction())
+    %{state | gc_at: 0, gc: %{state.gc | requested: mode}}
+  end
+
   @doc false
   # A collection a callback asks for while a script runs. What the script and the
   # library functions under it hold is older than `pin`, the callback's
@@ -234,6 +260,16 @@ defmodule Lua.VM.GC do
   # loop was entered: every older object is kept, because Elixir code outside the
   # loop may refer to it. `roots` returns every value the loop and its frames
   # hold, and is only called when there is a collection to do.
+  def step(%State{gc: %{requested: requested}} = state, pin, roots) when requested != nil and is_function(roots, 0) do
+    state =
+      case requested do
+        :major -> pass(state, [older(state, pin) | roots.()], :major, :major, :explicit)
+        :step -> collect_running(state, pin, roots.(), :explicit)
+      end
+
+    %{state | gc_at: state.next_id + state.gc.minor_after}
+  end
+
   def step(%State{gc: gc, next_id: next_id} = state, pin, roots) when is_function(roots, 0) do
     cond do
       next_id - max(gc.young_from, pin) >= gc.minor_after ->
@@ -246,7 +282,7 @@ defmodule Lua.VM.GC do
           map_size(state.upvalue_cells) + map_size(state.userdata) + map_size(state.private) +
             remembered_size(state) + root_size(roots, 0)
 
-        state = collect_running(state, pin, roots)
+        state = collect_running(state, pin, roots, :automatic)
         %{state | gc_at: next_id + max(gc.minor_after, work)}
 
       next_id - gc.young_from < gc.minor_after ->
@@ -279,15 +315,15 @@ defmodule Lua.VM.GC do
     )
   end
 
-  defp collect_running(%State{gc: %{major_at: 0}} = state, pin, roots) do
-    pass(state, [older(state, pin) | roots], :major, :auto, :automatic)
+  defp collect_running(%State{gc: %{major_at: 0}} = state, pin, roots, trigger) do
+    pass(state, [older(state, pin) | roots], :major, :auto, trigger)
   end
 
-  defp collect_running(state, pin, roots) do
-    state = pass(state, [young_older(state, pin) | roots], :minor, :auto, :automatic)
+  defp collect_running(state, pin, roots, trigger) do
+    state = pass(state, [young_older(state, pin) | roots], :minor, :auto, trigger)
 
     if heap_size(state) >= state.gc.major_at,
-      do: pass(state, [older(state, pin) | roots], :major, :auto, :automatic),
+      do: pass(state, [older(state, pin) | roots], :major, :auto, trigger),
       else: state
   end
 
@@ -344,7 +380,7 @@ defmodule Lua.VM.GC do
       | tables: Map.drop(state.tables, dead_tables),
         upvalue_cells: Map.drop(state.upvalue_cells, dead_cells),
         userdata: Map.drop(state.userdata, dead_userdata),
-        gc: %{gc | young_from: state.next_id, remembered: %{}}
+        gc: %{gc | young_from: state.next_id, remembered: %{}, requested: nil}
     }
   end
 
@@ -357,7 +393,13 @@ defmodule Lua.VM.GC do
       | tables: tables,
         upvalue_cells: cells,
         userdata: userdata,
-        gc: %{state.gc | young_from: state.next_id, remembered: %{}, major_at: next_major_at(state.gc, live)}
+        gc: %{
+          state.gc
+          | young_from: state.next_id,
+            remembered: %{},
+            requested: nil,
+            major_at: next_major_at(state.gc, live)
+        }
     }
   end
 

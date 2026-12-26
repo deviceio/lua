@@ -101,7 +101,10 @@ defmodule Lua.VM.State do
               auto?: false,
               minor_after: 1_000,
               major_pause: 200,
-              major_at: 0
+              major_at: 0,
+              # The collection a script asked for with `collectgarbage()`, which
+              # waits for the next point that has the roots.
+              requested: nil
             },
             # Memoizes parsed `string.format` templates (format string ->
             # compiled segment list) so a format string reused across calls —
@@ -156,7 +159,8 @@ defmodule Lua.VM.State do
             auto?: boolean(),
             minor_after: pos_integer(),
             major_pause: pos_integer(),
-            major_at: non_neg_integer()
+            major_at: non_neg_integer(),
+            requested: nil | :major | :step
           },
           format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil,
