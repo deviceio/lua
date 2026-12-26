@@ -15,6 +15,8 @@ defmodule Lua.EncoderTest do
   alias Lua.VM.State
   alias Lua.VM.Value
 
+  doctest Lua.Encoder
+
   @user %User{id: 1, name: "Ada", password_hash: "hunter2"}
 
   defp round_trip(value) do

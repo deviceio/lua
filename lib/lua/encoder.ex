@@ -94,12 +94,79 @@ defprotocol Lua.Encoder do
       user = Lua.decode!(lua, ref, into: User)
       users = Lua.decode!(lua, ref, into: [User])
 
-  Arguments of a `deflua` function arrive encoded, so decode them in the body
-  the same way. A script can set only the fields that `only:` or `except:`
-  exposes: every other field comes back as the struct's default, whatever the
-  table holds. See `Lua.Decoder` for the targets, for structs that do not derive
-  this protocol, and for `from_lua/1`, which parses what `to_lua/1` wrote, such
-  as a date string.
+  A script can set only the fields that `only:` or `except:` exposes: every
+  other field comes back as the struct's default, whatever the table holds. See
+  `Lua.Decoder` for the targets, for structs that do not derive this protocol,
+  and for `from_lua/1`, which parses what `to_lua/1` wrote, such as a date
+  string.
+
+  Without a target, `Lua.decode!/2` returns a table as a list of
+  `{key, value}` pairs, and `Lua.Table.deep_cast/1` turns those pairs into
+  plain Elixir data: a list for a sequence (keys `1..n`), a map for any other
+  table.
+
+  Read this way, a struct is not rebuilt, atom keys come back as strings, and
+  an empty list and an empty map cannot be told apart:
+
+      iex> {ref, lua} = Lua.encode!(Lua.new(), %{born: ~D[1815-12-10], tags: [], meta: %{}})
+      iex> map = lua |> Lua.decode!(ref) |> Lua.Table.deep_cast()
+      iex> map == %{"born" => "1815-12-10", "tags" => %{}, "meta" => %{}}
+      true
+
+  ### Values the script only carries
+
+  For an exact round trip of a value the script does not need to read, pass it
+  as userdata. The script can hold it and pass it around, but cannot see
+  inside it:
+
+      iex> lua = Lua.set!(Lua.new(), [:ids], {:userdata, MapSet.new([1, 2])})
+      iex> {[ref], lua} = Lua.eval!(lua, "return ids", decode: false)
+      iex> Lua.decode!(lua, ref)
+      {:userdata, MapSet.new([1, 2])}
+
+  ### Handing a table back to Lua
+
+  To give a table back to Lua unchanged, keep the raw reference
+  (`decode: false`) and do not decode it. It is still the same table,
+  metatable included. A decoded table is a copy without its metatable, and its
+  list of pairs generally cannot be encoded again.
+
+      iex> code = "return setmetatable({retries = 3}, {__index = {timeout = 5}})"
+      iex> {[config], lua} = Lua.eval!(Lua.new(), code, decode: false)
+      iex> lua = Lua.set!(lua, [:config], config)
+      iex> {values, _lua} = Lua.eval!(lua, "return config.retries, config.timeout")
+      iex> values
+      [3, 5]
+
+  A garbage collection may free a reference that only Elixir holds; see
+  `Lua.gc/2`.
+
+  ### Fields left out with `:only` or `:except`
+
+  A field left out never reached the script, so the struct you read back has its
+  default there, `nil` unless `defstruct` gives another. Do not save that over
+  the real value: copy the fields the script may change onto the record you
+  already have.
+
+      defmodule User do
+        @derive {Lua.Encoder, only: [:id, :name]}
+        defstruct [:id, :name, :password_hash]
+      end
+
+      stored = %User{id: 1, name: "Ada", password_hash: "s3cret"}
+      {ref, lua} = Lua.encode!(Lua.new(), stored)
+      user = Lua.decode!(lua, ref, into: User)
+
+      user.password_hash
+      #=> nil, not "s3cret"
+
+      # Instead, keep the stored record and take only what the script may change
+      %{stored | name: user.name}
+
+  ## Arguments
+
+  Arguments of a `deflua` function arrive encoded. Decode them in the body, with
+  `Lua.decode!/2` or `Lua.decode!/3`.
   """
 
   @doc """

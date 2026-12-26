@@ -62,7 +62,8 @@ defmodule Lua.Decoder do
   Some things do not survive the trip through Lua:
 
     * A field set to `nil` is absent from the table, so it comes back as the
-      struct's default.
+      struct's default, which need not be `nil`. An `@enforce_keys` field set to
+      `nil` is missing from the table too, and raises.
     * A field the script never saw, such as one left out with `only:` when
       deriving `Lua.Encoder`, also comes back as the default. It is not restored.
     * Atoms other than booleans, `:inf`, `:neg_inf` and `:nan` come back as

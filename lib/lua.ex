@@ -1567,6 +1567,11 @@ defmodule Lua do
       iex> Lua.decode!(lua, encoded)
       [{"a", 1}]
 
+  A table comes back as a list of `{key, value}` pairs, so this does not undo
+  encoding: a struct is not rebuilt, and atom keys come back as strings. To get
+  a struct, a list or a map instead, use `decode!/3`. See
+  [Getting values back](`m:Lua.Encoder#module-getting-values-back`).
+
   A shared table is decoded once and its term reused wherever it appears again.
   A reference back to a table still being decoded is left as its `{:tref, id}`.
 
@@ -1577,9 +1582,6 @@ defmodule Lua do
   `local a = {} local b = {a = a} a.b = b return a, b`, the first result is `a`
   with `b` inside it, and the second result is `b` holding only the `{:tref, id}`
   of `a`, not `a` expanded again.
-
-  A table comes back as a list of `{key, value}` pairs. To get a struct, a list
-  or a map instead, use `decode!/3`.
   """
   @spec decode!(t(), term()) :: term()
   def decode!(%__MODULE__{state: state}, value) do
