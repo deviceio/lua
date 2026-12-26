@@ -87,13 +87,26 @@ defprotocol Lua.Encoder do
 
   ## Getting values back
 
-  Encoding goes one way. `Lua.decode!/2` returns a table as a list of
+  This protocol only covers values going into the VM, and a table does not
+  remember which struct it came from. To read one back, name the struct with
+  `Lua.decode!/3`:
+
+      user = Lua.decode!(lua, ref, into: User)
+      users = Lua.decode!(lua, ref, into: [User])
+
+  A script can set only the fields that `only:` or `except:` exposes: every
+  other field comes back as the struct's default, whatever the table holds. See
+  `Lua.Decoder` for the targets, for structs that do not derive this protocol,
+  and for `from_lua/1`, which parses what `to_lua/1` wrote, such as a date
+  string.
+
+  Without a target, `Lua.decode!/2` returns a table as a list of
   `{key, value}` pairs, and `Lua.Table.deep_cast/1` turns those pairs into
   plain Elixir data: a list for a sequence (keys `1..n`), a map for any other
   table.
 
-  A struct is not rebuilt, atom keys come back as strings, and an empty list
-  and an empty map cannot be told apart:
+  Read this way, a struct is not rebuilt, atom keys come back as strings, and
+  an empty list and an empty map cannot be told apart:
 
       iex> {ref, lua} = Lua.encode!(Lua.new(), %{born: ~D[1815-12-10], tags: [], meta: %{}})
       iex> map = lua |> Lua.decode!(ref) |> Lua.Table.deep_cast()
@@ -130,9 +143,10 @@ defprotocol Lua.Encoder do
 
   ### Fields left out with `:only` or `:except`
 
-  A field left out never reached the script, so a struct you rebuild by hand
-  has it as `nil`. Do not save that over the real value: copy the fields the
-  script may change onto the record you already have.
+  A field left out never reached the script, so the struct you read back has its
+  default there, `nil` unless `defstruct` gives another. Do not save that over
+  the real value: copy the fields the script may change onto the record you
+  already have.
 
       defmodule User do
         @derive {Lua.Encoder, only: [:id, :name]}
@@ -141,18 +155,18 @@ defprotocol Lua.Encoder do
 
       stored = %User{id: 1, name: "Ada", password_hash: "s3cret"}
       {ref, lua} = Lua.encode!(Lua.new(), stored)
-      map = lua |> Lua.decode!(ref) |> Lua.Table.deep_cast()
+      user = Lua.decode!(lua, ref, into: User)
 
-      %User{id: map["id"], name: map["name"]}.password_hash
+      user.password_hash
       #=> nil, not "s3cret"
 
       # Instead, keep the stored record and take only what the script may change
-      %{stored | name: map["name"]}
+      %{stored | name: user.name}
 
   ## Arguments
 
-  This protocol only covers values going into the VM. Arguments of a `deflua`
-  function arrive encoded, and are decoded explicitly with `Lua.decode!/2`.
+  Arguments of a `deflua` function arrive encoded. Decode them in the body, with
+  `Lua.decode!/2` or `Lua.decode!/3`.
   """
 
   @doc """
@@ -169,6 +183,10 @@ defimpl Lua.Encoder, for: Any do
     quote do
       defimpl Lua.Encoder, for: unquote(module) do
         def to_lua(struct), do: Map.take(struct, unquote(fields))
+
+        # `Lua.decode!/3` lets a script set these fields and no others.
+        @doc false
+        def __fields__, do: unquote(fields)
       end
     end
   end

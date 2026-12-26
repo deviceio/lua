@@ -1599,8 +1599,9 @@ defmodule Lua do
       iex> Lua.decode!(lua, encoded)
       [{"a", 1}]
 
-  Decoding does not undo encoding (a struct is not rebuilt, and atom keys come
-  back as strings); see
+  A table comes back as a list of `{key, value}` pairs, so this does not undo
+  encoding: a struct is not rebuilt, and atom keys come back as strings. To get
+  a struct, a list or a map instead, use `decode!/3`. See
   [Getting values back](`m:Lua.Encoder#module-getting-values-back`).
 
   A shared table is decoded once and its term reused wherever it appears again.
@@ -1622,6 +1623,63 @@ defmodule Lua do
       reraise Lua.RuntimeException,
               ArgumentError.exception("Failed to decode #{inspect(value)}" <> decode_reason(e)),
               __STACKTRACE__
+  end
+
+  @doc """
+  Decodes a Lua value into what `:into` names: a struct, a list of structs, a map
+  or a list.
+
+      iex> {[ref], lua} = Lua.eval!(Lua.new(), "return {first = 1, last = 9, step = 1}", decode: false)
+      iex> Lua.decode!(lua, ref, into: {Range, only: [:first, :last, :step]})
+      1..9//1
+      iex> Lua.decode!(lua, ref, into: :map)
+      %{"first" => 1, "last" => 9, "step" => 1}
+
+  A script can set only the fields a struct's `Lua.Encoder` derive exposes, or
+  those named with `into: {module, only: fields}`; the rest keep their defaults.
+  A module can define `from_lua/1` to parse or validate. See `Lua.Decoder` for
+  the targets and their rules.
+
+  `:max_decode_nodes` applies as it does to `decode!/2`. Without `:into` this is
+  `decode!/2`.
+
+  ## Where values come from
+
+  `Lua.call_function/3` returns a table as a reference, which this reads:
+
+      iex> {[], lua} = Lua.eval!(Lua.new(), "function scores() return {90, 85} end")
+      iex> {:ok, [ref], lua} = Lua.call_function(lua, [:scores], [])
+      iex> Lua.decode!(lua, ref, into: :list)
+      [90, 85]
+
+  `eval!` decodes its results already. Pass `decode: false` to read them here, or
+  give the decoded value to `Lua.Decoder.cast!/2`:
+
+      iex> {[ref], lua} = Lua.eval!(Lua.new(), "return {{x = 1}, {x = 2}}", decode: false)
+      iex> Lua.decode!(lua, ref, into: [:map])
+      [%{"x" => 1}, %{"x" => 2}]
+      iex> {[value], _lua} = Lua.eval!(Lua.new(), "return {{x = 1}, {x = 2}}")
+      iex> Lua.Decoder.cast!(value, [:map])
+      [%{"x" => 1}, %{"x" => 2}]
+
+  Arguments of a `deflua` function arrive as references, so read them in the body:
+
+      iex> defmodule Totals do
+      ...>   use Lua.API
+      ...>
+      ...>   deflua sum(numbers), state do
+      ...>     Enum.sum(Lua.decode!(state, numbers, into: :list))
+      ...>   end
+      ...> end
+      iex> lua = Lua.load_api(Lua.new(), Totals)
+      iex> {[6], _lua} = Lua.eval!(lua, "return sum({1, 2, 3})")
+  """
+  @spec decode!(t(), term(), [{:into, Lua.Decoder.target()}]) :: term()
+  def decode!(%__MODULE__{} = lua, value, opts) when is_list(opts) do
+    case Keyword.validate!(opts, [:into]) do
+      [] -> decode!(lua, value)
+      [into: target] -> Lua.Decoder.decode!(lua, value, target)
+    end
   end
 
   @doc """
