@@ -159,7 +159,7 @@ defmodule Lua.VM.Dispatcher do
   """
   @spec execute(Prototype.t(), [term()], State.t()) :: {[term()], State.t()}
   def execute(%Prototype{} = proto, args, %State{} = state) do
-    do_execute_top(proto, args, {}, state, state.next_id)
+    do_execute_top(proto, args, {}, state, nil)
   end
 
   @doc """
@@ -174,14 +174,14 @@ defmodule Lua.VM.Dispatcher do
   # check to keep and the call is a tail call.
   def execute(%Prototype{} = proto, args, upvalues, %State{gc_at: 0x0400_0000_0000_0000} = state)
       when is_tuple(upvalues) do
-    do_execute_top(proto, args, upvalues, state, state.next_id)
+    do_execute_top(proto, args, upvalues, state, nil)
   end
 
   # A loop run from inside another one moves the check on to where it will next
   # collect, and it cannot free what the outer loop made. So the outer loop's
   # check comes due no later than it did before.
   def execute(%Prototype{} = proto, args, upvalues, %State{gc_at: outer_at} = state) when is_tuple(upvalues) do
-    {results, state} = do_execute_top(proto, args, upvalues, state, state.next_id)
+    {results, state} = do_execute_top(proto, args, upvalues, state, nil)
     {results, if(state.gc_at <= outer_at, do: state, else: %{state | gc_at: outer_at})}
   end
 
@@ -193,6 +193,13 @@ defmodule Lua.VM.Dispatcher do
   end
 
   defp do_execute_top(proto, args, upvalues, state, pin) do
+    # One match, so that everything the loop starts from is found in one pass
+    # over the state, which is measurably cheaper on a small function than
+    # reading them one by one. A `nil` pin is the next id: the loop frees
+    # nothing that was made before it started.
+    %{next_id: next_id, instruction_count: instruction_count, call_stack: call_stack, call_depth: call_depth} = state
+    pin = pin || next_id
+
     regs = init_regs(proto, args)
 
     proto =
@@ -218,9 +225,9 @@ defmodule Lua.VM.Dispatcher do
           state,
           [],
           pin,
-          state.instruction_count,
-          state.call_stack,
-          state.call_depth,
+          instruction_count,
+          call_stack,
+          call_depth,
           %{}
         )
 
@@ -1537,8 +1544,7 @@ defmodule Lua.VM.Dispatcher do
       {@op_new_table, dest} ->
         {tref, state} = State.alloc_table(state)
         regs = :erlang.setelement(dest + 1, regs, tref)
-        state = if due?(state), do: collect(state, regs, proto, frames, ou), else: state
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_get_table, dest, table_reg, key_reg, name_hint} ->
         table_val = :erlang.element(table_reg + 1, regs)
@@ -1924,8 +1930,7 @@ defmodule Lua.VM.Dispatcher do
           end
 
         regs = :erlang.setelement(dest + 1, regs, closure)
-        state = if due?(state), do: collect(state, regs, proto, frames, ou), else: state
-        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       # ── Upvalue access ────────────────────────────────────────────
       #
@@ -2206,7 +2211,15 @@ defmodule Lua.VM.Dispatcher do
   # That includes every operation that can run a metamethod.
   @compile {:inline, resume: 12}
   defp resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
-    state = if due?(state), do: collect(state, regs, proto, frames, ou), else: state
+    if due?(state) do
+      collect_dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    else
+      dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+    end
+  end
+
+  defp collect_dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
+    state = collect(state, regs, proto, frames, ou)
     dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
