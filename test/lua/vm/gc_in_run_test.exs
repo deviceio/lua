@@ -590,6 +590,212 @@ defmodule Lua.VM.GCInRunTest do
     end
   end
 
+  describe "a function that is called over and over" do
+    # It allocates more than `minor_after` each time, and the heap it would have
+    # to read is far bigger. Collecting on every call costs the two multiplied.
+    @kept "local keep = {} for i = 1, 20000 do keep[i] = function() return i end end"
+    @allocate "local function f() for i = 1, 1100 do local t = {} end end"
+
+    @calls [
+      {"directly", "f()"},
+      {"through pcall", "pcall(f)"},
+      {"as __index", "local x = proxy.missing"},
+      {"from gsub", "string.gsub('a', 'a', f)"},
+      {"from sort", "table.sort({2, 1}, function(a, b) f() return a < b end)"}
+    ]
+
+    for engine <- [:compiled, :interpreted], {name, call} <- @calls do
+      test "#{engine}: #{name}, collects as often as what it allocates pays for" do
+        source = """
+        #{@kept}
+        #{@allocate}
+        local proxy = setmetatable({}, {__index = function() f() end})
+        for j = 1, 200 do #{unquote(call)} end
+        return live(), keep[1]
+        """
+
+        script = chunk(source, unquote(engine))
+        lua = with_live(Lua.new(gc: :auto))
+
+        assert collections(lua, script) < 40
+
+        # And what the calls made is still freed.
+        assert {[live, _], _lua} = Lua.eval!(lua, script)
+        assert live < 100_000
+      end
+    end
+  end
+
+  describe "the cost of a check that is left due" do
+    test "does not grow with how deep the calls are" do
+      script = """
+      for i = 1, 40 do local t = {} end
+      local floor = math.floor
+      local function down(n)
+        if n == 0 then
+          local s = 0
+          for i = 1, 5000 do s = s + floor(i) end
+          return s
+        end
+        local r = down(n - 1)
+        return r
+      end
+      return down(5000)
+      """
+
+      # The first evaluation leaves young objects behind, too few to collect.
+      [off, on] =
+        for opts <- [[], [gc: :auto]] do
+          {_, lua} = Lua.eval!(Lua.new(opts), "for i = 1, 970 do local t = {} end")
+          script = chunk(script, :compiled)
+          reductions(fn -> Lua.eval!(lua, script) end)
+        end
+
+      assert on < 3 * off
+    end
+  end
+
+  describe "host data that collections have to read" do
+    for engine <- [:compiled, :interpreted] do
+      test "#{engine}: makes collections of a running loop rarer" do
+        lua =
+          Lua.set!(Lua.new(gc: :auto, gc_minor_after: 100), [:make], fn _, lua ->
+            list = Enum.to_list(1..100_000)
+            {[fn _ -> [length(list)] end], lua}
+          end)
+
+        source = "local f = make() for i = 1, 20000 do local t = {} end return f"
+
+        assert collections(lua, chunk(source, unquote(engine))) < 20
+      end
+    end
+
+    @payload Map.new(1..100_000, &{&1, &1})
+
+    test "a minor collection does not read an old userdata payload again" do
+      {userdata, lua} = Lua.encode!(Lua.new(), {:userdata, @payload})
+      lua = lua |> Lua.set!([:u], userdata) |> Lua.gc()
+
+      assert reductions(fn -> Lua.gc(lua, mode: :minor) end) < 50_000
+    end
+
+    test "a minor collection does not read old private values again" do
+      lua = Lua.new() |> Lua.put_private(:big, @payload) |> Lua.gc()
+
+      assert reductions(fn -> Lua.gc(lua, mode: :minor) end) < 50_000
+    end
+
+    test "a minor collection keeps what a private value put since refers to" do
+      lua = Lua.gc(Lua.put_private(Lua.new(), :held, nil))
+      {ref, lua} = Lua.encode!(lua, %{"v" => 1})
+      lua = lua |> Lua.put_private(:held, ref) |> Lua.gc(mode: :minor) |> Lua.gc(mode: :minor)
+
+      assert Lua.decode!(lua, Lua.get_private!(lua, :held)) == [{"v", 1}]
+    end
+
+    test "a value put again after being deleted is still kept" do
+      lua = Lua.gc(Lua.new())
+      {ref, lua} = Lua.encode!(lua, %{"v" => 1})
+
+      lua =
+        lua
+        |> Lua.put_private(:held, ref)
+        |> Lua.delete_private(:held)
+        |> Lua.put_private(:held, ref)
+        |> Lua.gc(mode: :minor)
+
+      assert Lua.decode!(lua, Lua.get_private!(lua, :held)) == [{"v", 1}]
+    end
+  end
+
+  describe "where a running script is checked" do
+    # A recursion on its way down passes no loop's end and returns from nothing,
+    # so only the check after what allocates can collect.
+    @allocations [
+      {"a closure is made", "", "local v = n local f = function() return v end"},
+      {"a __newindex function returns", "local proxy = setmetatable({}, {__newindex = function() local t = {} end})",
+       "proxy.x = n"},
+      {"a __newindex function of a local table returns",
+       "local proxy = setmetatable({}, {__newindex = function() local t = {} end})", "local target = proxy target.x = n"},
+      {"a __index function returns", "local proxy = setmetatable({}, {__index = function() local t = {} end})",
+       "local x = proxy.x"}
+    ]
+
+    for engine <- [:compiled, :interpreted], {name, setup, body} <- @allocations do
+      test "#{engine}: after #{name}" do
+        source = """
+        #{unquote(setup)}
+        local function down(n)
+          if n == 0 then return 0 end
+          #{String.duplicate("do " <> unquote(body) <> " end\n", 100)}
+          local r = down(n - 1)
+          return r
+        end
+        return down(200)
+        """
+
+        assert collections(Lua.new(gc: :auto), chunk(source, unquote(engine))) > 5
+      end
+    end
+
+    test "interpreted code that calls compiled code keeps its own check" do
+      chunk = chunk("local function f() local t = {} end for i = 1, 20000 do f() end", :compiled)
+      chunk = %{chunk | prototype: %{chunk.prototype | bytecode: nil}}
+
+      assert collections(Lua.new(gc: :auto), chunk) > 0
+    end
+
+    test "a step the host asks for is made when the call ends" do
+      {_, lua} = Lua.call_function!(Lua.new(gc: :auto), [:collectgarbage], ["step"])
+
+      assert lua.state.gc.requested == nil
+    end
+
+    test "full collections of a loop that cannot free the heap stay rare" do
+      {[f], lua} =
+        Lua.eval!(Lua.new(gc: :auto), "return function(data) for i = 1, 200000 do local t = {} end return #data end",
+          decode: false
+        )
+
+      {data, lua} = Lua.encode!(lua, Enum.map(1..20_000, &%{"v" => &1}))
+      handler = make_ref()
+      :telemetry.attach(handler, [:lua, :gc, :stop], &__MODULE__.count_major/4, self())
+      Lua.call_function!(lua, f, [data])
+      :telemetry.detach(handler)
+
+      {:messages, messages} = Process.info(self(), :messages)
+      assert Enum.count(messages, &(&1 == :major)) < 5
+    end
+  end
+
+  # `t.f` is gone once the function runs, so only the call holds it, in a
+  # register of its caller. It returns straight from that call, which a tail
+  # call that dropped the caller's frame would have to keep in mind.
+  describe "a function that only its running call holds" do
+    for engine <- [:compiled, :interpreted] do
+      test "#{engine}: keeps its upvalues and its extra arguments" do
+        source = """
+        local t = {}
+        local function set()
+          local secret = {v = 2}
+          t.f = function(...)
+            t.f = nil
+            for i = 1, 20 do local x = {} end
+            collectgarbage()
+            local arg = ...
+            return secret.v + arg.v
+          end
+        end
+        local function call() return t.f({v = 3}) end
+        set()
+        return call()
+        """
+
+        assert {[5], _lua} = Lua.eval!(Lua.new(gc: :auto, gc_minor_after: 10), chunk(source, unquote(engine)))
+      end
+    end
+  end
+
   defp hand_back(:kept_state, agent, _make, _args, lua), do: {[1], Agent.get_and_update(agent, &{&1 || lua, &1 || lua})}
 
   defp hand_back(returns, _agent, make, _args, lua) do
@@ -751,6 +957,17 @@ defmodule Lua.VM.GCInRunTest do
 
     {:messages, messages} = Process.info(self(), :messages)
     Enum.count(messages, &(&1 == :collected))
+  end
+
+  def count_major(_event, _measurements, %{mode: mode}, test) do
+    if self() == test and mode == :major, do: send(test, :major)
+  end
+
+  defp reductions(fun) do
+    {:reductions, before} = Process.info(self(), :reductions)
+    fun.()
+    {:reductions, now} = Process.info(self(), :reductions)
+    now - before
   end
 
   def count_collection(_event, _measurements, _metadata, test) do

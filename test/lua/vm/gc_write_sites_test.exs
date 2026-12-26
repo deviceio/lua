@@ -25,6 +25,8 @@ defmodule Lua.VM.GCWriteSitesTest do
   #   * unwind_to carries the heap and the collector's records out of a failed call
   #     together, so they stay consistent with each other.
   #   * Lua.new sets the pacing options on a state nothing has collected.
+  #   * put_private is the barrier for private storage, and delete_private drops
+  #     its record with the value.
   #
   # `upvalue_cells` is not listed: a minor collection treats every old cell as a
   # root, so a write to a cell needs no barrier.
@@ -40,6 +42,13 @@ defmodule Lua.VM.GCWriteSitesTest do
     gc: [
       {"lua.ex", :new},
       {"lua/vm/state.ex", :put_table},
+      {"lua/vm/state.ex", :put_private},
+      {"lua/vm/state.ex", :delete_private},
+      {"lua/vm/state.ex", :unwind_to}
+    ],
+    private: [
+      {"lua/vm/state.ex", :put_private},
+      {"lua/vm/state.ex", :delete_private},
       {"lua/vm/state.ex", :unwind_to}
     ]
   }

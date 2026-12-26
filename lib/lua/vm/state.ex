@@ -98,6 +98,11 @@ defmodule Lua.VM.State do
             gc: %{
               young_from: 0,
               remembered: %{},
+              # The private keys put since the last collection.
+              private_written: %{},
+              # How many allocations a running loop leaves between minor
+              # collections, as the last one measured. `minor_after` at least.
+              wait: 0,
               auto?: false,
               minor_after: 1_000,
               major_pause: 200,
@@ -159,6 +164,8 @@ defmodule Lua.VM.State do
           gc: %{
             young_from: non_neg_integer(),
             remembered: %{optional(non_neg_integer()) => true},
+            private_written: %{optional(term()) => true},
+            wait: non_neg_integer(),
             auto?: boolean(),
             minor_after: pos_integer(),
             major_pause: pos_integer(),
@@ -619,8 +626,17 @@ defmodule Lua.VM.State do
   Stores a private value not exposed to Lua.
   """
   @spec put_private(t(), term(), term()) :: t()
-  def put_private(%__MODULE__{} = state, key, value) do
+  def put_private(%__MODULE__{gc: %{young_from: 0}} = state, key, value) do
     %{state | private: Map.put(state.private, key, value)}
+  end
+
+  # After a collection, `Lua.VM.GC` reads again only what was put since.
+  def put_private(%__MODULE__{gc: gc} = state, key, value) do
+    %{
+      state
+      | private: Map.put(state.private, key, value),
+        gc: %{gc | private_written: Map.put(gc.private_written, key, true)}
+    }
   end
 
   @doc """
@@ -635,7 +651,11 @@ defmodule Lua.VM.State do
   Deletes a private value.
   """
   @spec delete_private(t(), term()) :: t()
-  def delete_private(%__MODULE__{} = state, key) do
-    %{state | private: Map.delete(state.private, key)}
+  def delete_private(%__MODULE__{gc: gc} = state, key) do
+    %{
+      state
+      | private: Map.delete(state.private, key),
+        gc: %{gc | private_written: Map.delete(gc.private_written, key)}
+    }
   end
 end

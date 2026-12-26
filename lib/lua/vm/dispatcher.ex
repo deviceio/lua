@@ -426,7 +426,7 @@ defmodule Lua.VM.Dispatcher do
                       name_hint
                     )
 
-                  checked(state, regs, upvalues, proto, frames, ou)
+                  checked(state, regs, proto, frames, ou)
               end
 
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -1526,7 +1526,7 @@ defmodule Lua.VM.Dispatcher do
       {@op_new_table, dest} ->
         {tref, state} = State.alloc_table(state)
         regs = :erlang.setelement(dest + 1, regs, tref)
-        state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
+        state = if due?(state), do: collect(state, regs, proto, frames, ou), else: state
         dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       {@op_get_table, dest, table_reg, key_reg, name_hint} ->
@@ -1653,7 +1653,7 @@ defmodule Lua.VM.Dispatcher do
                       name_hint
                     )
 
-                  checked(state, regs, upvalues, proto, frames, ou)
+                  checked(state, regs, proto, frames, ou)
               end
 
             dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -1913,7 +1913,7 @@ defmodule Lua.VM.Dispatcher do
           end
 
         regs = :erlang.setelement(dest + 1, regs, closure)
-        state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
+        state = if due?(state), do: collect(state, regs, proto, frames, ou), else: state
         dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
       # ── Upvalue access ────────────────────────────────────────────
@@ -2173,37 +2173,36 @@ defmodule Lua.VM.Dispatcher do
   # That includes every operation that can run a metamethod.
   @compile {:inline, resume: 12}
   defp resume(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
-    state = if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
+    state = if due?(state), do: collect(state, regs, proto, frames, ou), else: state
     dispatch(code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
   end
 
-  @compile {:inline, checked: 6}
-  defp checked(state, regs, upvalues, proto, frames, ou) do
-    if due?(state), do: collect(state, regs, upvalues, proto, frames, ou), else: state
+  @compile {:inline, checked: 5}
+  defp checked(state, regs, proto, frames, ou) do
+    if due?(state), do: collect(state, regs, proto, frames, ou), else: state
   end
 
   @compile {:inline, due?: 1}
   defp due?(%{next_id: next_id, gc_at: at}), do: next_id >= at
 
-  defp collect(state, regs, upvalues, proto, frames, ou) do
-    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, upvalues, proto, ou)]) end)
+  defp collect(state, regs, proto, frames, ou) do
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, proto, ou)]) end)
   end
 
   defp pin([_frame | rest]), do: pin(rest)
   defp pin(pin) when is_integer(pin), do: pin
 
-  # The top-level chunk has no upvalues and passes `[]`.
-  defp cells_root(upvalues) when is_tuple(upvalues), do: {:compiled_closure, nil, upvalues}
-  defp cells_root([]), do: []
-
-  defp frame_roots([{_code, _pc, regs, upvalues, proto, _cont, _dest, ou} | rest], acc),
-    do: frame_roots(rest, [roots(regs, upvalues, proto, ou) | acc])
+  defp frame_roots([{_code, _pc, regs, _upvalues, proto, _cont, _dest, ou} | rest], acc),
+    do: frame_roots(rest, [roots(regs, proto, ou) | acc])
 
   defp frame_roots(pin, acc) when is_integer(pin), do: acc
 
-  # The upvalues are wrapped as a closure so that tracing reads them as cells.
-  defp roots(regs, upvalues, proto, ou),
-    do: [regs, cells_root(upvalues), proto.varargs, for({_reg, id} <- ou, do: {:upvalue_cell, id})]
+  # A running function needs no root for its upvalues or its extra arguments:
+  # its caller still holds it and them in registers, or they are older than
+  # the loop, which keeps everything that old. A tail call that dropped the
+  # caller's frame would end that. The extra arguments are read all the same,
+  # so that pacing counts them. An open cell is only here.
+  defp roots(regs, proto, ou), do: [regs, proto.varargs, for({_reg, id} <- ou, do: {:upvalue_cell, id})]
 
   # ── End-of-body handling ────────────────────────────────────────────────
 
@@ -3267,7 +3266,7 @@ defmodule Lua.VM.Dispatcher do
          _code,
          _pc,
          regs,
-         upvalues,
+         _upvalues,
          proto,
          state,
          _cont,
@@ -3280,7 +3279,7 @@ defmodule Lua.VM.Dispatcher do
     # The results are not in a register yet, so they are roots of their own.
     state =
       if due?(state),
-        do: GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, upvalues, proto, ou)]) end),
+        do: GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, proto, ou)]) end),
         else: state
 
     return_multi(results, state, frames, instruction_count, cs, cd, ou)

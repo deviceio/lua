@@ -932,7 +932,7 @@ defmodule Lua.VM.Executor do
         first_result = List.first(results)
 
         if first_result == nil do
-          state = gc(state, regs, upvalues, proto, frames)
+          state = gc(state, regs, frames)
           do_execute(rest, regs, upvalues, proto, state, outer_cont, frames, line, instruction_count)
         else
           {state, instruction_count} = tick(state, instruction_count)
@@ -945,7 +945,7 @@ defmodule Lua.VM.Executor do
 
           first_var_reg = List.first(var_regs)
           state = close_open_upvalues_at_or_above(state, first_var_reg)
-          state = gc(state, regs, upvalues, proto, frames)
+          state = gc(state, regs, frames)
 
           loop_exit_cont = [{:loop_exit, rest} | outer_cont]
           body_done = {:cps_generic_for, base, var_regs, body, rest, outer_cont}
@@ -1348,7 +1348,7 @@ defmodule Lua.VM.Executor do
     first_result = List.first(results)
 
     if first_result == nil do
-      state = gc(state, regs, upvalues, proto, frames)
+      state = gc(state, regs, frames)
       do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     else
       regs = put_elem(regs, base + 2, first_result)
@@ -1362,7 +1362,7 @@ defmodule Lua.VM.Executor do
 
       first_var_reg = List.first(var_regs)
       state = close_open_upvalues_at_or_above(state, first_var_reg)
-      state = gc(state, regs, upvalues, proto, frames)
+      state = gc(state, regs, frames)
 
       loop_exit_cont = [{:loop_exit, rest} | cont]
       body_done = {:cps_generic_for, base, var_regs, body, rest, cont}
@@ -1425,7 +1425,7 @@ defmodule Lua.VM.Executor do
       end
 
     regs = put_elem(regs, dest, closure)
-    state = gc(state, regs, upvalues, proto, frames)
+    state = gc(state, regs, frames)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
@@ -1864,7 +1864,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      new_state = gc(new_state, regs, upvalues, proto, frames)
+      new_state = gc(new_state, regs, frames)
       do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -1919,7 +1919,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      new_state = gc(new_state, regs, upvalues, proto, frames)
+      new_state = gc(new_state, regs, frames)
       do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -1974,7 +1974,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      new_state = gc(new_state, regs, upvalues, proto, frames)
+      new_state = gc(new_state, regs, frames)
       do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2000,7 +2000,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2025,7 +2025,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2050,7 +2050,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2075,7 +2075,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2118,7 +2118,7 @@ defmodule Lua.VM.Executor do
           end)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2148,7 +2148,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2175,7 +2175,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2202,7 +2202,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2227,7 +2227,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2252,7 +2252,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2276,7 +2276,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2337,7 +2337,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      new_state = gc(new_state, regs, upvalues, proto, frames)
+      new_state = gc(new_state, regs, frames)
       do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2391,7 +2391,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      new_state = gc(new_state, regs, upvalues, proto, frames)
+      new_state = gc(new_state, regs, frames)
       do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2445,7 +2445,7 @@ defmodule Lua.VM.Executor do
         end)
 
       regs = put_elem(regs, dest, result)
-      new_state = gc(new_state, regs, upvalues, proto, frames)
+      new_state = gc(new_state, regs, frames)
       do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2473,7 +2473,7 @@ defmodule Lua.VM.Executor do
           try_equality_metamethod(val_a, val_b, state, fn -> lua_equal(val_a, val_b) end)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2498,7 +2498,7 @@ defmodule Lua.VM.Executor do
           try_binary_metamethod("__lt", val_a, val_b, state, fn -> safe_compare_lt(val_a, val_b, line, src, state) end)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2520,7 +2520,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_le(val_a, val_b, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2547,7 +2547,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = try_equality_metamethod(val_a, k, state, fn -> lua_equal(val_a, k) end)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2581,7 +2581,7 @@ defmodule Lua.VM.Executor do
           try_binary_metamethod("__lt", val_a, k, state, fn -> safe_compare_lt(val_a, k, line, src, state) end)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2612,7 +2612,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_le(val_a, k, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2648,7 +2648,7 @@ defmodule Lua.VM.Executor do
           try_binary_metamethod("__lt", val_b, val_a, state, fn -> safe_compare_lt(val_b, val_a, line, src, state) end)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2681,7 +2681,7 @@ defmodule Lua.VM.Executor do
         {result, new_state} = compare_le(val_b, val_a, state, line, proto.source)
 
         regs = put_elem(regs, dest, result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2704,7 +2704,7 @@ defmodule Lua.VM.Executor do
           try_equality_metamethod(val_a, val_b, state, fn -> lua_equal(val_a, val_b) end)
 
         regs = put_elem(regs, dest, not eq_result)
-        new_state = gc(new_state, regs, upvalues, proto, frames)
+        new_state = gc(new_state, regs, frames)
         do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
     end
   end
@@ -2726,7 +2726,7 @@ defmodule Lua.VM.Executor do
     src = proto.source
     {result, new_state} = try_unary_metamethod("__unm", val, state, fn -> safe_negate(val, line, src, hint, state) end)
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2758,7 +2758,7 @@ defmodule Lua.VM.Executor do
       end)
 
     regs = put_elem(regs, dest, result)
-    new_state = gc(new_state, regs, upvalues, proto, frames)
+    new_state = gc(new_state, regs, frames)
     do_execute(rest, regs, upvalues, proto, new_state, cont, frames, line, instruction_count)
   end
 
@@ -2777,7 +2777,7 @@ defmodule Lua.VM.Executor do
        ) do
     {tref, state} = State.alloc_table(state)
     regs = put_elem(regs, dest, tref)
-    state = gc(state, regs, upvalues, proto, frames)
+    state = gc(state, regs, frames)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
@@ -2812,7 +2812,7 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, key, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                state = gc(state, regs, upvalues, proto, frames)
+                state = gc(state, regs, frames)
                 do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
 
@@ -2839,7 +2839,7 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, key, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                state = gc(state, regs, upvalues, proto, frames)
+                state = gc(state, regs, frames)
                 do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
         end
@@ -2847,7 +2847,7 @@ defmodule Lua.VM.Executor do
       _ ->
         {value, state} = index_value(table_val, key, state, line, proto.source, name_hint)
         regs = put_elem(regs, dest, value)
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
@@ -2879,7 +2879,7 @@ defmodule Lua.VM.Executor do
 
             _ ->
               state = table_newindex(table_val, key, value, state)
-              gc(state, regs, upvalues, proto, frames)
+              gc(state, regs, frames)
           end
 
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
@@ -2927,7 +2927,7 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                state = gc(state, regs, upvalues, proto, frames)
+                state = gc(state, regs, frames)
                 do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
         end
@@ -2935,7 +2935,7 @@ defmodule Lua.VM.Executor do
       _ ->
         {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
         regs = put_elem(regs, dest, value)
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
@@ -2979,7 +2979,7 @@ defmodule Lua.VM.Executor do
               _ ->
                 {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
                 regs = put_elem(regs, dest, value)
-                state = gc(state, regs, upvalues, proto, frames)
+                state = gc(state, regs, frames)
                 do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
             end
         end
@@ -2987,7 +2987,7 @@ defmodule Lua.VM.Executor do
       _ ->
         {value, state} = index_value(table_val, name, state, line, proto.source, name_hint)
         regs = put_elem(regs, dest, value)
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
@@ -3014,7 +3014,7 @@ defmodule Lua.VM.Executor do
       {:tref, _} ->
         value = elem(regs, value_reg)
         state = table_newindex(table_val, name, value, state)
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->
@@ -3041,7 +3041,7 @@ defmodule Lua.VM.Executor do
       {:tref, _} ->
         value = elem(regs, value_reg)
         state = table_newindex(table_val, name, value, state)
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       _ ->
@@ -3115,7 +3115,7 @@ defmodule Lua.VM.Executor do
 
     regs = put_elem(regs, base + 1, obj)
     regs = put_elem(regs, base, func)
-    state = gc(state, regs, upvalues, proto, frames)
+    state = gc(state, regs, frames)
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
@@ -3351,42 +3351,38 @@ defmodule Lua.VM.Executor do
   # ── Collection while running ────────────────────────────────────────────
   #
   # Called after whatever may have allocated, once the result is in a register.
-  @compile {:inline, gc: 5}
-  defp gc(%{next_id: next_id, gc_at: at} = state, regs, upvalues, proto, frames) when next_id >= at do
+  @compile {:inline, gc: 3}
+  defp gc(%{next_id: next_id, gc_at: at} = state, regs, frames) when next_id >= at do
     open = state.open_upvalues
-    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, upvalues, proto, open)]) end)
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, open)]) end)
   end
 
-  defp gc(state, _regs, _upvalues, _proto, _frames), do: state
+  defp gc(state, _regs, _frames), do: state
 
   # The same check before what a native call gave back is returned on. The
   # results are not in a register, so they are roots of their own.
-  defp gc_returning(%{next_id: next_id, gc_at: at} = state, results, regs, upvalues, proto, frames) when next_id >= at do
+  defp gc_returning(%{next_id: next_id, gc_at: at} = state, results, regs, frames) when next_id >= at do
     open = state.open_upvalues
-    GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, upvalues, proto, open)]) end)
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [results, roots(regs, open)]) end)
   end
 
-  defp gc_returning(state, _results, _regs, _upvalues, _proto, _frames), do: state
+  defp gc_returning(state, _results, _regs, _frames), do: state
 
   defp pin([_frame | rest]), do: pin(rest)
   defp pin(pin) when is_integer(pin), do: pin
 
-  # The top-level chunk has no upvalues and passes `[]`.
-  defp cells_root(upvalues) when is_tuple(upvalues), do: {:lua_closure, nil, upvalues}
-  defp cells_root([]), do: []
-
   defp frame_roots([frame | rest], acc) do
-    %{regs: regs, upvalues: upvalues, proto: proto, open_upvalues: open} = frame
-    frame_roots(rest, [roots(regs, upvalues, proto, open) | acc])
+    %{regs: regs, open_upvalues: open} = frame
+    frame_roots(rest, [roots(regs, open) | acc])
   end
 
   defp frame_roots(pin, acc) when is_integer(pin), do: acc
 
-  # The upvalues are wrapped as a closure so that tracing reads them as cells.
-  defp roots(regs, upvalues, proto, open) do
-    cells = for({_reg, id} <- open, do: {:upvalue_cell, id})
-    [regs, cells_root(upvalues), Map.get(proto, :varargs, []), cells]
-  end
+  # A running function needs no root for its upvalues or its extra arguments:
+  # its caller still holds it and them in registers, or they are older than
+  # the loop, which keeps everything that old. A tail call that dropped the
+  # caller's frame would end that. An open cell is only here, though.
+  defp roots(regs, open), do: [regs, for({_reg, id} <- open, do: {:upvalue_cell, id})]
 
   # ── continue_after_call — place results for native/metamethod calls ─────────
 
@@ -3407,7 +3403,7 @@ defmodule Lua.VM.Executor do
     case result_count do
       -1 ->
         # Results from this native call become the return from the current function
-        state = gc_returning(state, results, regs, upvalues, proto, frames)
+        state = gc_returning(state, results, regs, frames)
 
         case frames do
           pin when is_integer(pin) -> {results, regs, finish_instructions(state, instruction_count)}
@@ -3421,11 +3417,11 @@ defmodule Lua.VM.Executor do
         regs = write_many_to_regs(regs, base, results_list, count)
 
         state = %{state | multi_return_count: count}
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       0 ->
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       1 ->
@@ -3438,7 +3434,7 @@ defmodule Lua.VM.Executor do
 
         regs = ensure_regs_capacity(regs, base + 1)
         regs = :erlang.setelement(base + 1, regs, first)
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       n when n > 0 ->
@@ -3446,7 +3442,7 @@ defmodule Lua.VM.Executor do
         regs = ensure_regs_capacity(regs, base + n)
         regs = write_list_to_regs_n(regs, base, results_list, n)
 
-        state = gc(state, regs, upvalues, proto, frames)
+        state = gc(state, regs, frames)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
