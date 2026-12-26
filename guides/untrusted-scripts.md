@@ -112,10 +112,13 @@ Most limits are options of `Lua.new/1`. Several are off unless you set them:
 | `:max_table_elements` | 1,000,000 | what one library call reads or writes in a table |
 | `:max_decode_nodes` | 5,000,000 | what `Lua.decode!/2` builds from one value |
 | `:max_nesting_depth` | no limit | nesting of the source the parser accepts |
+| `:max_source_bytes` | no limit | the size of the source Lua compiles |
 
-`Lua` has no limit on the size of the source. Check `byte_size/1` yourself
-before you hand a script over. Compiling is not covered by the instruction
-budget or the deadline.
+`:max_source_bytes` refuses longer source before it is compiled. `Tenant` below
+checks `byte_size/1` itself, to return an error of its own. Compiling the source
+you hand to `Lua.eval!/2` or `Lua.load_chunk!/2` is not charged to the
+instruction budget, and the deadline does not stop it. Source that a running
+script compiles, with `load` or `require`, is charged to the budget.
 
 Here are the limits of the example, and the two functions that run a tenant's
 code. Choose the numbers from the largest script and event you expect:
@@ -537,7 +540,54 @@ into a list when the keys are `1..n`, and a map otherwise. An empty table is an
 empty map. The script chooses the shape, so match on what you expect before you
 use it. `:max_decode_nodes` bounds how much one decode can build.
 
-<!-- DECODE-INTO: add decoding into structs here once it is released. -->
+To read a result into a struct, pass the reference `Lua.call_function/3`
+returned to `Lua.decode!/3` with `into:`. A script can set only the fields the
+struct's `Lua.Encoder` derive exposes. Other keys are dropped. A field that is
+missing, or `nil` in Lua, keeps the struct's default. Here a script tries to
+set `approved`:
+
+```elixir
+# report struct
+defmodule Report do
+  @derive {Lua.Encoder, only: [:user, :count]}
+  @enforce_keys [:user]
+  defstruct [:user, count: 0, approved: false]
+end
+
+read = fn script ->
+  {[reply], lua} = Lua.eval!(Lua.new(max_decode_nodes: 100), script, decode: false)
+
+  try do
+    {:ok, Lua.decode!(lua, reply, into: Report)}
+  rescue
+    error in Lua.RuntimeException -> {:error, Exception.message(error)}
+  end
+end
+
+[
+  read.("return {user = 'ada', count = nil, approved = true}"),
+  # No user, which @enforce_keys requires.
+  read.("return {count = 3}"),
+  # A sequence, not a table with named fields.
+  read.("return {'ada', 3}"),
+  # Too big, though the struct would drop the extra key.
+  read.("local t = {} for i = 1, 200 do t[i] = i end return {user = 'ada', extra = t}")
+]
+#=> [
+#   ok: %Report{user: "ada", count: 0, approved: false},
+#   error: "Lua runtime error: cannot decode into Report: the following keys must also be given when building struct Report: [:user]",
+#   error: "Lua runtime error: cannot decode into Report: expected a table with named fields, got a sequence",
+#   error: "Lua runtime error: decoded value exceeds :max_decode_nodes (100)"
+# ]
+```
+
+A result that does not fit raises `Lua.RuntimeException`, so rescue it as a
+failure of the script. So does a result past `:max_decode_nodes`: the whole
+table is decoded, under that limit, before the struct is built. An
+`ArgumentError` means the target is wrong, such as a struct with no derive, and
+is yours to fix. The values of the fields are not type-checked: `count` can
+arrive as a string. Define `from_lua/1` on the struct to check them.
+`Lua.Decoder` has the other targets and rules.
 
 ## When you still need a process
 
@@ -545,7 +595,7 @@ The limits above are checked by the VM, inside your process. They do not bound:
 
 * the memory of a state, or of one call
 * the time spent compiling, collecting, or inside one library call or one
-  function of yours
+  function of yours. A compile that has started is not interrupted
 * work a host function drops (see below)
 
 For those, run the code in a process that you can kill. Loading a script runs
@@ -660,7 +710,7 @@ See [Budgets and host functions](sandboxing.md#budgets-and-host-functions).
 
 * One state per tenant.
 * The default sandbox or a narrower one. No `Lua.Sandbox.trusted/0`.
-* `byte_size/1` check on the source.
+* `:max_source_bytes` set, or your own `byte_size/1` check on the source.
 * `:max_instructions`, `:max_call_depth`, `:max_string_bytes` and
   `:max_nesting_depth` set.
 * `Lua.set_deadline/2` before every call.
