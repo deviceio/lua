@@ -37,12 +37,12 @@ defmodule SandboxingGuideTest do
   end
 
   test "the source size example refuses a large script" do
-    {value, _bindings} = Code.eval_string(code("untrusted_source = String.duplicate"))
-    assert value == {:error, :source_too_large}
+    {result, _bindings} = Code.eval_string(code("lua = Lua.new(max_source_bytes: 64 * 1024)"))
+    assert result
   end
 
   test "the nesting depth example refuses deeply nested source" do
-    {result, _bindings} = Code.eval_string(code("lua = Lua.new(max_nesting_depth: 200)"))
+    {result, _bindings} = Code.eval_string(code("lua = Lua.new()\nsource ="))
     assert result
   end
 

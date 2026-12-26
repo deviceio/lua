@@ -38,6 +38,7 @@ defmodule Lua.VM.State do
             # of racing the GC-time heap check.
             max_string_bytes: Limits.max_string_bytes(),
             max_nesting_depth: :infinity,
+            max_source_bytes: :infinity,
             # Read only when decoding results to Elixir, never by the executor.
             max_decode_nodes: Limits.max_decode_nodes(),
             # The limits on the Elixir functions a script has made. See
@@ -129,6 +130,7 @@ defmodule Lua.VM.State do
           max_call_depth: pos_integer() | :infinity,
           max_string_bytes: pos_integer() | :infinity,
           max_nesting_depth: pos_integer() | :infinity,
+          max_source_bytes: pos_integer() | :infinity,
           max_decode_nodes: pos_integer() | :infinity,
           max_shared_function_words: pos_integer() | :infinity,
           max_function_terms: pos_integer() | :infinity,

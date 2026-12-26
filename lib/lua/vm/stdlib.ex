@@ -579,8 +579,18 @@ defmodule Lua.VM.Stdlib do
         # pair: an oversized reader is a DoS attempt, not a recoverable
         # syntax error, so we surface it as a catchable runtime error
         # (caught by `pcall`) instead of a quiet load failure.
-        Limits.check_string_size!(size + byte_size(piece), state.max_string_bytes)
-        collect_reader_chunks(reader, state, [piece | acc], size + byte_size(piece))
+        size = size + byte_size(piece)
+
+        # The source limit refuses as soon as the pieces pass it, with load's
+        # own `(nil, message)`, and before anything is joined.
+        case Limits.check_source_size(size, state.max_source_bytes) do
+          :ok ->
+            Limits.check_string_size!(size, state.max_string_bytes)
+            collect_reader_chunks(reader, state, [piece | acc], size)
+
+          {:error, msg} ->
+            {:error, msg, state}
+        end
 
       [bad | _] ->
         {:error, "reader function must return a string (got #{Value.type_name(bad)})", state}
@@ -588,8 +598,13 @@ defmodule Lua.VM.Stdlib do
   end
 
   defp compile_loaded_chunk(source, env, state) do
-    state = Limits.charge!(state, byte_size(source))
+    case Limits.check_source_size(byte_size(source), state.max_source_bytes) do
+      :ok -> compile_chunk(source, env, Limits.charge_compile!(state, source))
+      {:error, msg} -> {[nil, msg], state}
+    end
+  end
 
+  defp compile_chunk(source, env, state) do
     with {:ok, ast} <- Lua.Parser.parse(source, max_nesting_depth: state.max_nesting_depth),
          {:ok, prototype} <- Lua.Compiler.compile(ast) do
       # A loaded chunk's sole upvalue is `_ENV`. Back it with a real cell
@@ -864,7 +879,8 @@ defmodule Lua.VM.Stdlib do
 
     case find_module_file(modname, patterns) do
       {:ok, file_path, content} ->
-        {[file_loader(modname, file_path, content, state), file_path], state}
+        {loader, state} = file_loader(modname, file_path, content, state)
+        {[loader, file_path], state}
 
       {:error, tried} ->
         {[searcher_reason(Enum.map(tried, &["\n\tno file '", &1, "'"]), state)], state}
@@ -885,11 +901,21 @@ defmodule Lua.VM.Stdlib do
   end
 
   # Compiles a module file into the function that runs it, which receives the
-  # loader's arguments as `...`. A file that does not compile fails the search.
+  # loader's arguments as `...`. A file that does not compile, or is over
+  # `max_source_bytes`, fails the search.
   defp file_loader(modname, file_path, content, state) do
+    case Limits.check_source_size(byte_size(content), state.max_source_bytes) do
+      :ok -> compile_module(modname, file_path, content, Limits.charge_compile!(state, content))
+      {:error, msg} -> raise_load_error(modname, file_path, msg, state)
+    end
+  end
+
+  # Takes the state already charged, so a module that does not compile keeps the
+  # charge on the error it raises.
+  defp compile_module(modname, file_path, content, state) do
     with {:ok, ast} <- Lua.Parser.parse(content, max_nesting_depth: state.max_nesting_depth),
          {:ok, proto} <- Lua.Compiler.compile(ast) do
-      {:native_func, &run_module(&1, &2, proto)}
+      {{:native_func, &run_module(&1, &2, proto)}, state}
     else
       {:error, msg} -> raise_load_error(modname, file_path, msg, state)
     end
