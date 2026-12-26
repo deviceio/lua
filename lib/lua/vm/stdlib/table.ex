@@ -385,8 +385,14 @@ defmodule Lua.VM.Stdlib.Table do
   # supplied. The comparator may be a Lua closure or a native func; we
   # invoke it through `Executor.call_function/3` so vararg comparators
   # work the same way they do at the call site.
+  # Without a comparator the order is Lua's `<`, which a table answers through
+  # `__lt`. A slice with no tables takes the native sort.
   defp sort_values(values, nil, state) do
-    {Enum.sort(values, &default_compare/2), state}
+    if Enum.any?(values, &match?({:tref, _}, &1)) do
+      merge_sort(values, length(values), nil, state)
+    else
+      {Enum.sort(values, &default_compare/2), state}
+    end
   end
 
   # `Enum.sort/2` cannot thread state through the comparator. A stable merge
@@ -412,6 +418,8 @@ defmodule Lua.VM.Stdlib.Table do
       {false, state} -> merge_sorted(left_rest, right, comp, state, [left_head | merged])
     end
   end
+
+  defp invoke_compare(nil, a, b, state), do: Executor.compare_lt(a, b, state)
 
   defp invoke_compare(comp, a, b, state) do
     {results, state} = Executor.call_function(comp, [a, b], state)
