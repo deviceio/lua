@@ -106,6 +106,16 @@ defmodule Lua.VM.GCCollectgarbageTest do
     assert asked - idle > 1000
   end
 
+  test "asking is charged by the entries of the tables too" do
+    cost = fn entries ->
+      lua = Lua.set!(auto(max_instructions: 1_000_000), [:big], Enum.to_list(1..entries))
+      {_, %State{instruction_count: count}} = run(lua, "collectgarbage()")
+      count
+    end
+
+    assert cost.(16_000) - cost.(16) >= 999
+  end
+
   test "a script cannot collect without end inside an instruction budget" do
     assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
       run(auto(max_instructions: 100_000), """

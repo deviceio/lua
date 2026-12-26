@@ -246,12 +246,24 @@ defmodule Lua.VM.GC do
   @doc false
   # What `collectgarbage("collect")` and `"step"` do. A library function has no
   # roots, so this leaves the collection to the check the calling loop makes when
-  # the function returns. The script pays one instruction per object on the heap.
+  # the function returns. The script pays one instruction per object on the heap,
+  # and for the entries of its tables as it does for other work a library
+  # function does per element.
   @spec request(State.t(), :major | :step) :: State.t()
   def request(%State{} = state, mode) do
-    state = Limits.charge!(state, heap_size(state) * Limits.work_per_instruction())
+    state = charge_request(state)
     %{state | gc_at: 0, gc: %{state.gc | requested: mode}}
   end
+
+  # Counting the entries takes a walk over the tables, so only under a budget.
+  defp charge_request(%State{max_instructions: :infinity} = state), do: state
+
+  defp charge_request(%State{tables: tables} = state) do
+    entries = :maps.fold(fn _id, table, acc -> acc + entry_count(table) end, 0, tables)
+    Limits.charge!(state, heap_size(state) * Limits.work_per_instruction() + entries)
+  end
+
+  defp entry_count(%Table{data: data, arr_n: arr_n}), do: map_size(data) + arr_n
 
   @doc false
   # A collection a callback asks for while a script runs. What the script and the
@@ -330,14 +342,7 @@ defmodule Lua.VM.GC do
   # A collection scans every entry of every table written since the last one, so
   # a loop filling one large table pays for all of it each time.
   defp remembered_size(%State{gc: %{remembered: remembered}, tables: tables}) do
-    :maps.fold(
-      fn id, true, acc ->
-        %Table{data: data, arr_n: arr_n} = Map.fetch!(tables, id)
-        acc + map_size(data) + arr_n
-      end,
-      0,
-      remembered
-    )
+    :maps.fold(fn id, true, acc -> acc + entry_count(Map.fetch!(tables, id)) end, 0, remembered)
   end
 
   defp collect_running(%State{gc: %{major_at: 0, run_major_at: 0}} = state, pin, roots, trigger) do
