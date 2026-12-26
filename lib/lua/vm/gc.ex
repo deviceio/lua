@@ -208,18 +208,27 @@ defmodule Lua.VM.GC do
   @doc false
   # A collection from inside a running loop. `pin` is `next_id` as it was when the
   # loop was entered: every older object is kept, because Elixir code outside the
-  # loop may refer to it. `roots` is every value the loop and its frames hold.
-  def step(%State{gc: gc, next_id: next_id} = state, pin, roots) do
-    own = next_id - max(gc.young_from, pin)
+  # loop may refer to it. `roots` returns every value the loop and its frames
+  # hold, and is only called when there is a collection to do.
+  def step(%State{gc: gc, next_id: next_id} = state, pin, roots) when is_function(roots, 0) do
+    cond do
+      next_id - max(gc.young_from, pin) >= gc.minor_after ->
+        roots = roots.()
 
-    if own < gc.minor_after do
-      %{state | gc_at: next_id + gc.minor_after - own}
-    else
-      # What no collection can avoid. Waiting at least as many allocations before
-      # the next one bounds the cost of each, whatever the size of the heap.
-      work = map_size(state.upvalue_cells) + map_size(gc.remembered) + length(roots)
-      state = collect_running(state, pin, roots)
-      %{state | gc_at: next_id + max(gc.minor_after, work)}
+        # What no collection can avoid. Waiting at least as many allocations
+        # before the next one bounds the cost of each, whatever the size of the
+        # heap.
+        work = map_size(state.upvalue_cells) + map_size(gc.remembered) + length(roots)
+        state = collect_running(state, pin, roots)
+        %{state | gc_at: next_id + max(gc.minor_after, work)}
+
+      next_id - gc.young_from < gc.minor_after ->
+        %{state | gc_at: gc.young_from + gc.minor_after}
+
+      # There is enough to collect, but too little of it was made in this loop.
+      # A loop further out may free it, so the check stays due for that one.
+      true ->
+        state
     end
   end
 

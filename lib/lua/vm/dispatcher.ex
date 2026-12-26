@@ -2154,9 +2154,11 @@ defmodule Lua.VM.Dispatcher do
   defp due?(%{next_id: next_id, gc_at: at}), do: next_id >= at
 
   defp collect(state, regs, upvalues, proto, frames, ou) do
-    {pin, roots} = frame_roots(frames, [roots(regs, upvalues, proto, ou)])
-    GC.step(state, pin, roots)
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, upvalues, proto, ou)]) end)
   end
+
+  defp pin([_frame | rest]), do: pin(rest)
+  defp pin(pin) when is_integer(pin), do: pin
 
   # The top-level chunk has no upvalues and passes `[]`.
   defp cells_root(upvalues) when is_tuple(upvalues), do: {:compiled_closure, nil, upvalues}
@@ -2165,7 +2167,7 @@ defmodule Lua.VM.Dispatcher do
   defp frame_roots([{_code, _pc, regs, upvalues, proto, _cont, _dest, ou} | rest], acc),
     do: frame_roots(rest, [roots(regs, upvalues, proto, ou) | acc])
 
-  defp frame_roots(pin, acc) when is_integer(pin), do: {pin, acc}
+  defp frame_roots(pin, acc) when is_integer(pin), do: acc
 
   # The upvalues are wrapped as a closure so that tracing reads them as cells.
   defp roots(regs, upvalues, proto, ou),

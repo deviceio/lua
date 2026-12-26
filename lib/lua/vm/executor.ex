@@ -3255,11 +3255,14 @@ defmodule Lua.VM.Executor do
   # Called after whatever may have allocated, once the result is in a register.
   @compile {:inline, gc: 5}
   defp gc(%{next_id: next_id, gc_at: at} = state, regs, upvalues, proto, frames) when next_id >= at do
-    {pin, roots} = frame_roots(frames, [roots(regs, upvalues, proto, state.open_upvalues)])
-    GC.step(state, pin, roots)
+    open = state.open_upvalues
+    GC.step(state, pin(frames), fn -> frame_roots(frames, [roots(regs, upvalues, proto, open)]) end)
   end
 
   defp gc(state, _regs, _upvalues, _proto, _frames), do: state
+
+  defp pin([_frame | rest]), do: pin(rest)
+  defp pin(pin) when is_integer(pin), do: pin
 
   # The top-level chunk has no upvalues and passes `[]`.
   defp cells_root(upvalues) when is_tuple(upvalues), do: {:lua_closure, nil, upvalues}
@@ -3270,7 +3273,7 @@ defmodule Lua.VM.Executor do
     frame_roots(rest, [roots(regs, upvalues, proto, open) | acc])
   end
 
-  defp frame_roots(pin, acc) when is_integer(pin), do: {pin, acc}
+  defp frame_roots(pin, acc) when is_integer(pin), do: acc
 
   # The upvalues are wrapped as a closure so that tracing reads them as cells.
   defp roots(regs, upvalues, proto, open) do

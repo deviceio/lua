@@ -51,6 +51,19 @@ defmodule Lua.VM.GCInEvalTest do
       assert map_size(plain.state.upvalue_cells) - map_size(lua.state.upvalue_cells) > 15_000
     end
 
+    test "#{engine}: a loop frees what the functions it calls made" do
+      for source <- [
+            "local function f(i) local t = {i} end for i = 1, 20000 do f(i) end",
+            "function f(i) return {i} end for i = 1, 20000 do local t = f(i) end",
+            "local function f() for j = 1, 100 do local t = {j} end end for i = 1, 200 do f() end"
+          ],
+          chunk <- [chunk(source, unquote(engine)), interpreted_functions(chunk(source, unquote(engine)))] do
+        {[], lua} = Lua.eval!(Lua.new(gc: :auto), chunk)
+
+        assert map_size(lua.state.tables) < 5_000, source
+      end
+    end
+
     test "#{engine}: values a callback got from earlier calls stay valid" do
       lua =
         Lua.set!(Lua.new(@eager), [:cb], fn _, lua ->
@@ -89,6 +102,12 @@ defmodule Lua.VM.GCInEvalTest do
   defp chunk(source, :interpreted) do
     chunk = chunk(source, :compiled)
     %{chunk | prototype: without_bytecode(chunk.prototype)}
+  end
+
+  # The main chunk as given, and every function it defines interpreted, so that
+  # calls go from one engine to the other.
+  defp interpreted_functions(chunk) do
+    %{chunk | prototype: %{chunk.prototype | prototypes: Enum.map(chunk.prototype.prototypes, &without_bytecode/1)}}
   end
 
   defp without_bytecode(prototype) do
