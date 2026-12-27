@@ -618,8 +618,12 @@ defmodule Lua.VM.GC do
   end
 
   # Where to file an object. A function is not its own map key: hashing one
-  # walks its whole prototype.
-  defp object_key({tag, _proto, upvalues}) when tag in [:lua_closure, :compiled_closure], do: {tag, upvalues}
+  # walks its whole prototype. Its captures alone would put every function that
+  # captures nothing under one key, to be told apart one by one, so the key also
+  # has where the function was written and how it begins.
+  defp object_key({tag, proto, upvalues}) when tag in [:lua_closure, :compiled_closure],
+    do: {tag, upvalues, proto.source, proto.lines, :erlang.phash2(Enum.take(proto.instructions, 8))}
+
   defp object_key(ref), do: ref
 
   # Puts on the work list the ephemeron values that waited for `object`.
