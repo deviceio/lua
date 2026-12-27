@@ -138,8 +138,15 @@ defmodule Lua.VM.Stdlib.Os do
 
     case format do
       "*t" -> date_table(dt, state)
-      _ -> {[strftime(format, dt, state.max_string_bytes)], state}
+      _ -> formatted_date(format, dt, state)
     end
+  end
+
+  # A directive can expand to many bytes, so the growth over the format, which
+  # is already charged, is charged too.
+  defp formatted_date(format, dt, state) do
+    result = strftime(format, dt, state.max_string_bytes)
+    {[result], Limits.charge!(state, byte_size(result) - byte_size(format))}
   end
 
   # os.getenv(name) — value of an environment variable, or nil.

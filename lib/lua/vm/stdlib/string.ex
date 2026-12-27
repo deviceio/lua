@@ -124,7 +124,8 @@ defmodule Lua.VM.Stdlib.String do
   # string.lower(s) - converts string to lowercase
   defp string_lower([str | _], state) when is_binary(str) do
     state = Limits.charge!(state, byte_size(str))
-    {[String.downcase(str)], state}
+    result = String.downcase(str)
+    {[result], charge_growth!(state, byte_size(result), byte_size(str))}
   end
 
   defp string_lower(args, state), do: string_lower([Args.string(args, 1, "string.lower")], state)
@@ -132,7 +133,8 @@ defmodule Lua.VM.Stdlib.String do
   # string.upper(s) - converts string to uppercase
   defp string_upper([str | _], state) when is_binary(str) do
     state = Limits.charge!(state, byte_size(str))
-    {[String.upcase(str)], state}
+    result = String.upcase(str)
+    {[result], charge_growth!(state, byte_size(result), byte_size(str))}
   end
 
   defp string_upper(args, state), do: string_upper([Args.string(args, 1, "string.upper")], state)
@@ -299,23 +301,31 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.format(formatstring, ...) - formats strings with C-style format specifiers
   defp string_format([fmt | args], state) when is_binary(fmt) do
-    keep_charge(charge_format!(state, fmt, args), &render_charged_format(&1, fmt, args))
+    scanned = format_bytes(state, fmt, args)
+    keep_charge(Limits.charge!(state, scanned), &render_charged_format(&1, fmt, args, scanned))
   end
 
   defp string_format(args, state) do
     string_format([Args.string(args, 1, "string.format") | Enum.drop(args, 1)], state)
   end
 
-  defp render_charged_format(state, fmt, args) do
+  defp render_charged_format(state, fmt, args, scanned) do
     {segments, state} = compiled_format(fmt, state)
     # `argn` is the 1-based position of the next value argument. The format
     # string is arg #1, so the first conversion consumes arg #2; PUC reports a
     # missing value against this index ("bad argument #2 ... (no value)").
-    {[render_format(segments, args, [], 2, 0, state.max_string_bytes)], state}
+    result = render_format(segments, args, [], 2, 0, state.max_string_bytes)
+    {[result], charge_growth!(state, byte_size(result), scanned)}
   end
 
-  defp charge_format!(%State{max_instructions: :infinity} = state, _fmt, _args), do: state
-  defp charge_format!(state, fmt, args), do: Limits.charge!(state, byte_size(fmt) + string_argument_bytes(args, 0))
+  # Nothing is charged under `:infinity`, so the arguments are not walked.
+  defp format_bytes(%State{max_instructions: :infinity}, _fmt, _args), do: 0
+  defp format_bytes(_state, fmt, args), do: byte_size(fmt) + string_argument_bytes(args, 0)
+
+  # A result longer than what was charged before it was built is charged for
+  # the difference: padding, number conversions and case mapping can grow one.
+  defp charge_growth!(state, built, charged) when built > charged, do: Limits.charge!(state, built - charged)
+  defp charge_growth!(state, _built, _charged), do: state
 
   defp string_argument_bytes([arg | rest], total) when is_binary(arg),
     do: string_argument_bytes(rest, total + byte_size(arg))

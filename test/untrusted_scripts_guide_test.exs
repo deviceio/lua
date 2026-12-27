@@ -161,11 +161,14 @@ defmodule UntrustedScriptsGuideTest do
       assert {{:error, :out_of_time, _}, _} = run_call(lua)
     end
 
-    test "the .. operator is not charged to the instruction budget" do
-      lua = Lua.new(max_instructions: 2_000)
-      code = "local s = string.rep('x', 1000) for i = 1, 1000 do local t = s .. s end return 'done'"
+    test "building strings is charged one instruction per 16 bytes" do
+      code = "local s = '' for i = 1, 1000 do s = s .. 'xxxxxxxxxx' end return #s"
 
-      assert {["done"], _} = Lua.eval!(lua, code)
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        Lua.eval!(Lua.new(max_instructions: 300_000), code)
+      end
+
+      assert {[10_000], _} = Lua.eval!(Lua.new(max_instructions: 330_000), code)
     end
 
     test "a table grows past :max_table_elements by assignment" do

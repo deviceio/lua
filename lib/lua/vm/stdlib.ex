@@ -19,6 +19,7 @@ defmodule Lua.VM.Stdlib do
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Args
   alias Lua.VM.Table
+  alias Lua.VM.TypeError
   alias Lua.VM.Value
 
   # Installed in this order: it is the order `pairs(_G)` and
@@ -252,10 +253,12 @@ defmodule Lua.VM.Stdlib do
   defp lua_error([message | rest], state) do
     {line, source} = Executor.current_position()
     level = Args.opt_integer([message | rest], 2, "error", 1)
+    prefixed = position_prefixed(message, level, line, source)
+    state = charge_prefixed(state, message, prefixed)
 
     raise RuntimeError,
       value: message,
-      lua_value: position_prefixed(message, level, line, source),
+      lua_value: prefixed,
       line: line,
       source: source,
       state: state
@@ -276,6 +279,10 @@ defmodule Lua.VM.Stdlib do
   end
 
   defp position_prefixed(message, _level, _line, _source), do: message
+
+  # Adding the prefix copies the message.
+  defp charge_prefixed(state, message, message), do: state
+  defp charge_prefixed(state, _message, prefixed), do: Limits.charge!(state, byte_size(prefixed))
 
   # assert(v [, message]) — raises if v is falsy
   defp lua_assert([value | rest], state) do
@@ -306,7 +313,9 @@ defmodule Lua.VM.Stdlib do
   rescue
     exception ->
       state = ProtectedCall.unwind(state, exception)
-      {[false, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)], state}
+      value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
+      {value, state} = charge_message(state, exception, value)
+      {[false, value], state}
   end
 
   defp lua_pcall([], state), do: {[false, "bad argument #1 to 'pcall' (value expected)"], state}
@@ -323,10 +332,27 @@ defmodule Lua.VM.Stdlib do
   rescue
     exception ->
       state = ProtectedCall.unwind(state, exception)
-      run_xpcall_handler(handler, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state), state)
+      value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
+      {value, state} = charge_message(state, exception, value)
+      run_xpcall_handler(handler, value, state)
   end
 
   defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
+
+  # A type or argument error builds its message from names the script chose,
+  # anew at every raise, so a long one a script catches is charged. A message
+  # from `error()` is the script's own string. A charge that spends the rest of
+  # the budget is caught here, so that error is the one the protected call
+  # returns rather than one that escapes it.
+  defp charge_message(state, %module{}, message) when module in [TypeError, ArgumentError] and byte_size(message) > 256 do
+    {message, Limits.charge!(state, byte_size(message))}
+  rescue
+    exception ->
+      state = ProtectedCall.unwind(state, exception)
+      {ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state), state}
+  end
+
+  defp charge_message(state, _exception, message), do: {message, state}
 
   # If the handler itself fails, return the original error — keeping any
   # heap effects the handler made before its own error.

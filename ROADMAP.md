@@ -184,9 +184,12 @@ lives alongside the `@deferred_permanent` map in
 Other deferrals in this milestone:
 
 - **Coroutines** (`coroutine.lua`) — full continuation/process model, weeks of work.
-- **Weak tables, `__gc` finalizers and in-script `collectgarbage`** (`gc.lua`). A
-  generational collector runs between host calls (`Lua.new(gc: :auto)` or
-  `Lua.gc/2`); it treats weak tables as strong and never runs finalizers.
+- **`__gc` finalizers and control of the collector from a script** (`gc.lua`). A
+  generational collector runs under `Lua.new(gc: :auto)`, between host calls and
+  while a script runs, or through `Lua.gc/2`. Its full collections clear weak
+  tables. It never runs finalizers, and `collectgarbage` cannot stop or step it.
+  The suite runs without `gc: :auto`, so the weak-table parts of `gc.lua` are
+  still skipped.
 - **Full debug library** (`db.lua`).
 - **C-stack tests** (`cstack.lua`).
 
