@@ -1,26 +1,39 @@
-# Run with: MIX_ENV=benchmark mix run benchmarks/gc_memory.exs [OUTPUT_DIR]
+# Run with: MIX_ENV=benchmark mix run benchmarks/gc_memory.exs
 #
-# Memory and time of a long-lived state, with collection off and with
-# `gc: :auto`. Every render builds 1,000 row tables, joins them into a string and
-# keeps nothing, so whatever the state holds afterwards is garbage.
+# Time and memory of a long-lived state, with collection off (`gc: :manual`) and
+# with `gc: :auto`. Every render builds 1,000 row tables, joins them into a
+# string and keeps nothing, so whatever the state holds afterwards is garbage.
 #
-#   * server loop: one state, one `Lua.call_function!/3` per render
-#   * long evaluation: one `Lua.eval!/2` that renders in a loop
+# One Benchee iteration is one whole session: a new state, made in `before_each`
+# and so not timed, then a fixed number of renders. An uncollected state grows
+# from render to render, so the time of a single render depends on how many came
+# before it, and Benchee chooses how many times to iterate. A session always
+# does the same work.
 #
-# `fresh` runs every render on the same new state and throws the result away. It
-# never grows and never collects, so it is what `auto` costs extra.
+#   * server loop: one `Lua.call_function!/3` per render, each on the state the
+#     call before returned
+#   * one evaluation: one `Lua.eval!/2` that renders in a loop
 #
-# State size is `:erts_debug.flat_size/1` of the VM state, in bytes. The CSV also
-# has `:erlang.external_size/1` of the same term, the process memory and the
-# number of heap objects. Sizes are read between renders and are not timed.
+# `never grows` runs every render of the server loop on the same new state and
+# throws the result away. It never needs a collection, so it is what `gc: :auto`
+# is compared against for the price of collecting.
 #
-# This script uses its own `:timer.tc` loop rather than Benchee: the figure that
-# matters is how each call changes as the calls before it pile up.
+# Benchee's memory figure is what a session allocated in total, not what the
+# state holds at the end. The script measures the latter itself, in a separate
+# step after Benchee, as `:erts_debug.flat_size/1` of the VM state in bytes.
 #
-# Environment: EVALS (default 200), LONG_EVALS (2000, `auto` only), ROWS (1000),
-# RUNS (3).
+# Run modes (see benchmarks/helpers.exs):
+#   default                — quick mode; too short for the slow sessions to
+#                            give more than a sample or two
+#   LUA_BENCH_MODE=full    — longer windows + memory_time, for publishable numbers
+#
+# Environment: RENDERS per session (default 200), ROWS per render (1000),
+# OUTPUT_DIR (when set, the figures are also written there as CSV).
+
+Code.require_file("helpers.exs", __DIR__)
 
 defmodule GCMemory do
+  @moduledoc false
   @script """
   function render(n)
     local rows = {}
@@ -31,223 +44,170 @@ defmodule GCMemory do
   end
   """
 
-  def evals, do: env("EVALS", 200)
-  def long_evals, do: env("LONG_EVALS", 2_000)
+  def renders, do: env("RENDERS", 200)
   def rows, do: env("ROWS", 1_000)
-  def runs, do: env("RUNS", 3)
 
   defp env(name, default), do: name |> System.get_env(to_string(default)) |> String.to_integer()
 
   def new(mode) do
-    options = if mode == :auto, do: [gc: :auto], else: []
-    {_, lua} = Lua.eval!(Lua.new(options), @script)
+    {_, lua} = Lua.eval!(Lua.new(gc: mode), @script)
     lua
   end
 
-  # A new process for each run, so no run inherits another's heap.
-  def isolated(fun), do: fun |> Task.async() |> Task.await(:infinity)
-
-  def sizes(%Lua{state: state}) do
-    %{
-      state_bytes: :erts_debug.flat_size(state) * :erlang.system_info(:wordsize),
-      external_bytes: :erlang.external_size(state),
-      process_bytes: self() |> Process.info(:memory) |> elem(1),
-      objects: map_size(state.tables) + map_size(state.upvalue_cells) + map_size(state.userdata)
-    }
+  # A job whose state is made, and the last session's garbage collected, outside
+  # the measurement.
+  def job(mode, session) do
+    {session,
+     before_each: fn _ ->
+       :erlang.garbage_collect()
+       new(mode)
+     end}
   end
 
-  def server(mode, count) do
-    isolated(fn ->
-      initial = new(mode)
-      rows = rows()
+  # Sessions. Each returns `:ok`: Benchee's memory measurement copies the return
+  # value to another process, and an uncollected state is large.
 
-      {samples, _lua} =
-        Enum.map_reduce(1..count, initial, fn i, lua ->
-          from = if mode == :fresh, do: initial, else: lua
-          {us, {[_page], after_call}} = :timer.tc(fn -> Lua.call_function!(from, [:render], [rows]) end)
-          {Map.merge(sizes(after_call), %{eval: i, us: us}), after_call}
+  def server(lua, renders, rows) do
+    Enum.reduce(1..renders, lua, fn _, lua -> render(lua, rows) end)
+    :ok
+  end
+
+  def never_grows(lua, renders, rows), do: Enum.each(1..renders, fn _ -> render(lua, rows) end)
+
+  def evaluation(lua, renders, rows) do
+    Lua.eval!(lua, "for i = 1, #{renders} do render(#{rows}) end")
+    :ok
+  end
+
+  defp render(lua, rows) do
+    {[_page], lua} = Lua.call_function!(lua, [:render], [rows])
+    lua
+  end
+
+  # Retained size, measured apart from Benchee.
+
+  # The size of the state each call of a server loop returned.
+  def server_sizes(mode, renders, rows) do
+    isolated(fn ->
+      {sizes, _lua} =
+        Enum.map_reduce(1..renders, new(mode), fn _, lua ->
+          lua = render(lua, rows)
+          {bytes(lua), lua}
         end)
 
-      samples
+      sizes
     end)
   end
 
-  # One evaluation, timed with nothing in the way.
-  def long_time(mode, count) do
-    isolated(fn ->
-      lua = new(mode)
-      code = "for i = 1, #{count} do render(#{rows()}) end"
-      {us, _} = :timer.tc(fn -> Lua.eval!(lua, code) end)
-      us
-    end)
-  end
-
-  # The same evaluation again, reading the sizes after every render.
-  def long_sizes(mode, count) do
+  # The size of the state after each render inside one evaluation, read by a
+  # host function, and after the evaluation returned.
+  def evaluation_sizes(mode, renders, rows) do
     isolated(fn ->
       lua =
-        Lua.set!(new(mode), [:sample], fn [i], lua ->
-          Process.put(:samples, [Map.put(sizes(lua), :eval, i) | Process.get(:samples, [])])
-          {[], lua}
+        mode
+        |> new()
+        |> Lua.put_private(:sizes, [])
+        |> Lua.set!([:sample], fn _, lua ->
+          {[], Lua.put_private(lua, :sizes, [bytes(lua) | Lua.get_private!(lua, :sizes)])}
         end)
 
-      Lua.eval!(lua, "for i = 1, #{count} do render(#{rows()}) sample(i) end")
-      Enum.reverse(Process.get(:samples))
+      {_, lua} = Lua.eval!(lua, "for i = 1, #{renders} do render(#{rows}) sample() end")
+      {Enum.reverse(Lua.get_private!(lua, :sizes)), bytes(lua)}
     end)
   end
 
-  # The collections a server loop makes, counted apart from the timed runs.
-  def collections(count) do
-    isolated(fn ->
-      stats = :counters.new(3, [])
-      handler = {__MODULE__, make_ref()}
-      :ok = :telemetry.attach(handler, [:lua, :gc, :stop], &__MODULE__.count/4, stats)
+  defp bytes(%Lua{state: state}), do: :erts_debug.flat_size(state) * :erlang.system_info(:wordsize)
 
-      rows = rows()
+  # A new process, so no measurement inherits another's heap.
+  defp isolated(fun), do: fun |> Task.async() |> Task.await(:infinity)
 
-      Enum.reduce(1..count, new(:auto), fn _, lua ->
-        {_, lua} = Lua.call_function!(lua, [:render], [rows])
-        lua
-      end)
-
-      :telemetry.detach(handler)
-
-      %{
-        minor: :counters.get(stats, 1),
-        major: :counters.get(stats, 2),
-        us: System.convert_time_unit(:counters.get(stats, 3), :native, :microsecond)
-      }
-    end)
-  end
-
-  def count(_event, %{duration: duration}, %{mode: mode}, stats) do
-    :counters.add(stats, if(mode == :minor, do: 1, else: 2), 1)
-    :counters.add(stats, 3, duration)
-  end
-
-  def percentile(values, p) do
-    sorted = Enum.sort(values)
-    Enum.at(sorted, round(p * (length(sorted) - 1)))
-  end
-
-  def ms(us), do: :erlang.float_to_binary(us / 1000, decimals: 2)
   def mb(bytes), do: :erlang.float_to_binary(bytes / 1_000_000, decimals: 2)
+
+  # One CSV line per job, from a finished Benchee suite. Times are in ns.
+  def results(suite, scenario) do
+    Enum.map(suite.scenarios, fn %{job_name: job, run_time_data: time, memory_usage_data: memory} ->
+      %{sample_size: samples, median: median, std_dev_ratio: deviation, ips: ips} = time.statistics
+
+      "#{scenario},#{job},#{samples},#{median},#{deviation},#{ips},#{memory.statistics.median}\n"
+    end)
+  end
 end
 
-out_dir =
-  case System.argv() do
-    [dir | _] -> dir
-    [] -> Path.join(System.tmp_dir!(), "lua_gc_memory")
+renders = GCMemory.renders()
+rows = GCMemory.rows()
+
+# A session takes seconds when nothing is collected, so full mode needs a longer
+# window than the other scripts to get enough samples.
+opts =
+  case System.get_env("LUA_BENCH_MODE") do
+    "full" -> Bench.opts(time: 60, warmup: 10)
+    _ -> Bench.opts()
   end
 
-File.mkdir_p!(out_dir)
+Bench.banner("Server loop: a session of #{renders} renders of #{rows} rows")
 
-evals = GCMemory.evals()
-runs = GCMemory.runs()
-
-IO.puts("Elixir #{System.version()}, OTP #{System.otp_release()}, lua #{Application.spec(:lua, :vsn)}")
-IO.puts("#{evals} renders of #{GCMemory.rows()} rows, #{runs} runs\n")
-
-# Warm up the code paths before anything is timed.
-for mode <- [:off, :auto, :fresh], do: GCMemory.server(mode, 5)
-
-# The order turns from run to run, so no mode always goes first.
 server =
-  for run <- 1..runs, reduce: %{} do
-    acc ->
-      {later, first} = Enum.split([:off, :auto, :fresh], rem(run - 1, 3))
-
-      Enum.reduce(first ++ later, acc, fn mode, acc ->
-        samples = GCMemory.server(mode, evals)
-        Map.update(acc, mode, [samples], &(&1 ++ [samples]))
-      end)
-  end
-
-long_auto = GCMemory.server(:auto, GCMemory.long_evals())
-
-header = "scenario,mode,run,eval,time_us,state_bytes,external_bytes,process_bytes,objects\n"
-
-row = fn scenario, mode, run, s ->
-  "#{scenario},#{mode},#{run},#{s.eval},#{s[:us]},#{s.state_bytes},#{s.external_bytes},#{s.process_bytes},#{s.objects}\n"
-end
-
-long_times =
-  for run <- 1..runs, mode <- if(rem(run, 2) == 1, do: [:off, :auto], else: [:auto, :off]) do
-    {mode, GCMemory.long_time(mode, evals)}
-  end
-
-long_sizes = for mode <- [:off, :auto], into: %{}, do: {mode, GCMemory.long_sizes(mode, evals)}
-
-csv = [
-  header,
-  for({mode, all} <- server, {samples, run} <- Enum.with_index(all, 1), s <- samples, do: row.("server", mode, run, s)),
-  for(s <- long_auto, do: row.("server_longer", :auto, 1, s)),
-  for({mode, samples} <- long_sizes, s <- samples, do: row.("long_eval", mode, 1, s))
-]
-
-File.write!(Path.join(out_dir, "gc_memory.csv"), csv)
-
-IO.puts("Server loop, time in ms, median over runs (lowest to highest run)\n")
-
-for mode <- [:off, :auto, :fresh] do
-  all = server[mode]
-
-  stat = fn name, fun ->
-    values = Enum.map(all, fn samples -> fun.(Enum.map(samples, & &1.us)) end)
-
-    "#{name} #{GCMemory.ms(GCMemory.percentile(values, 0.5))} " <>
-      "(#{GCMemory.ms(Enum.min(values))}-#{GCMemory.ms(Enum.max(values))})"
-  end
-
-  last = List.last(hd(all))
-
-  IO.puts(
-    Enum.join(
-      [
-        String.pad_trailing(to_string(mode), 6),
-        stat.("median", &GCMemory.percentile(&1, 0.5)),
-        stat.("p99", &GCMemory.percentile(&1, 0.99)),
-        stat.("first 10", &GCMemory.percentile(Enum.take(&1, 10), 0.5)),
-        stat.("last 10", &GCMemory.percentile(Enum.take(&1, -10), 0.5)),
-        stat.("total", &Enum.sum/1)
-      ],
-      "  "
-    )
+  Benchee.run(
+    %{
+      "gc: :manual" => GCMemory.job(:manual, &GCMemory.server(&1, renders, rows)),
+      "gc: :auto" => GCMemory.job(:auto, &GCMemory.server(&1, renders, rows)),
+      "never grows" => GCMemory.job(:manual, &GCMemory.never_grows(&1, renders, rows))
+    },
+    opts
   )
 
-  IO.puts(
-    "       after #{evals}: state #{GCMemory.mb(last.state_bytes)} MB, external #{GCMemory.mb(last.external_bytes)} MB, " <>
-      "process #{GCMemory.mb(last.process_bytes)} MB, #{last.objects} objects"
+Bench.banner("One evaluation of #{renders} renders of #{rows} rows")
+
+evaluation =
+  Benchee.run(
+    %{
+      "gc: :manual" => GCMemory.job(:manual, &GCMemory.evaluation(&1, renders, rows)),
+      "gc: :auto" => GCMemory.job(:auto, &GCMemory.evaluation(&1, renders, rows))
+    },
+    opts
   )
+
+Bench.banner("Retained state size (not a Benchee figure)")
+
+IO.puts("""
+:erts_debug.flat_size/1 of the VM state, in bytes, on one session per mode.
+Server loop: of the state each Lua.call_function!/3 returned. One evaluation:
+of the state a host function is given after each render, and of the returned one.
+""")
+
+modes = [:manual, :auto]
+server_sizes = for mode <- modes, do: {mode, GCMemory.server_sizes(mode, renders, rows)}
+evaluation_sizes = for mode <- modes, do: {mode, GCMemory.evaluation_sizes(mode, renders, rows)}
+
+for mode <- modes do
+  sizes = server_sizes[mode]
+  {during, returned} = evaluation_sizes[mode]
+
+  IO.puts("""
+  gc: #{inspect(mode)}
+    server loop:    #{GCMemory.mb(List.last(sizes))} MB after #{renders} calls, #{GCMemory.mb(Enum.max(sizes))} MB at most
+    one evaluation: #{GCMemory.mb(returned)} MB when it returned, #{GCMemory.mb(Enum.max(during))} MB at most between renders
+  """)
 end
 
-last = List.last(long_auto)
-largest = long_auto |> Enum.map(& &1.state_bytes) |> Enum.max()
+if out_dir = System.get_env("OUTPUT_DIR") do
+  File.mkdir_p!(out_dir)
 
-IO.puts(
-  "\nauto over #{length(long_auto)} renders: state #{GCMemory.mb(last.state_bytes)} MB at the end, " <>
-    "#{GCMemory.mb(largest)} MB at most, median #{GCMemory.ms(GCMemory.percentile(Enum.map(long_auto, & &1.us), 0.5))} ms"
-)
+  File.write!(Path.join(out_dir, "gc_memory_benchee.csv"), [
+    "scenario,job,samples,median_ns,std_dev_ratio,ips,allocated_bytes\n",
+    GCMemory.results(server, "server"),
+    GCMemory.results(evaluation, "evaluation")
+  ])
 
-collections = GCMemory.collections(evals)
+  File.write!(Path.join(out_dir, "gc_memory.csv"), [
+    "scenario,mode,render,state_bytes\n",
+    for {mode, sizes} <- server_sizes, {size, i} <- Enum.with_index(sizes, 1) do
+      "server,#{mode},#{i},#{size}\n"
+    end,
+    for {mode, {sizes, _}} <- evaluation_sizes, {size, i} <- Enum.with_index(sizes, 1) do
+      "evaluation,#{mode},#{i},#{size}\n"
+    end
+  ])
 
-IO.puts(
-  "collections in #{evals} renders: #{collections.minor} minor, #{collections.major} major, " <>
-    "#{GCMemory.ms(collections.us)} ms in all"
-)
-
-IO.puts("\nOne evaluation of #{evals} renders\n")
-
-for mode <- [:off, :auto] do
-  times = for {^mode, us} <- long_times, do: us
-  samples = long_sizes[mode]
-  peak = samples |> Enum.map(& &1.state_bytes) |> Enum.max()
-
-  IO.puts(
-    "#{String.pad_trailing(to_string(mode), 6)} total #{GCMemory.ms(GCMemory.percentile(times, 0.5))} ms " <>
-      "(#{GCMemory.ms(Enum.min(times))}-#{GCMemory.ms(Enum.max(times))}), " <>
-      "state #{GCMemory.mb(peak)} MB at most, #{GCMemory.mb(List.last(samples).state_bytes)} MB at the end"
-  )
+  IO.puts("Wrote CSV files to #{out_dir}")
 end
-
-IO.puts("\nWrote #{Path.join(out_dir, "gc_memory.csv")}")

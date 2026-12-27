@@ -412,21 +412,27 @@ there, can free what was made during that function.
 ### What it costs and saves
 
 One state renders 1,000 rows (about 3,000 short-lived tables) per call, 200
-times, on an Apple M4 with OTP 27:
+times. A session is those 200 calls on a new state. Times and allocation are
+medians from [Benchee](https://hexdocs.pm/benchee), on an Apple M4 with OTP 27
+and Elixir 1.19:
 
-| | `gc: :manual`, never collected | `gc: :auto` |
+| Per session | `gc: :manual`, never collected | `gc: :auto` |
 | --- | --- | --- |
-| State after 200 calls | 319 MB | 0.04 MB |
-| Time for the 200 calls | 5.7 s | 1.2 s |
-| Median call | 27 ms | 6.1 ms |
-| Slowest 1 in 100 calls | 77 ms | 7.0 ms |
+| Time, with Benchee's deviation | 5.15 s ±2.3% | 1.11 s ±1.0% |
+| Time divided by the 200 calls | 26 ms | 5.5 ms |
+| Memory allocated while it runs | 3.29 GB | 3.36 GB |
+| State held after it | 319 MB | 0.04 MB |
 
-Collecting is not free. The same render on a state that never grows takes a
-median of 4.9 ms, so `gc: :auto` added about a quarter to it. Nor is every call
-on an uncollected state slower: in the second half of the run some took 4 ms
-and others more than 50 ms. One call that renders 200 times, measured between renders,
-held at most 3.2 MB with `gc: :auto` and 319 MB without, and took 1.3 s against
-5.9 s.
+The last row is not a Benchee figure. The script measures it separately, as
+`:erts_debug.flat_size` of the VM state the last call returned, in bytes
+(1 MB is 1,000,000 bytes; Benchee's GB is 1024³ bytes). Collecting does not
+make a script allocate less. It keeps what was allocated from staying.
+
+Collecting is not free. A session whose every call runs on the same new state,
+so that nothing piles up, takes 0.93 s, and `gc: :auto` added about a fifth to
+that. One evaluation that renders 200 times took 1.13 s with `gc: :auto` and
+5.24 s without; measured the same way as the state above, it held at most 3.2 MB
+and 319 MB between renders.
 
 A large live heap costs more, because a collection reads more than the new
 objects. `Lua.gc/2` gives one measurement where 300,000 live closures took a
