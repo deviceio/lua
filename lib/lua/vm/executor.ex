@@ -51,7 +51,9 @@ defmodule Lua.VM.Executor do
   # per native function invocation — far less than per `:source_line`
   # opcode, which would fire ~5M times in a recursive workload like fib.
 
-  @position_key {__MODULE__, :position}
+  # An atom: the process dictionary hashes any other kind of key term by term, at
+  # each of the three or four operations that a native call makes.
+  @position_key Module.concat(__MODULE__, Position)
   @unset :__unset__
 
   @doc """
