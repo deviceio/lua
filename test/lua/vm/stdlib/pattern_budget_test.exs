@@ -356,4 +356,23 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
       assert err =~ "pattern too complex"
     end
   end
+
+  # The matcher passes over the positions that can't start a match in one walk of
+  # the subject. The budget has to see each of them, as if it had been tried.
+  describe "positions where a match cannot start" do
+    for {code, tally} <- [
+          {"return string.find(s, 'a%d')", 63},
+          {"return string.find(s, '((%d+))')", 189},
+          {"return string.match(s, '[ab]+')", 63},
+          {"return string.find(s .. 'a1', 'a%d')", 125},
+          {"return #string.gsub(s, '%s+', '')", 126},
+          {"local n = 0 for w in string.gmatch(s, '%d') do n = n + 1 end return n", 64}
+        ] do
+      test "are charged: #{code}" do
+        lua = Lua.set!(budgeted(), [:s], String.duplicate("x", 1000))
+        {_, lua} = Lua.eval!(lua, unquote(code))
+        assert lua.state.instruction_count == unquote(tally)
+      end
+    end
+  end
 end

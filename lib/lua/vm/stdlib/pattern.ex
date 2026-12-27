@@ -85,6 +85,9 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp find_from(_subject, pos, last_start, _pattern, fuel) when pos > last_start, do: {:nomatch, fuel}
 
   defp find_from(subject, pos, last_start, pattern, fuel) do
+    # An anchored pattern has one place to start.
+    {pos, fuel} = if pos < last_start, do: skip_ahead(subject, pos, pattern, fuel), else: {pos, fuel}
+
     case match_pattern(subject, pos, pattern, fuel) do
       {:match, end_pos, captures, fuel} ->
         if :unfinished in captures,
@@ -185,6 +188,8 @@ defmodule Lua.VM.Stdlib.Pattern do
   # non-empty match from being returned twice (once at the boundary, once on
   # the empty-advance step).
   defp gmatch_step(subject, pos, len, pattern, lastmatch, fuel) do
+    {pos, fuel} = skip_ahead(subject, pos, pattern, fuel)
+
     case match_pattern(subject, pos, pattern, fuel) do
       {:match, end_pos, _, fuel} when end_pos == lastmatch ->
         # Same end as previous match — skip and try at next position.
@@ -320,7 +325,10 @@ defmodule Lua.VM.Stdlib.Pattern do
     finish_gsub(acc, binary_part(subject, kept, len - kept), unscanned, size, count, state, fuel)
   end
 
-  defp gsub_from(subject, pos, len, pattern, repl, max_n, count, acc, size, state, skip_empty?, fuel, kept) do
+  defp gsub_from(subject, from, len, pattern, repl, max_n, count, acc, size, state, skip_empty?, fuel, kept) do
+    {pos, fuel} = skip_ahead(subject, from, pattern, fuel)
+    size = size + (pos - from)
+
     case match_pattern(subject, pos, pattern, fuel) do
       {:match, end_pos, _captures, fuel} when skip_empty? and end_pos == pos ->
         # Empty match immediately after a previous match — skip without
@@ -735,6 +743,40 @@ defmodule Lua.VM.Stdlib.Pattern do
     match_elements(subject, pos, pattern, [], [], fuel - 1, @max_match_depth)
   end
 
+  # The first position from `pos` on where `pattern` can match, and the fuel left
+  # there. A pattern that opens with a byte or a class fails at every position
+  # that does not hold one, so those are passed over in one walk of the subject.
+  # They are charged as if `match_pattern/4` had tried each: one step, and one for
+  # each capture opened before the byte.
+  defp skip_ahead(subject, pos, pattern, fuel) do
+    case first_byte(pattern, 1) do
+      :none ->
+        {pos, fuel}
+
+      {elem, cost} ->
+        <<_::binary-size(^pos), rest::binary>> = subject
+        start = skip_unmatched(rest, elem, pos)
+        # A spent budget reads as it would have at the position that spent it.
+        {start, max(fuel - (start - pos) * cost, -1)}
+    end
+  end
+
+  # What the byte at the start of a match must be, or `:none` for a pattern that
+  # can match without reading one there, or fail otherwise.
+  defp first_byte([:capture_start | rest], cost) when cost <= @max_captures, do: first_byte(rest, cost + 1)
+  defp first_byte([{:greedy_plus, elem} | _], cost), do: {elem, cost}
+  defp first_byte([{tag, _} = elem | _], cost) when tag in [:literal, :class], do: {elem, cost}
+  defp first_byte([{:set, _, _, _} = elem | _], cost), do: {elem, cost}
+  defp first_byte(_pattern, _cost), do: :none
+
+  defp skip_unmatched(<<c, _::binary>>, {:literal, c}, pos), do: pos
+  defp skip_unmatched(<<_, rest::binary>>, {:literal, _} = elem, pos), do: skip_unmatched(rest, elem, pos + 1)
+
+  defp skip_unmatched(<<c, rest::binary>>, elem, pos),
+    do: if(matches_byte?(c, elem), do: pos, else: skip_unmatched(rest, elem, pos + 1))
+
+  defp skip_unmatched(<<>>, _elem, pos), do: pos
+
   defp match_elements(_subject, _pos, _pattern, _cstack, _captures, fuel, _depth) when fuel < 0, do: fuel
 
   defp match_elements(_subject, _pos, _pattern, _cstack, _captures, fuel, 0), do: {:fault, "pattern too complex", fuel}
@@ -908,12 +950,14 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   # Count max greedy matches from pos
   defp greedy_count(subject, pos, elem) do
-    if match_class(subject, pos, elem) do
-      greedy_count(subject, pos + 1, elem)
-    else
-      pos
-    end
+    <<_::binary-size(^pos), rest::binary>> = subject
+    skip_matched(rest, elem, pos)
   end
+
+  defp skip_matched(<<c, rest::binary>>, elem, pos),
+    do: if(matches_byte?(c, elem), do: skip_matched(rest, elem, pos + 1), else: pos)
+
+  defp skip_matched(<<>>, _elem, pos), do: pos
 
   # Match balanced %bxy. Returns `{:ok, end_pos}` or `{:nomatch, scan_end}`.
   defp match_balanced(subject, pos, open, close) do
@@ -944,22 +988,12 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   defp match_class(subject, pos, _elem) when pos >= byte_size(subject), do: false
 
-  defp match_class(subject, pos, :any) do
-    pos < byte_size(subject)
-  end
+  defp match_class(subject, pos, elem), do: matches_byte?(:binary.at(subject, pos), elem)
 
-  defp match_class(subject, pos, {:literal, c}) do
-    :binary.at(subject, pos) == c
-  end
-
-  defp match_class(subject, pos, {:class, c}) do
-    ch = :binary.at(subject, pos)
-    match_char_class(ch, c)
-  end
-
-  defp match_class(subject, pos, {:set, _negated, _bitmap, _classes} = set) do
-    in_set?(:binary.at(subject, pos), set)
-  end
+  defp matches_byte?(_ch, :any), do: true
+  defp matches_byte?(ch, {:literal, c}), do: ch == c
+  defp matches_byte?(ch, {:class, c}), do: match_char_class(ch, c)
+  defp matches_byte?(ch, {:set, _negated, _bitmap, _classes} = set), do: in_set?(ch, set)
 
   defp in_set?(ch, {:set, negated, bitmap, classes}) do
     matched = (:binary.at(bitmap, ch >>> 3) >>> (ch &&& 7) &&& 1) == 1 or in_classes?(ch, classes)
