@@ -410,8 +410,8 @@ times, on an Apple M4 with OTP 27:
 
 Collecting is not free. The same render on a state that never grows takes a
 median of 4.9 ms, so `gc: :auto` added about a quarter to it. Nor is every call
-on an uncollected state slower: late in the run some took 4 ms and the others
-more than 50 ms. One call that renders 200 times, measured between renders,
+on an uncollected state slower: in the second half of the run some took 4 ms
+and others more than 50 ms. One call that renders 200 times, measured between renders,
 held at most 3.2 MB with `gc: :auto` and 319 MB without, and took 1.3 s against
 5.9 s.
 
