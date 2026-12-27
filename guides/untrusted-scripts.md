@@ -264,11 +264,23 @@ Catching it does not buy more work. The next loop turn or function call after
 an exhausted budget or a passed deadline raises again. A script can still
 return a value in between, so a call that succeeds may have hit a limit.
 
+### Building strings
+
+A script pays for the strings it builds, one instruction for each 16 bytes:
+with `..`, and with library calls such as `string.rep`, `string.format` or
+`table.concat`. A budget of `B` instructions therefore builds less than
+`16 * B` bytes in one call, plus at most 15 bytes for each `..` or library call
+it runs. With the 100,000 of the example that is about 1.6 MB. A string under
+16 bytes costs nothing extra.
+
+`..` is charged for the whole result, not only what it appends. Building a
+string by appending to it in a loop costs the square of its length: 1,000
+appends of 10 bytes build 5 MB, about 310,000 instructions. Collect the pieces
+in a table and join them once with `table.concat`, or raise
+`:max_instructions`.
+
 ### What these limits do not count
 
-* **The `..` operator.** It is held to `:max_string_bytes` per string, but the
-  bytes it copies are not charged to `:max_instructions`. A loop that keeps
-  large strings uses far more memory than the budget suggests.
 * **The size of a table.** `:max_table_elements` limits library calls. A loop
   of `t[i] = i` grows a table past it, up to the instruction budget.
 * **Your functions.** Neither the budget nor the deadline interrupts Elixir
@@ -641,7 +653,12 @@ OTP 27 or later.
 ```elixir
 # run isolated
 {:ok, supervisor} = Task.Supervisor.start_link()
-{:ok, server} = Tenants.start_link(runner: &Isolated.run(supervisor, &1, &2))
+# A budget that can build more than the 100 MB heap holds, to show the kill.
+{:ok, server} =
+  Tenants.start_link(
+    runner: &Isolated.run(supervisor, &1, &2),
+    new: fn -> Tenant.new(max_instructions: 10_000_000) end
+  )
 
 :ok =
   Tenants.add(server, "globex", """

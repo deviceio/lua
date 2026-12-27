@@ -24,6 +24,7 @@ defmodule Lua.VM.Dispatcher do
   alias Lua.VM.Executor
   alias Lua.VM.GC
   alias Lua.VM.InternalError
+  alias Lua.VM.Limits
   alias Lua.VM.Numeric
   alias Lua.VM.RuntimeError
   alias Lua.VM.Special
@@ -2189,9 +2190,15 @@ defmodule Lua.VM.Dispatcher do
         right = :erlang.element(b + 1, regs)
 
         if is_binary(left) and is_binary(right) do
-          if byte_size(left) + byte_size(right) > state.max_string_bytes do
+          size = byte_size(left) + byte_size(right)
+
+          if size > state.max_string_bytes do
             raise RuntimeError, value: "resulting string too large", state: sync(state, cs, cd, instruction_count)
           end
+
+          # A result this short is under one instruction of work, so free.
+          instruction_count =
+            if size < 16, do: instruction_count, else: built(state, size, instruction_count, cs, cd)
 
           regs = :erlang.setelement(dest + 1, regs, left <> right)
           dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -2750,6 +2757,14 @@ defmodule Lua.VM.Dispatcher do
 
   defp tick(state, instruction_count, call_stack, call_depth) do
     State.tick!(sync(state, call_stack, call_depth), instruction_count)
+  end
+
+  # The tally after charging the `bytes` of a string about to be built.
+  defp built(state, bytes, instruction_count, call_stack, call_depth) do
+    case Limits.built_tally(state, instruction_count, bytes) do
+      :slow -> Limits.charge_built!(sync(state, call_stack, call_depth), instruction_count, bytes)
+      charged -> charged
+    end
   end
 
   defp ckdepth(%{max_call_depth: :infinity}, _call_stack, _call_depth, _instruction_count), do: :ok

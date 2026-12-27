@@ -628,7 +628,7 @@ defmodule Lua.VM.Executor do
   def dispatcher_concat(left, right, state, proto)
       when (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) do
     src = proto.source
-    {concat_checked(concat_coerce(left, nil, src, state), concat_coerce(right, nil, src, state), state), state}
+    concat_charged(concat_coerce(left, nil, src, state), concat_coerce(right, nil, src, state), state)
   end
 
   def dispatcher_concat(left, right, state, proto) do
@@ -637,6 +637,12 @@ defmodule Lua.VM.Executor do
     try_binary_metamethod("__concat", left, right, state, fn ->
       concat_checked(concat_coerce(left, nil, src, state), concat_coerce(right, nil, src, state), state)
     end)
+  end
+
+  defp concat_charged(left, right, state) do
+    instruction_count = concat_tally(left, right, state, state.instruction_count)
+    state = stamp_tally(state, instruction_count)
+    {concat_checked(left, right, state), state}
   end
 
   # `:call_*` out-of-mode bridge with name_hint-aware error wording.
@@ -2092,12 +2098,18 @@ defmodule Lua.VM.Executor do
     # hammers this with `name .. " says " .. sound`.
     cond do
       is_binary(left) and is_binary(right) ->
+        instruction_count = concat_tally(left, right, state, instruction_count)
+        state = stamp_tally(state, instruction_count)
         regs = put_elem(regs, dest, concat_checked(left, right, state))
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) ->
         src = proto.source
-        result = concat_checked(concat_coerce(left, line, src, state), concat_coerce(right, line, src, state), state)
+        left = concat_coerce(left, line, src, state)
+        right = concat_coerce(right, line, src, state)
+        instruction_count = concat_tally(left, right, state, instruction_count)
+        state = stamp_tally(state, instruction_count)
+        result = concat_checked(left, right, state)
         regs = put_elem(regs, dest, result)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
@@ -3592,6 +3604,18 @@ defmodule Lua.VM.Executor do
       error_kind: :concatenate_type_error,
       value_type: value_type(value),
       state: state
+  end
+
+  # The tally after charging the result of `left .. right`, before it is built.
+  # A result under 16 bytes is under one instruction of work, so free, and an
+  # oversized one is left for `concat_checked/3` to refuse.
+  @compile {:inline, concat_tally: 4}
+  defp concat_tally(left, right, %{max_string_bytes: max} = state, instruction_count) do
+    size = byte_size(left) + byte_size(right)
+
+    if size >= 16 and size <= max,
+      do: Limits.charge_built!(state, instruction_count, size),
+      else: instruction_count
   end
 
   # `..` builds a new binary on every step. A doubling loop (`s = s .. s`)

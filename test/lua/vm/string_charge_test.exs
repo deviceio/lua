@@ -1,0 +1,145 @@
+defmodule Lua.VM.StringChargeTest do
+  @moduledoc """
+  Pins that the instruction budget bounds the bytes a script can spend
+  building strings.
+  """
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  @budget_error "instruction budget exceeded"
+
+  defp run(code, budget) do
+    [max_instructions: budget] |> Lua.new() |> Lua.eval!(code)
+  end
+
+  # The instructions `code` spends, found as the smallest budget it runs under.
+  defp cost(code, low \\ 1, high \\ 1_000_000)
+  defp cost(_code, low, low), do: low - 1
+
+  defp cost(code, low, high) do
+    middle = div(low + high, 2)
+
+    try do
+      run(code, middle)
+      cost(code, low, middle)
+    rescue
+      Lua.RuntimeException -> cost(code, middle + 1, high)
+    end
+  end
+
+  describe "a small budget" do
+    test "stops many long strings being built" do
+      assert_raise Lua.RuntimeException, ~r/#{@budget_error}/, fn ->
+        run(
+          """
+          local s = string.rep('x', 1000000)
+          local t = {}
+          for i = 1, 1000 do t[i] = s .. i end
+          return #t
+          """,
+          100_000
+        )
+      end
+    end
+
+    test "stops a doubling loop" do
+      assert_raise Lua.RuntimeException, ~r/#{@budget_error}/, fn ->
+        run("local s = 'x' for i = 1, 30 do s = s .. s end return #s", 100_000)
+      end
+    end
+
+    test "cannot be spent past with pcall" do
+      code = """
+      local s = string.rep('x', 100000)
+      local t = {}
+      for i = 1, 1000 do pcall(function() t[#t + 1] = s .. i end) end
+      return #t
+      """
+
+      assert_raise Lua.RuntimeException, ~r/#{@budget_error}/, fn -> run(code, 100_000) end
+    end
+
+    test "counts long error messages a script keeps catching" do
+      code = """
+      local o = {}
+      local function f() o.#{String.duplicate("k", 10_000)}() end
+      local t = {}
+      for i = 1, 1000 do local _, e = pcall(f) t[i] = e end
+      return #t
+      """
+
+      assert_raise Lua.RuntimeException, ~r/#{@budget_error}/, fn -> run(code, 100_000) end
+    end
+  end
+
+  # Each entry builds a string of at least `16 * n` bytes from `s`, `16 * n`
+  # bytes of source text already in the state.
+  @producers %{
+    "concat" => "return #(s .. 'y')",
+    "concat of a number" => "return #(s .. 1)",
+    "constant concat" => "return #('y' .. s)",
+    "concat in a function" => "local function f(a) return a .. a end return #f(s)",
+    "string.rep" => "return #string.rep(s, 1)",
+    "string.format" => "return #string.format('%s', s)",
+    "string.gsub" => "return #(string.gsub(s, 'x', 'y'))",
+    "string.upper" => "return #string.upper(s)",
+    "string.lower" => "return #string.lower(s)",
+    "string.reverse" => "return #string.reverse(s)",
+    "table.concat" => "return #table.concat({s, s})",
+    "error position" => "local function f() error(s) end local _, e = pcall(f) f = function() end f() return #e"
+  }
+
+  property "building a string costs at least one instruction per 16 bytes" do
+    check all(
+            n <- integer(64..2048),
+            {_name, code} <- member_of(Map.to_list(@producers)),
+            max_runs: 100
+          ) do
+      lua = Lua.set!(Lua.new(max_instructions: n - 1), ["s"], String.duplicate("x", 16 * n))
+
+      assert_raise Lua.RuntimeException, ~r/#{@budget_error}/, fn -> Lua.eval!(lua, code) end
+    end
+  end
+
+  describe "output longer than the input" do
+    test "string.format padding is charged" do
+      assert cost(
+               "return #string.format('" <> String.duplicate("%99s", 100) <> "'" <> String.duplicate(", 1", 100) <> ")"
+             ) >=
+               div(9900, 16)
+    end
+
+    test "utf8.char is charged for its bytes" do
+      code = "local t = {} for i = 1, 100 do t[i] = 0x10FFFF end return #utf8.char(table.unpack(t))"
+      without = "local t = {} for i = 1, 100 do t[i] = 65 end return #utf8.char(table.unpack(t))"
+
+      assert cost(code) > cost(without)
+    end
+
+    test "os.date is charged for its expansion" do
+      long = "return #os.date('" <> String.duplicate("%c", 200) <> "')"
+      short = "return #os.date('" <> String.duplicate("xx", 200) <> "')"
+
+      assert cost(long) > cost(short)
+    end
+  end
+
+  describe "strings under 16 bytes" do
+    test "cost nothing more than the instructions that build them" do
+      assert cost("local a = 'abc' local b = a .. a return b") ==
+               cost("local a = 'abc' local b = a == a return b")
+    end
+
+    test "in a loop" do
+      assert cost("local s for i = 1, 100 do s = 'item ' .. i end return s") ==
+               cost("local s for i = 1, 100 do s = 'item ' == i end return s")
+    end
+  end
+
+  test "nothing is counted without a budget" do
+    lua = Lua.new()
+    {_, lua} = Lua.eval!(lua, "local s = string.rep('x', 100000) local t = s .. s return #t")
+
+    assert lua.state.instruction_count == 0
+  end
+end
