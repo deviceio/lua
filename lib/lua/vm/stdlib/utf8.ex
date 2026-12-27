@@ -68,7 +68,9 @@ defmodule Lua.VM.Stdlib.Utf8 do
         {[piece | acc], size}
       end)
 
-    {[pieces |> Enum.reverse() |> IO.iodata_to_binary()], state}
+    # One unit per argument was charged above; a code point is up to 6 bytes.
+    result = pieces |> Enum.reverse() |> IO.iodata_to_binary()
+    {[result], Limits.charge!(state, byte_size(result) - length(args))}
   end
 
   defp encode_one(cp, idx) do
