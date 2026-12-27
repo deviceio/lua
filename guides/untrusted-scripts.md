@@ -111,7 +111,7 @@ Most limits are options of `Lua.new/1`. Several are off unless you set them:
 | `:max_string_bytes` | 256 MiB | the size of one string |
 | `:max_table_elements` | 1,000,000 | what one library call reads or writes in a table |
 | `:max_decode_nodes` | 5,000,000 | what `Lua.decode!/2` builds from one value |
-| `:max_nesting_depth` | no limit | nesting of the source the parser accepts |
+| `:max_nesting_depth` | 200 | nesting of the source the parser accepts |
 | `:max_source_bytes` | no limit | the size of the source Lua compiles |
 
 `:max_source_bytes` refuses longer source before it is compiled. `Tenant` below

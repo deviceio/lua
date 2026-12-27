@@ -47,35 +47,597 @@ Everything else — the default sandbox, `_G`/`_ENV` semantics, metatables, and
 the standard-library surface — is compatible. The full breaking-change list
 is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-27
 
-### Changed
+A Lua state that lives for a long time can now give memory back: turn on garbage collection with
+`Lua.new(gc: :auto)`. This release also makes it easier to choose which functions a script can call,
+and to pass Elixir structs and maps to scripts and back.
 
-- A `deflua` that returns a map, a struct or a list of pairs without encoding it now
-  behaves like any other unencoded return. `pcall` sees only `error in host function`,
-  and `:original` on the `Lua.RuntimeException` is an `%ArgumentError{}` instead of a
-  keyword list. `Exception.message/1` reads as before.
+It fixes a security problem in `require`, and brings numbers, patterns and argument checks closer to
+Lua 5.3. Some of that changes results. Scripts and host code that worked on 1.1.0 can now raise, or
+give a different answer, so read the breaking changes before you upgrade. Several of them correct
+behavior that did not match Lua 5.3. They are listed as breaking because a script could rely on them.
 
-  If you match on `:original` for this case, match `%ArgumentError{message: message}`
-  instead of `[function: _, scope: _, message: message]`. The message is now the whole
-  sentence, including the function name. If a script reads the text `pcall` returns
-  here, encode the value with `Lua.encode!/2` before returning it, or use
-  `runtime_exception!/1` to send the script a message of your own.
+In this file, *host* means your Elixir code, and *instructions* are the steps counted by the
+`:max_instructions` option of `Lua.new/1`.
+
+### Upgrading from 1.1.0
+
+Check these first:
+
+- **You let scripts call `require`.** It now reads only from the paths you set.
+  See [what scripts can reach](#changed-breaking-what-scripts-can-reach).
+- **You set `:max_instructions`.** Building strings, `load` and `require` cost more, so you may need a
+  higher number. See [budget and limits](#changed-breaking-budget-and-limits).
+- **Your Elixir code does arithmetic on numbers from a script.** Infinity and NaN now arrive as the
+  atoms `:inf`, `:neg_inf` and `:nan`. See [numbers](#changed-breaking-numbers).
+- **You store or compare numbers a script turned into text.** `0.1 + 0.2` now prints as `0.3`.
+  See [numbers](#changed-breaking-numbers).
+- **You match on `[nil]` for a script that returns nothing.** A bare `return` now gives `[]`.
+  See [running scripts](#changed-breaking-running-scripts).
+- **Your Elixir functions return atoms, or you pass maps, structs or tuples to `Lua.call_function/3`.**
+  These values are now converted. See [values between Elixir and
+  Lua](#changed-breaking-values-between-elixir-and-lua).
+- **Your scripts use the `debug` library.** Most of it is now blocked by default.
+  See [what scripts can reach](#changed-breaking-what-scripts-can-reach).
+
+This release adds the library's first runtime dependency, `:telemetry`. It is used to report what the
+garbage collector does. (#511)
+
+### Security
+
+#### A script could read files through `require`
+
+This affects 1.0.0 and 1.1.0, only if you enabled `require`, which is off by default. A script could
+change `package.path`, a variable that says where modules are, and then load any file your Elixir
+process can read. A Lua file ran. For any other file, the error message quoted some of its lines.
+
+`require` now reads only files that match a path the host gave to `Lua.set_lua_paths/2`. A script
+cannot change those paths, and a module name cannot lead out of them. If you enable `require` and run
+scripts you do not trust, upgrade. (#526)
+
+### Changed (breaking): what scripts can reach
+
+#### `require` needs a path from the host
+
+`require` used to look in the working directory when no path was set. Now it finds no files until you
+set one. Assigning `package.path` or `package.cpath` is still accepted, from a script or with
+`Lua.set!/3`, but no longer changes where `require` looks.
+
+```elixir
+# 1.1.0: finds ./settings.lua
+# 1.2.0: raises "module 'settings' not found"
+Lua.new(exclude: [[:require], [:package]])
+|> Lua.eval!("return require('settings')")
+
+# 1.2.0: finds priv/lua/settings.lua
+Lua.new(sandbox: Lua.Sandbox.require_from("priv/lua"))
+|> Lua.eval!("return require('settings')")
+```
+
+Name a module in a subdirectory with a dot. `require("sub/x")` used to work and is now refused, so
+write `require("sub.x")`. (#526)
+
+#### Most `debug` functions are blocked by default
+
+Only `debug.traceback` and `debug.getinfo` still work in the default sandbox. The other functions let a
+script read and replace what your Elixir functions hold, and change tables that you locked against
+scripts. They now raise, for example `debug.getmetatable(_) is sandboxed`.
+
+If your scripts need one, or use a library that does (luassert uses `debug.getmetatable`), allow it by
+name:
+
+```elixir
+Lua.new(sandbox: Lua.Sandbox.allow(["debug.getmetatable", "debug.setmetatable"]))
+```
+
+If you pass your own `:sandboxed` list, nothing changes: these functions stay open unless you add them
+to it. (#527)
+
+### Changed (breaking): budget and limits
+
+Each of these can stop a script that ran on 1.1.0. If you trust the script, raise or remove the limit:
+
+```elixir
+Lua.new(
+  max_instructions: 50_000_000,
+  max_nesting_depth: :infinity,
+  max_shared_function_words: :infinity,
+  max_function_terms: :infinity
+)
+```
+
+#### More work counts against `:max_instructions`
+
+This only matters if you set `:max_instructions`. Some slow operations used to cost almost nothing, so
+a script could do much more work than its budget allowed. They now cost about as much as they take:
+
+| Work | What it costs now |
+| --- | --- |
+| Building a string | 1 instruction for each 16 bytes. A `..` result under 64 bytes is free (#581) |
+| `load` and `require` | 4 instructions for each byte of source. `load` cost 1 for each 16 bytes, `require` nothing (#574) |
+| Reading or writing a table that falls back to another table (`__index`, `__newindex`), many deep | grows with the depth (#521) |
+| `debug.traceback` in deep recursion | grows with the depth (#521) |
+| `string.gsub` | also grows with the length of the replacement string, for each match (#507) |
+| A pattern call that ends in an error | the work done before the error (#507) |
+| Passing an Elixir function to Lua while a script runs | grows with the data the function holds (#529) |
+
+Appending to a string in a loop is the case most likely to surprise you, because every step copies the
+whole string:
+
+```lua
+local s = ""
+for i = 1, 1000 do s = s .. "0123456789" end
+-- 1.1.0: about 1,000 instructions
+-- 1.2.0: about 314,000 instructions
+```
+
+Collect the pieces in a table and join them once with `table.concat`. That costs about 1,700
+instructions, the same as before. The [guide to untrusted
+scripts](guides/untrusted-scripts.md#building-strings) has more on this.
+
+#### Deeply nested source is refused
+
+Source nested more than 200 levels deep now fails to compile with `too many C levels (limit is 200)`.
+Each open parenthesis, block, table or function counts, and so does each value in one long `..` chain.
+Some count twice: functions inside functions stop at about 100. This is the limit of standard Lua, and
+scripts written by hand do not come near it. Generated ones can. Change it with `:max_nesting_depth`.
+(#563, #574)
+
+#### Elixir functions that hold very large data are refused
+
+`Lua.set!/3` and `Lua.encode!/2` now raise `Lua.RuntimeException` for an Elixir function that holds
+other functions that a script passed in, many times over. While a script runs, they also raise for one
+that holds too much data of any kind. A script could use such a function to stall the VM outside its
+budget. If this affects you, keep the data outside the function, for example in its own process, or
+raise the limit: `:max_shared_function_words` (default 1,000,000 words of memory, 8 MB) or
+`:max_function_terms` (default 4,000,000 values). (#519, #529)
+
+### Changed (breaking): numbers
+
+#### Infinity and NaN are now real values
+
+Elixir has no float for infinity or for NaN ("not a number", the result of `0/0`). On 1.1.0, the
+library used the largest float instead, or raised. Now the host sees three atoms:
+
+```elixir
+Lua.eval!("return 1/0, -1/0, math.huge")
+# 1.1.0: {[1.0e308, -1.0e308, 1.0e308], lua}
+# 1.2.0: {[:inf, :neg_inf, :inf], lua}
+
+Lua.eval!("return 1e308 * 10, math.sqrt(-1)")
+# 1.1.0: raises
+# 1.2.0: {[:inf, :nan], lua}
+```
+
+In your Elixir code, handle the atoms before you compare or calculate. `is_number(:inf)` is `false`, and
+Elixir sorts atoms after numbers, so `:neg_inf > 100` is `true`:
+
+```elixir
+case value do
+  :inf -> limit
+  :neg_inf -> 0
+  :nan -> 0
+  number -> number |> max(0) |> min(limit)
+end
+```
+
+The same atoms are numbers on the way in. `Lua.encode!(lua, :inf)` used to give the string `"inf"`, so
+pass a string if you mean the word. This holds for map keys, and for paths such as
+`Lua.set!(lua, [:config, :inf], 1)`. NaN cannot be a table key, so writing to a `:nan` key raises
+`table index is NaN`.
+
+In scripts:
+
+- `math.sqrt(-1)`, `math.log(0)`, `math.fmod(1, 0.0)` and similar calls return NaN or infinity where
+  they raised. A script that caught the error with `pcall` must test the result: only NaN is not equal
+  to itself (`x ~= x`).
+- A calculation that is too large, such as `1e308 * 10`, gives infinity where it raised.
+- `tostring(1/0)` is `inf`, not `1.0e308`.
+- Infinity does not convert to an integer. `string.format("%d", math.huge)` now raises
+  `number has no integer representation`. So do `%x`, `%o`, `os.difftime`, `utf8.offset` and the start
+  position of `string.find`. (#532)
+
+#### Floats are written the way standard Lua writes them
+
+A float turned into text now has at most 14 significant digits. The number itself does not change, but
+text you store or compare can:
+
+| Expression | 1.1.0 | 1.2.0 |
+| --- | --- | --- |
+| `tostring(0.1 + 0.2)` | `0.30000000000000004` | `0.3` |
+| `tostring(1 / 3)` | `0.3333333333333333` | `0.33333333333333` |
+| `tostring(1e14)` | `100000000000000.0` | `1e+14` |
+| `tostring(1e100)` | `1.0e100` | `1e+100` |
+| `tostring(1.5e-7)` | `1.5e-7` | `1.5e-07` |
+
+This applies to `print`, `..` and `table.concat` too. To keep every digit, use
+`string.format("%.17g", x)`.
+
+`string.format` had two related errors. `%g` rounded some numbers wrongly (`1000005.0` gave
+`1.00001e+06` and now gives `1e+06`), and the `#` flag was ignored with `%g` and `%.0f`. (#558, #564)
+
+### Changed (breaking): values between Elixir and Lua
+
+#### What your Elixir functions can return
+
+Functions defined with `deflua` or set with `Lua.set!/3` can now return maps, lists of maps, functions,
+and structs that have a `Lua.Encoder` (see Added, below). These raised on 1.1.0:
+
+```elixir
+lua = Lua.set!(Lua.new(), [:user], fn _ -> %{name: "Ada"} end)
+Lua.eval!(lua, "return user().name")
+# 1.1.0: raises
+# 1.2.0: {["Ada"], lua}
+```
+
+**Atoms no longer raise.** An atom becomes a string, except `true`, `false`, `nil` and the three number
+atoms above. A function that returns `:error` by mistake used to fail loudly. The script now gets the
+string `"error"`, which counts as true. To report an error, return `{:error, reason}` or raise.
+
+These still raise: tuples other than the ones the documentation lists, structs without a `Lua.Encoder`,
+and the lists of `{key, value}` pairs that `Lua.decode!/2` returns for a table. (#497, #549)
+
+#### Error reasons and arguments are converted
+
+The `reason` in `{:error, reason}` and the arguments you give `Lua.call_function/3` and
+`Lua.call_function!/3` are now converted like any other value. On 1.1.0 a script received atoms, maps
+and structs there as opaque values it could not read.
+
+```elixir
+{:ok, [f], lua} = Lua.call_function(lua, [:make_handler], [])
+Lua.call_function(lua, f, [%{id: 1}])
+# 1.1.0: type(arg) is "userdata"
+# 1.2.0: type(arg) is "table", and arg.id is 1
+```
+
+Tuples, process ids and lists of `{key, value}` pairs are now refused as arguments. To hand a script a
+value it should only hold and pass back, wrap it: `{:userdata, term}`. (#549)
+
+#### Map keys must be strings, numbers, booleans or atoms
+
+Any other key in a map you give to Lua, such as a tuple or a struct, now raises. It used to be kept, and
+a script could print every field of a struct used as a key. (#549)
+
+#### Structs without an encoder raise a new error
+
+The message now names the struct and says how to fix it. When `Lua.encode!/2` or a function's return
+value is refused, the exception's `:original` field is an `%ArgumentError{}`, where it was a string or a
+keyword list. A script's `pcall` around such a call sees `error in host function`. (#497, #549)
+
+#### `Lua.Table.deep_cast/1` returns a list only for a sequence
+
+A sequence is a table whose keys are exactly 1 to n. Other tables could come back as lists with keys
+missing, and a long sequence came back as a map:
+
+| Table | 1.1.0 | 1.2.0 |
+| --- | --- | --- |
+| `{1, 2, x = 3}` | `[1, 2, 3]` | `%{1 => 1, 2 => 2, "x" => 3}` |
+| `{[1] = 1, [5] = 3}` | `[1, 3]` | `%{1 => 1, 5 => 3}` |
+| 40 items in order | a map | a list |
+
+`Lua.Table.as_list/1` now returns a sequence in order at any length. `Lua.Table.as_string/2` writes every
+key, where it could drop some, and orders them. (#568)
+
+#### Error text you may match on
+
+| When | 1.1.0 | 1.2.0 |
+| --- | --- | --- |
+| A `deflua` function loaded with `Lua.load_api(lua, Mod, scope: "other")` fails | `docs.two() failed` | `other.two() failed`, the name the script called (#579) |
+| `table.sort` cannot compare two tables | `bad argument to 'table.sort' (attempt to compare table with table)` | `attempt to compare table with table` (#576) |
+| `string.gsub` with a bad capture in the replacement | `invalid capture index %2 in replacement string` | `invalid capture index %2` (#497) |
+| `require` finds nothing | `module 'x' not found` | the same, then one line for each place it looked (#559) |
+| A library function is called with an argument missing | `bad argument #1 to 'math.floor' (value expected)` | `bad argument #1 to 'math.floor' (number expected, got no value)` (#564) |
+| `string.format` or `string.pack` gets the wrong type | `bad argument to 'string.format' (number expected)` | `bad argument #2 to 'string.format' (number expected, got string)` (#564) |
+
+### Changed (breaking): running scripts
+
+#### A bare `return` returns nothing
+
+`return` with no value gave one `nil`. Now it gives no values, as in standard Lua:
+
+```elixir
+Lua.eval!("return")
+# 1.1.0: {[nil], lua}
+# 1.2.0: {[], lua}
+```
+
+`Lua.call_function/3` changes in the same way, so check for matches on `{:ok, [nil], lua}`. In a script,
+`local x = f()` still sets `x` to `nil`, but code that counts results sees a difference:
+`select("#", f())` is `0`, and `type(f())` raises `bad argument #1 to 'type' (value expected)`. (#566)
+
+#### Malformed patterns raise
+
+`string.find`, `match`, `gmatch` and `gsub` often answered "no match" for a pattern that is not valid:
+
+```lua
+string.find("a", "a%")
+-- 1.1.0: nil
+-- 1.2.0: raises "malformed pattern (ends with '%')"
+```
+
+If a pattern comes from a user, call these functions through `pcall`. As in standard Lua, the error
+comes only when matching reaches the bad part. So `string.find("a", "b[")`, which raised, now returns
+`nil`, and `string.gmatch` raises on the first step of the loop, not when you call it. (#504)
+
+#### Wrong arguments raise
+
+Some library functions ignored an argument they could not use. They now raise an error that names the
+argument:
+
+| Call | Raises when |
+| --- | --- |
+| `string.find`, `string.match`, `string.gsub`, `string.unpack` | the position or count is not a whole number |
+| `string.format` with `%d`, `%i`, `%x`, `%X` or `%o` | the number is not whole, such as `1.5` |
+| `os.date`, `os.difftime`, `os.setlocale` | an argument has the wrong type, or the locale category is unknown |
+| `load` | the chunk is not a string or function (it returned `nil` and a message), or the name or mode is not text or a number |
+| `collectgarbage` | the option is unknown |
+| `error`, `debug.traceback`, `debug.getinfo`, `debug.getupvalue` | the level or index is not a whole number |
+| `debug.setmetatable` | the metatable is not a table or `nil` (it removed the metatable) |
+
+Other calls that raised now work, because Lua converts between numbers and text:
+`string.len(123)` is `3` and `math.floor("3.7")` is `3`. `debug.getinfo` with a level that does not
+exist now returns `nil`. (#525, #564)
+
+#### Source that no longer compiles
+
+- `break` outside a loop, even in code that never runs. (#566)
+- `goto` to a label that is not visible from it, such as one in a separate block, and a jump past
+  a `local` line into code that can use that variable. 1.1.0 missed some of these, and missed a label
+  used twice, inside a function. (#563)
+- `a # b`, which is not Lua. (#508)
+
+#### Metamethods
+
+- `__unm`, `__len` and `__bnot` functions are called with the same value as both arguments, as in
+  standard Lua. An Elixir function used as one now gets a list of two arguments. (#554)
+- A `__concat` in the metatable that all strings share no longer runs for `1 .. "a"` inside a function.
+  At the top level of a script it never did. (#548)
+- A table given to `string.gsub` as the replacement is read through its `__index`, which was
+  ignored. (#507)
+
+#### How `require` loads a module
+
+These follow standard Lua, and matter if your modules manage `package` themselves:
+
+- `require` tries the functions in `package.searchers` in order. A script that replaces the whole
+  `package` table must include one.
+- A value in `package.preload` must be a function.
+- While a module loads, `package.loaded[name]` is `nil`. It was `true`. A module that requires itself
+  still gets `true`.
+- A module that ends in a bare `return` runs once. It ran again on each `require`.
+- A module that sets its own `package.loaded[name]` and returns nothing keeps that value.
+- If loading failed, the next `require` tries again. It returned `true`. (#518, #559, #566)
+
+#### Weak tables drop entries
+
+A weak table is one whose metatable has a `__mode` field, which says that the table should not keep its
+keys or values alive. 1.1.0 ignored the field. Now a full garbage collection removes entries that
+nothing else uses. This only affects you if you turn on garbage collection or call `Lua.gc/2`. There is
+an example under Added, below. (#582)
+
+#### Function names in text
+
+`tostring(print)` is `function: 0x...`, where it was `function: builtin: 0x...`. The address shown for an
+Elixir function is different too, and two large ones can show the same address. Compare functions with
+`==`, not by their text. (#529, #559)
+
+### Added
+
+#### Garbage collection
+
+A state keeps every table a script creates, even the ones the script no longer uses. If you keep one
+state and call it many times, it grows. Now it can free what is no longer in use:
+
+```elixir
+lua = Lua.new(gc: :auto)
+{_, lua} = Lua.eval!(lua, "for i = 1, 200000 do local t = {i} end")
+map_size(lua.state.tables)
+# without gc: :auto, more than 200,000 tables
+# with gc: :auto, a few hundred
+```
+
+It is off by default. When on, it collects between your calls and also while a script runs, so one long
+loop does not grow without end. You can also collect when you choose, on any state, with `Lua.gc/2`:
+`lua = Lua.gc(lua, mode: :major)`.
+
+**Before you turn it on, check which tables and functions your Elixir code holds.** A reference such as
+`{:tref, 12}`, which you get with `decode: false`, stays good while you make one more call into Lua, and
+until that call returns. After that it can be freed unless Lua can still reach it. To keep one, store it
+in a global with `Lua.set!/3` or in private storage with `Lua.put_private/3`. Using a freed one raises
+an error in most cases, but not in all.
+
+Two more rules. Use a reference only with the state it came from or a later one: with an older state it
+can read as a different value, without an error. And an Elixir function that a script calls must return
+the state it was given, or one made from it. The documentation of `Lua.gc/2` has the full rules.
+
+What else to know:
+
+- Collecting takes time that depends on how much is in use. In one measurement, with 300,000
+  functions in use, a call that collected took 20 ms instead of 0.15 ms. To collect less often, raise
+  `:gc_minor_after` (default 1,000) and `:gc_major_pause` (default 200).
+- Collecting needs spare memory while it runs. In another measurement, a state of 35 MB needed a process
+  heap limit of about 232 MB with collection on, and 150 MB without.
+- With collection on, every call into Lua also pays a small check, about 30 to 40 ns.
+- `:max_instructions` does not count this time, and nothing limits how long one collection takes.
+- It frees only what a script can no longer reach. A script that keeps adding new keys to a global table
+  still grows, even if it deletes the old ones.
+- In a script, `collectgarbage()` now collects, and `collectgarbage("count")` gives an estimate of memory
+  in use. A script cannot turn the collector off. Without `gc: :auto`, `collectgarbage`
+  still frees nothing, and `"count"` gives 0.
+- `__gc` functions never run.
+- Each collection sends the `:telemetry` events `[:lua, :gc, :start]` and `[:lua, :gc, :stop]`, or
+  `[:lua, :gc, :exception]`, with times and counts and no script data. (#511, #575)
+
+#### Weak tables
+
+With garbage collection, a script can keep a cache that does not hold on to its contents:
+
+```lua
+local cache = setmetatable({}, { __mode = "k" })
+local user = {}
+cache[user] = "Ada"
+user = nil
+collectgarbage()
+-- gc: :auto    the entry is gone
+-- otherwise    the entry stays
+```
+
+Only a full collection removes entries: one made by `collectgarbage()`, by `Lua.gc(lua, mode: :major)`,
+or by `gc: :auto` when it decides one is due. (#582)
+
+#### `Lua.Sandbox`: choose what scripts can call
+
+Name functions the way a script does. A misspelled name raises and suggests the right one:
+
+```elixir
+alias Lua.Sandbox
+
+Lua.new(sandbox: Sandbox.allow("os.getenv"))              # the default, and one more
+Lua.new(sandbox: Sandbox.block("string.rep"))             # the default, and one less
+Lua.new(sandbox: Sandbox.only([:base, :string, :table]))  # nothing but these
+Lua.new(sandbox: Sandbox.require_from("priv/lua"))        # require, from one directory
+```
+
+`Lua.Sandbox.of/1` returns the sandbox of a state, and `Lua.Sandbox.allowed?/2` answers whether it allows
+a function. (#534)
+
+#### `Lua.Encoder`: structs in scripts
+
+Say which fields of a struct a script can see:
+
+```elixir
+defmodule User do
+  @derive {Lua.Encoder, only: [:id, :name]}
+  defstruct [:id, :name, :password_hash]
+end
+
+lua = Lua.set!(Lua.new(), [:user], %User{id: 1, name: "Ada", password_hash: "x"})
+Lua.eval!(lua, "return user.name, user.password_hash")
+# {["Ada", nil], lua}
+```
+
+`Date`, `Time`, `NaiveDateTime` and `DateTime` work without this, and become text such as
+`"2026-01-02"`. The limits on table size, string size and instructions do not apply while your encoder
+runs. (#549)
+
+#### `Lua.decode!/3`: tables as structs, maps and lists
+
+Name the shape you want with `:into`. `ref` is a table that `Lua.eval!/3` returned with
+`decode: false`:
+
+```elixir
+Lua.decode!(lua, ref, into: User)    # %User{id: 1, name: "Ada"}
+Lua.decode!(lua, ref, into: [User])  # a list of them
+Lua.decode!(lua, ref, into: :map)    # %{"id" => 1, "name" => "Ada"}
+Lua.decode!(lua, ref, into: :list)   # for {1, 2, 3}: [1, 2, 3]
+```
+
+A script can set only the fields named in the struct's `@derive`. Name them in the call for a struct
+without one: `into: {User, only: [:id, :name]}`. To check the values, define `from_lua/1` in your module
+(see `Lua.Decoder`). (#570)
+
+#### `Lua.set_deadline/2`: a time limit
+
+```elixir
+Lua.new() |> Lua.set_deadline(100) |> Lua.eval!("while true do end")
+# after 100 ms, raises "deadline exceeded"
+```
+
+Set it before each call: a deadline that has passed stays passed, so every later call on that state
+raises too. A script can catch the error with `pcall`, but the next loop step or function call raises it
+again. `Lua.deadline/1` returns the time left.
+
+The limit is not exact. Lua checks the clock at loops and calls, so one long operation, such as a very
+large table written out in the source, can run well past it. To stop untrusted code for certain, run it
+in a process you can kill. (#520)
+
+#### Also new
+
+- `Lua.new(max_source_bytes: 100_000)` refuses longer source. It is off by default. (#574)
+- `package.searchers`, a list of functions that a script can extend to load modules from anywhere, and
+  `package.config`. (#559)
+- `config :lua, check_reloads: false`, set when you compile, skips a check that `Lua.new/1` makes in
+  development. (#562)
+- Guides to [running untrusted scripts](guides/untrusted-scripts.md) and to
+  [`require` and third-party libraries](guides/require-and-libraries.md). (#546, #571)
+- If you copied the `SafeLua` recipe from the sandboxing guide, copy it again. The old one killed the
+  process that called it when a script ran out of time. (#534)
+
+### Deprecated
+
+- The `:sandboxed` and `:exclude` options of `Lua.new/1`, in favor of `:sandbox`. They keep working in
+  every 1.x release, without a warning, and are to be removed in 2.0. They cannot be combined with
+  `:sandbox`. `Lua.new/1` has a table of old and new forms. (#534)
+
+### Performance
+
+Many scripts run 4 to 15% slower than on 1.1.0, in our benchmarks on one machine. Formatting short
+strings was the slowest, at 15 to 17%. The new checks and garbage collection support account for part of
+this, even with collection off.
+
+Faster:
+
+- Decoding a list of tables is about 1.4 to 2 times as fast. (#528)
+- Very large scripts compile much faster. A generated script with 16,000 small functions took about
+  15 seconds and now takes 0.2. (#539)
+
+Slower:
+
+- If you set `:max_instructions`, appending to a string in a loop takes about 50 to 70% longer. Without it,
+  about 15%. Most of the extra is the new charge for building strings. (#581)
+- `Lua.new/1` with the old `:exclude` option takes about 18 microseconds, up from 7. A plain `Lua.new/1`
+  takes 0.6, up from 0.5, and a new state uses about 30% more memory. (#511, #527)
+- Encoding maps nested inside each other, many deep, takes about 15% longer.
 
 ### Fixed
 
-- A `deflua` can return a list that starts with a table, userdata or native function
-  reference, such as `[table]`. It was refused as a keyword list.
-- `string.gsub` reports an out-of-range capture in the replacement string as
-  `invalid capture index %2`, as Lua 5.3 does, without the trailing
-  `in replacement string`.
-- The "decimal escape too large" syntax error is now always valid UTF-8, so
-  printing or logging it no longer raises. Invalid bytes in the quoted source
-  appear as `\ddd` escapes. (#499)
-- `Lua.AST.PrettyPrinter` output parses again when a string, table or other
-  literal is called, indexed or used as a method receiver: it now prints
-  `("abc"):upper()`, and keeps a statement that starts with `(` separate from
-  the one before it. (#499)
+#### Wrong results
+
+- `%` with floats could give a wrong remainder: `1e16 % 3.0` was `0.0` and is now `1.0`. A zero result
+  keeps the sign of the first number. (#545)
+- `goto` could jump to the wrong label when an outer block used the same name later on. (#563)
+- `__eq`, `__lt` and `__le` functions that return something other than `true` or `false` now give a
+  boolean, as in standard Lua. `~=` raised with such an `__eq`. (#576)
+- `table.sort` uses `__lt` when you give no comparison function. It raised. (#576)
+- A function called with `Lua.call_function/3` could see an empty `...` if it used `and` or `or`. (#554)
+- `rawequal(1, 1.0)` is `true`, and NaN is a number everywhere: `string.format("%s", 0/0)` gave
+  `table`. (#517)
+- `string.gsub` with a table keeps the text when the value is missing or `false`. It put the first
+  capture there. It also accepts a number as the replacement. (#507)
+- The pattern `%f[set]`, which matches at the edge of a word, works. (#504)
+- A set such as `[a-%]]`, and `*`, `+`, `-` or `?` after `%b()` or `%1`, are read as in Lua 5.3. (#504)
+- `utf8.offset(s, 0, #s + 1)` returns `#s + 1`. (#517)
+- A string used as `__index` works. (#517)
+
+#### Errors and crashes
+
+- When a Lua function that your Elixir code called fails, the changes it made before the error are kept,
+  and if it raised a table, your Elixir code can read that table. The cost is that catching such an error
+  is a little slower. (#525)
+- An Elixir function that re-raises a failed call, and keeps the original error inside the new one, no
+  longer refills the script's instruction budget. (#521)
+- `tostring` of an Elixir function that holds the same data many times over no longer hangs. (#529)
+- `g = 1, 2, ...` no longer raises an internal error, and a misplaced `goto` inside a function no longer
+  crashes `load` or `Lua.parse_chunk/1`. (#563, #566)
+- A `deflua` function can return a list that starts with a table it was given, such as `[table]`. It was
+  refused as a keyword list. (#497)
+- The error for a character code that is too large, such as `"\300"`, is always valid UTF-8. (#499)
+- A function made in one state and used in another could read or change the other state's variables by
+  accident. (#578)
+- `os.time` accepts years before -9999 and after 9999 on Elixir 1.16. (#503)
+
+#### Modules loaded with `require`
+
+- A module receives its name and file path as `...`, so scripts can read where the file is on your
+  machine. A function in `package.preload` receives the name and `nil`. (#554)
+
+#### Building and printing source
+
+- `Lua.AST.PrettyPrinter` writes source that parses back to the same tree. It lost some parentheses,
+  comments and escapes, and wrote `- -x` as a comment. (#499, #508)
+- `Lua.AST.Builder` raises `ArgumentError` for a name that Lua cannot spell, such as `"a b"`. (#561)
+- The library compiles without warnings on Elixir 1.20. (#530)
 
 ## [1.1.0] - 2026-12-22
 
@@ -1197,6 +1759,7 @@ API is intended to be stable. Please report any regressions before final.
 - Upgrade to Luerl 1.4.1
 - Tables must now be explicitly decoded when receiving as arguments `deflua` and other Elixir callbacks
 
+[1.2.0]: https://github.com/deviceio/lua/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/deviceio/lua/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/deviceio/lua/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/deviceio/lua/compare/v1.0.0...v1.0.1
