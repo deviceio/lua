@@ -619,30 +619,22 @@ defmodule Lua.VM.Executor do
     call_value(callable, args, proto, state, line)
   end
 
-  # `:concatenate` slow path, for every operand pair but two strings, which the
-  # dispatcher joins inline. As in the interpreter, strings and numbers are
-  # joined directly and only another kind of operand consults `__concat`.
+  # The text of a number operand of `..`, for the dispatcher.
   @doc false
-  @spec dispatcher_concat(term(), term(), State.t(), term()) ::
-          {binary(), State.t()}
-  def dispatcher_concat(left, right, state, proto)
-      when (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) do
-    src = proto.source
-    concat_charged(concat_coerce(left, nil, src, state), concat_coerce(right, nil, src, state), state)
-  end
+  @spec dispatcher_number_text(term()) :: binary()
+  def dispatcher_number_text(value) when is_lua_number(value), do: concat_coerce(value, nil, nil, nil)
+  def dispatcher_number_text(value) when is_binary(value), do: value
 
+  # `:concatenate` with an operand which is neither a string nor a number, so
+  # one that consults `__concat`.
+  @doc false
+  @spec dispatcher_concat(term(), term(), State.t(), term()) :: {term(), State.t()}
   def dispatcher_concat(left, right, state, proto) do
     src = proto.source
 
     try_binary_metamethod("__concat", left, right, state, fn ->
       concat_checked(concat_coerce(left, nil, src, state), concat_coerce(right, nil, src, state), state)
     end)
-  end
-
-  defp concat_charged(left, right, state) do
-    instruction_count = concat_tally(left, right, state, state.instruction_count)
-    state = stamp_tally(state, instruction_count)
-    {concat_checked(left, right, state), state}
   end
 
   # `:call_*` out-of-mode bridge with name_hint-aware error wording.
@@ -2097,27 +2089,14 @@ defmodule Lua.VM.Executor do
     # metatable. Two strings come first, without a coercion: the OOP benchmark
     # hammers this with `name .. " says " .. sound`.
     cond do
-      # Nothing to charge: no budget, or a result under 64 bytes.
-      is_binary(left) and is_binary(right) and
-          (state.max_instructions == :infinity or byte_size(left) + byte_size(right) < 64) ->
-        regs = put_elem(regs, dest, concat_checked(left, right, state))
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+      is_binary(left) and is_binary(right) ->
+        concat_strings(dest, left, right, rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) ->
         src = proto.source
         left = concat_coerce(left, line, src, state)
         right = concat_coerce(right, line, src, state)
-
-        if state.max_instructions == :infinity or byte_size(left) + byte_size(right) < 64 do
-          regs = put_elem(regs, dest, concat_checked(left, right, state))
-          do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
-        else
-          instruction_count = concat_tally(left, right, state, instruction_count)
-          # Stamped at once: a metamethod or an error must not forget it.
-          state = stamp_tally(state, instruction_count)
-          regs = put_elem(regs, dest, concat_checked(left, right, state))
-          do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
-        end
+        concat_strings(dest, left, right, rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       true ->
         src = proto.source
@@ -3594,6 +3573,41 @@ defmodule Lua.VM.Executor do
     end
   end
 
+  # `..` on two strings, charged to the budget before the result is built, at
+  # the rate of `Lua.VM.Limits.charge_built!/3`. A result under 64 bytes is free.
+  #
+  # The charge is stamped into the struct at once, because an error or a
+  # metamethod before the next tick would otherwise forget it. Each branch ends
+  # in its own tail call: code shared after the `cond` would cost every
+  # concatenation a stack frame.
+  @compile {:inline, concat_strings: 12}
+  defp concat_strings(dest, left, right, rest, regs, upvalues, proto, state, cont, frames, line, instruction_count) do
+    size = byte_size(left) + byte_size(right)
+
+    cond do
+      size < 64 or state.max_instructions == :infinity ->
+        regs = put_elem(regs, dest, concat_checked(left, right, state))
+        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+
+      size <= state.max_string_bytes and state.deadline == :infinity and
+        state.instruction_count <= instruction_count and
+          instruction_count + div(size, 16) < state.max_instructions ->
+        instruction_count = instruction_count + div(size, 16)
+        state = %{state | instruction_count: instruction_count}
+        regs = put_elem(regs, dest, left <> right)
+        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+
+      size <= state.max_string_bytes ->
+        instruction_count = Limits.charge_built!(state, instruction_count, size)
+        state = stamp_tally(state, instruction_count)
+        regs = put_elem(regs, dest, left <> right)
+        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+
+      true ->
+        raise RuntimeError, value: "resulting string too large", state: state
+    end
+  end
+
   # ── Coerce a value to string for concatenation ─────────────────────────────
 
   defp concat_coerce(value, _line, _source, _state) when is_binary(value), do: value
@@ -3611,28 +3625,6 @@ defmodule Lua.VM.Executor do
       value_type: value_type(value),
       state: state
   end
-
-  # The tally after charging the result of `left .. right`, before it is built.
-  # A result under 64 bytes is free (see `Lua.VM.Limits.charge_built!/3`), and
-  # an oversized one is left for `concat_checked/3` to refuse.
-  @compile {:inline, concat_tally: 4}
-  defp concat_tally(_left, _right, %{max_instructions: :infinity}, instruction_count), do: instruction_count
-
-  defp concat_tally(left, right, %{max_string_bytes: max} = state, instruction_count) do
-    size = byte_size(left) + byte_size(right)
-
-    if size >= 64 and size <= max,
-      do: built_tally(state, size, instruction_count),
-      else: instruction_count
-  end
-
-  # Inline, so that the usual charge makes no call out of this module.
-  @compile {:inline, built_tally: 3}
-  defp built_tally(%{max_instructions: max, deadline: :infinity, instruction_count: recorded}, bytes, instruction_count)
-       when recorded <= instruction_count and instruction_count + div(bytes, 16) < max,
-       do: instruction_count + div(bytes, 16)
-
-  defp built_tally(state, bytes, instruction_count), do: Limits.charge_built!(state, instruction_count, bytes)
 
   # `..` builds a new binary on every step. A doubling loop (`s = s .. s`)
   # reaches sizes where a single concat allocates more than the heap limit

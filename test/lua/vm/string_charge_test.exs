@@ -143,6 +143,73 @@ defmodule Lua.VM.StringChargeTest do
     assert lua.state.instruction_count == 0
   end
 
+  describe "large `..` results around pcall and `__concat`" do
+    # Every `..` here is charged `div(size, 16)` before its result exists, so a
+    # call with budget `B` can never report `16 * B` bytes or more. A charge
+    # that an error or a metamethod forgot would let the loop build more.
+    @budget 100_000
+
+    @body """
+    local s = string.rep('x', 1000)
+    local m = setmetatable({}, {__concat = function() return 'm' end})
+
+    local function raises()
+      local q = s .. s
+      record(#q)
+      error('x')
+    end
+
+    local function meets_metamethod()
+      local q = s .. s
+      record(#q)
+      local x = q .. m
+      local y = m .. q
+      local z = q .. 1
+      record(#z)
+    end
+
+    for i = 1, 1000000 do
+      local r = s .. s
+      record(#r)
+      local n = s .. i
+      record(#n - #n % 16)
+      WRAPPED
+    end
+    """
+
+    for {engine, template} <- [interpreter: "BODY", dispatcher: "local function main() BODY end main()"],
+        {shape, wrapped} <- [
+          plain: "",
+          pcall: "pcall(raises)",
+          metamethod: "meets_metamethod()",
+          both: "pcall(raises) pcall(meets_metamethod) meets_metamethod()"
+        ] do
+      test "stays within the bound in the #{engine}, #{shape}" do
+        code = String.replace(unquote(template), "BODY", String.replace(@body, "WRAPPED", unquote(wrapped)))
+
+        lua =
+          Lua.set!(Lua.new(max_instructions: @budget), [:record], fn [bytes] ->
+            send(self(), {:built, bytes})
+            []
+          end)
+
+        assert_raise Lua.RuntimeException, ~r/#{@budget_error}/, fn -> Lua.eval!(lua, code) end
+
+        built = built(0)
+        assert built < 16 * @budget
+        assert built > 8 * @budget
+      end
+    end
+
+    defp built(total) do
+      receive do
+        {:built, bytes} -> built(total + bytes)
+      after
+        0 -> total
+      end
+    end
+  end
+
   describe "a charge is not lost" do
     test "when a metamethod runs after the concatenation" do
       script = """

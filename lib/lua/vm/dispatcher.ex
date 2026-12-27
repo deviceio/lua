@@ -20,6 +20,8 @@ defmodule Lua.VM.Dispatcher do
   mode.
   """
 
+  import Lua.VM.Special, only: [is_lua_number: 1]
+
   alias Lua.Compiler.Prototype
   alias Lua.VM.Executor
   alias Lua.VM.GC
@@ -2182,31 +2184,57 @@ defmodule Lua.VM.Dispatcher do
 
       # ── Concatenation ─────────────────────────────────────────────
       #
-      # Two strings are joined inline. Every other pair bridges to the
-      # interpreter, which coerces numbers and dispatches `__concat`.
+      # Strings and numbers are joined here. Every other pair bridges to the
+      # interpreter, which dispatches `__concat`.
 
       {@op_concatenate, dest, a, b} ->
         left = :erlang.element(a + 1, regs)
         right = :erlang.element(b + 1, regs)
 
-        if is_binary(left) and is_binary(right) do
-          size = byte_size(left) + byte_size(right)
+        cond do
+          is_binary(left) and is_binary(right) ->
+            concat(dest, left, right, code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          if size > state.max_string_bytes do
-            raise RuntimeError, value: "resulting string too large", state: sync(state, cs, cd, instruction_count)
-          end
+          (is_binary(left) or is_lua_number(left)) and (is_binary(right) or is_lua_number(right)) ->
+            left = Executor.dispatcher_number_text(left)
+            right = Executor.dispatcher_number_text(right)
+            concat(dest, left, right, code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
-          # A result under 64 bytes is free: see `Lua.VM.Limits.charge_built!/3`.
-          instruction_count =
-            if size < 64, do: instruction_count, else: built(state, size, instruction_count, cs, cd)
-
-          regs = :erlang.setelement(dest + 1, regs, left <> right)
-          dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-        else
-          {result, state} = Executor.dispatcher_concat(left, right, sync(state, cs, cd, instruction_count), proto)
-          regs = :erlang.setelement(dest + 1, regs, result)
-          resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+          true ->
+            {result, state} = Executor.dispatcher_concat(left, right, sync(state, cs, cd, instruction_count), proto)
+            regs = :erlang.setelement(dest + 1, regs, result)
+            resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
         end
+    end
+  end
+
+  # `..` on two strings, charged to the budget before the result is built, at
+  # the rate of `Lua.VM.Limits.charge_built!/3`. A result under 64 bytes is free.
+  # Each branch ends in its own tail call: code shared after the `cond` would
+  # cost every concatenation a stack frame.
+  @compile {:inline, concat: 15}
+  defp concat(dest, left, right, code, pc, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou) do
+    size = byte_size(left) + byte_size(right)
+    # One match, so that the struct is searched once.
+    %{max_instructions: max, max_string_bytes: max_bytes, deadline: deadline, instruction_count: recorded} = state
+
+    cond do
+      size > max_bytes ->
+        raise RuntimeError, value: "resulting string too large", state: sync(state, cs, cd, instruction_count)
+
+      size < 64 or max == :infinity ->
+        regs = :erlang.setelement(dest + 1, regs, left <> right)
+        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+      deadline == :infinity and recorded <= instruction_count and instruction_count + div(size, 16) < max ->
+        regs = :erlang.setelement(dest + 1, regs, left <> right)
+        instruction_count = instruction_count + div(size, 16)
+        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+      true ->
+        instruction_count = Limits.charge_built!(sync(state, cs, cd), instruction_count, size)
+        regs = :erlang.setelement(dest + 1, regs, left <> right)
+        dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
     end
   end
 
@@ -2729,7 +2757,7 @@ defmodule Lua.VM.Dispatcher do
   # non-trivial case still routes to the canonical implementation (paying
   # one `sync` on the way) so the behaviour and its error shapes live in
   # one place.
-  @compile {:inline, close_upv: 2, tick: 4, ckdepth: 4, built: 5}
+  @compile {:inline, close_upv: 2, tick: 4, ckdepth: 4}
 
   defp close_upv(open_upvalues, _threshold) when map_size(open_upvalues) == 0, do: open_upvalues
 
@@ -2757,24 +2785,6 @@ defmodule Lua.VM.Dispatcher do
 
   defp tick(state, instruction_count, call_stack, call_depth) do
     State.tick!(sync(state, call_stack, call_depth), instruction_count)
-  end
-
-  # The tally after charging the `bytes` of a string about to be built, inline
-  # like `tick/4` for the same reason.
-  defp built(%{max_instructions: :infinity}, _bytes, instruction_count, _call_stack, _call_depth), do: instruction_count
-
-  defp built(
-         %{max_instructions: max, deadline: :infinity, instruction_count: recorded},
-         bytes,
-         instruction_count,
-         _call_stack,
-         _call_depth
-       )
-       when recorded <= instruction_count and instruction_count + div(bytes, 16) < max,
-       do: instruction_count + div(bytes, 16)
-
-  defp built(state, bytes, instruction_count, call_stack, call_depth) do
-    Limits.charge_built!(sync(state, call_stack, call_depth), instruction_count, bytes)
   end
 
   defp ckdepth(%{max_call_depth: :infinity}, _call_stack, _call_depth, _instruction_count), do: :ok
