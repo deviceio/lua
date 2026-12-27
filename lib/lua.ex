@@ -2006,9 +2006,29 @@ defmodule Lua do
   A `%Lua{}` that a callback captured is not looked into: a reference read out
   of it is not protected, like any other held only in Elixir.
 
-  Weak tables are not supported: a table whose metatable sets `__mode` is
-  traced as a strong table, so its entries are never cleared. A `__gc`
-  metamethod is never called, even when its table is freed.
+  ## Weak tables
+
+  A table whose metatable has a `__mode` string holding `k`, `v` or both is
+  weak, as in Lua 5.3: a full collection removes the entries whose weak key or
+  weak value is a table, a userdata or a Lua function that nothing else
+  reaches. Strings, numbers, booleans and functions written in Elixir are never
+  removed. A table with weak keys and strong values is an ephemeron table, so a
+  value that refers to its own key does not keep the entry.
+
+    * Only full collections remove entries: `mode: :major`, `:auto` when a full
+      one is due, and `collectgarbage()` under `gc: :auto`. A minor collection
+      leaves weak tables as they are.
+    * A state that never collects ignores `__mode`.
+    * A full collection made while a script runs keeps everything older than
+      the loop that is running, so it removes only entries for newer objects
+      (and a function only if it captured a local that new). Older entries go
+      at a full collection between calls.
+    * A reference you hold only in Elixir does not keep an entry, as it does
+      not keep anything else: pass it to `:keep`.
+    * A local a script no longer reads may keep its object a while longer, or
+      let go of it sooner, than PUC-Lua would.
+
+  A `__gc` metamethod is never called, even when its table is freed.
 
   ## From a script
 

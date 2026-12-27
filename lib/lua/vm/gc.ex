@@ -31,6 +31,30 @@ defmodule Lua.VM.GC do
   remembered tables' entries, the number of upvalue cells and userdata, and
   what the roots hold.
 
+  A minor collection does not remove weak entries (see below).
+
+  ## Weak tables
+
+  A table is weak when its metatable's `__mode` is a string holding `k`
+  (weak keys), `v` (weak values) or both, as in Lua 5.3 §2.5.2. A table,
+  userdata or Lua function reached only through weak slots does not survive,
+  and its entry is removed. Strings, numbers, booleans and functions written
+  in Elixir are never removed. With weak keys and strong values the table is
+  an ephemeron: a value is traced only once its key has been reached some
+  other way, so a value that refers back to its key does not keep it.
+
+  Only a major collection reads `__mode`; a minor one treats every table as
+  strong, so what it was weakly holding grows old and waits for a major one.
+  A major collection made while a script runs counts everything older than the
+  running loop as reached, so it removes only entries for newer objects. A
+  function has no id to say how old it is, and a frame outside the loop may
+  hold it, so it is removed there only if it captured a local made since the
+  loop was entered.
+
+  A function has no heap id: it is the same function as another when the two
+  terms are equal. So which functions were reached is noted only when a weak
+  table holds one, by marking a second time.
+
   ## Pacing
 
   Between calls, `:auto` does nothing until `gc.minor_after` (1,000 by
@@ -377,10 +401,11 @@ defmodule Lua.VM.GC do
   # this one works out, which counts what it was made to keep, only paces the
   # collections of the run.
   defp pinned_major(%State{gc: %{major_at: major_at}} = state, pin, roots, requested_mode, trigger) do
-    swept = pass(state, [older(state, pin) | roots], :major, requested_mode, trigger)
+    judging = put_in(state.gc[:judged_from], State.cell_floor(pin))
+    swept = pass(judging, [older(state, pin) | roots], :major, requested_mode, trigger)
 
     gc = %{
-      swept.gc
+      Map.delete(swept.gc, :judged_from)
       | major_at: major_at,
         run_major_at: swept.gc.major_at,
         run_major_pin: pin,
@@ -497,8 +522,8 @@ defmodule Lua.VM.GC do
   end
 
   defp major(state, keep) do
-    {{tables, cells, userdata, _funs}, _read} =
-      drain([roots(state, keep)], context(state, 0), {%{}, %{}, %{}, %{}}, 0)
+    {tables, cells, userdata, funs} = marks = mark(state, roots(state, keep), %{})
+    tables = clear_weak(tables, Map.get(funs, :weak, []), marks, Map.get(state.gc, :judged_from, 0))
 
     live = map_size(tables) + map_size(cells) + map_size(userdata)
 
@@ -528,8 +553,163 @@ defmodule Lua.VM.GC do
       cells: state.upvalue_cells,
       userdata: state.userdata,
       young_from: young_from,
-      cells_from: State.cell_floor(young_from)
+      cells_from: State.cell_floor(young_from),
+      # Both set only by `mark/3`: whether `__mode` is honoured, and whether
+      # the Lua functions reached are being noted.
+      weak?: false,
+      note_functions?: false,
+      judged_from: 0
     }
+  end
+
+  # Marks everything reachable from `roots` as a major collection does, weak
+  # tables included. `hidden` tables count as marked already.
+  defp mark(state, roots, hidden) do
+    ctx = %{context(state, 0) | weak?: true, judged_from: Map.get(state.gc, :judged_from, 0)}
+    start = {hidden, %{}, %{}, %{}}
+
+    case drain([roots], ctx, start, 0) do
+      {{_, _, _, %{weak_functions: true}}, _read} ->
+        {marks, _read} = drain([roots], %{ctx | note_functions?: true}, start, 0)
+        marks
+
+      {marks, _read} ->
+        marks
+    end
+  end
+
+  # What a weak table's metatable asks for, or nil when the table is strong.
+  defp weakness(%{weak?: true, tables: tables}, {:tref, id}) do
+    case Map.fetch(tables, id) do
+      {:ok, %Table{data: %{"__mode" => mode}}} when is_binary(mode) ->
+        case {:binary.match(mode, "k") != :nomatch, :binary.match(mode, "v") != :nomatch} do
+          {false, false} -> nil
+          {true, false} -> :keys
+          {false, true} -> :values
+          {true, true} -> :both
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp weakness(_ctx, _metatable), do: nil
+
+  # What a weak slot can lose: the values that are objects to a script. A
+  # function counts only if it can be judged: while a script runs, `judged_from`
+  # is the first cell made by the running loop.
+  defp collectable?({:tref, _}, _), do: true
+  defp collectable?({:udref, _}, _), do: true
+
+  defp collectable?({tag, _, upvalues}, judged_from) when tag in [:lua_closure, :compiled_closure],
+    do: judged_from == 0 or Enum.any?(Tuple.to_list(upvalues), &(&1 >= judged_from))
+
+  defp collectable?(_, _), do: false
+
+  defp marked?({:tref, id}, {tables, _, _, _}), do: is_map_key(tables, id)
+  defp marked?({:udref, id}, {_, _, userdata, _}), do: is_map_key(userdata, id)
+
+  defp marked?(function, {_, _, _, funs}) do
+    case funs do
+      %{noted: noted} -> noted |> Map.get(object_key(function), []) |> Enum.any?(&(&1 === function))
+      _ -> false
+    end
+  end
+
+  # Where to file an object. A function is not its own map key: hashing one
+  # walks its whole prototype.
+  defp object_key({tag, _proto, upvalues}) when tag in [:lua_closure, :compiled_closure], do: {tag, upvalues}
+  defp object_key(ref), do: ref
+
+  # Puts on the work list the ephemeron values that waited for `object`.
+  defp release(%{waiting: waiting} = funs, object, rest) do
+    key = object_key(object)
+
+    case waiting do
+      %{^key => entries} ->
+        {ready, waiting_on} = Enum.split_with(entries, fn {k, _v} -> k === object end)
+        {Enum.reduce(ready, rest, fn {_k, v}, acc -> [v | acc] end), %{funs | waiting: Map.put(waiting, key, waiting_on)}}
+
+      _ ->
+        {rest, funs}
+    end
+  end
+
+  defp release(funs, _object, rest), do: {rest, funs}
+
+  # Marking a second time, for the weak tables that hold functions.
+  defp note_function(function, rest, {tables, cells, userdata, funs} = marks) do
+    if marked?(function, marks) do
+      {rest, marks}
+    else
+      noted = Map.update(Map.get(funs, :noted, %{}), object_key(function), [function], &[function | &1])
+      {rest, funs} = release(Map.put(funs, :noted, noted), function, rest)
+      {rest, {tables, cells, userdata, funs}}
+    end
+  end
+
+  # A marked weak table: its metatable and its strong slots go on the work list.
+  # An ephemeron value whose key has not been reached waits under that key.
+  defp drain_weak(table, id, mode, rest, ctx, {tables, cells, userdata, funs}, n) do
+    funs = Map.update(funs, :weak, [{id, mode}], &[{id, mode} | &1])
+    marks = {tables, cells, userdata, funs}
+
+    floor = ctx.judged_from
+
+    {rest, {tables, cells, userdata, funs}} =
+      List.foldl(Table.pairs(table), {[table.metatable | rest], marks}, fn {key, value}, acc ->
+        weak_entry(mode, key, value, floor, acc)
+      end)
+
+    drain(rest, ctx, {tables, cells, userdata, funs}, n)
+  end
+
+  defp weak_entry(:both, key, value, floor, acc), do: weak_slot(value, floor, weak_slot(key, floor, acc))
+
+  defp weak_entry(:values, key, value, floor, {rest, marks}), do: weak_slot(value, floor, {[key | rest], marks})
+
+  defp weak_entry(:keys, key, value, floor, {rest, marks}) do
+    if collectable?(key, floor) do
+      {tables, cells, userdata, funs} = marks = note_weak(key, marks)
+
+      if marked?(key, marks) do
+        {[value | rest], marks}
+      else
+        waiting = Map.update(Map.get(funs, :waiting, %{}), object_key(key), [{key, value}], &[{key, value} | &1])
+        {rest, {tables, cells, userdata, Map.put(funs, :waiting, waiting)}}
+      end
+    else
+      {[key, value | rest], marks}
+    end
+  end
+
+  # A weak slot is not traced, unless it holds something that is never removed:
+  # an Elixir function there keeps what it captured.
+  defp weak_slot(value, floor, {rest, marks}) do
+    if collectable?(value, floor), do: {rest, note_weak(value, marks)}, else: {[value | rest], marks}
+  end
+
+  defp note_weak({tag, _, _}, {tables, cells, userdata, funs}) when tag in [:lua_closure, :compiled_closure],
+    do: {tables, cells, userdata, Map.put(funs, :weak_functions, true)}
+
+  defp note_weak(_value, marks), do: marks
+
+  # Removes from each marked weak table the entries whose weak side did not
+  # survive.
+  defp clear_weak(tables, weak, marks, floor) do
+    gone? = fn value -> collectable?(value, floor) and not marked?(value, marks) end
+
+    List.foldl(weak, tables, fn {id, mode}, acc ->
+      remove? =
+        case mode do
+          :keys -> fn key, _value -> gone?.(key) end
+          :values -> fn _key, value -> gone?.(value) end
+          :both -> fn key, value -> gone?.(key) or gone?.(value) end
+        end
+
+      Map.update!(acc, id, &Table.drop_weak(&1, remove?, gone?))
+    end)
   end
 
   defp roots(state, keep), do: roots(state, state.private, keep)
@@ -639,7 +819,7 @@ defmodule Lua.VM.GC do
   end
 
   defp reached(state, refs, hidden) do
-    {{tables, cells, userdata, _funs}, _read} = drain([refs], context(state, 0), {hidden, %{}, %{}, %{}}, 0)
+    {tables, cells, userdata, _funs} = mark(state, refs, hidden)
     {tables, cells, userdata}
   end
 
@@ -748,7 +928,12 @@ defmodule Lua.VM.GC do
 
       is_map_key(ctx.tables, id) ->
         table = Map.fetch!(ctx.tables, id)
-        drain(push_table(table, rest), ctx, {Map.put(tables, id, table), cells, userdata, funs}, n)
+        marks = {Map.put(tables, id, table), cells, userdata, funs}
+
+        # Most tables have no metatable, and most states no ephemeron.
+        if table.metatable == nil and not is_map_key(funs, :waiting),
+          do: drain(push_table(table, rest), ctx, marks, n),
+          else: drain_table(table, id, rest, ctx, marks, n)
 
       true ->
         drain(rest, ctx, marks, n)
@@ -756,13 +941,20 @@ defmodule Lua.VM.GC do
   end
 
   # A payload never changes, so an old one refers to nothing young.
-  defp drain([{:udref, id} | rest], ctx, {tables, cells, userdata, funs} = marks, n) do
+  defp drain([{:udref, id} = ref | rest], ctx, {tables, cells, userdata, funs} = marks, n) do
     if id < ctx.young_from or is_map_key(userdata, id) or not is_map_key(ctx.userdata, id) do
       drain(rest, ctx, marks, n)
     else
       payload = Map.fetch!(ctx.userdata, id)
+      {rest, funs} = release(funs, ref, rest)
       drain([payload | rest], ctx, {tables, cells, Map.put(userdata, id, payload), funs}, n)
     end
+  end
+
+  defp drain([{tag, _proto, upvalues} = function | rest], %{note_functions?: true} = ctx, marks, n)
+       when tag in [:lua_closure, :compiled_closure] do
+    {rest, marks} = note_function(function, rest, marks)
+    drain_cells(Tuple.to_list(upvalues), rest, ctx, marks, n)
   end
 
   defp drain([{tag, _proto, upvalues} | rest], ctx, marks, n) when tag in [:lua_closure, :compiled_closure] do
@@ -808,6 +1000,18 @@ defmodule Lua.VM.GC do
   end
 
   defp drain([_leaf | rest], ctx, marks, n), do: drain(rest, ctx, marks, n)
+
+  # A table with a metatable, which may make it weak, or one that an ephemeron
+  # value may be waiting for.
+  defp drain_table(table, id, rest, ctx, {tables, cells, userdata, funs}, n) do
+    {rest, funs} = release(funs, {:tref, id}, rest)
+    marks = {tables, cells, userdata, funs}
+
+    case weakness(ctx, table.metatable) do
+      nil -> drain(push_table(table, rest), ctx, marks, n)
+      mode -> drain_weak(table, id, mode, rest, ctx, marks, n)
+    end
+  end
 
   # Marks the cells with these ids, then drains what they hold along with `rest`.
   defp drain_cells([], rest, ctx, marks, n), do: drain(rest, ctx, marks, n)

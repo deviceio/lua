@@ -410,8 +410,9 @@ Lua.decode!(lua, config)
 #=> [{"name", "Ada"}]
 ```
 
-Weak tables and `__gc` are not supported, and a script cannot start a
-collection: `collectgarbage()` does nothing.
+A script can make a table weak with a `__mode` metatable field, for example for
+a cache that must not keep its entries alive. Full collections remove the
+entries, as described under `Lua.gc/2`. `__gc` metamethods are never called.
 
 ## Watching it
 

@@ -43,7 +43,9 @@ harness_load =
 
 finalizers = "__gc finalizers never run, so nothing they would set or raise happens"
 finalizer_wait = "waits for a __gc finalizer to run, which never happens, so the call never returns"
-weak_tables = "weak tables are not collected from inside a script, so dead entries stay"
+
+weak_tables =
+  "weak tables are cleared only under gc: :auto, which the suite runs without, and a finished call's register can keep one entry more than these count"
 
 collector_control =
   "collectgarbage inside a script is a stub: the collector cannot be stopped or stepped"
@@ -68,7 +70,7 @@ collector_control =
   "closure.lua" =>
     whole_file.(
       :unimplemented,
-      "loops until a weak table entry is collected, which a script cannot trigger, so the file never ends"
+      "loops until a weak table entry is collected, which the suite, run without gc: :auto, never does"
     ),
   "constructs.lua" =>
     skip.(

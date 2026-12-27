@@ -32,8 +32,8 @@ defmodule Lua.GCCheck do
   defp refs({:tref, id}, acc) when is_integer(id), do: [{:t, id} | acc]
   defp refs({:udref, id}, acc) when is_integer(id), do: [{:u, id} | acc]
 
-  defp refs({tag, _proto, upvalues}, acc) when tag in [:lua_closure, :compiled_closure],
-    do: Enum.reduce(Tuple.to_list(upvalues), acc, &[{:c, &1} | &2])
+  defp refs({tag, _proto, upvalues} = f, acc) when tag in [:lua_closure, :compiled_closure],
+    do: Enum.reduce(Tuple.to_list(upvalues), [{:f, f} | acc], &[{:c, &1} | &2])
 
   defp refs({:upvalue_cell, id}, acc) when is_tuple(id), do: [{:named, id} | acc]
   defp refs(fun, acc) when is_function(fun), do: refs(elem(Function.info(fun, :env), 1), acc)
@@ -53,6 +53,84 @@ defmodule Lua.GCCheck do
   defp children(state, {:c, id}), do: refs(Map.fetch!(state.upvalue_cells, id))
   defp children(state, {:u, id}), do: refs(Map.fetch!(state.userdata, id))
 
+  defp children(_state, {:f, _}), do: []
+
+  # -- weak tables, for a full collection ----------------------------------
+  defp mode(state, %Table{metatable: {:tref, id}}) do
+    case Map.fetch(state.tables, id) do
+      {:ok, %Table{data: %{"__mode" => mode}}} when is_binary(mode) ->
+        {String.contains?(mode, "k"), String.contains?(mode, "v")}
+
+      _ ->
+        {false, false}
+    end
+  end
+
+  defp mode(_state, _table), do: {false, false}
+
+  defp object?({kind, _}) when kind in [:tref, :udref], do: true
+  defp object?({tag, _, _}) when tag in [:lua_closure, :compiled_closure], do: true
+  defp object?(_), do: false
+
+  defp reached?({:tref, id}, seen), do: MapSet.member?(seen, {:t, id})
+  defp reached?({:udref, id}, seen), do: MapSet.member?(seen, {:u, id})
+  defp reached?({_, _, _} = f, seen), do: MapSet.member?(seen, {:f, f})
+
+  defp survives?(value, seen), do: not object?(value) or reached?(value, seen)
+
+  # What the weak table holds strongly, given what has been reached so far.
+  defp held(table, {weak_keys?, weak_values?}, seen) do
+    Enum.flat_map(Table.pairs(table), fn {key, value} ->
+      keep_key? = not (weak_keys? and object?(key))
+      keep_value? = not (weak_values? and object?(value)) and (not weak_keys? or survives?(key, seen))
+      refs([if(keep_key?, do: key), if(keep_value?, do: value)])
+    end)
+  end
+
+  defp weak_walk(state, pending, seen, dangling) do
+    {seen, dangling} = walk(pending, state, seen, dangling, true)
+
+    more =
+      Enum.flat_map(seen, fn
+        {:t, id} ->
+          table = Map.fetch!(state.tables, id)
+
+          case mode(state, table) do
+            {false, false} -> []
+            mode -> held(table, mode, seen)
+          end
+
+        _ ->
+          []
+      end)
+
+    case Enum.reject(more, &(MapSet.member?(seen, &1) or match?({:named, _}, &1))) do
+      [] -> {seen, dangling}
+      new -> weak_walk(state, new, seen, dangling)
+    end
+  end
+
+  defp same_table?(before, aft, id, live) do
+    table = Map.fetch!(before.tables, id)
+
+    case mode(before, table) do
+      {false, false} ->
+        Map.fetch(aft.tables, id) === {:ok, table}
+
+      {weak_keys?, weak_values?} ->
+        expected =
+          for {k, v} <- Table.pairs(table),
+              not weak_keys? or survives?(k, live),
+              not weak_values? or survives?(v, live),
+              into: %{},
+              do: {k, v}
+
+        kept = Map.get(aft.tables, id)
+        kept != nil and kept.metatable == table.metatable and Map.new(Table.pairs(kept)) === expected
+    end
+  end
+
+  defp exists?(_state, {:f, _}), do: true
   defp exists?(state, {:t, id}), do: is_map_key(state.tables, id)
   defp exists?(state, {:u, id}), do: is_map_key(state.userdata, id)
   defp exists?(state, {:c, id}), do: is_map_key(state.upvalue_cells, id)
@@ -63,22 +141,36 @@ defmodule Lua.GCCheck do
   defp open_cells(open_upvalues), do: for({_register, id} <- open_upvalues, do: {:named, id})
 
   @doc "Returns {reachable_set, dangling_list}."
-  def reachable(state, keep \\ []), do: walk(roots(state, keep), state, MapSet.new(), [])
-  defp walk([], _s, seen, dangling), do: {seen, dangling}
-
-  defp walk([{:named, id} | rest], s, seen, dangling) do
-    if is_map_key(s.upvalue_cells, id),
-      do: walk([{:c, id} | rest], s, seen, dangling),
-      else: walk(rest, s, seen, dangling)
+  def reachable(state, keep \\ []) do
+    {seen, dangling} = walk(roots(state, keep), state, MapSet.new(), [], false)
+    {objects(seen), dangling}
   end
 
-  defp walk([n | rest], s, seen, dangling) do
+  # Functions are noted for the weak tables; they are not objects of the heap.
+  defp objects(seen), do: MapSet.reject(seen, &match?({:f, _}, &1))
+
+  defp walk([], _s, seen, dangling, _weak?), do: {seen, dangling}
+
+  defp walk([{:named, id} | rest], s, seen, dangling, weak?) do
+    if is_map_key(s.upvalue_cells, id),
+      do: walk([{:c, id} | rest], s, seen, dangling, weak?),
+      else: walk(rest, s, seen, dangling, weak?)
+  end
+
+  defp walk([n | rest], s, seen, dangling, weak?) do
     cond do
-      MapSet.member?(seen, n) -> walk(rest, s, seen, dangling)
-      exists?(s, n) -> walk(children(s, n) ++ rest, s, MapSet.put(seen, n), dangling)
-      true -> walk(rest, s, seen, [n | dangling])
+      MapSet.member?(seen, n) -> walk(rest, s, seen, dangling, weak?)
+      exists?(s, n) -> walk(next(s, n, weak?) ++ rest, s, MapSet.put(seen, n), dangling, weak?)
+      true -> walk(rest, s, seen, [n | dangling], weak?)
     end
   end
+
+  defp next(s, {:t, id} = n, true) do
+    table = Map.fetch!(s.tables, id)
+    if mode(s, table) == {false, false}, do: children(s, n), else: refs(table.metatable)
+  end
+
+  defp next(s, n, _weak?), do: children(s, n)
 
   # -- invariants ----------------------------------------------------------
   def invariant!(%State{} = s, keep \\ []) do
@@ -86,6 +178,7 @@ defmodule Lua.GCCheck do
     if dangling != [], do: raise("GC: live reference to a freed object: #{inspect(Enum.take(dangling, 5))}")
 
     young? = fn
+      {:f, _} -> false
       {kind, id} when kind in [:c, :named] -> is_map_key(s.upvalue_cells, id) and id >= State.cell_floor(s.gc.young_from)
       {_kind, id} -> id >= s.gc.young_from
     end
@@ -108,11 +201,18 @@ defmodule Lua.GCCheck do
   end
 
   def collected!(before, aft, keep, mode) do
-    {live, _} = reachable(before, keep)
+    # A minor collection reads no `__mode`.
+    {seen, _} =
+      if mode == :major,
+        do: weak_walk(before, roots(before, keep), MapSet.new(), []),
+        else: walk(roots(before, keep), before, MapSet.new(), [], false)
+
+    live = objects(seen)
 
     for n <- live do
       same? =
         case n do
+          {:t, id} when mode == :major -> same_table?(before, aft, id, seen)
           {:t, id} -> Map.fetch(aft.tables, id) === Map.fetch(before.tables, id)
           {:c, id} -> Map.fetch(aft.upvalue_cells, id) === Map.fetch(before.upvalue_cells, id)
           {:u, id} -> Map.fetch(aft.userdata, id) === Map.fetch(before.userdata, id)

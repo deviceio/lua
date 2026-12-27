@@ -268,10 +268,11 @@ deliberate non-goal rather than a missing feature:
   enable it explicitly: `Lua.set_lua_paths/2` names the only places `require`
   may read modules from (a script cannot widen them by assigning
   `package.path`), and `Lua.load_file!/2` loads a Lua file from the host.
-- **Coroutines**, **weak tables** and **`__gc` finalizers**, and the **full
+- **Coroutines**, **`__gc` finalizers**, and the **full
   `debug` library** (most of what there is of it is sandboxed by default). Garbage collection is opt-in (`Lua.new(gc: :auto)`, or
-  `Lua.gc/2` by hand). `collectgarbage()` inside a script does nothing unless
-  the state collects automatically.
+  `Lua.gc/2` by hand), and weak tables (`__mode`) are cleared by its full
+  collections. `collectgarbage()` inside a script does nothing unless the state
+  collects automatically.
 
 For the live Lua 5.3 official test-suite pass count and the rationale behind
 each deferral, see the

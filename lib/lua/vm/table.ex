@@ -527,6 +527,62 @@ defmodule Lua.VM.Table do
   end
 
   @doc false
+  # The live entries, array keys included, in no particular order.
+  @spec pairs(t()) :: [{term(), term()}]
+  def pairs(%__MODULE__{arr: :undefined, data: data}), do: Map.to_list(data)
+
+  def pairs(%__MODULE__{arr: arr, data: data}) do
+    :array.sparse_foldl(
+      fn
+        _i, nil, acc -> acc
+        i, value, acc -> [{i + 1, value} | acc]
+      end,
+      Map.to_list(data),
+      arr
+    )
+  end
+
+  @doc false
+  # What a collection does to a weak table: removes the entries `remove?` picks.
+  # A removed key stays a place to resume `next` from, as after `t[k] = nil`,
+  # unless `gone?` says it names an object that no longer exists, which nothing
+  # can pass to `next`.
+  @spec drop_weak(t(), (term(), term() -> boolean()), (term() -> boolean())) :: t()
+  def drop_weak(%__MODULE__{} = table, remove?, gone?) do
+    {table, removed} =
+      List.foldl(pairs(table), {table, []}, fn {key, value}, {acc, removed} ->
+        cond do
+          not remove?.(key, value) -> {acc, removed}
+          gone?.(key) -> {delete(acc, key), [key | removed]}
+          true -> {delete(acc, key), removed}
+        end
+      end)
+
+    # Of the keys assigned nil earlier, only a reference says for certain that
+    # its object is gone: a function there may never have been looked for.
+    stale = for {kind, _} = key <- Map.keys(table.dead), kind in [:tref, :udref], gone?.(key), do: key
+
+    forget(table, Enum.uniq(removed ++ stale))
+  end
+
+  # Takes dead keys out of the order, so that they do not pile up in a table used
+  # as a cache.
+  defp forget(table, []), do: table
+
+  defp forget(table, keys) do
+    forget = Map.from_keys(keys, true)
+
+    %{
+      table
+      | order: Enum.reject(table.order, &is_map_key(forget, &1)),
+        order_tail: Enum.reject(table.order_tail, &is_map_key(forget, &1)),
+        order_index: nil,
+        order_arr: nil,
+        dead: Map.drop(table.dead, keys)
+    }
+  end
+
+  @doc false
   @spec entry_count(t()) :: non_neg_integer()
   def entry_count(%__MODULE__{arr: :undefined, data: data}), do: map_size(data)
   def entry_count(%__MODULE__{arr_n: n, border: n, data: data}), do: n + map_size(data)
