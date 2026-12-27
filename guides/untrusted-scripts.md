@@ -269,9 +269,10 @@ return a value in between, so a call that succeeds may have hit a limit.
 A script pays for the strings it builds, one instruction for each 16 bytes:
 with `..`, and with library calls such as `string.rep`, `string.format` or
 `table.concat`. A budget of `B` instructions therefore builds less than
-`16 * B` bytes in one call, plus at most 15 bytes for each `..` or library call
-it runs. With the 100,000 of the example that is about 1.6 MB. A string under
-16 bytes costs nothing extra.
+`16 * B` bytes in one call, plus at most 63 bytes for each `..` it runs and 15
+for each library call. With the 100,000 of the example that is about 1.6 MB,
+and a few megabytes more for a loop of short strings. A `..` result under 64
+bytes costs nothing extra.
 
 `..` is charged for the whole result, not only what it appends. Building a
 string by appending to it in a loop costs the square of its length: 1,000

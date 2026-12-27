@@ -22,8 +22,8 @@ defmodule Lua.VM.Limits do
   Work a stdlib call does outside the dispatch loop is charged to the
   `:max_instructions` budget in units: a byte scanned or built, an element
   visited or returned, a pattern-matcher step. See `charge!/2`. The `..`
-  operator charges the bytes it builds the same way, from inside the dispatch
-  loop. See `charge_built!/3`.
+  operator charges the bytes it builds at the same rate, from inside the
+  dispatch loop. See `charge_built!/3`.
   """
 
   alias Lua.VM.ArgumentError
@@ -94,26 +94,14 @@ defmodule Lua.VM.Limits do
   end
 
   @doc """
-  The loop-carried tally after charging `bytes` of a string `..` is about to
-  build, or `:slow` when `charge_built!/3` has to do it: the budget does not
-  cover them, a deadline is set, or the struct's tally is ahead of `tally`.
-
-  The tally is threaded through the engine loops, so charging it needs no
-  `%State{}` rebuild.
-  """
-  @spec built_tally(State.t(), non_neg_integer(), non_neg_integer()) :: non_neg_integer() | :slow
-  def built_tally(%{max_instructions: :infinity}, tally, _bytes), do: tally
-
-  def built_tally(%{max_instructions: max, deadline: :infinity, instruction_count: recorded}, tally, bytes)
-      when recorded <= tally and tally + div(bytes, @work_per_instruction) < max,
-      do: tally + div(bytes, @work_per_instruction)
-
-  def built_tally(_state, _tally, _bytes), do: :slow
-
-  @doc """
   Charges `bytes` against the loop-carried `tally` and returns the new tally,
   at the rate of `charge!/2`. It raises the budget error if they do not fit,
   and reads the clock if the charge steps over a deadline check.
+
+  The engines call it only for a `..` result of 64 bytes or more. A shorter one
+  is free, which keeps the charge off the loops that build short strings and
+  adds at most 63 uncounted bytes for each `..` that runs. The tally is threaded
+  through the engine loops, so charging it needs no `%State{}` rebuild.
   """
   @spec charge_built!(State.t(), non_neg_integer(), non_neg_integer()) :: non_neg_integer()
   def charge_built!(%{max_instructions: :infinity}, tally, _bytes), do: tally
@@ -127,7 +115,7 @@ defmodule Lua.VM.Limits do
       to >= max ->
         State.tick!(%{state | instruction_count: from}, max - 1)
 
-      div(from, stride) == div(to, stride) ->
+      state.deadline == :infinity or div(from, stride) == div(to, stride) ->
         to
 
       true ->

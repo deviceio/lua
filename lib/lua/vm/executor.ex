@@ -2097,9 +2097,9 @@ defmodule Lua.VM.Executor do
     # metatable. Two strings come first, without a coercion: the OOP benchmark
     # hammers this with `name .. " says " .. sound`.
     cond do
-      is_binary(left) and is_binary(right) ->
-        instruction_count = concat_tally(left, right, state, instruction_count)
-        state = stamp_tally(state, instruction_count)
+      # Nothing to charge: no budget, or a result under 64 bytes.
+      is_binary(left) and is_binary(right) and
+          (state.max_instructions == :infinity or byte_size(left) + byte_size(right) < 64) ->
         regs = put_elem(regs, dest, concat_checked(left, right, state))
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
@@ -2107,11 +2107,16 @@ defmodule Lua.VM.Executor do
         src = proto.source
         left = concat_coerce(left, line, src, state)
         right = concat_coerce(right, line, src, state)
-        instruction_count = concat_tally(left, right, state, instruction_count)
-        state = stamp_tally(state, instruction_count)
-        result = concat_checked(left, right, state)
-        regs = put_elem(regs, dest, result)
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+
+        if state.max_instructions == :infinity or byte_size(left) + byte_size(right) < 64 do
+          regs = put_elem(regs, dest, concat_checked(left, right, state))
+          do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        else
+          instruction_count = concat_tally(left, right, state, instruction_count)
+          state = stamp_concat(state, instruction_count)
+          regs = put_elem(regs, dest, concat_checked(left, right, state))
+          do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+        end
 
       true ->
         src = proto.source
@@ -3606,17 +3611,37 @@ defmodule Lua.VM.Executor do
       state: state
   end
 
+  # A loop or a call stamps the loop-carried tally into the struct, so `..` does
+  # so only once 64 instructions are not there yet, to spare rebuilding the
+  # struct at every concatenation. An error raised in between forgets less than
+  # that.
+  @compile {:inline, stamp_concat: 2}
+  defp stamp_concat(%{instruction_count: recorded} = state, instruction_count) when instruction_count - recorded < 64,
+    do: state
+
+  defp stamp_concat(state, instruction_count), do: State.stamp_tally(state, instruction_count)
+
   # The tally after charging the result of `left .. right`, before it is built.
-  # A result under 16 bytes is under one instruction of work, so free, and an
-  # oversized one is left for `concat_checked/3` to refuse.
+  # A result under 64 bytes is free (see `Lua.VM.Limits.charge_built!/3`), and
+  # an oversized one is left for `concat_checked/3` to refuse.
   @compile {:inline, concat_tally: 4}
+  defp concat_tally(_left, _right, %{max_instructions: :infinity}, instruction_count), do: instruction_count
+
   defp concat_tally(left, right, %{max_string_bytes: max} = state, instruction_count) do
     size = byte_size(left) + byte_size(right)
 
-    if size >= 16 and size <= max,
-      do: Limits.charge_built!(state, instruction_count, size),
+    if size >= 64 and size <= max,
+      do: built_tally(state, size, instruction_count),
       else: instruction_count
   end
+
+  # Inline, so that the usual charge makes no call out of this module.
+  @compile {:inline, built_tally: 3}
+  defp built_tally(%{max_instructions: max, deadline: :infinity, instruction_count: recorded}, bytes, instruction_count)
+       when recorded <= instruction_count and instruction_count + div(bytes, 16) < max,
+       do: instruction_count + div(bytes, 16)
+
+  defp built_tally(state, bytes, instruction_count), do: Limits.charge_built!(state, instruction_count, bytes)
 
   # `..` builds a new binary on every step. A doubling loop (`s = s .. s`)
   # reaches sizes where a single concat allocates more than the heap limit

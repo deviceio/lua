@@ -280,8 +280,8 @@ defmodule Lua do
     Strings are charged at that rate for the bytes built, by `..` as well as by the
     library, and so is a type or argument error message over 256 bytes that `pcall` or
     `xpcall` catches. A call with a budget of `B` instructions therefore builds less than
-    `16 * B` bytes of strings, plus at most 15 bytes for each `..` or library call it runs
-    (255 for each error it catches). A result under 16 bytes costs nothing extra. `..` is
+    `16 * B` bytes of strings, plus at most 63 bytes for each `..`, 15 for each library
+    call and 256 for each error it catches. A `..` result under 64 bytes costs nothing extra. `..` is
     charged for its whole result, so appending to a string in a loop costs the square of
     its length; `table.concat` does not.
 

@@ -124,8 +124,8 @@ defmodule Lua.VM.StringChargeTest do
     end
   end
 
-  describe "strings under 16 bytes" do
-    test "cost nothing more than the instructions that build them" do
+  describe "a `..` result under 64 bytes" do
+    test "costs nothing more than the instructions that build it" do
       assert cost("local a = 'abc' local b = a .. a return b") ==
                cost("local a = 'abc' local b = a == a return b")
     end

@@ -2196,9 +2196,9 @@ defmodule Lua.VM.Dispatcher do
             raise RuntimeError, value: "resulting string too large", state: sync(state, cs, cd, instruction_count)
           end
 
-          # A result this short is under one instruction of work, so free.
+          # A result under 64 bytes is free: see `Lua.VM.Limits.charge_built!/3`.
           instruction_count =
-            if size < 16, do: instruction_count, else: built(state, size, instruction_count, cs, cd)
+            if size < 64, do: instruction_count, else: built(state, size, instruction_count, cs, cd)
 
           regs = :erlang.setelement(dest + 1, regs, left <> right)
           dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -2729,7 +2729,7 @@ defmodule Lua.VM.Dispatcher do
   # non-trivial case still routes to the canonical implementation (paying
   # one `sync` on the way) so the behaviour and its error shapes live in
   # one place.
-  @compile {:inline, close_upv: 2, tick: 4, ckdepth: 4}
+  @compile {:inline, close_upv: 2, tick: 4, ckdepth: 4, built: 5}
 
   defp close_upv(open_upvalues, _threshold) when map_size(open_upvalues) == 0, do: open_upvalues
 
@@ -2759,12 +2759,22 @@ defmodule Lua.VM.Dispatcher do
     State.tick!(sync(state, call_stack, call_depth), instruction_count)
   end
 
-  # The tally after charging the `bytes` of a string about to be built.
+  # The tally after charging the `bytes` of a string about to be built, inline
+  # like `tick/4` for the same reason.
+  defp built(%{max_instructions: :infinity}, _bytes, instruction_count, _call_stack, _call_depth), do: instruction_count
+
+  defp built(
+         %{max_instructions: max, deadline: :infinity, instruction_count: recorded},
+         bytes,
+         instruction_count,
+         _call_stack,
+         _call_depth
+       )
+       when recorded <= instruction_count and instruction_count + div(bytes, 16) < max,
+       do: instruction_count + div(bytes, 16)
+
   defp built(state, bytes, instruction_count, call_stack, call_depth) do
-    case Limits.built_tally(state, instruction_count, bytes) do
-      :slow -> Limits.charge_built!(sync(state, call_stack, call_depth), instruction_count, bytes)
-      charged -> charged
-    end
+    Limits.charge_built!(sync(state, call_stack, call_depth), instruction_count, bytes)
   end
 
   defp ckdepth(%{max_call_depth: :infinity}, _call_stack, _call_depth, _instruction_count), do: :ok
