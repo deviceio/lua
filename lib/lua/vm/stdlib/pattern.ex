@@ -51,25 +51,26 @@ defmodule Lua.VM.Stdlib.Pattern do
   Like `find/3`, charging the matcher's steps to `state`. Returns `{result, state}`.
   """
   def find(subject, pattern, init, %State{} = state) do
-    {result, fuel} = find_fueled(subject, pattern, init, available_fuel(state))
+    {result, fuel, state} = find_fueled(subject, pattern, init, available_fuel(state), state)
     {result, settle!(fuel, state)}
   end
 
-  defp find_fueled(subject, pattern, init, fuel) do
+  defp find_fueled(subject, pattern, init, fuel, state) do
     len = byte_size(subject)
 
     case normalize_init(init, len) do
       :out_of_range ->
-        {:nomatch, fuel}
+        {:nomatch, fuel, state}
 
       # One step per pattern byte, charged before compiling.
       start_pos when fuel >= byte_size(pattern) ->
-        {anchored, pattern_elems} = compile(pattern)
+        {{anchored, pattern_elems}, state} = compiled(pattern, state)
         last_start = if anchored, do: start_pos, else: len
-        find_from(subject, start_pos, last_start, pattern_elems, fuel - byte_size(pattern))
+        {result, fuel} = find_from(subject, start_pos, last_start, pattern_elems, fuel - byte_size(pattern))
+        {result, fuel, state}
 
       _start_pos ->
-        {:nomatch, fuel - byte_size(pattern)}
+        {:nomatch, fuel - byte_size(pattern), state}
     end
   end
 
@@ -142,7 +143,8 @@ defmodule Lua.VM.Stdlib.Pattern do
   """
   def gmatch_start(pattern, %State{} = state) do
     state = settle!(available_fuel(state) - byte_size(pattern), state)
-    {{gmatch_elements(pattern), 0, -1}, state}
+    {elems, state} = gmatch_elements(pattern, state)
+    {{elems, 0, -1}, state}
   end
 
   @doc """
@@ -174,10 +176,10 @@ defmodule Lua.VM.Stdlib.Pattern do
   # (it would prevent the iteration). PUC-Lua's gmatch_aux never strips
   # it, so `match` sees it as an ordinary character — recompile the
   # pattern with the caret kept as a literal.
-  defp gmatch_elements(pattern) do
-    case compile(pattern) do
-      {false, elems} -> elems
-      {true, _elems} -> compile_elements(pattern, [])
+  defp gmatch_elements(pattern, state) do
+    case compiled(pattern, state) do
+      {{false, elems}, state} -> {elems, state}
+      {{true, _elems}, state} -> {compile_elements(pattern, []), state}
     end
   end
 
@@ -258,7 +260,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   def gsub_stateful(subject, pattern, repl, state, max_n \\ nil) do
     case available_fuel(state) - byte_size(pattern) do
       fuel when is_fuel_left(fuel) ->
-        {anchored, pattern_elems} = compile(pattern)
+        {{anchored, pattern_elems}, state} = compiled(pattern, state)
         {result, count, state, fuel} = do_gsub(subject, anchored, pattern_elems, repl, max_n, state, fuel)
         {result, count, settle!(fuel, state)}
 
@@ -546,6 +548,31 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp capture_to_binary(value), do: Value.to_string(value)
 
   # --- Pattern Compiler ---
+
+  # As many as `Lua.VM.Stdlib.String` keeps of formats, with which patterns share
+  # `format_cache`. Past it, a pattern not kept yet is compiled at each call.
+  @cache_limit 512
+
+  # `compile/1`, kept in the state: most scripts use a pattern many times. The key
+  # is not a string, so that a format with the same text is another entry.
+  defp compiled(pattern, %State{format_cache: cache} = state) do
+    key = [:pattern | pattern]
+
+    case cache do
+      %{^key => compiled} ->
+        {compiled, state}
+
+      _ when map_size(cache) < @cache_limit ->
+        compiled = compile(pattern)
+        {compiled, %{state | format_cache: Map.put(cache, key, compiled)}}
+
+      _ ->
+        {compile(pattern), state}
+    end
+  end
+
+  # The stateless entry points.
+  defp compiled(pattern, nil), do: {compile(pattern), nil}
 
   @doc """
   Compile a pattern string into a list of pattern elements.
