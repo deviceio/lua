@@ -281,9 +281,8 @@ Only a process limit bounds memory. See
 ## Memory over time
 
 A state that keeps running code keeps every table it ever made until it is
-collected. `Tenant` sets `gc: :auto`, which collects after `eval!/3`,
-`call_function/3` or `call_function!/3` hands the state back. Now the states
-can live in a `GenServer`:
+collected. `Tenant` sets `gc: :auto`, which collects by itself, between calls
+and while a script runs. Now the states can live in a `GenServer`:
 
 ```elixir
 # server
@@ -365,18 +364,69 @@ Two options say how often to collect:
 
 `Lua.gc/2` collects when you say so, for a state left at `gc: :manual`.
 
-<!-- COLLECTION-TIMING: replace the paragraph below when collection can run during an evaluation. -->
-Collection runs between calls from your application, not while a script is
-running. Everything one call allocates stays until that call returns.
-<!-- /COLLECTION-TIMING -->
+### When a collection runs
+
+Under `gc: :auto` there are two moments:
+
+* **Between calls.** When `eval!/3`, `call_function/3` or `call_function!/3`
+  hands the state back and no other Lua is running on it.
+* **While a script runs.** A loop collects what was made since it was entered,
+  so one long call does not hold everything it allocates until it returns.
+  Everything your Elixir code held before the call is left alone.
+
+A minor collection looks at what was made since the last collection. It is due
+after `:gc_minor_after` new objects; during a script it can wait longer, when
+there is much else to read. A full (major) collection follows once the heap
+reaches `:gc_major_pause` percent of what survived the last full one. One made
+while a script runs still keeps what was there before its loop.
+
+Not all garbage can be freed in the middle of a script. What many short
+`pcall` or metamethod calls leave behind waits for the loop around them. What
+`table.unpack` reads through `__index`, or a deep recursion through `pcall`
+makes, waits until the library function returns.
+
+A script can ask for a collection with `collectgarbage()`, which costs it one
+instruction of `:max_instructions` for every object on the heap. It cannot
+stop the collector: `"stop"`, `"restart"`, `"setpause"` and `"setstepmul"` are
+accepted and do nothing. On a `gc: :manual` state `collectgarbage()` does
+nothing at all.
+
+Inside one of your functions, everything it holds stays valid until it returns:
+its arguments, what it read or made, and what the calls it made returned or
+raised. An automatic collection frees none of these. `Lua.gc/2`, if you call it
+there, can free what was made during that function.
+
+### What it costs and saves
+
+One state renders 1,000 rows (about 3,000 short-lived tables) per call, 200
+times, on an Apple M4 with OTP 27:
+
+| | `gc: :manual`, never collected | `gc: :auto` |
+| --- | --- | --- |
+| State after 200 calls | 319 MB | 0.04 MB |
+| Time for the 200 calls | 5.7 s | 1.2 s |
+| Median call | 27 ms | 6.1 ms |
+| Slowest 1 in 100 calls | 77 ms | 7.0 ms |
+
+Collecting is not free. The same render on a state that never grows takes a
+median of 4.9 ms, so `gc: :auto` added about a quarter to it. Nor is every call
+on an uncollected state slower: late in the run some took 4 ms and the others
+more than 50 ms. One call that renders 200 times, measured between renders,
+held at most 3.2 MB with `gc: :auto` and 319 MB without, and took 1.3 s against
+5.9 s.
+
+A large live heap costs more, because a collection reads more than the new
+objects. `Lua.gc/2` gives one measurement where 300,000 live closures took a
+call from 0.15 ms to 20 ms. Measure with your own scripts. The script behind
+the table is `benchmarks/gc_memory.exs`.
+
+A collection runs in the calling process. Nothing bounds how long it takes, and
+`:max_instructions` does not count an automatic one. It also needs memory of its
+own, which matters under a heap limit.
 
 Garbage is what the script can no longer reach. A table it keeps in a global,
 such as `seen` above, stays. A script that adds a new key on every event grows
 its state, and only your own limit stops that.
-
-A collection runs in the calling process. Nothing bounds how long it takes, and
-`:max_instructions` and the deadline do not count it. A full one grows with the
-live data. It also needs memory of its own, which matters under a heap limit.
 
 ### Holding a reference
 
@@ -393,11 +443,15 @@ rules that `Lua.gc/2` states. A *call* is anything that runs Lua.
    `gc: :auto`, store what you want to keep. `Lua.gc/2` is not a call in this
    sense, and may free at once what this rule does not protect.
 3. A collection never reuses an id. Reading or writing a freed table, and
-   reading freed userdata or a freed function's captured variables, raise. Not
-   every use is checked, so do not count on an error.
+   reading freed userdata or a freed function's captured variables, raise. So
+   does calling a freed `string.gmatch` iterator under `gc: :auto`; on a
+   `:manual` state it reports no more matches. Not every use is checked, so do
+   not count on an error.
 4. Older copies of a state keep working. A reference means something only with
-   the state it came from, or one derived from it. Used with an older state, it
-   can silently read as another value.
+   the state it came from, or one derived from it. In a state that did not make
+   it, a function that captured variables, or a `gmatch` iterator, raises when
+   that state has nothing under the same id (the iterator only under
+   `gc: :auto`). Otherwise it can silently read as another value.
 5. A callback must return the state it was given, or one derived from it.
 
 ```elixir
@@ -410,8 +464,8 @@ Lua.decode!(lua, config)
 #=> [{"name", "Ada"}]
 ```
 
-Weak tables and `__gc` are not supported, and a script cannot start a
-collection: `collectgarbage()` does nothing.
+Weak tables are not supported: a `__mode` metatable has no effect. A `__gc`
+metamethod is never called.
 
 ## Watching it
 
@@ -679,7 +733,7 @@ A collection that was running emits `:start` and no `:stop`.
 The price is that the whole state is copied to the task and back on every event.
 The cost grows with the state. Copying also loses sharing: a state that holds
 one large function in many places can become far larger in the other process
-([issue 522](https://github.com/tv-labs/lua/issues/522)). Measure with your own
+([issue 522](https://github.com/deviceio/lua/issues/522)). Measure with your own
 scripts, and leave room in the heap limit for the state, the call and a
 collection. Keep the timeout of `GenServer.call/3` above the task's.
 
@@ -690,18 +744,18 @@ or the limits weaken:
 
 * Return the state that the nested call returned. A function that returns the
   state it was given instead drops the instructions the nested call ran
-  ([issue 471](https://github.com/tv-labs/lua/issues/471)).
+  ([issue 471](https://github.com/deviceio/lua/issues/471)).
 * If you rescue an error from `Lua.call_function!/3` and raise your own, keep
   the rescued one: `reraise/2`, or `raise Lua.RuntimeException, error`. A new
   exception built from a message drops the instructions of the failed call, and
   so does returning after a rescue
-  ([issue 494](https://github.com/tv-labs/lua/issues/494)).
+  ([issue 494](https://github.com/deviceio/lua/issues/494)).
 * Do not hand the `:value` of a rescued error back to the script with the state
   you had. A table in it can turn into an unrelated table
-  ([issue 513](https://github.com/tv-labs/lua/issues/513)). Use
+  ([issue 513](https://github.com/deviceio/lua/issues/513)). Use
   `Lua.call_function/3`, which returns the state the value belongs to.
 * Do not keep the `%Lua{}` from inside a function to run later. It does not get
-  a fresh budget ([issue 480](https://github.com/tv-labs/lua/issues/480)). Use
+  a fresh budget ([issue 480](https://github.com/deviceio/lua/issues/480)). Use
   the state a call returned.
 
 See [Budgets and host functions](sandboxing.md#budgets-and-host-functions).
