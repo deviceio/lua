@@ -314,7 +314,8 @@ defmodule Lua.VM.Stdlib do
     exception ->
       state = ProtectedCall.unwind(state, exception)
       value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
-      {[false, value], charge_message(state, exception, value)}
+      {value, state} = charge_message(state, exception, value)
+      {[false, value], state}
   end
 
   defp lua_pcall([], state), do: {[false, "bad argument #1 to 'pcall' (value expected)"], state}
@@ -332,18 +333,26 @@ defmodule Lua.VM.Stdlib do
     exception ->
       state = ProtectedCall.unwind(state, exception)
       value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
-      run_xpcall_handler(handler, value, charge_message(state, exception, value))
+      {value, state} = charge_message(state, exception, value)
+      run_xpcall_handler(handler, value, state)
   end
 
   defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
 
   # A type or argument error builds its message from names the script chose,
   # anew at every raise, so a long one a script catches is charged. A message
-  # from `error()` is the script's own string.
-  defp charge_message(state, %module{}, message) when module in [TypeError, ArgumentError] and byte_size(message) > 256,
-    do: Limits.charge!(state, byte_size(message))
+  # from `error()` is the script's own string. A charge that spends the rest of
+  # the budget is caught here, so that error is the one the protected call
+  # returns rather than one that escapes it.
+  defp charge_message(state, %module{}, message) when module in [TypeError, ArgumentError] and byte_size(message) > 256 do
+    {message, Limits.charge!(state, byte_size(message))}
+  rescue
+    exception ->
+      state = ProtectedCall.unwind(state, exception)
+      {ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state), state}
+  end
 
-  defp charge_message(state, _exception, _message), do: state
+  defp charge_message(state, _exception, message), do: {message, state}
 
   # If the handler itself fails, return the original error — keeping any
   # heap effects the handler made before its own error.

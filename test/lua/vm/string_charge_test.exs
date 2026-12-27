@@ -142,4 +142,29 @@ defmodule Lua.VM.StringChargeTest do
 
     assert lua.state.instruction_count == 0
   end
+
+  describe "a charge is not lost" do
+    test "when a metamethod runs after the concatenation" do
+      script = """
+      local p = string.rep('x', 256)
+      local t = setmetatable({}, {__len = function() local b = p .. p return 0 end})
+      for i = 1, 1000 do local a = p .. p local n = #t end
+      """
+
+      {_, lua} = Lua.eval!(Lua.new(max_instructions: 1_000_000), script)
+
+      assert lua.state.instruction_count >= 2 * 1000 * 32
+    end
+
+    test "when charging a caught error message spends the budget" do
+      name = String.duplicate("n", 10_000)
+
+      for call <- ["pcall(f)", "xpcall(f, function(m) return m end)"] do
+        script = "local f = function() local t = {} t.#{name}() end local ok, e = #{call} return ok, e"
+
+        assert {[false, message], _} = Lua.eval!(Lua.new(max_instructions: 100), script)
+        assert message =~ "instruction budget exceeded"
+      end
+    end
+  end
 end

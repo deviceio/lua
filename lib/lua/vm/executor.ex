@@ -2113,7 +2113,8 @@ defmodule Lua.VM.Executor do
           do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
         else
           instruction_count = concat_tally(left, right, state, instruction_count)
-          state = stamp_concat(state, instruction_count)
+          # Stamped at once: a metamethod or an error must not forget it.
+          state = stamp_tally(state, instruction_count)
           regs = put_elem(regs, dest, concat_checked(left, right, state))
           do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
         end
@@ -3610,16 +3611,6 @@ defmodule Lua.VM.Executor do
       value_type: value_type(value),
       state: state
   end
-
-  # A loop or a call stamps the loop-carried tally into the struct, so `..` does
-  # so only once 64 instructions are not there yet, to spare rebuilding the
-  # struct at every concatenation. An error raised in between forgets less than
-  # that.
-  @compile {:inline, stamp_concat: 2}
-  defp stamp_concat(%{instruction_count: recorded} = state, instruction_count) when instruction_count - recorded < 64,
-    do: state
-
-  defp stamp_concat(state, instruction_count), do: State.stamp_tally(state, instruction_count)
 
   # The tally after charging the result of `left .. right`, before it is built.
   # A result under 64 bytes is free (see `Lua.VM.Limits.charge_built!/3`), and
