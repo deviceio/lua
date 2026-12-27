@@ -584,8 +584,9 @@ Faster:
 
 Slower:
 
-- If you set `:max_instructions`, appending to a string in a loop takes about 50 to 70% longer. Without it,
-  about 15%. Most of the extra is the new charge for building strings. (#581)
+- Appending to a string in a loop takes about 50 to 70% longer if you set `:max_instructions`, and about
+  15% longer if you do not. We measured strings of 1,000 to 30,000 bytes, built 10 bytes at a time. Most
+  of the extra time under a budget is the new charge for building strings. (#581)
 - `Lua.new/1` with the old `:exclude` option takes about 18 microseconds, up from 7. A plain `Lua.new/1`
   takes 0.6, up from 0.5, and a new state uses about 30% more memory. (#511, #527)
 - Encoding maps nested inside each other, many deep, takes about 15% longer.
