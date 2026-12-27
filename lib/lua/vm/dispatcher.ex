@@ -1063,28 +1063,33 @@ defmodule Lua.VM.Dispatcher do
       # `Executor.dispatcher_call_function/6`, which grow the Erlang stack
       # by one frame at the mode boundary.
       #
+      # `call_info` is the entry that the call pushes on the call stack,
+      # `{source, 0, name_hint}`. It never changes at a call site, so the
+      # encoder bakes it into the opcode. The callee's prototype is matched
+      # once, because each read of one field searches the struct again.
+      #
       # The `:discard` sentinel in the frame's `base` slot signals
       # "throw the return value away"; `return_one/3` skips its
       # setelement write when it sees it.
 
-      {@op_call_zero, base, arg_count, name_hint, line} ->
+      {@op_call_zero, base, arg_count, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            callee_regs = init_callee_regs(callee_proto, regs, base + 1, arg_count)
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            callee_regs = init_callee_regs(max_registers, param_count, regs, base + 1, arg_count)
             # Compiled callees may be vararg functions. Testing `is_vararg`
             # here keeps the common non-vararg call to one field read.
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: setup_vararg_proto(callee_proto, regs, base + 1, arg_count),
                 else: callee_proto
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, :discard, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1102,7 +1107,7 @@ defmodule Lua.VM.Dispatcher do
             call_zero_bridge(
               func_value,
               collect_args(regs, base + 1, arg_count),
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1119,13 +1124,14 @@ defmodule Lua.VM.Dispatcher do
             )
         end
 
-      {@op_call_one, base, arg_count, name_hint, line} ->
+      {@op_call_one, base, arg_count, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            callee_regs = init_callee_regs(callee_proto, regs, base + 1, arg_count)
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            callee_regs = init_callee_regs(max_registers, param_count, regs, base + 1, arg_count)
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: setup_vararg_proto(callee_proto, regs, base + 1, arg_count),
                 else: callee_proto
 
@@ -1133,12 +1139,11 @@ defmodule Lua.VM.Dispatcher do
             # `return_one/7` skips Map.fetch! lookups and lets the BEAM
             # bind everything in a single `move` per slot.
             frame = {code, pc + 1, regs, upvalues, proto, cont, base, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1157,7 +1162,7 @@ defmodule Lua.VM.Dispatcher do
               func_value,
               collect_args(regs, base + 1, arg_count),
               base,
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1180,27 +1185,27 @@ defmodule Lua.VM.Dispatcher do
       # argument count fixed at encode time. The arguments come out of the
       # caller's registers at constant offsets and the callee's register
       # file is one literal tuple: no copy loop, no clamp against the
-      # callee's parameter count, no blank tuple to overwrite. `name_hint`
+      # callee's parameter count, no blank tuple to overwrite. `call_info`
       # and `line` ride along unchanged, so tracebacks and native-call
       # error attribution are identical to the generic forms.
 
-      {@op_call_one_0, base, name_hint, line} ->
+      {@op_call_one_0, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            callee_regs = mkregs0(regs_size(callee_proto))
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            callee_regs = mkregs0(max(max_registers, param_count))
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: %{callee_proto | varargs: []},
                 else: callee_proto
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, base, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1219,7 +1224,7 @@ defmodule Lua.VM.Dispatcher do
               func_value,
               [],
               base,
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1236,24 +1241,24 @@ defmodule Lua.VM.Dispatcher do
             )
         end
 
-      {@op_call_one_1, base, name_hint, line} ->
+      {@op_call_one_1, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
             a1 = :erlang.element(base + 2, regs)
-            callee_regs = mkregs1(regs_size(callee_proto), callee_proto.param_count, a1)
+            callee_regs = mkregs1(max(max_registers, param_count), param_count, a1)
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: setup_vararg_proto(callee_proto, regs, base + 1, 1),
                 else: callee_proto
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, base, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1272,7 +1277,7 @@ defmodule Lua.VM.Dispatcher do
               func_value,
               [:erlang.element(base + 2, regs)],
               base,
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1289,25 +1294,25 @@ defmodule Lua.VM.Dispatcher do
             )
         end
 
-      {@op_call_one_2, base, name_hint, line} ->
+      {@op_call_one_2, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
             a1 = :erlang.element(base + 2, regs)
             a2 = :erlang.element(base + 3, regs)
-            callee_regs = mkregs2(regs_size(callee_proto), callee_proto.param_count, a1, a2)
+            callee_regs = mkregs2(max(max_registers, param_count), param_count, a1, a2)
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: setup_vararg_proto(callee_proto, regs, base + 1, 2),
                 else: callee_proto
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, base, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1326,7 +1331,7 @@ defmodule Lua.VM.Dispatcher do
               func_value,
               [:erlang.element(base + 2, regs), :erlang.element(base + 3, regs)],
               base,
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1343,23 +1348,23 @@ defmodule Lua.VM.Dispatcher do
             )
         end
 
-      {@op_call_zero_0, base, name_hint, line} ->
+      {@op_call_zero_0, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            callee_regs = mkregs0(regs_size(callee_proto))
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            callee_regs = mkregs0(max(max_registers, param_count))
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: %{callee_proto | varargs: []},
                 else: callee_proto
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, :discard, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1377,7 +1382,7 @@ defmodule Lua.VM.Dispatcher do
             call_zero_bridge(
               func_value,
               [],
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1394,24 +1399,24 @@ defmodule Lua.VM.Dispatcher do
             )
         end
 
-      {@op_call_zero_1, base, name_hint, line} ->
+      {@op_call_zero_1, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
             a1 = :erlang.element(base + 2, regs)
-            callee_regs = mkregs1(regs_size(callee_proto), callee_proto.param_count, a1)
+            callee_regs = mkregs1(max(max_registers, param_count), param_count, a1)
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: setup_vararg_proto(callee_proto, regs, base + 1, 1),
                 else: callee_proto
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, :discard, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1429,7 +1434,7 @@ defmodule Lua.VM.Dispatcher do
             call_zero_bridge(
               func_value,
               [:erlang.element(base + 2, regs)],
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1446,25 +1451,25 @@ defmodule Lua.VM.Dispatcher do
             )
         end
 
-      {@op_call_zero_2, base, name_hint, line} ->
+      {@op_call_zero_2, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
             a1 = :erlang.element(base + 2, regs)
             a2 = :erlang.element(base + 3, regs)
-            callee_regs = mkregs2(regs_size(callee_proto), callee_proto.param_count, a1, a2)
+            callee_regs = mkregs2(max(max_registers, param_count), param_count, a1, a2)
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: setup_vararg_proto(callee_proto, regs, base + 1, 2),
                 else: callee_proto
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, :discard, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -1482,7 +1487,7 @@ defmodule Lua.VM.Dispatcher do
             call_zero_bridge(
               func_value,
               [:erlang.element(base + 2, regs), :erlang.element(base + 3, regs)],
-              name_hint,
+              call_info,
               line,
               code,
               pc,
@@ -1519,8 +1524,8 @@ defmodule Lua.VM.Dispatcher do
       # it, because a self-call can never reach the native bridge that
       # attributes errors to a source line, and the frame's own line slot
       # is `0` for every dispatcher-side call.
-      {@op_call_self, base, arg_count, result_count, name_hint, _line} ->
-        callee_regs = init_callee_regs(proto, regs, base + 1, arg_count)
+      {@op_call_self, base, arg_count, result_count, call_info, _line} ->
+        callee_regs = init_callee_regs(proto.max_registers, proto.param_count, regs, base + 1, arg_count)
 
         callee_proto =
           if proto.is_vararg,
@@ -1535,7 +1540,6 @@ defmodule Lua.VM.Dispatcher do
           end
 
         frame = {code, pc + 1, regs, upvalues, proto, cont, dest, ou}
-        call_info = {proto.source, 0, name_hint}
         instruction_count = tick(state, instruction_count, cs, cd)
         ckdepth(state, cs, cd, instruction_count)
 
@@ -2054,7 +2058,7 @@ defmodule Lua.VM.Dispatcher do
       #   -2 → expand into consecutive regs at base, set multi_return_count.
       #    n>1 → place first n results into regs starting at base.
 
-      {@op_call_multi, base, arg_count, result_count, name_hint, line} ->
+      {@op_call_multi, base, arg_count, result_count, call_info, line} ->
         func_value = :erlang.element(base + 1, regs)
 
         total_args =
@@ -2067,10 +2071,11 @@ defmodule Lua.VM.Dispatcher do
 
         case func_value do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            callee_regs = init_callee_regs(callee_proto, regs, base + 1, total_args)
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            callee_regs = init_callee_regs(max_registers, param_count, regs, base + 1, total_args)
 
             callee_proto =
-              if callee_proto.is_vararg,
+              if is_vararg,
                 do: setup_vararg_proto(callee_proto, regs, base + 1, total_args),
                 else: callee_proto
 
@@ -2086,12 +2091,11 @@ defmodule Lua.VM.Dispatcher do
               end
 
             frame = {code, pc + 1, regs, upvalues, proto, cont, dest, ou}
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
             dispatch(
-              callee_proto.bytecode,
+              bytecode,
               1,
               callee_regs,
               callee_upvalues,
@@ -2107,7 +2111,6 @@ defmodule Lua.VM.Dispatcher do
 
           {:lua_closure, _, _} = closure ->
             args = collect_args(regs, base + 1, total_args)
-            call_info = {proto.source, 0, name_hint}
             instruction_count = tick(state, instruction_count, cs, cd)
             ckdepth(state, cs, cd, instruction_count)
 
@@ -2145,7 +2148,7 @@ defmodule Lua.VM.Dispatcher do
             state = sync(state, cs, cd, instruction_count)
 
             {results, state} =
-              Executor.dispatcher_call_function(func_value, args, state, proto, name_hint, line)
+              Executor.dispatcher_call_function(func_value, args, state, proto, :erlang.element(3, call_info), line)
 
             instruction_count = state.instruction_count
 
@@ -2846,7 +2849,7 @@ defmodule Lua.VM.Dispatcher do
   defp call_zero_bridge(
          {:lua_closure, _, _} = closure,
          args,
-         name_hint,
+         call_info,
          _line,
          code,
          pc,
@@ -2861,7 +2864,6 @@ defmodule Lua.VM.Dispatcher do
          cd,
          ou
        ) do
-    call_info = {proto.source, 0, name_hint}
     instruction_count = tick(state, instruction_count, cs, cd)
     ckdepth(state, cs, cd, instruction_count)
 
@@ -2880,7 +2882,7 @@ defmodule Lua.VM.Dispatcher do
   defp call_zero_bridge(
          func_value,
          args,
-         name_hint,
+         call_info,
          line,
          code,
          pc,
@@ -2897,7 +2899,7 @@ defmodule Lua.VM.Dispatcher do
        ) do
     state = sync(state, cs, cd, instruction_count)
 
-    {_results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, name_hint, line)
+    {_results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, :erlang.element(3, call_info), line)
 
     instruction_count = state.instruction_count
     resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -2907,7 +2909,7 @@ defmodule Lua.VM.Dispatcher do
          {:lua_closure, _, _} = closure,
          args,
          base,
-         name_hint,
+         call_info,
          _line,
          code,
          pc,
@@ -2922,7 +2924,6 @@ defmodule Lua.VM.Dispatcher do
          cd,
          ou
        ) do
-    call_info = {proto.source, 0, name_hint}
     instruction_count = tick(state, instruction_count, cs, cd)
     ckdepth(state, cs, cd, instruction_count)
 
@@ -2943,7 +2944,7 @@ defmodule Lua.VM.Dispatcher do
          func_value,
          args,
          base,
-         name_hint,
+         call_info,
          line,
          code,
          pc,
@@ -2960,7 +2961,7 @@ defmodule Lua.VM.Dispatcher do
        ) do
     state = sync(state, cs, cd, instruction_count)
 
-    {results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, name_hint, line)
+    {results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, :erlang.element(3, call_info), line)
 
     instruction_count = state.instruction_count
     regs = :erlang.setelement(base + 1, regs, first_result(results))
@@ -2970,14 +2971,12 @@ defmodule Lua.VM.Dispatcher do
   defp first_result([v | _]), do: v
   defp first_result([]), do: nil
 
-  defp init_callee_regs(callee_proto, src_regs, src_off, arg_count) do
+  defp init_callee_regs(max_registers, param_count, src_regs, src_off, arg_count) do
     # Exact-sized like `init_regs/2`; runs on every compiled-closure call,
     # so sizing to the callee's honest register peak (no slack) is what keeps
     # deep recursion off a per-frame over-allocation (issue #324).
-    param_count = callee_proto.param_count
-
     mkregs(
-      max(callee_proto.max_registers, param_count),
+      max(max_registers, param_count),
       min(arg_count, param_count),
       src_regs,
       src_off
@@ -3060,11 +3059,6 @@ defmodule Lua.VM.Dispatcher do
   # `min/2` clamp is needed. Surplus arguments (callee declares fewer
   # parameters than the call site passes) are dropped here exactly as
   # `copy_regs/5` dropped them.
-  @compile {:inline, regs_size: 1}
-  defp regs_size(%{max_registers: max_registers, param_count: param_count}) do
-    max(max_registers, param_count)
-  end
-
   for size <- 1..@mkregs_max_size do
     nils = List.duplicate(nil, size)
     a1 = Macro.var(:a1, __MODULE__)

@@ -177,7 +177,7 @@ defmodule Lua.Compiler.Bytecode do
 
     proto_with_children = %{proto | prototypes: compiled_children}
 
-    case encode_list(proto.instructions, [], 0) do
+    case encode_list(proto.instructions, [], {0, proto.source}) do
       {:ok, encoded} ->
         bytecode = encoded |> List.to_tuple() |> resolve_gotos([])
         %{proto_with_children | bytecode: bytecode}
@@ -209,72 +209,78 @@ defmodule Lua.Compiler.Bytecode do
   #
   # `:source_line` opcodes are stripped from the bytecode entirely — keeping
   # them would cost one no-op dispatch each (~228k extra cycles for fib(25))
-  # — and instead update the rolling `current_line`. Call opcodes
+  # — and instead update the rolling `where`. Call opcodes
   # (`:call_one`/`:call_zero`/`:call_multi`) bake that line into their own
   # tuple so the dispatcher can pass it through to the executor at native-
   # call boundaries without any parallel lookup table. Other opcodes ignore
   # the line.
 
-  defp encode_list([], acc, _current_line), do: {:ok, Enum.reverse(acc)}
+  defp encode_list([], acc, _where), do: {:ok, Enum.reverse(acc)}
 
-  defp encode_list([{:source_line, n, _} | rest], acc, _current_line) do
-    encode_list(rest, acc, n)
+  defp encode_list([{:source_line, n, _} | rest], acc, {_line, source}) do
+    encode_list(rest, acc, {n, source})
   end
 
-  defp encode_list([instr | rest], acc, current_line) do
-    case encode(instr, current_line) do
+  defp encode_list([instr | rest], acc, where) do
+    case encode(instr, where) do
       {:ok, encoded} ->
-        encode_list(rest, [annotate_line(encoded, current_line) | acc], current_line)
+        encode_list(rest, [annotate_line(encoded, where) | acc], where)
 
       :fallback ->
         :fallback
     end
   end
 
-  # Bakes the current source line into the call opcodes and `:generic_for`
-  # so the dispatcher can attribute native-call errors without a parallel
+  # Bakes the current source line into the call opcodes and `:generic_for`,
+  # and into the call opcodes the frame that the call pushes on the call stack:
+  # `{source, 0, name_hint}` is the same each time the call runs. With the line
+  # there, the dispatcher can attribute native-call errors without a parallel
   # lookup table. `:generic_for` carries its own line because the iterator
   # is invoked at the `for` statement before the body's `:source_line`
   # opcodes run, so a native iterator raising mid-step (e.g. `error()`)
   # would otherwise leak `:0:`. Other opcodes pass through unchanged —
   # line attribution for non-call raise sites (binops, indexing, concat)
   # is deferred.
-  defp annotate_line({tag, base, hint}, line) when tag in @static_arity_calls, do: {tag, base, hint, line}
+  defp annotate_line({tag, base, hint}, {line, source}) when tag in @static_arity_calls,
+    do: {tag, base, {source, 0, hint}, line}
 
-  defp annotate_line({@op_call_one, base, args, hint}, line), do: {@op_call_one, base, args, hint, line}
+  defp annotate_line({@op_call_one, base, args, hint}, {line, source}),
+    do: {@op_call_one, base, args, {source, 0, hint}, line}
 
-  defp annotate_line({@op_call_zero, base, args, hint}, line), do: {@op_call_zero, base, args, hint, line}
+  defp annotate_line({@op_call_zero, base, args, hint}, {line, source}),
+    do: {@op_call_zero, base, args, {source, 0, hint}, line}
 
-  defp annotate_line({@op_call_multi, base, args, results, hint}, line),
-    do: {@op_call_multi, base, args, results, hint, line}
+  defp annotate_line({@op_call_multi, base, args, results, hint}, {line, source}),
+    do: {@op_call_multi, base, args, results, {source, 0, hint}, line}
 
-  defp annotate_line({@op_call_self, base, args, results, hint}, line),
-    do: {@op_call_self, base, args, results, hint, line}
+  defp annotate_line({@op_call_self, base, args, results, hint}, {line, source}),
+    do: {@op_call_self, base, args, results, {source, 0, hint}, line}
 
-  defp annotate_line({@op_generic_for, base, var_regs, body}, line), do: {@op_generic_for, base, var_regs, body, line}
+  defp annotate_line({@op_generic_for, base, var_regs, body}, {line, _source}),
+    do: {@op_generic_for, base, var_regs, body, line}
 
-  defp annotate_line(other, _line), do: other
+  defp annotate_line(other, _where), do: other
 
   # ── Per-opcode encoding ─────────────────────────────────────────────────
   #
   # Body-carrying opcodes (`:test` / `:numeric_for` / `:while_loop` /
   # `:repeat_loop` / `:generic_for`) match `encode/2` so they can seed their
-  # nested-body `encode_list` with the in-scope `current_line`. Without it
+  # nested-body `encode_list` with the in-scope `where`. Without it
   # the nested body would restart at line 0 and a native call raising inside
   # a while/repeat condition (which carries no `:source_line` opcode of its
   # own) would bake `:0:` into the §6.1 error value, diverging from the
   # interpreter, which threads the enclosing line through the body. Every
   # other opcode is line-agnostic and delegates to `encode/1`.
 
-  defp encode({:test, reg, then_body, else_body}, current_line) do
-    with {:ok, then_enc} <- encode_list(then_body, [], current_line),
-         {:ok, else_enc} <- encode_list(else_body, [], current_line) do
+  defp encode({:test, reg, then_body, else_body}, where) do
+    with {:ok, then_enc} <- encode_list(then_body, [], where),
+         {:ok, else_enc} <- encode_list(else_body, [], where) do
       {:ok, {@op_test, reg, List.to_tuple(then_enc), List.to_tuple(else_enc)}}
     end
   end
 
-  defp encode({:numeric_for, base, loop_var, body}, current_line) do
-    case encode_list(body, [], current_line) do
+  defp encode({:numeric_for, base, loop_var, body}, where) do
+    case encode_list(body, [], where) do
       {:ok, body_enc} ->
         {:ok, {@op_numeric_for, base, loop_var, List.to_tuple(body_enc)}}
 
@@ -283,22 +289,22 @@ defmodule Lua.Compiler.Bytecode do
     end
   end
 
-  defp encode({:while_loop, cond_body, test_reg, loop_body}, current_line) do
-    with {:ok, cond_enc} <- encode_list(cond_body, [], current_line),
-         {:ok, body_enc} <- encode_list(loop_body, [], current_line) do
+  defp encode({:while_loop, cond_body, test_reg, loop_body}, where) do
+    with {:ok, cond_enc} <- encode_list(cond_body, [], where),
+         {:ok, body_enc} <- encode_list(loop_body, [], where) do
       {:ok, {@op_while_loop, test_reg, List.to_tuple(cond_enc), List.to_tuple(body_enc)}}
     end
   end
 
-  defp encode({:repeat_loop, loop_body, cond_body, test_reg}, current_line) do
-    with {:ok, body_enc} <- encode_list(loop_body, [], current_line),
-         {:ok, cond_enc} <- encode_list(cond_body, [], current_line) do
+  defp encode({:repeat_loop, loop_body, cond_body, test_reg}, where) do
+    with {:ok, body_enc} <- encode_list(loop_body, [], where),
+         {:ok, cond_enc} <- encode_list(cond_body, [], where) do
       {:ok, {@op_repeat_loop, test_reg, List.to_tuple(body_enc), List.to_tuple(cond_enc)}}
     end
   end
 
-  defp encode({:generic_for, base, var_regs, body}, current_line) when is_list(var_regs) do
-    case encode_list(body, [], current_line) do
+  defp encode({:generic_for, base, var_regs, body}, where) when is_list(var_regs) do
+    case encode_list(body, [], where) do
       {:ok, body_enc} ->
         {:ok, {@op_generic_for, base, List.to_tuple(var_regs), List.to_tuple(body_enc)}}
 
@@ -307,7 +313,7 @@ defmodule Lua.Compiler.Bytecode do
     end
   end
 
-  defp encode(instr, _current_line), do: encode(instr)
+  defp encode(instr, _where), do: encode(instr)
 
   defp encode({:load_constant, dest, value}), do: {:ok, {@op_load_constant, dest, value}}
 
@@ -390,7 +396,7 @@ defmodule Lua.Compiler.Bytecode do
 
   # `:test` carries nested instruction lists for the then/else branches.
   # It encodes via `encode/2` (above) so each branch inherits the enclosing
-  # `current_line`.
+  # `where`.
 
   # `:call` shapes:
   #
@@ -507,7 +513,7 @@ defmodule Lua.Compiler.Bytecode do
   # `:numeric_for`, `:while_loop`, `:repeat_loop`, `:generic_for` each carry
   # nested instruction lists for the loop body (and, for while / repeat, the
   # condition). They encode via `encode/2` (above) so the nested bodies
-  # inherit the enclosing `current_line` — the while/repeat condition body
+  # inherit the enclosing `where` — the while/repeat condition body
   # carries no `:source_line` opcode of its own, so without the inherited
   # line a native call raising inside the condition would bake `:0:`. The
   # B5b-v2 guard against `:break` inside `:numeric_for` is gone — `:break` is
