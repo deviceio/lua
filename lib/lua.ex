@@ -355,6 +355,8 @@ defmodule Lua do
     the loop around them to collect it, and what `table.unpack` reads through
     `__index`, or a deep recursion through `pcall` makes, waits until the
     library function returns.
+    The full collections among them also clear the weak entries of tables
+    with a `__mode` (see `gc/2`).
   * `:gc_minor_after` - (default 1,000) how many new tables, cells and userdata
     make the next collection worth running. Higher collects less often and
     holds more garbage in between.
