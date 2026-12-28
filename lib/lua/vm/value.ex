@@ -321,6 +321,8 @@ defmodule Lua.VM.Value do
   defp encode_key(key) when is_boolean(key) or key in [:inf, :neg_inf], do: key
   defp encode_key(:nan), do: raise(Lua.RuntimeException, "cannot encode a table with a NaN key: table index is NaN")
   defp encode_key(key) when is_atom(key), do: Atom.to_string(key)
+  # The usual keys are Lua values as they stand: nothing to unwrap or to check.
+  defp encode_key(key) when is_binary(key) or is_number(key), do: key
 
   defp encode_key(key) do
     key = Display.unwrap(key)
@@ -366,7 +368,7 @@ defmodule Lua.VM.Value do
   through as-is. Each table is decoded once and reused; a reference back to
   a table still being decoded stays a `{:tref, id}`.
 
-  Raises `Lua.RuntimeException` past `state.max_decode_nodes`.
+  Raises `Lua.RuntimeException` past `state.cold.max_decode_nodes`.
   """
   @spec decode(term(), State.t()) :: term()
   def decode(value, %State{} = state) do
@@ -429,7 +431,9 @@ defmodule Lua.VM.Value do
   # A decoded list is in the order `Enum` walks the map. `:maps.to_list/1` gives
   # the same order, more cheaply, up to 32 keys, and a different one past that.
   defp entries(map) when map_size(map) <= 32, do: :maps.to_list(map)
-  defp entries(map), do: Enum.map(map, & &1)
+  defp entries(map), do: :lists.reverse(:maps.fold(&prepend_entry/3, [], map))
+
+  defp prepend_entry(key, value, acc), do: [{key, value} | acc]
 
   defp references?([{_key, {tag, _}} | _rest]) when tag in [:tref, :udref], do: true
   defp references?([_entry | rest]), do: references?(rest)
@@ -446,7 +450,7 @@ defmodule Lua.VM.Value do
 
   defp decode_entries([], _state, _open, memo, used, acc), do: {:lists.reverse(acc), memo, used}
 
-  defp reserve_nodes!(used, nodes, %State{max_decode_nodes: max_decode_nodes}) do
+  defp reserve_nodes!(used, nodes, %State{cold: %{max_decode_nodes: max_decode_nodes}}) do
     case Limits.reserve_decode_nodes(used, nodes, max_decode_nodes) do
       {:ok, used} ->
         used

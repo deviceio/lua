@@ -32,7 +32,7 @@ defmodule Lua.VM.FunctionSizeNestedErrorTest do
 
   defp run(opts, script) do
     {results, lua} = Lua.eval!(lua(opts), script)
-    assert lua.state.callback_mark == nil
+    assert lua.state.cold.callback_mark == nil
     {results, lua.state.instruction_count}
   end
 
@@ -64,7 +64,7 @@ defmodule Lua.VM.FunctionSizeNestedErrorTest do
     assert Lua.decode!(lua, raised_value(exception)) == [{"code", 9}]
     assert Lua.get!(lua, [:seen]) == 8_000
     assert lua.state.instruction_count >= 500
-    assert lua.state.callback_mark == nil
+    assert lua.state.cold.callback_mark == nil
   end
 
   test "a refusal inside a nested call keeps the call's writes and its charge" do
@@ -109,6 +109,6 @@ defmodule Lua.VM.FunctionSizeNestedErrorTest do
     {[false, nil], lua} = Lua.eval!(lua, "return pcall(retry), seen")
 
     assert lua.state.instruction_count >= 1_000
-    assert lua.state.callback_mark == nil
+    assert lua.state.cold.callback_mark == nil
   end
 end

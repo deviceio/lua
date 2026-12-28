@@ -128,7 +128,7 @@ defmodule Lua.VM.Stdlib.Utf8 do
 
     state = Limits.charge!(state, posj - posi + 1)
 
-    {collect_codepoints(s, posi, posj, [], 0, state.max_table_elements), state}
+    {collect_codepoints(s, posi, posj, [], 0, state.cold.max_table_elements), state}
   end
 
   defp utf8_codepoint(args, state) do

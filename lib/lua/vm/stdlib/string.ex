@@ -255,7 +255,7 @@ defmodule Lua.VM.Stdlib.String do
       {[], state}
     else
       count = posj - posi + 1
-      Limits.check_slice_count!(count, state.max_table_elements)
+      Limits.check_slice_count!(count, state.cold.max_table_elements)
       state = Limits.charge!(state, count)
       {:binary.bin_to_list(str, posi - 1, count), state}
     end
@@ -645,7 +645,7 @@ defmodule Lua.VM.Stdlib.String do
   end
 
   defp fixed_float(float_val, precision) do
-    float_sign(float_val) <> fixed_decimal_digits(abs(float_val), precision)
+    fixed_decimal_digits(float_sign(float_val), abs(float_val), precision)
   end
 
   # Format a non-negative finite float to exactly `n` (>= 1) fixed decimal
@@ -658,7 +658,7 @@ defmodule Lua.VM.Stdlib.String do
   # `:io_lib.format/2` output for large-magnitude floats (a conformance
   # improvement). It also sidesteps `:io_lib`'s general-purpose digit
   # machinery, which dominated the profile of format-heavy loops.
-  defp fixed_decimal_digits(abs_val, n) do
+  defp fixed_decimal_digits(sign, abs_val, n) do
     <<_sign::1, exp::11, frac::52>> = <<abs_val::float>>
 
     {mant, e2} =
@@ -678,7 +678,7 @@ defmodule Lua.VM.Stdlib.String do
         true -> round_half_even_int(scaled, 1 <<< -p)
       end
 
-    place_decimal(Integer.to_string(rounded), n)
+    place_decimal(sign, Integer.to_string(rounded), n)
   end
 
   # 5^n by binary exponentiation (n is bounded by the format-field digit cap).
@@ -703,16 +703,25 @@ defmodule Lua.VM.Stdlib.String do
 
   # `digits` is always ASCII (`Integer.to_string/1`), so pad by bytes — avoids
   # `String.pad_leading/3`'s grapheme counting, which showed up hot here.
-  defp place_decimal(digits, n) do
-    digits =
-      case n + 1 - byte_size(digits) do
-        pad when pad > 0 -> String.duplicate("0", pad) <> digits
-        _ -> digits
-      end
+  # The sign is written in the same go, so that the number is built once.
+  defp place_decimal(sign, digits, n) do
+    case byte_size(digits) - n do
+      whole when whole > 0 ->
+        <<whole::binary-size(^whole), fraction::binary>> = digits
+        <<sign::binary, whole::binary, ".", fraction::binary>>
 
-    len = byte_size(digits)
-    binary_part(digits, 0, len - n) <> "." <> binary_part(digits, len - n, n)
+      missing ->
+        <<sign::binary, "0.", fill("0", -missing)::binary, digits::binary>>
+    end
   end
+
+  # A width and a precision have two digits at most, so all the fill there can be
+  # is written here once, and each use takes a slice of it.
+  @blanks String.duplicate(" ", 99)
+  @zeros String.duplicate("0", 99)
+
+  defp fill(" ", count), do: binary_part(@blanks, 0, count)
+  defp fill("0", count), do: binary_part(@zeros, 0, count)
 
   # Derive the printed sign from the IEEE-754 sign bit, not `< 0.0`. On the
   # BEAM `-0.0 < 0.0` is false, which would drop the sign of negative zero;
@@ -1146,7 +1155,7 @@ defmodule Lua.VM.Stdlib.String do
 
       pad_char = if zero? and not minus?, do: "0", else: " "
 
-      pad = String.duplicate(pad_char, deficit)
+      pad = fill(pad_char, deficit)
 
       # Return an iolist rather than concatenating with `<>`: the padded
       # result threads through the `[acc, piece]` accumulator in
@@ -1206,7 +1215,7 @@ defmodule Lua.VM.Stdlib.String do
     pos = start_position(rest)
 
     state = Limits.charge!(state, byte_size(fmt))
-    {Pack.unpack(fmt, s, pos, state.max_table_elements), state}
+    {Pack.unpack(fmt, s, pos, state.cold.max_table_elements), state}
   end
 
   defp string_unpack(args, state) do

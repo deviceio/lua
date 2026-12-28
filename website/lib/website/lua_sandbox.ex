@@ -25,8 +25,6 @@ defmodule Website.LuaSandbox do
   backstop for what the VM cannot pre-compute (e.g. unbounded tables).
   """
 
-  import Lua, only: [sigil_LUA: 2]
-
   alias Lua.Compiler.Prototype
   alias Website.BoundedText
   alias Website.RunGate
@@ -459,11 +457,17 @@ defmodule Website.LuaSandbox do
         is_vararg: true,
         max_registers: 4,
         instructions: [
-          %{pc: 0, line: nil, op: :load_env, args: [0], pretty: "load_env r0"},
+          %{pc: 0, line: nil, op: :load_env, args: [0], depth: 0, section: nil},
           ...
         ],
         omitted: 0
       }
+
+  Loops, branches and short-circuit tests hold blocks of instructions. Those
+  follow their owner as further rows, one `depth` deeper, and `args` keeps only
+  the owner's other operands. The first row of a block names it in `section`
+  (`"body"`, `"else"`, ...). `pc` counts rows from the top of the function, in
+  the order they are listed.
 
   The listing stops after #{@max_listed_instructions} instructions in all and #{@max_listed_blocks} blocks. `omitted` is
   how many of a block's instructions were left out.
@@ -482,20 +486,7 @@ defmodule Website.LuaSandbox do
   end
 
   defp walk_proto(%Prototype{} = proto, name, next_index, acc) do
-    {instrs, _last_line} =
-      Enum.map_reduce(Enum.with_index(proto.instructions), nil, fn {ins, pc}, line ->
-        case ins do
-          {:source_line, ln, _file} ->
-            {%{pc: pc, line: ln, op: :source_line, args: [ln], pretty: "; line #{ln}"}, ln}
-
-          tuple when is_tuple(tuple) ->
-            [op | args] = Tuple.to_list(tuple)
-            {%{pc: pc, line: line, op: op, args: args, pretty: pretty_ins(op, args)}, line}
-
-          atom when is_atom(atom) ->
-            {%{pc: pc, line: line, op: atom, args: [], pretty: Atom.to_string(atom)}, line}
-        end
-      end)
+    {rows, _pc, _line} = list_rows(proto.instructions, proto.goto_targets, 0, nil, {[], 0, nil})
 
     block = %{
       index: next_index,
@@ -506,7 +497,7 @@ defmodule Website.LuaSandbox do
       upvalue_count: length(proto.upvalue_descriptors),
       source: proto.source,
       lines: proto.lines,
-      instructions: instrs,
+      instructions: Enum.reverse(rows),
       omitted: 0
     }
 
@@ -520,95 +511,72 @@ defmodule Website.LuaSandbox do
     end)
   end
 
-  defp pretty_ins(op, args), do: "#{op} #{format_op_args(op, args)}"
+  # Adds `instructions` to `{rows, next_pc, current_line}`, with `rows` newest
+  # first. `section` names the block these instructions make up, if any.
+  defp list_rows(instructions, goto_targets, depth, section, acc) do
+    instructions
+    |> Enum.reduce({acc, section}, fn instruction, {{rows, pc, line}, section} ->
+      {op, args, blocks} = split_instruction(instruction, goto_targets)
+      line = if op == :source_line, do: hd(args), else: line
+      row = %{pc: pc, line: line, op: op, args: args, depth: depth, section: section}
+      acc = {[row | rows], pc + 1, line}
 
-  # All-register triadic arithmetic and comparison ops
-  defp format_op_args(op, [a, b, c])
-       when op in [
-              :add,
-              :subtract,
-              :multiply,
-              :divide,
-              :floor_divide,
-              :modulo,
-              :power,
-              :concatenate,
-              :bitwise_and,
-              :bitwise_or,
-              :bitwise_xor,
-              :shift_left,
-              :shift_right,
-              :equal,
-              :less_than,
-              :less_equal
-            ],
-       do: "r#{a}, r#{b}, r#{c}"
+      {list_blocks(op, blocks, goto_targets, depth + 1, acc), nil}
+    end)
+    |> elem(0)
+  end
 
-  defp format_op_args(op, [a, b])
-       when op in [:negate, :not, :length, :bitwise_not, :move],
-       do: "r#{a}, r#{b}"
+  defp list_blocks(op, blocks, goto_targets, depth, {_rows, _pc, owner_line} = acc) do
+    {rows, pc, _line} =
+      Enum.reduce(blocks, acc, fn {section, instructions}, {rows, pc, line} ->
+        # An `until` condition runs straight after the loop body, so it keeps
+        # the body's last line. Any other block starts on its owner's line.
+        line = if op == :repeat_loop, do: line, else: owner_line
+        list_rows(instructions, goto_targets, depth, section, {rows, pc, line})
+      end)
 
-  defp format_op_args(:load_constant, [d, val]), do: "r#{d}, #{format_lit(val)}"
-  defp format_op_args(:load_nil, [d, count]), do: "r#{d}, #{count}"
-  defp format_op_args(:load_boolean, [d, v]), do: "r#{d}, #{v}"
-  defp format_op_args(:load_env, [d]), do: "r#{d}"
-  defp format_op_args(:get_upvalue, [d, idx]), do: "r#{d}, up[#{idx}]"
-  defp format_op_args(:set_upvalue, [idx, s]), do: "up[#{idx}], r#{s}"
-  defp format_op_args(:get_open_upvalue, [d, r]), do: "r#{d}, r#{r}"
-  defp format_op_args(:set_open_upvalue, [r, s]), do: "r#{r}, r#{s}"
-  defp format_op_args(:get_global, [d, name]), do: ~s|r#{d}, _G["#{name}"]|
-  defp format_op_args(:set_global, [name, s]), do: ~s|_G["#{name}"], r#{s}|
-  defp format_op_args(:new_table, [d, a, h]), do: "r#{d}, array=#{a}, hash=#{h}"
-  defp format_op_args(:get_table, [d, t, k | _]), do: "r#{d}, r#{t}[#{pretty_arg(k)}]"
-  defp format_op_args(:set_table, [t, k, v | _]), do: "r#{t}[#{pretty_arg(k)}], r#{v}"
-  defp format_op_args(:get_field, [d, t, name | _]), do: ~s|r#{d}, r#{t}.#{name}|
-  defp format_op_args(:set_field, [t, name, v | _]), do: ~s|r#{t}.#{name}, r#{v}|
+    {rows, pc, owner_line}
+  end
 
-  # Peephole fusions: the `_k` family's right operand is an inline literal,
-  # and the upvalue-field pair indexes the upvalue table rather than a
-  # register.
-  defp format_op_args(op, [d, a, k | _])
-       when op in [:add_k, :subtract_k, :multiply_k, :equal_k, :less_than_k, :less_equal_k],
-       do: "r#{d}, r#{a}, #{format_lit(k)}"
+  # Splits an instruction into its name, its plain operands and the labelled
+  # blocks of instructions it holds.
+  defp split_instruction({:test, reg, then_body, else_body}, _),
+    do: {:test, [reg], [{"then", then_body}, {"else", else_body}]}
 
-  defp format_op_args(:get_field_upvalue, [d, idx, name | _]), do: ~s|r#{d}, up[#{idx}].#{name}|
-  defp format_op_args(:set_field_upvalue, [idx, name, v | _]), do: ~s|up[#{idx}].#{name}, r#{v}|
+  defp split_instruction({:test_and, dest, source, rest}, _),
+    do: {:test_and, [dest, source], [{"if truthy", rest}]}
 
-  defp format_op_args(:set_list, [t, s, c, o]),
-    do: "r#{t}, start=#{s}, count=#{count(c)}, off=#{o}"
+  defp split_instruction({:test_or, dest, source, rest}, _),
+    do: {:test_or, [dest, source], [{"if falsy", rest}]}
 
-  defp format_op_args(:call, [b, ac, rc | _]),
-    do: "r#{b}, args=#{count(ac)}, results=#{count(rc)}"
+  defp split_instruction({:while_loop, condition, reg, body}, _),
+    do: {:while_loop, [reg], [{"condition", condition}, {"body", body}]}
 
-  defp format_op_args(:tail_call, [b, ac | _]), do: "r#{b}, args=#{count(ac)}"
-  defp format_op_args(:return, [b, c]), do: "r#{b}, count=#{count(c)}"
-  defp format_op_args(:return_vararg, _), do: "(varargs)"
-  defp format_op_args(:vararg, [b, c]), do: "r#{b}, count=#{count(c)}"
-  defp format_op_args(:self, [b, o, name | _]), do: "r#{b}, r#{o}, .#{name}"
-  defp format_op_args(:closure, [d, idx]), do: "r#{d}, proto[#{idx}]"
-  defp format_op_args(:test, [r | _]), do: "r#{r}"
-  defp format_op_args(:test_true, [r | _]), do: "r#{r}"
-  defp format_op_args(:test_and, [d, s | _]), do: "r#{d}, r#{s}"
-  defp format_op_args(:test_or, [d, s | _]), do: "r#{d}, r#{s}"
-  defp format_op_args(:numeric_for, [b | _]), do: "r#{b}"
-  defp format_op_args(:generic_for, [b, vc | _]), do: "r#{b}, vars=#{vc}"
-  defp format_op_args(:scope, [n | _]), do: "registers=#{n}"
-  defp format_op_args(:source_line, [ln]), do: "line #{ln}"
-  defp format_op_args(_op, args), do: args |> Enum.map(&pretty_arg/1) |> Enum.join(", ")
+  defp split_instruction({:repeat_loop, body, condition, reg}, _),
+    do: {:repeat_loop, [reg], [{"body", body}, {"until", condition}]}
 
-  defp pretty_arg({:constant, val}), do: format_lit(val)
-  defp pretty_arg({:global, name}), do: ~s|<#{name}>|
-  defp pretty_arg(atom) when is_atom(atom), do: inspect(atom)
-  defp pretty_arg(n) when is_integer(n), do: Integer.to_string(n)
-  defp pretty_arg(other), do: inspect(other, limit: 25)
+  defp split_instruction({:numeric_for, base, var, body}, _),
+    do: {:numeric_for, [base, var], [{"body", body}]}
 
-  defp format_lit(val) when is_binary(val), do: inspect(val)
-  defp format_lit(val), do: inspect(val, limit: 20)
+  defp split_instruction({:generic_for, base, vars, body}, _),
+    do: {:generic_for, [base, vars], [{"body", body}]}
 
-  defp count({:multi, n}), do: "multi(#{n})"
-  defp count(:varargs), do: "..."
-  defp count(n) when is_integer(n), do: Integer.to_string(n)
-  defp count(other), do: inspect(other)
+  defp split_instruction({:source_line, line, _file}, _), do: {:source_line, [line], []}
+  defp split_instruction({:label, name, _level, _path}, _), do: {:label, [name], []}
+
+  # A resolved `goto` carries only an id; the direction of the jump is on the
+  # prototype.
+  defp split_instruction({:goto, id}, goto_targets) do
+    {_depth, _level, _target, direction} = Map.fetch!(goto_targets, id)
+    {:goto, [direction], []}
+  end
+
+  defp split_instruction(instruction, _) when is_tuple(instruction) do
+    [op | args] = Tuple.to_list(instruction)
+    {op, args, []}
+  end
+
+  defp split_instruction(op, _) when is_atom(op), do: {op, [], []}
 
   @doc """
   Returns the Lua snippets that are rendered on the marketing home page
@@ -644,11 +612,7 @@ defmodule Website.LuaSandbox do
         category: "Language",
         title: "Hello, Lua",
         blurb: "Your first Lua program on the BEAM.",
-        source: ~s|print("Hello, Lua on the BEAM!")\nreturn 42\n|,
-        chunk: ~LUA"""
-        print("Hello, Lua on the BEAM!")
-        return 42
-        """c
+        source: ~s|print("Hello, Lua on the BEAM!")\nreturn 42\n|
       },
       %{
         id: "fib",
@@ -666,19 +630,7 @@ defmodule Website.LuaSandbox do
         end
 
         return fib(15)
-        """,
-        chunk: ~LUA"""
-        local function fib(n)
-          if n < 2 then return n end
-          return fib(n - 1) + fib(n - 2)
-        end
-
-        for i = 0, 10 do
-          print(i, fib(i))
-        end
-
-        return fib(15)
-        """c
+        """
       },
       %{
         id: "tables",
@@ -699,22 +651,7 @@ defmodule Website.LuaSandbox do
         end
 
         return #people
-        """,
-        chunk: ~LUA"""
-        local people = {
-          { name = "Joe Armstrong",  role = "co-creator of Erlang" },
-          { name = "Robert Virding", role = "co-creator of Erlang" },
-          { name = "Mike Williams",  role = "co-creator of Erlang" },
-          { name = "José Valim",     role = "creator of Elixir" },
-          { name = "Chris McCord",   role = "creator of Phoenix" },
-        }
-
-        for i, p in ipairs(people) do
-          print(i, p.name, "->", p.role)
-        end
-
-        return #people
-        """c
+        """
       },
       %{
         id: "closures",
@@ -733,20 +670,7 @@ defmodule Website.LuaSandbox do
         local c = make_counter(10)
         print(c(), c(), c())
         return c()
-        """,
-        chunk: ~LUA"""
-        local function make_counter(start)
-          local n = start or 0
-          return function()
-            n = n + 1
-            return n
-          end
-        end
-
-        local c = make_counter(10)
-        print(c(), c(), c())
-        return c()
-        """c
+        """
       },
       %{
         id: "patterns",
@@ -762,17 +686,7 @@ defmodule Website.LuaSandbox do
         return (string.gsub(s, "(%a+)", function(w)
           return w:upper()
         end))
-        """,
-        chunk: ~LUA"""
-        local s = "the quick brown fox"
-        for word in string.gmatch(s, "%a+") do
-          print(word, #word)
-        end
-
-        return (string.gsub(s, "(%a+)", function(w)
-          return w:upper()
-        end))
-        """c
+        """
       },
       %{
         id: "metatables",
@@ -797,26 +711,7 @@ defmodule Website.LuaSandbox do
         local b = vec(3, 4)
         print(tostring(a + b))
         return (a + b).x, (a + b).y
-        """,
-        chunk: ~LUA"""
-        local Vec = {}
-        Vec.__index = Vec
-        Vec.__add = function(a, b)
-          return setmetatable({ x = a.x + b.x, y = a.y + b.y }, Vec)
-        end
-        Vec.__tostring = function(v)
-          return string.format("(%g, %g)", v.x, v.y)
-        end
-
-        local function vec(x, y)
-          return setmetatable({ x = x, y = y }, Vec)
-        end
-
-        local a = vec(1, 2)
-        local b = vec(3, 4)
-        print(tostring(a + b))
-        return (a + b).x, (a + b).y
-        """c
+        """
       },
       %{
         id: "sandbox",
@@ -836,20 +731,7 @@ defmodule Website.LuaSandbox do
         print("io.open ok?", ok2)
 
         return ok, ok2
-        """,
-        chunk: ~LUA"""
-        -- The host process never had to defend itself.
-        local ok, err = pcall(function()
-          return os.execute("rm -rf /")
-        end)
-        print("os.execute ok?", ok)
-        print("err:", err)
-
-        local ok2 = pcall(io.open, "/etc/passwd", "r")
-        print("io.open ok?", ok2)
-
-        return ok, ok2
-        """c
+        """
       },
       %{
         id: "string-bomb",
@@ -873,22 +755,7 @@ defmodule Website.LuaSandbox do
         print("err:", err2)
 
         return ok, ok2
-        """,
-        chunk: ~LUA"""
-        local ok, err = pcall(string.rep, "x", 1e15)
-        print("string.rep ok?", ok)
-        print("err:", err)
-
-        local ok2, err2 = pcall(function()
-          local s = "x"
-          for _ = 1, 80 do s = s .. s end
-          return #s
-        end)
-        print("doubling ok?", ok2)
-        print("err:", err2)
-
-        return ok, ok2
-        """c
+        """
       },
       %{
         id: "memory-bomb",
@@ -904,14 +771,7 @@ defmodule Website.LuaSandbox do
           t[i] = { i, i, i }
         end
         return #t
-        """,
-        chunk: ~LUA"""
-        local t = {}
-        for i = 1, 1e9 do
-          t[i] = { i, i, i }
-        end
-        return #t
-        """c
+        """
       },
       %{
         id: "timeout",
@@ -927,14 +787,7 @@ defmodule Website.LuaSandbox do
           n = n + 1
         end
         return n
-        """,
-        chunk: ~LUA"""
-        local n = 0
-        while true do
-          n = n + 1
-        end
-        return n
-        """c
+        """
       },
       %{
         id: "output-flood",
@@ -952,13 +805,7 @@ defmodule Website.LuaSandbox do
           print("line " .. i)
         end
         return "done"
-        """,
-        chunk: ~LUA"""
-        for i = 1, 6000 do
-          print("line " .. i)
-        end
-        return "done"
-        """c
+        """
       },
       %{
         id: "error",
@@ -992,22 +839,7 @@ defmodule Website.LuaSandbox do
         print(greet(visitors[1]))
         print(greet(visitors[2]))
         print(greet(visitors[3]))  -- boom
-        """,
-        chunk: ~LUA"""
-        local function greet(person)
-          return "hi, " .. person.name
-        end
-
-        local visitors = {
-          { name = "Ada" },
-          { name = "Joe" },
-          nil,                   -- oops!
-        }
-
-        print(greet(visitors[1]))
-        print(greet(visitors[2]))
-        print(greet(visitors[3]))  -- boom
-        """c
+        """
       }
     ]
   end
@@ -1029,17 +861,19 @@ defmodule Website.LuaSandbox do
   end
 
   @doc """
-  Returns the pre-disassembled bytecode blocks for an example by id.
+  Returns the bytecode blocks for an example by id.
 
-  Examples carry a `~LUA"..."c` chunk compiled at module compile time,
-  so this is a cheap disassembly walk — no parsing. Returns `[]` for
-  unknown ids or examples that intentionally omit a chunk (e.g. the
+  Compiled from the example's `source`, the same text the editor shows, so
+  the listing's line numbers match the editor before and after a run.
+  Returns `[]` for unknown ids and for examples that do not compile (the
   compile-error showcase).
   """
   @spec example_blocks(String.t()) :: [map()]
   def example_blocks(id) when is_binary(id) do
-    case Enum.find(examples(), &(&1.id == id)) do
-      %{chunk: %Lua.Chunk{prototype: proto}} -> disassemble(proto)
+    with %{source: source} <- Enum.find(examples(), &(&1.id == id)),
+         {:ok, _chunk, blocks} <- compile(source) do
+      blocks
+    else
       _ -> []
     end
   end

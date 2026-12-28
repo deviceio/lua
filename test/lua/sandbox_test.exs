@@ -65,7 +65,7 @@ defmodule Lua.SandboxTest do
   end
 
   # A state without the record of what its sandbox is.
-  defp heap(lua), do: %{lua.state | sandbox: nil}
+  defp heap(lua), do: put_in(lua.state.cold.sandbox, nil)
 
   defp package?(lua), do: match?({:tref, _}, State.get_global(lua.state, "package"))
 
@@ -462,6 +462,20 @@ defmodule Lua.SandboxTest do
 
     test "for something that is not a sandbox" do
       assert_raise ArgumentError, ~r/must be a Lua.Sandbox/, fn -> Lua.new(sandbox: :trusted) end
+    end
+  end
+
+  describe ":exclude" do
+    test "puts the library's own function back, as allowing it does" do
+      assert heap(Lua.new(exclude: [[:os, :getenv]])) == heap(new(Sandbox.allow("os.getenv")))
+    end
+
+    test "leaves a path nothing is at without a stub" do
+      {[popen, stdin], _} =
+        Lua.eval!(Lua.new(exclude: [[:io, :popen], [:io, :write]]), "return io.popen, type(io.stdin)")
+
+      assert popen == nil
+      assert stdin == "function"
     end
   end
 

@@ -356,4 +356,89 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
       assert err =~ "pattern too complex"
     end
   end
+
+  # The matcher passes over the positions that can't start a match in one walk of
+  # the subject. The budget has to see each of them, as if it had been tried.
+  describe "positions where a match cannot start" do
+    for {code, tally} <- [
+          {"return string.find(s, 'a%d')", 63},
+          {"return string.find(s, '((%d+))')", 189},
+          {"return string.match(s, '[ab]+')", 63},
+          {"return string.find(s .. 'a1', 'a%d')", 125},
+          {"return #string.gsub(s, '%s+', '')", 126},
+          {"local n = 0 for w in string.gmatch(s, '%d') do n = n + 1 end return n", 64}
+        ] do
+      test "are charged: #{code}" do
+        lua = Lua.set!(budgeted(), [:s], String.duplicate("x", 1000))
+        {_, lua} = Lua.eval!(lua, unquote(code))
+        assert lua.state.instruction_count == unquote(tally)
+      end
+    end
+
+    # An anchored pattern has one position to try, so nothing after it is read.
+    # The call starts at the last of 64 positions, where a search that may move
+    # on looks for a stretch to pass over.
+    test "are not looked for by an anchored pattern" do
+      lua = Lua.set!(budgeted(), [:s], String.duplicate("x", 1000))
+      {[nil], lua} = Lua.eval!(lua, "return string.find(s, '^a%d', 64)")
+      assert lua.state.instruction_count == 1
+    end
+
+    test "do not keep a spent budget walking" do
+      lua = [max_instructions: 100] |> Lua.new() |> Lua.set!([:subject], String.duplicate("x", 10_000_000))
+      {:reductions, before} = Process.info(self(), :reductions)
+
+      assert_raise Lua.RuntimeException, ~r/instruction/, fn ->
+        Lua.eval!(lua, ~S|return string.find(subject, "a%d")|)
+      end
+
+      {:reductions, after_call} = Process.info(self(), :reductions)
+      assert after_call - before < 1_000_000
+    end
+  end
+
+  # A search tries 64 positions before it looks for a stretch to pass over, so a
+  # match right after that is the easiest to lose.
+  describe "matches at multiples of 64" do
+    # "a1" at byte offset 64, "a2" at 128, and 255 bytes in all, so the end of
+    # the subject is itself the last of 64 positions.
+    defp with_matches_at_64_and_128 do
+      x = &String.duplicate("x", &1)
+      Lua.set!(budgeted(), [:s], x.(64) <> "a1" <> x.(62) <> "a2" <> x.(125))
+    end
+
+    for {code, values, tally} <- [
+          {"return string.find(s, 'a%d')", [65, 66], 5},
+          {"return string.find(s, 'a%d', 66)", [129, 130], 5},
+          {"return string.find(s, 'a%d', 100)", [129, 130], 3},
+          {"return string.find(s, 'a%d', 63)", [65, 66], 1},
+          {"local t = {} for w in string.gmatch(s, 'a%d') do t[#t + 1] = w end return table.concat(t, ' ')", ["a1 a2"],
+           20}
+        ] do
+      test "are found and charged: #{code}" do
+        {values, lua} = Lua.eval!(with_matches_at_64_and_128(), unquote(code))
+        assert values == unquote(values)
+        assert lua.state.instruction_count == unquote(tally)
+      end
+    end
+
+    # The tally counts matcher steps in sixteens, so one step too many or too
+    # few shows only next to a multiple of 16. Each longer replacement adds one
+    # step, which puts such a boundary between the first two calls.
+    test "are replaced and charged by gsub" do
+      tallies =
+        for extra <- 0..15 do
+          code = """
+          local out, n = string.gsub(s, 'a%d', {a1 = string.rep('y', ...), a2 = ''})
+          return #out, n
+          """
+
+          {values, lua} = Lua.eval!(with_matches_at_64_and_128(), String.replace(code, "...", "#{extra}"))
+          assert values == [251 + extra, 2]
+          lua.state.instruction_count
+        end
+
+      assert tallies == [32 | List.duplicate(33, 15)]
+    end
+  end
 end

@@ -454,7 +454,26 @@ defmodule Lua do
   purged.
   """
   @spec new(keyword()) :: t()
-  def new(opts \\ []) do
+  def new(opts \\ [])
+
+  # A VM made with no options is the same value every time, so it is built once
+  # and the options are not read again.
+  def new([]), do: Bootstrap.fetch({__MODULE__, :new_lua}, fn -> build([]) end)
+
+  # With one sandbox option every limit is at its default, so there is nothing
+  # to validate. The templates carry them all but the nesting limit.
+  def new(sandboxed: sandboxed), do: sandboxed |> template([]) |> limit_nesting()
+  def new(exclude: exclude), do: @default_sandbox |> template(exclude) |> limit_nesting()
+
+  def new(opts), do: build(opts)
+
+  defp limit_nesting(%{state: %{cold: cold} = state} = lua) do
+    %{lua | state: %{state | cold: %{cold | max_nesting_depth: default_max_nesting_depth()}}}
+  end
+
+  defp default_max_nesting_depth, do: 200
+
+  defp build(opts) do
     given = opts
 
     opts =
@@ -465,7 +484,7 @@ defmodule Lua do
         debug: false,
         max_call_depth: :infinity,
         max_string_bytes: Limits.max_string_bytes(),
-        max_nesting_depth: 200,
+        max_nesting_depth: default_max_nesting_depth(),
         max_source_bytes: :infinity,
         max_instructions: :infinity,
         max_table_elements: Limits.max_element_count(),
@@ -506,13 +525,17 @@ defmodule Lua do
       lua.state
       | max_call_depth: max_call_depth,
         max_string_bytes: max_string_bytes,
-        max_nesting_depth: max_nesting_depth,
-        max_source_bytes: max_source_bytes,
         max_instructions: max_instructions,
-        max_table_elements: max_table_elements,
-        max_decode_nodes: max_decode_nodes,
-        max_shared_function_words: max_shared_function_words,
-        max_function_terms: max_function_terms,
+        cold:
+          with_limits(
+            lua.state.cold,
+            max_nesting_depth,
+            max_source_bytes,
+            max_table_elements,
+            max_decode_nodes,
+            max_shared_function_words,
+            max_function_terms
+          ),
         gc_at: if(gc_auto?, do: 0, else: lua.state.gc_at),
         gc: %{
           lua.state.gc
@@ -525,16 +548,83 @@ defmodule Lua do
     %{lua | debug: debug, gc_auto?: gc_auto?, state: if(gc_auto?, do: GC.start_pacing(state), else: state)}
   end
 
+  # The template's own map when the limits are its own, so that nothing is copied.
+  defp with_limits(
+         %{
+           max_nesting_depth: max_nesting_depth,
+           max_source_bytes: max_source_bytes,
+           max_table_elements: max_table_elements,
+           max_decode_nodes: max_decode_nodes,
+           max_shared_function_words: max_shared_function_words,
+           max_function_terms: max_function_terms
+         } = cold,
+         max_nesting_depth,
+         max_source_bytes,
+         max_table_elements,
+         max_decode_nodes,
+         max_shared_function_words,
+         max_function_terms
+       ), do: cold
+
+  defp with_limits(
+         cold,
+         max_nesting_depth,
+         max_source_bytes,
+         max_table_elements,
+         max_decode_nodes,
+         max_shared_function_words,
+         max_function_terms
+       ),
+       do: %{
+         cold
+         | max_nesting_depth: max_nesting_depth,
+           max_source_bytes: max_source_bytes,
+           max_table_elements: max_table_elements,
+           max_decode_nodes: max_decode_nodes,
+           max_shared_function_words: max_shared_function_words,
+           max_function_terms: max_function_terms
+       }
+
   # A freshly built VM is a pure function of the sandbox options — the limits
   # and `:debug` are patched onto the finished struct above, and every later
-  # mutation is copy-on-write — so the two shapes that dominate real use are
-  # memoized rather than rebuilt. Installing the standard library was four
+  # mutation is copy-on-write — so three shapes are memoized rather than
+  # rebuilt: the finished VM of `Lua.new/0`, the fully sandboxed template and
+  # the install before any sandboxing. Installing the standard library was four
   # fifths of what `new/1` cost, and it produces the same value every time.
   #
-  # The default arguments hit the fully-sandboxed template. Anything else pays
-  # only for its own sandbox pass, over the shared pre-sandbox install.
+  # The default sandbox options hit the fully sandboxed template, and `:exclude`
+  # starts from it. Anything else pays only for its own sandbox pass, over the
+  # install before sandboxing.
   defp template(@default_sandbox, []) do
     Bootstrap.fetch({__MODULE__, :default_lua}, fn -> sandbox_all(@default_sandbox, []) end)
+  end
+
+  # The default list with some paths left out, which is what `:exclude` asks for.
+  # The default template already has every stub, so put back the library's own
+  # value at each excluded path and do not build the others again. A path the
+  # library has nothing at, such as `io.popen`, has no value to put back.
+  defp template(@default_sandbox, exclude) do
+    base = base_state()
+
+    restored =
+      for path <- @default_sandbox, path in exclude do
+        keys = Enum.map(path, &to_lua_key/1)
+        {path, keys, find_global(base, keys)}
+      end
+
+    if Enum.any?(restored, fn {_path, _keys, value} -> is_nil(value) end) do
+      sandbox_all(@default_sandbox, exclude)
+    else
+      lua = template(@default_sandbox, [])
+      {started_as, blocked} = lua.state.cold.sandbox
+
+      {lua, blocked} =
+        Enum.reduce(restored, {lua, blocked}, fn {path, keys, value}, {lua, blocked} ->
+          {put_global(lua, keys, value), List.delete(blocked, path)}
+        end)
+
+      %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, blocked}}}}
+    end
   end
 
   defp template(sandboxed, exclude), do: sandbox_all(sandboxed, exclude)
@@ -564,7 +654,7 @@ defmodule Lua do
         true -> apply_changes(template(@default_sandbox, []), Sandbox.changes(default, sandbox))
       end
 
-    lua = %{lua | state: %{lua.state | sandbox: {sandbox, []}}}
+    lua = %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {sandbox, []}}}}
 
     case sandbox.require_paths do
       [] -> lua
@@ -594,6 +684,15 @@ defmodule Lua do
   defp get_global(state, [library, name]) do
     {:tref, _id} = table = State.get_global(state, library)
     Map.get(State.get_table(state, table).data, name)
+  end
+
+  defp find_global(state, [name]), do: State.get_global(state, name)
+
+  defp find_global(state, [library, name]) do
+    case State.get_global(state, library) do
+      {:tref, _id} = table -> Map.get(State.get_table(state, table).data, name)
+      nil -> nil
+    end
   end
 
   defp put_global(lua, [name], value), do: %{lua | state: State.set_global(lua.state, name, value)}
@@ -730,8 +829,8 @@ defmodule Lua do
       end)
 
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
-    {started_as, paths} = lua.state.sandbox
-    %{lua | state: %{lua.state | sandbox: {started_as, [path | paths]}}}
+    {started_as, paths} = lua.state.cold.sandbox
+    %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, [path | paths]}}}}
   end
 
   @doc """
@@ -781,7 +880,7 @@ defmodule Lua do
     # The copy scripts read. It raises when `package` is sandboxed.
     lua = set!(lua, ["package", "path"], paths)
 
-    %{lua | state: %{lua.state | module_paths: paths}}
+    %{lua | state: %{lua.state | cold: %{lua.state.cold | module_paths: paths}}}
   end
 
   @doc """
@@ -1022,11 +1121,11 @@ defmodule Lua do
   def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
-    with {:error, msg} <- Limits.check_source_size(byte_size(script), state.max_source_bytes) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(script), state.cold.max_source_bytes) do
       raise Lua.CompilerException, msg
     end
 
-    case Lua.Parser.parse_structured(script, max_nesting_depth: state.max_nesting_depth) do
+    case Lua.Parser.parse_structured(script, max_nesting_depth: state.cold.max_nesting_depth) do
       {:ok, ast} ->
         case Lua.Compiler.compile(ast, source: opts[:source]) do
           {:ok, proto} ->
@@ -1069,11 +1168,12 @@ defmodule Lua do
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
-  def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{prototype: proto}, opts) do
+  def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
     # `:source` is accepted for symmetry with the string clause but ignored: a
     # chunk was already compiled with its source name baked into the prototype,
     # and that name wins. Pass `:source` at `load_chunk!/2`/compile time to set it.
     opts = Keyword.validate!(opts, decode: true, source: nil)
+    proto = current_prototype(chunk)
 
     {:ok, results, new_state} = Lua.VM.execute(proto, state)
 
@@ -1105,6 +1205,9 @@ defmodule Lua do
     e ->
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
+
+  defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
+  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
@@ -1226,11 +1329,11 @@ defmodule Lua do
   """
   @spec load_chunk!(t(), String.t() | Lua.Chunk.t()) :: {Lua.Chunk.t(), t()}
   def load_chunk!(%__MODULE__{} = lua, code) when is_binary(code) do
-    with {:error, msg} <- Limits.check_source_size(byte_size(code), lua.state.max_source_bytes) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(code), lua.state.cold.max_source_bytes) do
       raise Lua.CompilerException, msg
     end
 
-    case parse_chunk(code, max_nesting_depth: lua.state.max_nesting_depth) do
+    case parse_chunk(code, max_nesting_depth: lua.state.cold.max_nesting_depth) do
       {:ok, chunk} -> {chunk, lua}
       {:error, %Lua.CompilerException{} = exception} -> raise exception
     end
@@ -2087,10 +2190,12 @@ defmodule Lua do
         collection. Older garbage waits for a major collection.
       * `:major` - traces and frees the whole heap.
 
-        iex> lua = Lua.new()
-        iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
-        iex> lua = Lua.gc(lua, mode: :major)
-        iex> {[42], _} = Lua.eval!(lua, "return 42")
+  ```elixir
+  iex> lua = Lua.new()
+  iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
+  iex> lua = Lua.gc(lua, mode: :major)
+  iex> {[42], _} = Lua.eval!(lua, "return 42")
+  ```
 
   ## Telemetry
 
@@ -2315,7 +2420,7 @@ defmodule Lua do
          callback_mark = make_ref()
 
          lua = %{
-           wrap(%{state | callback_mark: callback_mark})
+           wrap(%{state | cold: %{state.cold | callback_mark: callback_mark}})
            | measured: FunctionSize.hint(func, size),
              floor: state.next_id
          }
@@ -2331,10 +2436,10 @@ defmodule Lua do
                # Built directly on the common path: an extra tuple here shows in
                # a loop of calls.
                if Util.list_encoded?(value) do
-                 {value, %{lua.state | callback_mark: state.callback_mark}}
+                 {value, %{lua.state | cold: %{lua.state.cold | callback_mark: state.cold.callback_mark}}}
                else
                  {value, returned} = encode_returns(value, lua.state, lua.measured, function_name, scope)
-                 {value, %{returned | callback_mark: state.callback_mark}}
+                 {value, %{returned | cold: %{returned.cold | callback_mark: state.cold.callback_mark}}}
                end
 
              value ->
@@ -2359,7 +2464,7 @@ defmodule Lua do
   # that gives up cannot tell how much it shares, and is let through.
   defp measure_callback!(
          _func,
-         %State{max_shared_function_words: :infinity, max_function_terms: :infinity} = state,
+         %State{cold: %{max_shared_function_words: :infinity, max_function_terms: :infinity}} = state,
          _hint,
          _function_name,
          _scope
@@ -2368,11 +2473,11 @@ defmodule Lua do
   end
 
   defp measure_callback!(func, %State{running: running} = state, hint, function_name, scope) do
-    {result, walked} = FunctionSize.measure(func, state.max_function_terms, hint, max_walk(state))
+    {result, walked} = FunctionSize.measure(func, state.cold.max_function_terms, hint, max_walk(state))
     state = if running, do: Limits.charge!(state, walked), else: state
 
     cond do
-      result != :too_large and FunctionSize.excess(result) <= state.max_shared_function_words ->
+      result != :too_large and FunctionSize.excess(result) <= state.cold.max_shared_function_words ->
         {result, state}
 
       result == :too_large and not running ->
@@ -2392,12 +2497,12 @@ defmodule Lua do
 
   defp max_walk(_state), do: :infinity
 
-  defp too_shared_message(%State{max_shared_function_words: limit}) do
+  defp too_shared_message(%State{cold: %{max_shared_function_words: limit}}) do
     "the function captures other functions too many times over: " <>
       "what it captures more than once would pass :max_shared_function_words (#{limit})"
   end
 
-  defp too_large_message(%State{max_function_terms: limit}) do
+  defp too_large_message(%State{cold: %{max_function_terms: limit}}) do
     "the function captures more than :max_function_terms (#{limit}) terms"
   end
 
@@ -2432,10 +2537,10 @@ defmodule Lua do
   # measuring, marking the state if there is a function. If there is one,
   # everything else has now encoded, and a second pass measures it.
   defp encode_measured(values, state, fun_wrapper) do
-    marker = fn _fun, state -> {nil, %{state | callback_mark: :function_returned}} end
+    marker = fn _fun, state -> {nil, %{state | cold: %{state.cold | callback_mark: :function_returned}}} end
 
     case encode_values(values, state, marker) do
-      {_values, %{callback_mark: :function_returned}} -> encode_values(values, state, fun_wrapper)
+      {_values, %{cold: %{callback_mark: :function_returned}}} -> encode_values(values, state, fun_wrapper)
       encoded -> encoded
     end
   end

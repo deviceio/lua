@@ -405,7 +405,7 @@ defmodule Lua.Compiler.BytecodeTest do
       assert Enum.count(tags, &(&1 == Bytecode.op_call_one())) == 1
     end
 
-    test "the specialised tuples keep the name hint and the line" do
+    test "the specialised tuples keep the call's stack entry and the line" do
       proto =
         compile!("""
         function f(t)
@@ -416,7 +416,7 @@ defmodule Lua.Compiler.BytecodeTest do
 
       [f] = proto.prototypes
 
-      assert [{tag, _base, {:field, "method", {:local, "t"}}, 2}] =
+      assert [{tag, _base, {_source, 0, {:field, "method", {:local, "t"}}}, 2}] =
                f.bytecode |> Tuple.to_list() |> Enum.filter(&(:erlang.element(1, &1) == Bytecode.op_call_one_1()))
 
       assert tag == Bytecode.op_call_one_1()
@@ -442,10 +442,10 @@ defmodule Lua.Compiler.BytecodeTest do
       assert length(self_calls) == 3
       assert Enum.all?(self_calls, &(tuple_size(&1) == 6))
 
-      # {tag, base, arg_count, result_count, name_hint, line}: the discarded
+      # {tag, base, arg_count, result_count, call_info, line}: the discarded
       # call, the one-result call, and the operand call.
       assert Enum.map(self_calls, &:erlang.element(4, &1)) == [0, 1, 1]
-      assert Enum.all?(self_calls, &(:erlang.element(5, &1) == {:upvalue, "f"}))
+      assert Enum.all?(self_calls, &match?({_source, 0, {:upvalue, "f"}}, :erlang.element(5, &1)))
       assert Enum.all?(self_calls, &(:erlang.element(6, &1) > 0))
     end
   end

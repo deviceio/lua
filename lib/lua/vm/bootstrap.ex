@@ -50,7 +50,7 @@ defmodule Lua.VM.Bootstrap do
   # has to erase. Fixed at compile time on purpose: the store stays a known,
   # bounded size, and `reset/0` needs no bookkeeping that a concurrent cold
   # start could lose.
-  @memoized_keys [{Lua, :default_lua}, {Lua, :base_state}]
+  @memoized_keys [{Lua, :new_lua}, {Lua, :default_lua}, {Lua, :base_state}]
 
   # Earlier builds tracked the keys here at runtime. Erased by `reset/0` so a
   # release upgraded from one of those builds does not keep the entry forever.

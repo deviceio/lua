@@ -188,6 +188,37 @@ defmodule Lua.VM.ValueTest do
     end
   end
 
+  describe "encode/2 table keys" do
+    test "binary and number keys are stored as they are, atoms as strings, booleans stay" do
+      {{:tref, id}, state} = Value.encode(%{"s" => 1, 2 => 3, 2.5 => 4, :a => 5, true => 6}, new_state())
+      table = Map.fetch!(state.tables, id)
+
+      assert Table.get(table, "s") == 1
+      assert Table.get(table, 2) == 3
+      assert Table.get(table, 2.5) == 4
+      assert Table.get(table, "a") == 5
+      assert Table.get(table, true) == 6
+    end
+
+    test "a struct key is refused" do
+      assert_raise Lua.RuntimeException, ~r/as a table key/, fn ->
+        Value.encode(%{URI.parse("http://a.test") => 1}, new_state())
+      end
+    end
+  end
+
+  describe "decode/2 entry order" do
+    test "a decoded table lists its entries in the order Enum walks them, at any size" do
+      for size <- [1, 32, 33, 500] do
+        map = Map.new(1..size, fn i -> {"key#{i}", i} end)
+        {ref, state} = Value.encode(map, new_state())
+        {:tref, id} = ref
+
+        assert Value.decode(ref, state) == Enum.map(Table.to_map(Map.fetch!(state.tables, id)), & &1)
+      end
+    end
+  end
+
   describe "encode_list/2" do
     test "encodes a list of values threading state" do
       {encoded, state} = Value.encode_list([1, "hello", %{a: 1}], new_state())

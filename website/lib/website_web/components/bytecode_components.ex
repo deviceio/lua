@@ -47,8 +47,14 @@ defmodule DemoWeb.BytecodeComponents do
         <dd>a nested function definition inside this one</dd>
         <dt><code>"foo"</code>, <code>42</code></dt>
         <dd>a constant literal baked into the bytecode</dd>
-        <dt><code>multi(n)</code></dt>
-        <dd>multiple return values (n of them)</dd>
+        <dt><code>all</code>, <code>2 + all</code></dt>
+        <dd>
+          every value, after 2 fixed ones in the second case; the number is only known at run time
+        </dd>
+        <dt><code>returned to caller</code></dt>
+        <dd>
+          a <code>return f()</code> call: its results go straight to whoever called this function
+        </dd>
         <dt><code>...</code></dt>
         <dd>varargs — the rest of the arguments</dd>
       </dl>
@@ -182,7 +188,7 @@ defmodule DemoWeb.BytecodeComponents do
                   <tr class="text-[10px] uppercase tracking-wider text-base-content/55">
                     <th
                       class="px-3 py-1.5 font-semibold text-right w-12 border-b border-base-300/50"
-                      data-tip="**PC** — program counter. The index of this instruction in the function's bytecode, starting at `000`. The VM executes them top to bottom unless an instruction jumps."
+                      data-tip="**PC** — the position of this instruction in the function's listing, starting at `000`. Instructions inside a loop or branch are indented under it and numbered in the order listed."
                     >
                       PC
                     </th>
@@ -203,7 +209,19 @@ defmodule DemoWeb.BytecodeComponents do
               <% end %>
               <tbody>
                 <%= for ins <- block.instructions do %>
-                  <tr class={row_classes(ins, @cross_highlight?)} data-line={ins.line}>
+                  <tr :if={ins.section} class="text-[10px] uppercase tracking-wider">
+                    <td colspan="2"></td>
+                    <td class="px-3 pt-1 text-base-content/45">
+                      <div class="border-l-2 border-warning/40 pl-2" style={indent(ins.depth)}>
+                        {ins.section}
+                      </div>
+                    </td>
+                  </tr>
+                  <tr
+                    class={row_classes(ins, @cross_highlight?)}
+                    data-line={ins.line}
+                    data-depth={ins.depth}
+                  >
                     <td class="px-3 py-1 text-base-content/40 select-none text-right w-12 align-top">
                       {pad_pc(ins.pc)}
                     </td>
@@ -213,10 +231,15 @@ defmodule DemoWeb.BytecodeComponents do
                       <% end %>
                     </td>
                     <td class="px-3 py-1 align-top">
-                      <.opcode_link op={ins.op} />
-                      <span class="text-base-content/80" data-tip-html="#args-glossary">
-                        {" "}{Bytecode.format_args(ins.op, ins.args)}
-                      </span>
+                      <div
+                        class={ins.depth > 0 && "border-l-2 border-warning/40 pl-2"}
+                        style={indent(ins.depth)}
+                      >
+                        <.opcode_link op={ins.op} />
+                        <span class="text-base-content/80" data-tip-html="#args-glossary">
+                          {" "}{Bytecode.format_args(ins.op, ins.args)}
+                        </span>
+                      </div>
                     </td>
                   </tr>
                 <% end %>
@@ -252,6 +275,10 @@ defmodule DemoWeb.BytecodeComponents do
     </a>
     """
   end
+
+  # Capped so deeply nested code still has room for its operands.
+  defp indent(0), do: nil
+  defp indent(depth), do: "margin-left: #{min(depth - 1, 8)}rem"
 
   defp pad_pc(n), do: n |> Integer.to_string() |> String.pad_leading(3, "0")
 

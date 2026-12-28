@@ -103,10 +103,10 @@ defmodule Lua.VM.ProtectedCall do
   # still there under the same id. Any other one is from another `Lua.new/1`, a
   # kept state or an earlier call: it is left alone, and a reference it raised
   # means nothing here, or names some other object.
-  def leave_callback(exception, mark, %State{callback_mark: outer}) do
+  def leave_callback(exception, mark, %State{cold: %{callback_mark: outer}}) do
     case raised_after(exception, mark, @original_depth) do
       nil -> disown(exception)
-      raised -> put_raised(exception, %{raised | callback_mark: outer})
+      raised -> put_raised(exception, %{raised | cold: %{raised.cold | callback_mark: outer}})
     end
   end
 
@@ -117,12 +117,12 @@ defmodule Lua.VM.ProtectedCall do
 
   defp raised_after(exception, mark, depth) do
     case {raised_state(exception), exception} do
-      {%State{callback_mark: ^mark} = raised, _} ->
+      {%State{cold: %{callback_mark: ^mark}} = raised, _} ->
         raised
 
       {_, %{__lua_nested__: nested}} ->
         case nested.() do
-          %State{callback_mark: ^mark} = raised -> raised
+          %State{cold: %{callback_mark: ^mark}} = raised -> raised
           _ -> nil
         end
 

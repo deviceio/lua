@@ -51,7 +51,9 @@ defmodule Lua.VM.Executor do
   # per native function invocation — far less than per `:source_line`
   # opcode, which would fire ~5M times in a recursive workload like fib.
 
-  @position_key {__MODULE__, :position}
+  # An atom: the process dictionary hashes any other kind of key term by term, at
+  # each of the three or four operations that a native call makes.
+  @position_key Module.concat(__MODULE__, Position)
   @unset :__unset__
 
   @doc """
@@ -918,6 +920,8 @@ defmodule Lua.VM.Executor do
           body_done = {:cps_numeric_for, base, loop_var, body, rest, outer_cont}
           do_execute(body, regs, upvalues, proto, state, [body_done | loop_exit_cont], frames, line, instruction_count)
         else
+          # The last pass may have left a charge for the tick that did not come.
+          state = stamp_tally(state, instruction_count)
           do_execute(rest, regs, upvalues, proto, state, outer_cont, frames, line, instruction_count)
         end
 
@@ -3577,34 +3581,34 @@ defmodule Lua.VM.Executor do
   # the rate of `Lua.VM.Limits.charge_built!/3`. A result under 64 bytes is free.
   #
   # The charge is stamped into the struct at once, because an error or a
-  # metamethod before the next tick would otherwise forget it. Each branch ends
-  # in its own tail call: code shared after the `cond` would cost every
-  # concatenation a stack frame.
+  # metamethod before the next tick would otherwise forget it. The exception is
+  # `stamp_charge/4`. Each branch ends in its own tail call: code shared after
+  # the `cond` would cost every concatenation a stack frame.
   @compile {:inline, concat_strings: 12}
   defp concat_strings(dest, left, right, rest, regs, upvalues, proto, state, cont, frames, line, instruction_count) do
     size = byte_size(left) + byte_size(right)
+    # One match, so that the struct is searched once.
+    %{max_instructions: max, max_string_bytes: max_bytes, deadline: deadline, instruction_count: recorded} = state
 
     cond do
-      size < 64 or state.max_instructions == :infinity ->
-        regs = put_elem(regs, dest, concat_checked(left, right, state))
-        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+      size > max_bytes ->
+        raise RuntimeError, value: "resulting string too large", state: state
 
-      size <= state.max_string_bytes and state.deadline == :infinity and
-        state.instruction_count <= instruction_count and
-          instruction_count + div(size, 16) < state.max_instructions ->
-        instruction_count = instruction_count + div(size, 16)
-        state = %{state | instruction_count: instruction_count}
+      size < 64 or max == :infinity ->
         regs = put_elem(regs, dest, left <> right)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
-      size <= state.max_string_bytes ->
-        instruction_count = Limits.charge_built!(state, instruction_count, size)
-        state = stamp_tally(state, instruction_count)
+      deadline == :infinity and recorded <= instruction_count and instruction_count + div(size, 16) < max ->
+        instruction_count = instruction_count + div(size, 16)
+        state = stamp_charge(state, instruction_count, rest, cont)
         regs = put_elem(regs, dest, left <> right)
         do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
 
       true ->
-        raise RuntimeError, value: "resulting string too large", state: state
+        instruction_count = Limits.charge_built!(state, instruction_count, size)
+        state = stamp_tally(state, instruction_count)
+        regs = put_elem(regs, dest, left <> right)
+        do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
     end
   end
 
@@ -3625,6 +3629,17 @@ defmodule Lua.VM.Executor do
       value_type: value_type(value),
       state: state
   end
+
+  # A `..` that ends the body of a numeric `for`, followed at most by the move
+  # that stores its result, needs no stamp of its own: nothing before the next
+  # pass can fail or read the tally. That pass ticks, which writes the struct
+  # anyway, and leaving the loop stamps it. So `s = s .. x` in a loop rebuilds
+  # the struct once a pass, not twice.
+  @compile {:inline, stamp_charge: 4}
+  defp stamp_charge(state, _instruction_count, [], [{:cps_numeric_for, _, _, _, _, _} | _]), do: state
+  defp stamp_charge(state, _instruction_count, [{:move, _, _}], [{:cps_numeric_for, _, _, _, _, _} | _]), do: state
+
+  defp stamp_charge(state, instruction_count, _rest, _cont), do: %{state | instruction_count: instruction_count}
 
   # `..` builds a new binary on every step. A doubling loop (`s = s .. s`)
   # reaches sizes where a single concat allocates more than the heap limit

@@ -30,12 +30,13 @@ defmodule Lua.VM.Table do
   is a valid Lua 5.3 §6.1 border; `length/1` returns it directly. `:dirty`
   means "recompute": `length/1` falls back to the scan-based path.
 
-  The cache is only ever set to an integer the scan would itself return
-  (`arr_n` right after a full contiguous absorb). Every mutation that could
-  invalidate that — an in-border overwrite, a hole punched at or below the
-  cached border, a positive-integer hash insert/delete — flips it to
-  `:dirty`. Non-integer key writes never affect `#t` and leave it untouched,
-  protecting the executor's string-field fast path from churn.
+  The cache is only ever set to an integer the scan would itself return: the
+  first hole of the array region, less one. With an integer cached, the hash
+  doesn't hold `arr_n + 1`. An overwrite leaves the border where it is, a pop
+  lowers it by one, and a push raises it again. A positive-integer hash
+  insert/delete, and a write that joins two runs, flip it to `:dirty`.
+  Non-integer key writes never affect `#t` and leave it untouched, protecting
+  the executor's string-field fast path from churn.
 
   ## Dead-key tracking
 
@@ -174,39 +175,40 @@ defmodule Lua.VM.Table do
   # Array write. A contiguous append (key == arr_n + 1) extends the border;
   # an in-border overwrite is a plain :array.set; a write beyond the border
   # goes to the hash until a later contiguous fill could promote it.
+  #
+  # The append that a loop makes, `t[#t + 1] = v`: the slots below are known to
+  # be dense, and the hash doesn't hold the next key. Then nothing is left to
+  # absorb and the new border is known, so the struct is rebuilt once.
+  defp put_array(%__MODULE__{arr: arr, arr_n: n, border: n, data: data} = table, key, value)
+       when key == n + 1 and not is_map_key(data, key + 1) do
+    %{table | arr: :array.set(key - 1, value, ensure_arr(arr)), arr_n: key, border: key}
+  end
+
   defp put_array(%__MODULE__{arr: arr, arr_n: n} = table, key, value) when key == n + 1 do
     arr = :array.set(key - 1, value, ensure_arr(arr))
     # Pull any contiguous successors that were parked in the hash into arr.
     absorbed = absorb_from_hash(%{table | arr: arr, arr_n: key})
-    # Cache the new border, but only if slots 1..arr_n are actually dense.
-    # The append proves the top slot is filled; it says nothing about a hole
-    # punched lower down (delete keeps arr_n as the high-water mark, so a
-    # cleared slot stays a nil inside the region). The load-bearing invariant:
-    # a cached integer border always equals arr_n (it is only ever set here, to
-    # absorbed.arr_n, and arr_n only grows on this same arm). So an integer
-    # incoming border proves 1..arr_n was fully dense, the new top slot extends
-    # it, and the run stays dense — cache in O(1), the hot insert-loop path. A
-    # :dirty incoming border might hide a lower hole, so scan once to learn the
-    # true border; a clean run re-establishes the O(1) cache, a holey one stays
-    # :dirty.
-    case table.border do
-      b when is_integer(b) ->
-        %{absorbed | border: absorbed.arr_n}
 
-      :dirty ->
-        # array_border == arr_n means no hole inside 1..arr_n: a valid border.
-        if array_border(absorbed.arr, absorbed.arr_n) == absorbed.arr_n do
-          %{absorbed | border: absorbed.arr_n}
-        else
-          absorbed
-        end
+    case table.border do
+      # Slots 1..n were dense, and the new ones extend the run.
+      ^n -> %{absorbed | border: absorbed.arr_n}
+      # There is a hole further down, at the border, and it is still there.
+      b when is_integer(b) -> absorbed
+      # Look for the first hole once, and remember it.
+      :dirty -> %{absorbed | border: array_border(absorbed.arr, absorbed.arr_n)}
     end
   end
 
-  defp put_array(%__MODULE__{arr_n: n} = table, key, value) when key <= n do
-    # In-border overwrite. value is non-nil (put/3 routes nil to delete/2);
-    # filling a former hole could raise the reachable border, so recompute.
-    %{table | arr: :array.set(key - 1, value, table.arr), border: :dirty}
+  # In-border overwrite. value is non-nil (put/3 routes nil to delete/2), so
+  # only filling the hole just past the border can move it.
+  defp put_array(%__MODULE__{arr: arr, arr_n: n, border: border} = table, key, value) when key <= n do
+    arr = :array.set(key - 1, value, arr)
+
+    if border == key - 1 do
+      %{table | arr: arr, border: filled_border(arr, key, n)}
+    else
+      %{table | arr: arr}
+    end
   end
 
   defp put_array(%__MODULE__{} = table, key, value) do
@@ -215,6 +217,11 @@ defmodule Lua.VM.Table do
     # promoted into the sequence and extend #t.
     insert_hash(table, key, value)
   end
+
+  # The border after slot `key`, just past the old one, got a value. A push after
+  # a pop is the common case: nothing follows. If something does, look later.
+  defp filled_border(_arr, n, n), do: n
+  defp filled_border(arr, key, _n), do: if(:array.get(key, arr) == nil, do: key, else: :dirty)
 
   # After extending the border, migrate any hash-resident keys arr_n+1,
   # arr_n+2, ... into the array so the contiguous run stays in arr.
@@ -303,13 +310,11 @@ defmodule Lua.VM.Table do
     # `length/1` derives the Lua border by scanning to the first hole, so a
     # cleared tail still reports the correct `#t`.
     #
-    # Cached border: a cached integer border always equals arr_n (see
-    # put_array clause 1), and this clause only fires for in-array keys
-    # (1 <= key <= arr_n == border). Punching a hole anywhere in that range can
-    # only shorten the dense run reachable from 1, so every in-array delete
-    # invalidates a cached border. Drop straight to :dirty; length/1 rescans
-    # lazily on the next read.
-    %{table | arr: :array.set(key - 1, nil, table.arr), border: :dirty}
+    # Cached border: a hole at or below it lowers it to just under the hole,
+    # which keeps a pop (`t[#t] = nil`) and the `#t` after it O(1). A hole above
+    # it changes nothing.
+    border = if is_integer(table.border) and key <= table.border, do: key - 1, else: table.border
+    %{table | arr: :array.set(key - 1, nil, table.arr), border: border}
   end
 
   defp delete(%__MODULE__{data: data, dead: dead} = table, key) do

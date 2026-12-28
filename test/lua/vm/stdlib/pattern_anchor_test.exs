@@ -125,6 +125,35 @@ defmodule Lua.VM.Stdlib.PatternAnchorTest do
     end
   end
 
+  describe "anchored string.find and string.match" do
+    test "find nothing when the match is further on" do
+      assert {[nil], _} = Lua.eval!(~S|return string.find("xa1", "^a%d")|)
+      assert {[nil], _} = Lua.eval!(~S|return string.match("xa1", "^a%d")|)
+    end
+
+    test "find the match that starts at init" do
+      assert {[2, 3], _} = Lua.eval!(~S|return string.find("xa1", "^a%d", 2)|)
+    end
+  end
+
+  describe "a match far from the start" do
+    @far ~S|local s = string.rep("x", 200) .. "a1" .. string.rep("x", 200) .. "a2"|
+
+    test "is found by find, match, gmatch and gsub" do
+      assert {[201, 202], _} = Lua.eval!(@far <> ~S| return string.find(s, "a%d")|)
+      assert {["a2"], _} = Lua.eval!(@far <> ~S| return string.match(s, "a%d", 203)|)
+
+      code = ~S| local t = {} for w in string.gmatch(s, "a%d") do t[#t + 1] = w end return table.concat(t, ",")|
+      assert {["a1,a2"], _} = Lua.eval!(@far <> code)
+
+      assert {[true, 2], _} =
+               Lua.eval!(
+                 @far <>
+                   ~S| local r, n = string.gsub(s, "a%d", "!") return r == string.rep("x", 200) .. "!" .. string.rep("x", 200) .. "!", n|
+               )
+    end
+  end
+
   describe "anchored Pattern.gsub/4" do
     test "replaces at most once at the start" do
       assert {"Yax", 1} = Pattern.gsub("xax", "^x", "Y")

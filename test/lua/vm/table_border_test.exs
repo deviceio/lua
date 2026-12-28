@@ -68,32 +68,80 @@ defmodule Lua.VM.TableBorderTest do
   test "popping the tail leaves a valid length" do
     t = seq(5)
     t = Table.put(t, 5, nil)
-    # Clearing the tail (key == cached border) dirties the cache; the scan
-    # recomputes the new border.
-    assert t.border == :dirty
+    # Clearing the tail (key == cached border) lowers the cached border by one,
+    # so that a pop and the `#t` after it take the same time at any length.
+    assert t.border == 4
     assert Table.length(t) == 4
   end
 
-  test "every in-array delete dirties the cached border and keeps length legal" do
-    # An integer border always equals arr_n, and an in-array delete (1..arr_n)
-    # can only shorten the dense run reachable from 1, so each such delete must
-    # flip the cache to :dirty while length/1 still reports a legal border.
+  test "an in-array delete lowers the cached border to just under the hole" do
+    # A delete at or below the border leaves a hole there, and everything under
+    # the hole is still dense.
     t = seq(5)
     assert t.border == 5
 
-    # Tail delete (key == arr_n) dirties the cache even though it removes the
-    # top of a dense run.
     t = Table.put(t, 5, nil)
-    assert t.border == :dirty
+    assert t.border == 4
     assert Table.length(t) == 4
 
-    # A fresh dense run re-establishes the O(1) integer border; an interior
-    # delete (key < arr_n) also dirties it. Legal borders are 1 and 4.
+    # Legal borders are 1 and 4.
     t = seq(4)
-    assert t.border == 4
     t = Table.put(t, 2, nil)
-    assert t.border == :dirty
+    assert t.border == 1
     assert legal_border?(MapSet.new([1, 3, 4]), Table.length(t))
+
+    # A hole above the border changes nothing.
+    t = Table.put(t, 4, nil)
+    assert t.border == 1
+  end
+
+  test "a push after a pop raises the cached border again" do
+    t = 5 |> seq() |> Table.put(5, nil) |> Table.put(5, :again)
+    assert t.border == 5
+    t = t |> Table.put(5, nil) |> Table.put(4, nil) |> Table.put(4, :again)
+    assert t.border == 4
+  end
+
+  test "filling a hole between two runs leaves the border to a scan" do
+    t = 5 |> seq() |> Table.put(3, nil) |> Table.put(3, :again)
+    assert t.border == :dirty
+    assert Table.length(t) == 5
+  end
+
+  test "the cached border is right after every short sequence of writes" do
+    # All sequences of six writes and deletes on keys 1..4.
+    ops = for k <- 1..4, v <- [:v, nil], do: {k, v}
+
+    Enum.reduce(1..6, [{%Table{}, MapSet.new()}], fn _, tables ->
+      for {t, present} <- tables, {k, v} <- ops do
+        t = Table.put(t, k, v)
+        present = if v, do: MapSet.put(present, k), else: MapSet.delete(present, k)
+        # What a scan from 1 finds.
+        first_hole = Enum.find(1..5, &(&1 not in present))
+        if Table.length(t) != first_hole - 1, do: flunk("#{inspect(t)}: #{Table.length(t)}")
+        {t, present}
+      end
+    end)
+  end
+
+  test "the cached border is right after a collection takes entries out of a weak table" do
+    # Every set of entries removed from 1..6, out of a table that was filled in
+    # order, one that was popped and pushed, and one with keys parked in the hash.
+    popped = build([{1, 1}, {2, 2}, {3, 3}, {3, nil}, {3, 3}, {4, 4}, {5, 5}, {6, 6}])
+    tables = [seq(6), popped, build([{1, 1}, {2, 2}, {4, 4}, {6, 6}])]
+    first_hole = fn t -> Enum.find(1..9, &(Table.get(t, &1) == nil)) end
+
+    for t <- tables, bits <- 0..63 do
+      gone? = &(Bitwise.band(bits, Bitwise.bsl(1, &1 - 1)) != 0)
+      t = Table.drop_weak(t, fn key, _value -> gone?.(key) end, fn _key -> false end)
+      assert Table.length(t) == first_hole.(t) - 1
+
+      # Then a push, and one more: into the hole, and up to the next run.
+      t = Table.put(t, Table.length(t) + 1, :pushed)
+      assert Table.length(t) == first_hole.(t) - 1
+      t = Table.put(t, Table.length(t) + 1, :pushed)
+      assert Table.length(t) == first_hole.(t) - 1
+    end
   end
 
   test "repeated tail pop stays correct down to empty" do
@@ -128,10 +176,10 @@ defmodule Lua.VM.TableBorderTest do
     assert Table.get(t, 5) == nil
   end
 
-  test "in-border overwrite dirties the cache but length is unchanged" do
+  test "in-border overwrite keeps the cached border" do
     t = seq(5)
     t = Table.put(t, 2, :two)
-    assert t.border == :dirty
+    assert t.border == 5
     assert Table.length(t) == 5
     assert Table.get(t, 2) == :two
   end
@@ -196,10 +244,10 @@ defmodule Lua.VM.TableBorderTest do
     assert Table.length(t) == 3
   end
 
-  test "appending after an in-border overwrite re-establishes an integer border" do
+  test "appending after an in-border overwrite extends the cached border" do
     t = seq(3)
     t = Table.put(t, 2, :two)
-    assert t.border == :dirty
+    assert t.border == 3
 
     t = Table.put(t, 4, 4)
     assert t.border == 4
@@ -316,8 +364,8 @@ defmodule Lua.VM.TableBorderTest do
     assert Table.length(t) == 3
   end
 
-  test "an in-array delete dirties the border but leaves the order memo intact" do
-    # Array keys never live in `order`, so clearing an in-array slot must dirty
+  test "an in-array delete lowers the border but leaves the order memo intact" do
+    # Array keys never live in `order`, so clearing an in-array slot must lower
     # the border (the dense run from 1 can only shrink) without touching the
     # hash iteration memo built by flush_order/1.
     t = 3 |> seq() |> Table.put("x", 1) |> Table.flush_order()
@@ -326,7 +374,7 @@ defmodule Lua.VM.TableBorderTest do
     assert index
 
     t = Table.put(t, 2, nil)
-    assert t.border == :dirty
+    assert t.border == 1
     assert t.order_index == index
     assert t.order_arr == arr
     assert legal_border?(MapSet.new([1, 3]), Table.length(t))
@@ -381,6 +429,121 @@ defmodule Lua.VM.TableBorderTest do
     |> Enum.to_list()
   end
 
+  # Every way the array and the hash are written, checked after each step
+  # against a scan from 1.
+  defp table_op do
+    key =
+      frequency([
+        {8, integer(1..12)},
+        {1, integer(-2..0)},
+        {1, member_of(["a", "b", 1.5, 2.0, 40])}
+      ])
+
+    frequency([
+      {6, tuple({constant(:put), key, frequency([{2, constant(:v)}, {1, constant(nil)}])})},
+      {3, constant(:push)},
+      {3, constant(:pop)},
+      {1, tuple({constant(:insert), integer(1..12)})},
+      {1, tuple({constant(:remove), integer(1..12)})},
+      {1, tuple({constant(:put_many), list_of(tuple({integer(1..12), member_of([:v, nil])}), max_length: 6)})},
+      # Its one caller, table.sort, writes back values it read below the length,
+      # so there is no nil among them.
+      {1, tuple({constant(:replace_sequence), list_of(constant(:sorted), max_length: 8)})},
+      {1, tuple({constant(:replace_data), list_of(integer(1..12), max_length: 8)})},
+      {1, tuple({constant(:drop_weak), list_of(integer(1..12), max_length: 6)})},
+      {1, constant(:flush_order)}
+    ])
+  end
+
+  defp run_op(t, {:put, k, v}), do: Table.put(t, k, v)
+  defp run_op(t, :push), do: Table.put(t, Table.length(t) + 1, :v)
+
+  defp run_op(t, :pop) do
+    case Table.length(t) do
+      0 -> t
+      n -> Table.put(t, n, nil)
+    end
+  end
+
+  # The writes `table.insert` and `table.remove` make: shift one at a time.
+  defp run_op(t, {:insert, pos}) do
+    n = Table.length(t)
+    pos = min(pos, n + 1)
+    t = Enum.reduce(n..pos//-1, t, &Table.put(&2, &1 + 1, Table.get(&2, &1)))
+    Table.put(t, pos, :v)
+  end
+
+  defp run_op(t, {:remove, pos}) do
+    case Table.length(t) do
+      n when pos <= n ->
+        t = Enum.reduce(pos..(n - 1)//1, t, &Table.put(&2, &1, Table.get(&2, &1 + 1)))
+        Table.put(t, n, nil)
+
+      _ ->
+        t
+    end
+  end
+
+  defp run_op(t, {:put_many, pairs}), do: Table.put_many(t, pairs)
+  defp run_op(t, {:replace_sequence, values}), do: Table.replace_sequence(t, values)
+  defp run_op(t, {:replace_data, keys}), do: Table.replace_data(t, Map.new(keys, &{&1, :v}))
+  defp run_op(t, {:drop_weak, keys}), do: Table.drop_weak(t, fn k, _v -> k in keys end, fn _k -> false end)
+  defp run_op(t, :flush_order), do: Table.flush_order(t)
+
+  defp scanned_length(t, n) do
+    if Table.get(t, n + 1) == nil, do: n, else: scanned_length(t, n + 1)
+  end
+
+  property "the cached length equals a scan from 1 after every kind of write" do
+    check all(ops <- list_of(table_op(), max_length: 60), max_runs: 2000) do
+      Enum.reduce(ops, %Table{}, fn op, t ->
+        t = run_op(t, op)
+        assert Table.length(t) == scanned_length(t, 0)
+        assert Table.entry_count(t) == length(Table.pairs(t))
+        t
+      end)
+    end
+  end
+
+  property "`#t` in a script equals a scan after inserts, removes and nil writes" do
+    stmt =
+      one_of([
+        map(integer(1..10), &"t[#{&1}] = 1"),
+        map(integer(1..10), &"t[#{&1}] = nil"),
+        map(integer(1..10), &"rawset(t, #{&1}, 1)"),
+        map(integer(1..10), &"rawset(t, #{&1}, nil)"),
+        constant("t[#t + 1] = 1"),
+        constant("table.insert(t, 1)"),
+        constant("table.insert(t, 1, 1)"),
+        constant("table.remove(t)"),
+        constant("if #t > 0 then table.remove(t, 1) end"),
+        constant("table.sort(t, function(a, b) return (a or 0) < (b or 0) end)")
+      ])
+
+    check all(stmts <- list_of(stmt, max_length: 30), max_runs: 300) do
+      body = Enum.map_join(stmts, "\n", &("do " <> &1 <> " end check()"))
+
+      code = """
+      local t = {}
+      local function check()
+        local n = 0
+        while rawget(t, n + 1) ~= nil do n = n + 1 end
+        assert(#t == n, "#t is " .. #t .. ", a scan finds " .. n)
+      end
+      #{body}
+      """
+
+      # table.sort refuses a sequence with holes in some orders; that is not
+      # what this property is about.
+      try do
+        Lua.eval!(code)
+      rescue
+        e in Lua.RuntimeException ->
+          if Exception.message(e) =~ "#t is", do: reraise(e, __STACKTRACE__)
+      end
+    end
+  end
+
   describe "Lua-level #t through the table stdlib" do
     test "table.insert append loop reports the loop count" do
       assert {[100], _} =
@@ -417,6 +580,33 @@ defmodule Lua.VM.TableBorderTest do
                table.remove(t, 50)
                return #t
                """)
+    end
+
+    test "a full collection that empties slots of a weak table shortens it, and a push goes to the hole" do
+      for kept <- [[], [1], [1, 2], [1, 2, 4], [2, 3, 5], [1, 2, 3, 4, 5]] do
+        lua = Lua.set!(Lua.new(gc: :auto), [:kept], kept)
+
+        {_, lua} =
+          Lua.eval!(lua, """
+          t, held = setmetatable({}, {__mode = "v"}), {}
+          for i = 1, 5 do t[#t + 1] = {i} end
+          for _, i in ipairs(kept) do held[i] = t[i] end
+          """)
+
+        {_, lua} = Lua.eval!(lua, "return 0")
+        lua = Lua.gc(lua, mode: :major)
+        hole = Enum.find(1..6, &(&1 not in kept))
+
+        assert {[n, nil, "pushed", true], _} =
+                 Lua.eval!(lua, """
+                 local n = #t
+                 local before = t[n + 1]
+                 t[n + 1] = "pushed"
+                 return n, before, t[n + 1], t[#t] ~= nil and t[#t + 1] == nil
+                 """)
+
+        assert n == hole - 1
+      end
     end
 
     test "table.sort leaves the length unchanged" do

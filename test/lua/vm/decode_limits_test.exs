@@ -231,14 +231,14 @@ defmodule Lua.VM.DecodeLimitsTest do
   describe ":max_decode_nodes option" do
     test "defaults to 5 million" do
       assert Limits.max_decode_nodes() == 5_000_000
-      assert Lua.new().state.max_decode_nodes == Limits.max_decode_nodes()
-      assert %State{}.max_decode_nodes == Limits.max_decode_nodes()
+      assert Lua.new().state.cold.max_decode_nodes == Limits.max_decode_nodes()
+      assert %State{}.cold.max_decode_nodes == Limits.max_decode_nodes()
     end
 
     test "accepts a positive integer or :infinity" do
-      assert Lua.new(max_decode_nodes: 1).state.max_decode_nodes == 1
-      assert Lua.new(max_decode_nodes: 123_456).state.max_decode_nodes == 123_456
-      assert Lua.new(max_decode_nodes: :infinity).state.max_decode_nodes == :infinity
+      assert Lua.new(max_decode_nodes: 1).state.cold.max_decode_nodes == 1
+      assert Lua.new(max_decode_nodes: 123_456).state.cold.max_decode_nodes == 123_456
+      assert Lua.new(max_decode_nodes: :infinity).state.cold.max_decode_nodes == :infinity
     end
 
     test "rejects anything else" do
@@ -283,7 +283,7 @@ defmodule Lua.VM.DecodeLimitsTest do
       assert [first, second, third] = Lua.decode_list!(lua, refs)
       assert :erts_debug.same(first, second) and :erts_debug.same(second, third)
 
-      tight = %{lua | state: %{lua.state | max_decode_nodes: 11}}
+      tight = %{lua | state: %{lua.state | cold: %{lua.state.cold | max_decode_nodes: 11}}}
       assert_too_large(fn -> Lua.decode_list!(tight, refs) end)
     end
 
@@ -343,13 +343,13 @@ defmodule Lua.VM.DecodeLimitsTest do
     property "the limit equals the expanded size" do
       check all(tables <- graph_gen(), max_runs: 200) do
         {root, state} = build_graph(tables, :any)
-        full = Value.decode(root, %{state | max_decode_nodes: :infinity})
+        full = Value.decode(root, %{state | cold: %{state.cold | max_decode_nodes: :infinity}})
         nodes = expanded_nodes(full)
 
-        assert Value.decode(root, %{state | max_decode_nodes: nodes}) === full
+        assert Value.decode(root, %{state | cold: %{state.cold | max_decode_nodes: nodes}}) === full
 
         if nodes > 1 do
-          assert_too_large(fn -> Value.decode(root, %{state | max_decode_nodes: nodes - 1}) end)
+          assert_too_large(fn -> Value.decode(root, %{state | cold: %{state.cold | max_decode_nodes: nodes - 1}}) end)
         end
       end
     end

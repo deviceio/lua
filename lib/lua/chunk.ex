@@ -6,5 +6,7 @@ defmodule Lua.Chunk do
 
   @type t :: %__MODULE__{}
 
-  defstruct [:prototype]
+  # `format` says which form the prototype's bytecode is in. A chunk that an
+  # earlier release compiled has no such key.
+  defstruct [:prototype, format: 2]
 end

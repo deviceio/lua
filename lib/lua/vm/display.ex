@@ -53,7 +53,7 @@ defmodule Lua.VM.Display do
 
   When `decode: false`, all four tag kinds are wrapped and table peeks
   are walked like `Lua.VM.Value.decode_list/2`: shared tables once, with
-  tables past `state.max_decode_nodes` marked `:truncated`.
+  tables past `state.cold.max_decode_nodes` marked `:truncated`.
   """
   @spec wrap_results([term()], State.t(), boolean()) :: [term()]
   def wrap_results(values, state, false) when is_list(values) do
@@ -113,7 +113,7 @@ defmodule Lua.VM.Display do
   # Budgeted like `Lua.VM.Value.decode_list/2`, but truncates instead of
   # raising, so a result whose own node no longer fits is still wrapped.
   defp peek_result(value, state, {memo, nodes_used} = walk) do
-    case Limits.reserve_decode_nodes(nodes_used, 1, state.max_decode_nodes) do
+    case Limits.reserve_decode_nodes(nodes_used, 1, state.cold.max_decode_nodes) do
       {:ok, nodes_used} -> peek_value(value, state, {memo, nodes_used})
       :exhausted -> peek_value(value, state, walk)
     end
@@ -153,7 +153,7 @@ defmodule Lua.VM.Display do
   defp peek_table({:tref, id} = ref, state, {memo, nodes_used} = walk) do
     with {:ok, table} <- Map.fetch(state.tables, id),
          {:ok, nodes_used_with_entries} <-
-           Limits.reserve_decode_nodes(nodes_used, Table.entry_count(table), state.max_decode_nodes) do
+           Limits.reserve_decode_nodes(nodes_used, Table.entry_count(table), state.cold.max_decode_nodes) do
       {peek, {memo, nodes_used_after}} =
         peek_entries(Table.to_map(table), state, {Map.put(memo, id, :in_progress), nodes_used_with_entries})
 
@@ -167,7 +167,7 @@ defmodule Lua.VM.Display do
   end
 
   defp reuse_peek(peeked_table, subtree_nodes, state, {memo, nodes_used} = walk) do
-    case Limits.reserve_decode_nodes(nodes_used, subtree_nodes, state.max_decode_nodes) do
+    case Limits.reserve_decode_nodes(nodes_used, subtree_nodes, state.cold.max_decode_nodes) do
       {:ok, nodes_used} -> {peeked_table, {memo, nodes_used}}
       :exhausted -> {%{peeked_table | peek: :truncated}, walk}
     end

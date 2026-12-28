@@ -36,6 +36,11 @@ defmodule Lua.VM.Stdlib.Pattern do
   # Largest 64-bit small integer: never runs out, never allocates.
   @unbounded_fuel 0x07FF_FFFF_FFFF_FFFF
 
+  # A position where no match starts is followed by a look for a stretch to pass
+  # over only when it is the last of its 64, so a subject with no such stretch
+  # pays for one look in 64.
+  defguardp is_stride_end(pos) when (pos &&& 63) == 63
+
   defguardp is_fuel_left(result) when is_integer(result) and result >= 0
 
   @doc """
@@ -66,7 +71,8 @@ defmodule Lua.VM.Stdlib.Pattern do
       start_pos when fuel >= byte_size(pattern) ->
         {anchored, pattern_elems} = compile(pattern)
         last_start = if anchored, do: start_pos, else: len
-        find_from(subject, start_pos, last_start, pattern_elems, fuel - byte_size(pattern))
+        limit = min(start_pos + 63, last_start)
+        find_from(subject, start_pos, limit, last_start, pattern_elems, fuel - byte_size(pattern))
 
       _start_pos ->
         {:nomatch, fuel - byte_size(pattern)}
@@ -82,9 +88,9 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp normalize_init(init, len) when init < 0, do: max(len + init, 0)
   defp normalize_init(_init, _len), do: 0
 
-  defp find_from(_subject, pos, last_start, _pattern, fuel) when pos > last_start, do: {:nomatch, fuel}
-
-  defp find_from(subject, pos, last_start, pattern, fuel) do
+  # Positions up to `limit` are tried one by one, so that the loop over them
+  # makes a single comparison of its own at each.
+  defp find_from(subject, pos, limit, last_start, pattern, fuel) when pos <= limit do
     case match_pattern(subject, pos, pattern, fuel) do
       {:match, end_pos, captures, fuel} ->
         if :unfinished in captures,
@@ -92,11 +98,22 @@ defmodule Lua.VM.Stdlib.Pattern do
           else: {{pos + 1, end_pos, captures}, fuel}
 
       fuel when is_fuel_left(fuel) ->
-        find_from(subject, pos + 1, last_start, pattern, fuel)
+        find_from(subject, pos + 1, limit, last_start, pattern, fuel)
 
       stop ->
         {:nomatch, stop}
     end
+  end
+
+  defp find_from(_subject, pos, _limit, last_start, _pattern, fuel) when pos > last_start, do: {:nomatch, fuel}
+
+  # Every position up to `limit` has failed: look for a stretch to pass over.
+  # A look that finds none is likely to find none again soon, so the next one
+  # waits longer.
+  defp find_from(subject, pos, _limit, last_start, pattern, fuel) do
+    {next, fuel} = skip_ahead(subject, pos, pattern, fuel)
+    stride = if next == pos, do: 256, else: 64
+    find_from(subject, next, min(next + stride - 1, last_start), last_start, pattern, fuel)
   end
 
   @doc """
@@ -205,6 +222,10 @@ defmodule Lua.VM.Stdlib.Pattern do
           next_pos = if end_pos == pos, do: pos + 1, else: end_pos
           {:match, result, next_pos, end_pos, fuel}
         end
+
+      fuel when is_fuel_left(fuel) and is_stride_end(pos) and pos < len ->
+        {next, fuel} = skip_ahead(subject, pos + 1, pattern, fuel)
+        gmatch_step(subject, next, len, pattern, lastmatch, fuel)
 
       fuel when is_fuel_left(fuel) ->
         gmatch_step(subject, pos + 1, len, pattern, lastmatch, fuel)
@@ -365,6 +386,11 @@ defmodule Lua.VM.Stdlib.Pattern do
           fuel,
           kept
         )
+
+      fuel when is_fuel_left(fuel) and is_stride_end(pos) and pos < len ->
+        {next, fuel} = skip_ahead(subject, pos + 1, pattern, fuel)
+        size = size + (next - pos)
+        gsub_from(subject, next, len, pattern, repl, max_n, count, acc, size, state, false, fuel, kept)
 
       fuel when is_fuel_left(fuel) ->
         if pos < len do
@@ -735,6 +761,43 @@ defmodule Lua.VM.Stdlib.Pattern do
     match_elements(subject, pos, pattern, [], [], fuel - 1, @max_match_depth)
   end
 
+  # The first position from `pos` on that holds the byte a match must start with,
+  # and the fuel left there, found in one walk of the subject. A single position
+  # without that byte is not worth a walk, so it takes two in a row. The
+  # positions passed over are charged as if `match_pattern/4` had tried each: one
+  # step, and one for each capture opened before the byte.
+  defp skip_ahead(subject, pos, pattern, fuel) do
+    {elem, cost} = first_byte(pattern, 1)
+
+    if cost > 0 and pos + 1 < byte_size(subject) and not matches_byte?(:binary.at(subject, pos), elem) and
+         not matches_byte?(:binary.at(subject, pos + 1), elem) do
+      # No further than the first position the budget can't pay for.
+      window = min(byte_size(subject) - pos, div(max(fuel, 0), cost) + 1)
+      start = skip_unmatched(binary_part(subject, pos, window), elem, pos)
+      # A spent budget reads as it would have at the position that spent it.
+      {start, max(fuel - (start - pos) * cost, -1)}
+    else
+      {pos, fuel}
+    end
+  end
+
+  # What the byte at the start of a match must be and what reading it costs, or a
+  # cost of 0, which no attempt spends, for a pattern that can match without
+  # reading one there, or fail otherwise.
+  defp first_byte([:capture_start | rest], cost) when cost <= @max_captures, do: first_byte(rest, cost + 1)
+  defp first_byte([{:greedy_plus, elem} | _], cost), do: {elem, cost}
+  defp first_byte([{tag, _} = elem | _], cost) when tag in [:literal, :class], do: {elem, cost}
+  defp first_byte([{:set, _, _, _} = elem | _], cost), do: {elem, cost}
+  defp first_byte(_pattern, _cost), do: {nil, 0}
+
+  defp skip_unmatched(<<c, _::binary>>, {:literal, c}, pos), do: pos
+  defp skip_unmatched(<<_, rest::binary>>, {:literal, _} = elem, pos), do: skip_unmatched(rest, elem, pos + 1)
+
+  defp skip_unmatched(<<c, rest::binary>>, elem, pos),
+    do: if(matches_byte?(c, elem), do: pos, else: skip_unmatched(rest, elem, pos + 1))
+
+  defp skip_unmatched(<<>>, _elem, pos), do: pos
+
   defp match_elements(_subject, _pos, _pattern, _cstack, _captures, fuel, _depth) when fuel < 0, do: fuel
 
   defp match_elements(_subject, _pos, _pattern, _cstack, _captures, fuel, 0), do: {:fault, "pattern too complex", fuel}
@@ -908,12 +971,14 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   # Count max greedy matches from pos
   defp greedy_count(subject, pos, elem) do
-    if match_class(subject, pos, elem) do
-      greedy_count(subject, pos + 1, elem)
-    else
-      pos
-    end
+    <<_::binary-size(^pos), rest::binary>> = subject
+    skip_matched(rest, elem, pos)
   end
+
+  defp skip_matched(<<c, rest::binary>>, elem, pos),
+    do: if(matches_byte?(c, elem), do: skip_matched(rest, elem, pos + 1), else: pos)
+
+  defp skip_matched(<<>>, _elem, pos), do: pos
 
   # Match balanced %bxy. Returns `{:ok, end_pos}` or `{:nomatch, scan_end}`.
   defp match_balanced(subject, pos, open, close) do
@@ -960,6 +1025,12 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp match_class(subject, pos, {:set, _negated, _bitmap, _classes} = set) do
     in_set?(:binary.at(subject, pos), set)
   end
+
+  # `match_class/3` for a byte already read, for the walks over the subject.
+  defp matches_byte?(_ch, :any), do: true
+  defp matches_byte?(ch, {:literal, c}), do: ch == c
+  defp matches_byte?(ch, {:class, c}), do: match_char_class(ch, c)
+  defp matches_byte?(ch, {:set, _negated, _bitmap, _classes} = set), do: in_set?(ch, set)
 
   defp in_set?(ch, {:set, negated, bitmap, classes}) do
     matched = (:binary.at(bitmap, ch >>> 3) >>> (ch &&& 7) &&& 1) == 1 or in_classes?(ch, classes)

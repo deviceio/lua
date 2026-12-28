@@ -74,6 +74,13 @@ defmodule Lua.VM.BootstrapTest do
       assert {[nil, nil], _} = Lua.eval!(Lua.new(), "return planted, string.shout")
     end
 
+    test "a VM made with no options is the one the options at their defaults make" do
+      Bootstrap.reset()
+
+      assert Lua.new() == Lua.new(max_nesting_depth: 200)
+      assert Lua.new([]) == Lua.new(gc: :manual)
+    end
+
     test "limits and :debug are per-VM, not baked into the template" do
       limited = Lua.new(max_call_depth: 10, max_string_bytes: 1024, max_instructions: 5000, debug: true)
 

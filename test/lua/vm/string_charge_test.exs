@@ -223,6 +223,29 @@ defmodule Lua.VM.StringChargeTest do
       assert lua.state.instruction_count >= 2 * 1000 * 32
     end
 
+    # A concatenation that ends a `for` body leaves its charge for the next
+    # pass, or the loop's exit, to write down. A loaded chunk under `pcall`
+    # shows whether an error right after the loop still counts it. The `or`
+    # keeps the chunk on the interpreter.
+    test "when an error follows a `for` loop that ends in a concatenation" do
+      for body <- ["local a = p .. p", "a = p .. p"] do
+        script = """
+        local f = load([[
+          local p, a = string.rep('x', 256)
+          p = p or a
+          for i = 1, 1 do #{body} end
+          local z = nil + 1
+        ]])
+        for i = 1, 1000 do pcall(f) end
+        """
+
+        {_, lua} = Lua.eval!(Lua.new(max_instructions: 1_000_000, sandboxed: []), script)
+
+        # `string.rep` charges 16 a pass and the concatenation 32.
+        assert lua.state.instruction_count >= 1000 * (16 + 32)
+      end
+    end
+
     test "when charging a caught error message spends the budget" do
       name = String.duplicate("n", 10_000)
 

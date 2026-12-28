@@ -16,7 +16,7 @@ defmodule DemoWeb.Bytecode do
   def op_class(op) when op in [:return, :return_vararg, :tail_call],
     do: "text-accent font-semibold"
 
-  def op_class(op) when op in [:call, :closure, :self, :vararg],
+  def op_class(op) when op in [:call, :call_self, :closure, :self, :vararg],
     do: "text-primary font-semibold"
 
   def op_class(op)
@@ -30,6 +30,7 @@ defmodule DemoWeb.Bytecode do
              :numeric_for,
              :generic_for,
              :break,
+             :goto,
              :scope
            ],
       do: "text-warning font-semibold"
@@ -48,6 +49,9 @@ defmodule DemoWeb.Bytecode do
              :equal,
              :less_than,
              :less_equal,
+             :not_equal,
+             :greater_than,
+             :greater_equal,
              :length,
              :not,
              :bitwise_and,
@@ -81,13 +85,15 @@ defmodule DemoWeb.Bytecode do
   @doc """
   Renders the argument list for an opcode as a human-readable string.
 
-  Mirrors the formatting used by `Website.LuaSandbox.disassemble/1`'s
-  `:pretty` field, but exposed separately so callers can colour the
-  op mnemonic independently.
+  Takes the `args` of a `Website.LuaSandbox.disassemble/1` row, so callers can
+  colour the op mnemonic independently. Blocks of instructions are rows of
+  their own and are never part of `args`.
   """
   def format_args(op, args), do: do_format(op, args)
 
-  defp do_format(op, [a, b, c])
+  # Arithmetic instructions end with the variable names behind their operands,
+  # which only error messages need.
+  defp do_format(op, [a, b, c | _])
        when op in [
               :add,
               :subtract,
@@ -104,11 +110,14 @@ defmodule DemoWeb.Bytecode do
               :shift_right,
               :equal,
               :less_than,
-              :less_equal
+              :less_equal,
+              :not_equal,
+              :greater_than,
+              :greater_equal
             ],
        do: "r#{a}, r#{b}, r#{c}"
 
-  defp do_format(op, [a, b])
+  defp do_format(op, [a, b | _])
        when op in [:negate, :not, :length, :bitwise_not, :move],
        do: "r#{a}, r#{b}"
 
@@ -136,23 +145,29 @@ defmodule DemoWeb.Bytecode do
   defp do_format(:set_field_upvalue, [idx, name, v | _]), do: ~s|up[#{idx}].#{name}, r#{v}|
 
   defp do_format(:set_list, [t, s, c, o]),
-    do: "r#{t}, start=#{s}, count=#{c}, off=#{o}"
+    do: "r#{t}, start=#{s}, count=#{count_fmt(c)}, off=#{o}"
 
-  defp do_format(:call, [b, ac, rc | _]),
-    do: "r#{b}, args=#{count_fmt(ac)}, results=#{count_fmt(rc)}"
+  defp do_format(op, [b, ac, rc | _]) when op in [:call, :call_self],
+    do: "r#{b}, args=#{count_fmt(ac)}, results=#{results_fmt(rc)}"
 
   defp do_format(:tail_call, [b, ac | _]), do: "r#{b}, args=#{count_fmt(ac)}"
   defp do_format(:return, [b, c]), do: "r#{b}, count=#{count_fmt(c)}"
   defp do_format(:return_vararg, _), do: "(varargs)"
-  defp do_format(:vararg, [b, c]), do: "r#{b}, count=#{count_fmt(c)}"
+  defp do_format(:vararg, [b, c]), do: "r#{b}, count=#{vararg_fmt(c)}"
   defp do_format(:self, [b, o, name | _]), do: "r#{b}, r#{o}, .#{name}"
   defp do_format(:closure, [d, idx]), do: "r#{d}, proto[#{idx}]"
   defp do_format(:test, [r | _]), do: "r#{r}"
   defp do_format(:test_true, [r | _]), do: "r#{r}"
   defp do_format(:test_and, [d, s | _]), do: "r#{d}, r#{s}"
   defp do_format(:test_or, [d, s | _]), do: "r#{d}, r#{s}"
-  defp do_format(:numeric_for, [b | _]), do: "r#{b}"
-  defp do_format(:generic_for, [b, vc | _]), do: "r#{b}, vars=#{vc}"
+  defp do_format(op, [r]) when op in [:while_loop, :repeat_loop], do: "r#{r}"
+  defp do_format(:numeric_for, [b, v]), do: "r#{b}, var=r#{v}"
+
+  defp do_format(:generic_for, [b, vars]),
+    do: "r#{b}, vars=#{Enum.map_join(vars, ", ", &"r#{&1}")}"
+
+  defp do_format(:close_upvalues, [r]), do: "from r#{r}"
+  defp do_format(:label, [name]), do: "::#{name}::"
   defp do_format(:scope, [n | _]), do: "registers=#{n}"
   defp do_format(:source_line, [ln]), do: "line #{ln}"
   defp do_format(_, args), do: args |> Enum.map(&format_arg/1) |> Enum.join(", ")
@@ -161,15 +176,36 @@ defmodule DemoWeb.Bytecode do
   defp format_arg({:global, name}), do: ~s|<#{name}>|
   defp format_arg(atom) when is_atom(atom), do: inspect(atom)
   defp format_arg(n) when is_integer(n), do: Integer.to_string(n)
-  defp format_arg(other), do: inspect(other, limit: 20)
+  # A tuple or list here is an operand with no clause above. Leave it out
+  # rather than print the compiler's terms.
+  defp format_arg(_other), do: "…"
 
   defp format_lit(val) when is_binary(val), do: inspect(val)
   defp format_lit(val), do: inspect(val, limit: 20)
 
-  defp count_fmt({:multi, n}), do: "multi(#{n})"
+  # A call's result count. The compiler uses two negative values: -1 for
+  # `return f()`, where the results go straight to this function's caller, and
+  # -2 where every result is kept for the instruction that follows.
+  defp results_fmt(-1), do: "returned to caller"
+  defp results_fmt(-2), do: "all"
+  defp results_fmt(n), do: count_fmt(n)
+
+  # Argument, return and table-constructor counts. `{:multi, n}` and
+  # `{:multi_return, n}` are n fixed values plus all the results of the call
+  # before; a negative count -(n + 1) is n fixed values plus those of `...`
+  # (a `vararg` instruction has just loaded them).
+  defp count_fmt({tag, n}) when tag in [:multi, :multi_return], do: plus(n, "all")
   defp count_fmt(:varargs), do: "..."
+  defp count_fmt(n) when is_integer(n) and n < 0, do: plus(-(n + 1), "...")
   defp count_fmt(n) when is_integer(n), do: Integer.to_string(n)
   defp count_fmt(other), do: inspect(other)
+
+  # `vararg` asks for 0 values when it means every one of them.
+  defp vararg_fmt(0), do: "all"
+  defp vararg_fmt(n), do: count_fmt(n)
+
+  defp plus(0, rest), do: rest
+  defp plus(n, rest), do: "#{n} + #{rest}"
 
   @doc """
   Returns a curated map of opcode → short human-readable description.
@@ -339,7 +375,7 @@ defmodule DemoWeb.Bytecode do
       :closure ->
         "rD, proto[i]"
 
-      :call ->
+      op when op in [:call, :call_self] ->
         "rB, argc, resc"
 
       :tail_call ->
@@ -366,8 +402,11 @@ defmodule DemoWeb.Bytecode do
       :test_or ->
         "rD, rS"
 
+      op when op in [:while_loop, :repeat_loop] ->
+        "rR"
+
       :numeric_for ->
-        "rB"
+        "rB, var"
 
       :generic_for ->
         "rB, vars"
@@ -387,7 +426,8 @@ defmodule DemoWeb.Bytecode do
       op when op in [:shift_left, :shift_right] ->
         "rD, rA, rB"
 
-      op when op in [:equal, :less_than, :less_equal] ->
+      op
+      when op in [:equal, :less_than, :less_equal, :not_equal, :greater_than, :greater_equal] ->
         "rD, rA, rB"
 
       op when op in [:add_k, :subtract_k, :multiply_k, :equal_k, :less_than_k, :less_equal_k] ->
