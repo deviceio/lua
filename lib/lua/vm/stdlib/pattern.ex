@@ -71,7 +71,7 @@ defmodule Lua.VM.Stdlib.Pattern do
       start_pos when fuel >= byte_size(pattern) ->
         {anchored, pattern_elems} = compile(pattern)
         last_start = if anchored, do: start_pos, else: len
-        limit = stride_limit(start_pos, last_start)
+        limit = min(start_pos + 63, last_start)
         find_from(subject, start_pos, limit, last_start, pattern_elems, fuel - byte_size(pattern))
 
       _start_pos ->
@@ -107,14 +107,14 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   defp find_from(_subject, pos, _limit, last_start, _pattern, fuel) when pos > last_start, do: {:nomatch, fuel}
 
-  # The last position of a stretch of 64 has failed.
+  # Every position up to `limit` has failed: look for a stretch to pass over.
+  # A look that finds none is likely to find none again soon, so the next one
+  # waits longer.
   defp find_from(subject, pos, _limit, last_start, pattern, fuel) do
-    {pos, fuel} = skip_ahead(subject, pos, pattern, fuel)
-    find_from(subject, pos, stride_limit(pos, last_start), last_start, pattern, fuel)
+    {next, fuel} = skip_ahead(subject, pos, pattern, fuel)
+    stride = if next == pos, do: 256, else: 64
+    find_from(subject, next, min(next + stride - 1, last_start), last_start, pattern, fuel)
   end
-
-  # The last position to try before looking ahead again.
-  defp stride_limit(pos, last_start), do: min(pos ||| 63, last_start)
 
   @doc """
   Match pattern against subject, returning captures or :nomatch.

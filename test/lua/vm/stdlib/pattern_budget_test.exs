@@ -397,8 +397,8 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
     end
   end
 
-  # A search looks for a stretch to pass over after a position that is the last
-  # of its 64, so a match right after one is the easiest to lose.
+  # A search tries 64 positions before it looks for a stretch to pass over, so a
+  # match right after that is the easiest to lose.
   describe "matches at multiples of 64" do
     # "a1" at byte offset 64, "a2" at 128, and 255 bytes in all, so the end of
     # the subject is itself the last of 64 positions.
@@ -411,6 +411,7 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
           {"return string.find(s, 'a%d')", [65, 66], 5},
           {"return string.find(s, 'a%d', 66)", [129, 130], 5},
           {"return string.find(s, 'a%d', 100)", [129, 130], 3},
+          {"return string.find(s, 'a%d', 63)", [65, 66], 1},
           {"local t = {} for w in string.gmatch(s, 'a%d') do t[#t + 1] = w end return table.concat(t, ' ')", ["a1 a2"],
            20}
         ] do
