@@ -24,11 +24,16 @@ defmodule Lua.VM.State do
   # traceback formatting, `check_call_depth!/1`) therefore still sees live
   # values.
   #
-  # The settings and records that nothing reads or writes while instructions
-  # run. They share one field of the struct because every change of a struct
-  # copies all of its fields, so each field the VM does not need costs time in
-  # every call and every table write. Put a new field here unless the executor
-  # or the dispatcher needs it on each step.
+  # The settings and records that the executor and the dispatcher do not need
+  # to run an instruction. They share one field of the struct because every
+  # change of a struct copies all of its fields, so each field costs time in
+  # every call and every table write. A write here costs more than a write to
+  # a field of the struct, since it copies this map and then the struct. Some
+  # library and host paths do write here (`rand_state` on every `math.random`,
+  # `callback_mark` twice around each call of a two-argument host function) and
+  # some read here (`max_table_elements` in `table` and `string` functions).
+  # They pay that so that every other write is cheaper. Put a new field here
+  # unless it is written or read on most steps.
   defstruct cold: %{
               max_nesting_depth: :infinity,
               max_source_bytes: :infinity,

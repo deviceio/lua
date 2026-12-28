@@ -576,12 +576,14 @@ defmodule Lua do
 
   # A freshly built VM is a pure function of the sandbox options — the limits
   # and `:debug` are patched onto the finished struct above, and every later
-  # mutation is copy-on-write — so the two shapes that dominate real use are
-  # memoized rather than rebuilt. Installing the standard library was four
+  # mutation is copy-on-write — so three shapes are memoized rather than
+  # rebuilt: the finished VM of `Lua.new/0`, the fully sandboxed template and
+  # the install before any sandboxing. Installing the standard library was four
   # fifths of what `new/1` cost, and it produces the same value every time.
   #
-  # The default arguments hit the fully-sandboxed template. Anything else pays
-  # only for its own sandbox pass, over the shared pre-sandbox install.
+  # The default sandbox options hit the fully sandboxed template, and `:exclude`
+  # starts from it. Anything else pays only for its own sandbox pass, over the
+  # install before sandboxing.
   defp template(@default_sandbox, []) do
     Bootstrap.fetch({__MODULE__, :default_lua}, fn -> sandbox_all(@default_sandbox, []) end)
   end
