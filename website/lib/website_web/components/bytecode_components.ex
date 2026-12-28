@@ -47,8 +47,14 @@ defmodule DemoWeb.BytecodeComponents do
         <dd>a nested function definition inside this one</dd>
         <dt><code>"foo"</code>, <code>42</code></dt>
         <dd>a constant literal baked into the bytecode</dd>
-        <dt><code>multi(n)</code></dt>
-        <dd>multiple return values (n of them)</dd>
+        <dt><code>all</code>, <code>2 + all</code></dt>
+        <dd>
+          every value, after 2 fixed ones in the second case; the number is only known at run time
+        </dd>
+        <dt><code>returned to caller</code></dt>
+        <dd>
+          a <code>return f()</code> call: its results go straight to whoever called this function
+        </dd>
         <dt><code>...</code></dt>
         <dd>varargs — the rest of the arguments</dd>
       </dl>

@@ -25,8 +25,6 @@ defmodule Website.LuaSandbox do
   backstop for what the VM cannot pre-compute (e.g. unbounded tables).
   """
 
-  import Lua, only: [sigil_LUA: 2]
-
   alias Lua.Compiler.Prototype
   alias Website.BoundedText
   alias Website.RunGate
@@ -614,11 +612,7 @@ defmodule Website.LuaSandbox do
         category: "Language",
         title: "Hello, Lua",
         blurb: "Your first Lua program on the BEAM.",
-        source: ~s|print("Hello, Lua on the BEAM!")\nreturn 42\n|,
-        chunk: ~LUA"""
-        print("Hello, Lua on the BEAM!")
-        return 42
-        """c
+        source: ~s|print("Hello, Lua on the BEAM!")\nreturn 42\n|
       },
       %{
         id: "fib",
@@ -636,19 +630,7 @@ defmodule Website.LuaSandbox do
         end
 
         return fib(15)
-        """,
-        chunk: ~LUA"""
-        local function fib(n)
-          if n < 2 then return n end
-          return fib(n - 1) + fib(n - 2)
-        end
-
-        for i = 0, 10 do
-          print(i, fib(i))
-        end
-
-        return fib(15)
-        """c
+        """
       },
       %{
         id: "tables",
@@ -669,22 +651,7 @@ defmodule Website.LuaSandbox do
         end
 
         return #people
-        """,
-        chunk: ~LUA"""
-        local people = {
-          { name = "Joe Armstrong",  role = "co-creator of Erlang" },
-          { name = "Robert Virding", role = "co-creator of Erlang" },
-          { name = "Mike Williams",  role = "co-creator of Erlang" },
-          { name = "José Valim",     role = "creator of Elixir" },
-          { name = "Chris McCord",   role = "creator of Phoenix" },
-        }
-
-        for i, p in ipairs(people) do
-          print(i, p.name, "->", p.role)
-        end
-
-        return #people
-        """c
+        """
       },
       %{
         id: "closures",
@@ -703,20 +670,7 @@ defmodule Website.LuaSandbox do
         local c = make_counter(10)
         print(c(), c(), c())
         return c()
-        """,
-        chunk: ~LUA"""
-        local function make_counter(start)
-          local n = start or 0
-          return function()
-            n = n + 1
-            return n
-          end
-        end
-
-        local c = make_counter(10)
-        print(c(), c(), c())
-        return c()
-        """c
+        """
       },
       %{
         id: "patterns",
@@ -732,17 +686,7 @@ defmodule Website.LuaSandbox do
         return (string.gsub(s, "(%a+)", function(w)
           return w:upper()
         end))
-        """,
-        chunk: ~LUA"""
-        local s = "the quick brown fox"
-        for word in string.gmatch(s, "%a+") do
-          print(word, #word)
-        end
-
-        return (string.gsub(s, "(%a+)", function(w)
-          return w:upper()
-        end))
-        """c
+        """
       },
       %{
         id: "metatables",
@@ -767,26 +711,7 @@ defmodule Website.LuaSandbox do
         local b = vec(3, 4)
         print(tostring(a + b))
         return (a + b).x, (a + b).y
-        """,
-        chunk: ~LUA"""
-        local Vec = {}
-        Vec.__index = Vec
-        Vec.__add = function(a, b)
-          return setmetatable({ x = a.x + b.x, y = a.y + b.y }, Vec)
-        end
-        Vec.__tostring = function(v)
-          return string.format("(%g, %g)", v.x, v.y)
-        end
-
-        local function vec(x, y)
-          return setmetatable({ x = x, y = y }, Vec)
-        end
-
-        local a = vec(1, 2)
-        local b = vec(3, 4)
-        print(tostring(a + b))
-        return (a + b).x, (a + b).y
-        """c
+        """
       },
       %{
         id: "sandbox",
@@ -806,20 +731,7 @@ defmodule Website.LuaSandbox do
         print("io.open ok?", ok2)
 
         return ok, ok2
-        """,
-        chunk: ~LUA"""
-        -- The host process never had to defend itself.
-        local ok, err = pcall(function()
-          return os.execute("rm -rf /")
-        end)
-        print("os.execute ok?", ok)
-        print("err:", err)
-
-        local ok2 = pcall(io.open, "/etc/passwd", "r")
-        print("io.open ok?", ok2)
-
-        return ok, ok2
-        """c
+        """
       },
       %{
         id: "string-bomb",
@@ -843,22 +755,7 @@ defmodule Website.LuaSandbox do
         print("err:", err2)
 
         return ok, ok2
-        """,
-        chunk: ~LUA"""
-        local ok, err = pcall(string.rep, "x", 1e15)
-        print("string.rep ok?", ok)
-        print("err:", err)
-
-        local ok2, err2 = pcall(function()
-          local s = "x"
-          for _ = 1, 80 do s = s .. s end
-          return #s
-        end)
-        print("doubling ok?", ok2)
-        print("err:", err2)
-
-        return ok, ok2
-        """c
+        """
       },
       %{
         id: "memory-bomb",
@@ -874,14 +771,7 @@ defmodule Website.LuaSandbox do
           t[i] = { i, i, i }
         end
         return #t
-        """,
-        chunk: ~LUA"""
-        local t = {}
-        for i = 1, 1e9 do
-          t[i] = { i, i, i }
-        end
-        return #t
-        """c
+        """
       },
       %{
         id: "timeout",
@@ -897,14 +787,7 @@ defmodule Website.LuaSandbox do
           n = n + 1
         end
         return n
-        """,
-        chunk: ~LUA"""
-        local n = 0
-        while true do
-          n = n + 1
-        end
-        return n
-        """c
+        """
       },
       %{
         id: "output-flood",
@@ -922,13 +805,7 @@ defmodule Website.LuaSandbox do
           print("line " .. i)
         end
         return "done"
-        """,
-        chunk: ~LUA"""
-        for i = 1, 6000 do
-          print("line " .. i)
-        end
-        return "done"
-        """c
+        """
       },
       %{
         id: "error",
@@ -962,22 +839,7 @@ defmodule Website.LuaSandbox do
         print(greet(visitors[1]))
         print(greet(visitors[2]))
         print(greet(visitors[3]))  -- boom
-        """,
-        chunk: ~LUA"""
-        local function greet(person)
-          return "hi, " .. person.name
-        end
-
-        local visitors = {
-          { name = "Ada" },
-          { name = "Joe" },
-          nil,                   -- oops!
-        }
-
-        print(greet(visitors[1]))
-        print(greet(visitors[2]))
-        print(greet(visitors[3]))  -- boom
-        """c
+        """
       }
     ]
   end
@@ -999,17 +861,19 @@ defmodule Website.LuaSandbox do
   end
 
   @doc """
-  Returns the pre-disassembled bytecode blocks for an example by id.
+  Returns the bytecode blocks for an example by id.
 
-  Examples carry a `~LUA"..."c` chunk compiled at module compile time,
-  so this is a cheap disassembly walk — no parsing. Returns `[]` for
-  unknown ids or examples that intentionally omit a chunk (e.g. the
+  Compiled from the example's `source`, the same text the editor shows, so
+  the listing's line numbers match the editor before and after a run.
+  Returns `[]` for unknown ids and for examples that do not compile (the
   compile-error showcase).
   """
   @spec example_blocks(String.t()) :: [map()]
   def example_blocks(id) when is_binary(id) do
-    case Enum.find(examples(), &(&1.id == id)) do
-      %{chunk: %Lua.Chunk{prototype: proto}} -> disassemble(proto)
+    with %{source: source} <- Enum.find(examples(), &(&1.id == id)),
+         {:ok, _chunk, blocks} <- compile(source) do
+      blocks
+    else
       _ -> []
     end
   end

@@ -56,7 +56,7 @@ defmodule Website.BytecodeListingTest do
       for row <- block.instructions do
         operands = Bytecode.format_args(row.op, row.args)
 
-        refute operands =~ ~r/\{:|\[\{|…/,
+        refute operands =~ ~r/\{:|\[\{|…|=-|multi\(/,
                "#{row.op} is listed as #{operands} in:\n#{source}"
       end
 
@@ -90,6 +90,36 @@ defmodule Website.BytecodeListingTest do
       assert Enum.any?(blocks, fn block ->
                Enum.any?(block.instructions, &(&1.op == unquote(op)))
              end)
+    end
+  end
+
+  # The compiler marks "as many values as there turn out to be" with negative
+  # numbers and tuples. Each listing says which it is.
+  @counts [
+    {"local f = ... return f()", :call, "args=0, results=returned to caller"},
+    {"local f = ... print(f())", :call, "args=0, results=all"},
+    {"local f = ... print(f())", :call, "args=all, results=0"},
+    {"local f = ... print(1, f())", :call, "args=1 + all, results=0"},
+    {"print(...)", :call, "args=..., results=0"},
+    {"print(1, 2, ...)", :call, "args=2 + ..., results=0"},
+    {"local o = ... o:m(...)", :call, "args=1 + ..., results=0"},
+    {"print(...)", :vararg, "count=all"},
+    {"local a = ... return a", :vararg, "count=1"},
+    {"return 1, ...", :return, "count=1 + ..."},
+    {"local f = ... return 1, f()", :return, "count=1 + all"},
+    {"local f = ... return {1, f()}", :set_list, "count=1 + all"},
+    {"return {...}", :set_list, "count=all"}
+  ]
+
+  for {source, op, expected} <- @counts do
+    test "#{op} in `#{source}` shows #{expected}" do
+      listed =
+        for block <- blocks(unquote(source)),
+            row <- block.instructions,
+            row.op == unquote(op),
+            do: Bytecode.format_args(row.op, row.args)
+
+      assert Enum.any?(listed, &(&1 =~ unquote(expected))), "listed as #{inspect(listed)}"
     end
   end
 

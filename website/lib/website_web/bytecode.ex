@@ -148,12 +148,12 @@ defmodule DemoWeb.Bytecode do
     do: "r#{t}, start=#{s}, count=#{count_fmt(c)}, off=#{o}"
 
   defp do_format(op, [b, ac, rc | _]) when op in [:call, :call_self],
-    do: "r#{b}, args=#{count_fmt(ac)}, results=#{count_fmt(rc)}"
+    do: "r#{b}, args=#{count_fmt(ac)}, results=#{results_fmt(rc)}"
 
   defp do_format(:tail_call, [b, ac | _]), do: "r#{b}, args=#{count_fmt(ac)}"
   defp do_format(:return, [b, c]), do: "r#{b}, count=#{count_fmt(c)}"
   defp do_format(:return_vararg, _), do: "(varargs)"
-  defp do_format(:vararg, [b, c]), do: "r#{b}, count=#{count_fmt(c)}"
+  defp do_format(:vararg, [b, c]), do: "r#{b}, count=#{vararg_fmt(c)}"
   defp do_format(:self, [b, o, name | _]), do: "r#{b}, r#{o}, .#{name}"
   defp do_format(:closure, [d, idx]), do: "r#{d}, proto[#{idx}]"
   defp do_format(:test, [r | _]), do: "r#{r}"
@@ -183,10 +183,29 @@ defmodule DemoWeb.Bytecode do
   defp format_lit(val) when is_binary(val), do: inspect(val)
   defp format_lit(val), do: inspect(val, limit: 20)
 
-  defp count_fmt({:multi, n}), do: "multi(#{n})"
+  # A call's result count. The compiler uses two negative values: -1 for
+  # `return f()`, where the results go straight to this function's caller, and
+  # -2 where every result is kept for the instruction that follows.
+  defp results_fmt(-1), do: "returned to caller"
+  defp results_fmt(-2), do: "all"
+  defp results_fmt(n), do: count_fmt(n)
+
+  # Argument, return and table-constructor counts. `{:multi, n}` and
+  # `{:multi_return, n}` are n fixed values plus all the results of the call
+  # before; a negative count -(n + 1) is n fixed values plus those of `...`
+  # (a `vararg` instruction has just loaded them).
+  defp count_fmt({tag, n}) when tag in [:multi, :multi_return], do: plus(n, "all")
   defp count_fmt(:varargs), do: "..."
+  defp count_fmt(n) when is_integer(n) and n < 0, do: plus(-(n + 1), "...")
   defp count_fmt(n) when is_integer(n), do: Integer.to_string(n)
   defp count_fmt(other), do: inspect(other)
+
+  # `vararg` asks for 0 values when it means every one of them.
+  defp vararg_fmt(0), do: "all"
+  defp vararg_fmt(n), do: count_fmt(n)
+
+  defp plus(0, rest), do: rest
+  defp plus(n, rest), do: "#{n} + #{rest}"
 
   @doc """
   Returns a curated map of opcode → short human-readable description.
