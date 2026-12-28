@@ -616,8 +616,8 @@ Slower:
 
 - **Appending to a string in a loop**, `s = s .. "0123456789"`, takes up to about 6% longer. Part of this
   is the new charge for building strings. We have not found the cause of the rest. (#581)
-- **Creating closures** (functions made inside other functions) and **calling methods that call other
-  methods on `self`** take about 5% longer in our tests. We have not found the cause.
+- **Creating closures** (functions made inside other functions) and **calling methods on objects**, as in
+  `v:scaled(2):len2()`, take up to about 5% longer in most of our runs. We have not found the cause.
 
 ### Fixed
 
