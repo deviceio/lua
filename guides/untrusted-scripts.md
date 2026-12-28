@@ -127,7 +127,7 @@ code. Choose the numbers from the largest script and event you expect:
 # tenant
 defmodule Tenant do
   @max_source_bytes 32 * 1024
-  @deadline_ms 100
+  @deadline_ms 1_000
 
   # Errors a script gets for asking for something too big.
   @size_limits [
@@ -199,6 +199,13 @@ end
 `call/2` sets the deadline before every call, because a deadline that has
 passed stays passed until you set a new one. The instruction budget needs no
 reset: each `Lua.call_function/3` from the host starts with a full one.
+
+The deadline is the backstop, for time that the instruction budget does not
+count. A script that only loops should be stopped by the budget, which the
+example's loop spends in a few milliseconds. So set the deadline well above the
+time an honest call takes. A busy machine can stall a call for a while, and a
+deadline close to the real cost then reports `:out_of_time` for a script that
+should have had another answer.
 
 `Lua.call_function/3` does not raise when the script fails. It returns the
 error and the state, with the writes the script made before it failed. Keep
@@ -682,7 +689,7 @@ the state in the server and copies it to a task each time:
 # isolated
 defmodule Isolated do
   @heap_bytes 100 * 1024 * 1024
-  @timeout_ms 500
+  @timeout_ms 2_000
 
   def run(supervisor, lua, fun) do
     metadata = Logger.metadata()
@@ -713,6 +720,13 @@ end
 
 `include_shared_binaries` counts large strings against the limit. It needs
 OTP 27 or later.
+
+Three limits could stop a script that floods memory, and the heap limit is the
+one meant to: the scripts below pass 100 MB in milliseconds. The deadline of
+`Tenant` and the `@timeout_ms` of the task are backstops. Keep the timeout above
+the deadline, so that a script that is only slow is stopped by the deadline,
+inside the task, and keeps what it wrote. The timeout is for the work the
+deadline cannot interrupt.
 
 ```elixir
 # run isolated
