@@ -75,7 +75,7 @@ defmodule Lua.VM.BootstrapTest do
     end
 
     test "a VM made with no options is the one the options at their defaults make" do
-      Lua.VM.Bootstrap.reset()
+      Bootstrap.reset()
 
       assert Lua.new() == Lua.new(max_nesting_depth: 200)
       assert Lua.new([]) == Lua.new(gc: :manual)

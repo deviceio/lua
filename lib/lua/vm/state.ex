@@ -418,11 +418,16 @@ defmodule Lua.VM.State do
         upvalue_cells: raised.upvalue_cells,
         private: raised.private,
         gc: raised.gc,
-        cold: %{entry.cold | rand_state: raised.cold.rand_state, sandbox: raised.cold.sandbox},
+        cold: carried_cold(entry.cold, raised.cold),
         instruction_count: max(entry.instruction_count, raised.instruction_count),
         deadline: kept_deadline(entry.deadline, raised.deadline)
     }
   end
+
+  # What a protected call keeps from the raise. Most errors change neither, and
+  # then the map already held serves.
+  defp carried_cold(%{rand_state: rand, sandbox: sandbox} = entry, %{rand_state: rand, sandbox: sandbox}), do: entry
+  defp carried_cold(entry, raised), do: %{entry | rand_state: raised.rand_state, sandbox: raised.sandbox}
 
   defp kept_deadline(_entry, :passed), do: :passed
   defp kept_deadline(entry, _raised), do: entry
