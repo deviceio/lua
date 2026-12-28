@@ -127,7 +127,7 @@ defmodule Lua.VM.State do
             # struct (not ETS/process dictionary) to preserve value semantics;
             # bounded in `Lua.VM.Stdlib.String`.
             # `Lua.VM.Stdlib.Pattern` keeps compiled patterns here too, under
-            # `[:pattern | pattern]`: this struct holds as many fields as a map can
+            # `{:pattern, pattern}`: this struct holds as many fields as a map can
             # before each update stops being one flat copy.
             format_cache: %{},
             # Seeded on first draw: a seed set here would be shared by every

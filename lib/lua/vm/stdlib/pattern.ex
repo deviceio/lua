@@ -561,7 +561,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   # `compile/1`, kept in the state: most scripts use a pattern many times. The key
   # is not a string, so that a format with the same text is another entry.
   defp compiled(pattern, %State{format_cache: cache} = state) do
-    key = [:pattern | pattern]
+    key = {:pattern, pattern}
 
     case cache do
       %{^key => compiled} ->

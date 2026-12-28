@@ -11,7 +11,7 @@ defmodule Lua.VM.Stdlib.PatternCacheTest do
     {results, lua, lua.state.format_cache}
   end
 
-  defp patterns(cache), do: for({[:pattern | pattern], _} <- cache, do: pattern)
+  defp patterns(cache), do: for({{:pattern, pattern}, _} <- cache, do: pattern)
 
   test "a pattern is kept, and gives the same answers when it is used again" do
     code = ~S"""
@@ -30,7 +30,7 @@ defmodule Lua.VM.Stdlib.PatternCacheTest do
 
     assert results == ["a1", "a5"]
     assert Map.has_key?(cache, "a%d")
-    assert Map.has_key?(cache, [:pattern | "a%d"])
+    assert Map.has_key?(cache, {:pattern, "a%d"})
   end
 
   test "patterns made up without end fill a bounded part of the cache" do
