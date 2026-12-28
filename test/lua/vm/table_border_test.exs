@@ -429,6 +429,121 @@ defmodule Lua.VM.TableBorderTest do
     |> Enum.to_list()
   end
 
+  # Every way the array and the hash are written, checked after each step
+  # against a scan from 1.
+  defp table_op do
+    key =
+      frequency([
+        {8, integer(1..12)},
+        {1, integer(-2..0)},
+        {1, member_of(["a", "b", 1.5, 2.0, 40])}
+      ])
+
+    frequency([
+      {6, tuple({constant(:put), key, frequency([{2, constant(:v)}, {1, constant(nil)}])})},
+      {3, constant(:push)},
+      {3, constant(:pop)},
+      {1, tuple({constant(:insert), integer(1..12)})},
+      {1, tuple({constant(:remove), integer(1..12)})},
+      {1, tuple({constant(:put_many), list_of(tuple({integer(1..12), member_of([:v, nil])}), max_length: 6)})},
+      # Its one caller, table.sort, writes back values it read below the length,
+      # so there is no nil among them.
+      {1, tuple({constant(:replace_sequence), list_of(constant(:sorted), max_length: 8)})},
+      {1, tuple({constant(:replace_data), list_of(integer(1..12), max_length: 8)})},
+      {1, tuple({constant(:drop_weak), list_of(integer(1..12), max_length: 6)})},
+      {1, constant(:flush_order)}
+    ])
+  end
+
+  defp run_op(t, {:put, k, v}), do: Table.put(t, k, v)
+  defp run_op(t, :push), do: Table.put(t, Table.length(t) + 1, :v)
+
+  defp run_op(t, :pop) do
+    case Table.length(t) do
+      0 -> t
+      n -> Table.put(t, n, nil)
+    end
+  end
+
+  # The writes `table.insert` and `table.remove` make: shift one at a time.
+  defp run_op(t, {:insert, pos}) do
+    n = Table.length(t)
+    pos = min(pos, n + 1)
+    t = Enum.reduce(n..pos//-1, t, &Table.put(&2, &1 + 1, Table.get(&2, &1)))
+    Table.put(t, pos, :v)
+  end
+
+  defp run_op(t, {:remove, pos}) do
+    case Table.length(t) do
+      n when pos <= n ->
+        t = Enum.reduce(pos..(n - 1)//1, t, &Table.put(&2, &1, Table.get(&2, &1 + 1)))
+        Table.put(t, n, nil)
+
+      _ ->
+        t
+    end
+  end
+
+  defp run_op(t, {:put_many, pairs}), do: Table.put_many(t, pairs)
+  defp run_op(t, {:replace_sequence, values}), do: Table.replace_sequence(t, values)
+  defp run_op(t, {:replace_data, keys}), do: Table.replace_data(t, Map.new(keys, &{&1, :v}))
+  defp run_op(t, {:drop_weak, keys}), do: Table.drop_weak(t, fn k, _v -> k in keys end, fn _k -> false end)
+  defp run_op(t, :flush_order), do: Table.flush_order(t)
+
+  defp scanned_length(t, n) do
+    if Table.get(t, n + 1) == nil, do: n, else: scanned_length(t, n + 1)
+  end
+
+  property "the cached length equals a scan from 1 after every kind of write" do
+    check all(ops <- list_of(table_op(), max_length: 60), max_runs: 2000) do
+      Enum.reduce(ops, %Table{}, fn op, t ->
+        t = run_op(t, op)
+        assert Table.length(t) == scanned_length(t, 0)
+        assert Table.entry_count(t) == length(Table.pairs(t))
+        t
+      end)
+    end
+  end
+
+  property "`#t` in a script equals a scan after inserts, removes and nil writes" do
+    stmt =
+      one_of([
+        map(integer(1..10), &"t[#{&1}] = 1"),
+        map(integer(1..10), &"t[#{&1}] = nil"),
+        map(integer(1..10), &"rawset(t, #{&1}, 1)"),
+        map(integer(1..10), &"rawset(t, #{&1}, nil)"),
+        constant("t[#t + 1] = 1"),
+        constant("table.insert(t, 1)"),
+        constant("table.insert(t, 1, 1)"),
+        constant("table.remove(t)"),
+        constant("if #t > 0 then table.remove(t, 1) end"),
+        constant("table.sort(t, function(a, b) return (a or 0) < (b or 0) end)")
+      ])
+
+    check all(stmts <- list_of(stmt, max_length: 30), max_runs: 300) do
+      body = Enum.map_join(stmts, "\n", &("do " <> &1 <> " end check()"))
+
+      code = """
+      local t = {}
+      local function check()
+        local n = 0
+        while rawget(t, n + 1) ~= nil do n = n + 1 end
+        assert(#t == n, "#t is " .. #t .. ", a scan finds " .. n)
+      end
+      #{body}
+      """
+
+      # table.sort refuses a sequence with holes in some orders; that is not
+      # what this property is about.
+      try do
+        Lua.eval!(code)
+      rescue
+        e in Lua.RuntimeException ->
+          if Exception.message(e) =~ "#t is", do: reraise(e, __STACKTRACE__)
+      end
+    end
+  end
+
   describe "Lua-level #t through the table stdlib" do
     test "table.insert append loop reports the loop count" do
       assert {[100], _} =
