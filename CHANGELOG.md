@@ -141,7 +141,8 @@ Lua.decode!(lua, table, into: User)
 
 #### A time limit
 
-`Lua.set_deadline/2` stops a script that runs too long. ([#520](https://github.com/deviceio/lua/pull/520))
+`Lua.set_deadline/2` stops a script that runs too long. It is not exact, so also run untrusted scripts in
+a process you can kill. ([#520](https://github.com/deviceio/lua/pull/520))
 
 ```elixir
 Lua.new() |> Lua.set_deadline(100) |> Lua.eval!("while true do end")
