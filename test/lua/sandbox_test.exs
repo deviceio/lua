@@ -465,6 +465,20 @@ defmodule Lua.SandboxTest do
     end
   end
 
+  describe ":exclude" do
+    test "puts the library's own function back, as allowing it does" do
+      assert heap(Lua.new(exclude: [[:os, :getenv]])) == heap(new(Sandbox.allow("os.getenv")))
+    end
+
+    test "leaves a path nothing is at without a stub" do
+      {[popen, stdin], _} =
+        Lua.eval!(Lua.new(exclude: [[:io, :popen], [:io, :write]]), "return io.popen, type(io.stdin)")
+
+      assert popen == nil
+      assert stdin == "function"
+    end
+  end
+
   describe "of/1" do
     test "reads the old options too" do
       assert Sandbox.of(Lua.new(exclude: [[:os, :getenv]])) == Sandbox.allow("os.getenv")

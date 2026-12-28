@@ -540,6 +540,34 @@ defmodule Lua do
     Bootstrap.fetch({__MODULE__, :default_lua}, fn -> sandbox_all(@default_sandbox, []) end)
   end
 
+  # The default list with some paths left out, which is what `:exclude` asks for.
+  # The default template already has every stub, so put back the library's own
+  # value at each excluded path and do not build the others again. A path the
+  # library has nothing at, such as `io.popen`, has no value to put back.
+  defp template(@default_sandbox, exclude) do
+    base = base_state()
+
+    restored =
+      for path <- @default_sandbox, path in exclude do
+        keys = Enum.map(path, &to_lua_key/1)
+        {path, keys, find_global(base, keys)}
+      end
+
+    if Enum.any?(restored, fn {_path, _keys, value} -> is_nil(value) end) do
+      sandbox_all(@default_sandbox, exclude)
+    else
+      lua = template(@default_sandbox, [])
+      {started_as, blocked} = lua.state.cold.sandbox
+
+      {lua, blocked} =
+        Enum.reduce(restored, {lua, blocked}, fn {path, keys, value}, {lua, blocked} ->
+          {put_global(lua, keys, value), List.delete(blocked, path)}
+        end)
+
+      %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, blocked}}}}
+    end
+  end
+
   defp template(sandboxed, exclude), do: sandbox_all(sandboxed, exclude)
 
   defp sandbox_all(sandboxed, exclude) do
@@ -597,6 +625,15 @@ defmodule Lua do
   defp get_global(state, [library, name]) do
     {:tref, _id} = table = State.get_global(state, library)
     Map.get(State.get_table(state, table).data, name)
+  end
+
+  defp find_global(state, [name]), do: State.get_global(state, name)
+
+  defp find_global(state, [library, name]) do
+    case State.get_global(state, library) do
+      {:tref, _id} = table -> Map.get(State.get_table(state, table).data, name)
+      nil -> nil
+    end
   end
 
   defp put_global(lua, [name], value), do: %{lua | state: State.set_global(lua.state, name, value)}
