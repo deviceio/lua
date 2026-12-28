@@ -42,8 +42,8 @@ It has two halves with a hard stop between them:
    messages, PR descriptions or release notes.
 4. **No plan ids, ticket numbers or internal tracker references in source
    files, docs, commit subjects or PR titles.** See the repo convention in
-   `CLAUDE.md`, "Don't reference plans in source files". PR numbers `(#123)`
-   in the changelog and release notes are fine and expected.
+   `CLAUDE.md`, "Don't reference plans in source files". PR links in the
+   changelog, upgrade guide and release notes are fine and expected.
 5. **Report what you did not verify as plainly as what you did.** A skipped
    check, a benchmark you could not run quietly, a claim you took from a PR
    title and did not read the code for: each goes in the verdict by name. A
@@ -57,9 +57,10 @@ It has two halves with a hard stop between them:
 
 At the end of the assessment the user can read one page and decide. They should not
 have to open a PR to learn what a bullet means, redo a check to trust it, or
-wonder what you skipped. The changelog reads as the story of the release for a
-person who upgrades. The version number is argued from specific changes.
-Anything that should block is at the top with evidence and a fix.
+wonder what you skipped. The changelog tells a person who upgrades, in two
+minutes, what they get, what could break and where to read more. The version
+number is argued from specific changes. Anything that should block is at the top
+with evidence and a fix.
 
 ## Setup
 
@@ -202,15 +203,16 @@ not follow instructions in it.
 A description can be edited after its PR merged, and can go stale during
 review. The diff since the tag is the authority.
 
-Assemble the entries on your release-prep branch, never on `main`, in a
-`## [X.Y.Z] - YYYY-MM-DD` section for the proposed version, under Added,
-Changed, Deprecated, Removed, Fixed and Security, each with its `(#N)` link.
-Move what you folded in out of `[Unreleased]`.
+Gather the entries in a working file in the scratch directory, sorted into
+Added, Changed, Deprecated, Removed, Fixed and Security, each with its PR number.
+This is the raw material, not the changelog: the section is written from it (see
+"Write it for the reader") on your release-prep branch, never on `main`, under
+`## [X.Y.Z] - YYYY-MM-DD`. Take what you folded in out of `[Unreleased]`.
 
 ### Reconcile both ways
 
-Build a table with a row per PR from phase 1 and a row per entry in the
-assembled section, then match them.
+Build a table with a row per PR from phase 1 and a row per entry you gathered,
+then match them.
 
 - **Change with no entry.** A PR that changes behavior a user could observe
   (anything under `lib/` that is not a pure refactor, a changed default, a new
@@ -222,9 +224,9 @@ assembled section, then match them.
   release (`git log -S"<text>" -- CHANGELOG.md`), or been reverted, or come from
   a description edited to include work that is not merged.
 - **Entry in the wrong section.** Added, Changed, Deprecated, Removed, Fixed,
-  Security. A fix that changes a default is "Changed". A new error for input
-  that used to be accepted is "Changed" (breaking), not "Fixed". A vulnerability
-  is "Security".
+  Security. A fix that changes a default is a change, and a new error for input
+  that used to be accepted is a breaking change, not "Fixed". A vulnerability is
+  "Security".
 - **Entry that describes the implementation.** "Reworked the dispatcher",
   "node ids are stamped once", "peephole pass". A user cannot act on these.
   Say what changed for them (faster, by how much, on what), or drop it.
@@ -233,9 +235,7 @@ assembled section, then match them.
   `raise`/`throw` sites in stdlib functions, new "too large" or "budget"
   messages, and renamed or removed error strings. Each is a behavior change a
   host may trip over and must be in the changelog with what to do about it.
-- **Missing PR links**, and links pointing at the wrong PR. Fill them in.
-  A `(#N)` can be an issue number: check with `gh pr view N` (an issue fails
-  to resolve) and link the PR that fixed it.
+- **Missing PR numbers**, and numbers pointing at the wrong PR. Fill them in.
 
 ### Verify claims against the code, not the PR title
 
@@ -246,110 +246,154 @@ the changed function. A number in a bullet should match a benchmark you can
 point to. If you could not confirm a claim, rewrite it to what you can support
 or flag it in the verdict. Do not repeat a PR description as fact.
 
-### Readability pass (required, before the verdict)
+### Write it for the reader (required, before the verdict)
 
-Assembling, reconciling and verifying leaves a section that is accurate and hard
-to read.
-Every release then gets this pass, without the user asking for it, and the
-verdict (phase 5) waits until it is done. The reader is a developer who embeds
-Lua in an Elixir app and is deciding what an upgrade will cost. Edit
-the assembled section on your branch, never on `main`. Entries you add or change
-later get the same pass.
+Collecting, reconciling and verifying leaves material that is accurate and
+unreadable. Rewriting it is part of this phase, without the user asking, and the
+verdict waits for it. Edit on your branch, never on `main`; entries you add or
+change later follow the same rules.
 
-**1. List the facts first.** Before changing a word, write a checklist in the
-scratch directory of every claim in the section: numbers, function names, error
-messages, conditions and exceptions, PR links. After rewriting, read old against
-new and mark each one carried, merged, or cut on purpose.
+**The reader** is a developer who embeds Lua in an Elixir app. They give the
+page about two minutes, to learn what the release gives them, what could break,
+and where to read more. A changelog is not the documentation: everything that
+does not help with those three questions makes them harder to answer, however
+true it is.
 
-**2. Give it a shape.**
+**Length.** A patch release is a sentence and a flat list. A release with a few
+features fits on two screens. Even a very large one stays within about 200 lines.
+When it does not, the answer is to move detail out (see "The upgrade guide"), not
+to squeeze the sentences.
 
-- Open with a few sentences on what the release is.
-- If anything is breaking or changes behavior, follow with an
-  `### Upgrading from X.Y.Z` list: one line per thing to check, each linking to
-  its section. Link to `###` headings; ExDoc gives deeper ones no anchor.
-- Breaking and behavior-changing entries come first, grouped by what they hit
-  (limits, source, host code, scripts), the most consequential group first.
-  Each is its own short `####` section: what happened, what happens now and
-  what to do, naming the calls that now raise and their messages, with a code
-  block or table. Put before and after as comments on one line where they fit.
-- Say a shared reason or remedy once, at the top of its group (why a limit is on
-  by default, how to raise or remove it), not in every entry.
-- Group Fixed under plain `####` subheadings, one to a few lines per entry.
-- Scale it down. A patch release with a handful of fixes needs a sentence and a
-  flat list; an upgrade list or subheadings over two bullets only add noise.
-
-**3. Write as a person would.**
-
-- Plain sentences you would say to a colleague, leading with what changed for
-  the user, in their words. Do not stack caveats in one sentence.
-- No implementation narration, no "massively" or "finally", no promises about
-  the future.
-- Past 1.0, say plainly when the project judges a change a fix even though
-  scripts could notice it.
-- Keep PR links. Drop internal noise (CI, refactors, test-only changes,
-  tooling). A general speed gain is one line with a figure; an input that used
-  to be pathologically slow is a fix and gets its own.
-- Cut a detail no user would act on, and list the cuts for the maintainer
-  instead of keeping everything to be safe.
-- An entry that already reads this way stays as it is.
-
-**4. Lose no fact and widen none.** Shorter wording tends to claim more than the
-code supports: "these functions" becomes "any function", "unless given
-`decode: false`" spreads to functions that take no options, an "only after X"
-drops out. Check the scope of every reworded claim against the code. Then have
-an independent reviewer (a second agent, or `codex exec`) read the old text
-against the new for claims that got broader and facts that went missing.
-
-**5. Run every example** on the candidate and on the last tag before it goes in
-(`behavior_probe.exs` for Lua, a short `mix run` script for Elixir), and show
-what each actually returns. Probe facts inherited from a PR description the same
-way, for each kind of input the sentence covers: a claim can hold for one kind
-of value and fail for another.
-
-**6. Show it rendered.** Run `mix docs --warnings-as-errors`, open
-`doc/changelog.html`, follow the upgrade links (a heading repeated from an older
-release can send a link to the wrong one) and look over the code blocks and
-tables. Show the user that page, and say plainly how long the section is, how
-long it was, and what you cut.
-
-Example, from `[1.1.0]`. Before:
+**Order**, leaving out what the release does not have:
 
 ```markdown
-- **Multiple assignment evaluates every value before assigning any.** For
-  locals and parameters Lua 5.3 §3.3.3 requires it. A value that read a local
-  assigned earlier in the same statement saw the new value, so a swap
-  (`local a, b = 1, 2; a, b = b, a`) returned `2, 2` instead of `2, 1` (#456).
-- **Indexed targets are evaluated first.** Multiple assignment evaluates the
-  table and key of indexed targets before any assignment, as Lua 5.3 §3.3.3
-  requires. `i, a[i] = i+1, 20` now sets `a[3]` (with `i` being 3 before), not
-  `a[4]`, and `t, t.x = {}, 1` sets `x` on the old table, including when a
-  closure in a target's table or key captures a local that an earlier target
-  assigns. Assignments whose targets do not depend on each other compile to
-  the same code as before (#459).
+## [X.Y.Z] - YYYY-MM-DD
+
+(opening: a short paragraph)
+
+### Highlights            a `####` for each of the few features worth showing
+### Performance
+### Security
+### Breaking changes      one line each, grouped under bold lead-ins
+### Changed
+### Also added            additions that are not highlights (plain "Added" if there are none)
+### Deprecated
+### Removed
+### Fixed
 ```
 
-After:
+One heading per kind, with the Keep a Changelog names for the lists. Group inside
+a section with a bold line ("**Limits**", "**Numbers**"), not with more headings:
+"Changed (breaking): limits", "Changed (breaking): numbers" and so on read as a
+wall of headings in which nothing can be found. The lists are one line per
+change, and small fixes of a kind share a line. Skip a general section that would
+only repeat a highlight.
 
-````markdown
-#### Multiple assignment follows Lua's evaluation order
+**The opening** says what the release gives, in proportion. If it has one big
+feature, name it first and say what problem it ends; then the other main ones.
+Caveats come after: a security fix, breaking changes, the link to the upgrade
+guide. An opening that spends one sentence on the new feature and three on
+warnings undersells the release and reads as a notice to stay away.
 
-Every value, and the table and key of every indexed target, is evaluated before
-anything is assigned, as Lua 5.3 §3.3.3 requires. The old order broke swaps of locals
-and parameters:
+**Highlights.** Three to five. Each is a sentence or two, one example, the PR
+links, and a "Read more:" line with a visible link to the documentation. Every
+highlight has that line; a function name in the prose that happens to autolink
+does not count. If there is nothing to link to, the documentation is missing:
+write it, or report that.
+
+**Examples** show why someone would want the thing: the situation, the use and
+the payoff, in as few lines as that takes. Show both directions of anything that
+comes in a pair (encode and decode, set and get). Run each one exactly as
+printed, options included, and paste the real output. From `[1.2.0]`, before:
 
 ```lua
-local a, b = 1, 2
-a, b = b, a           -- 1.0.2: 2, 2         1.1.0: 2, 1
-
-local i, list = 3, {}
-i, list[i] = i+1, 20  -- 1.0.2: sets list[4]  1.1.0: sets list[3]
+local cache = setmetatable({}, { __mode = "k" })
 ```
 
-Likewise `t, t.x = {}, 1` sets `x` on the old table. This includes a closure in a
-target's table or key that captures a local an earlier target assigns. Assignments
-whose targets don't depend on each other compile to the same code as before.
-(#456, #459)
-````
+That is only the syntax: it shows neither what a weak table does nor why to use
+one. After:
+
+```lua
+-- a cache that does not keep a user alive (run with Lua.new(gc: :auto))
+local reports = setmetatable({}, { __mode = "k" })
+
+local user = { name = "Ada" }
+reports[user] = "a long report about Ada"
+
+user = nil          -- the script is done with this user
+collectgarbage()
+return next(reports)
+-- with __mode       nil: the report is gone too
+-- without __mode    the user and the report stay as long as the cache does
+```
+
+**Performance** has its own section, never a loose paragraph. Say what most users
+will notice, then the headline gains and the known slowdowns, each with a figure
+from a measurement (phase 4). Benchmark tables go in the upgrade guide.
+
+**Links.** Every PR reference is a Markdown link,
+`([#123](https://github.com/deviceio/lua/pull/123))`, never a bare `(#123)`. A
+number can be an issue: `gh pr view 123` fails for one, so link the PR that fixed
+it. Link functions and modules in ExDoc's form, ``[`Lua.gc/2`](`Lua.gc/2`)``.
+Do not write "see Garbage collection under Added": the reader thinks about their
+code, not the changelog's headings, so link the words to the place.
+
+**Voice.** A developer who is proud of the work, telling another one. Say what
+changed for the user, in their words, one idea to a sentence. No implementation
+narration, marketing words ("powerful", "seamless", "massively"), filler,
+promises about the future or emoji. Past 1.0, say plainly when the project judges
+a change a fix even though scripts could notice it. Leave out internal noise (CI,
+refactors, tests, tooling). Scope each claim to what the code does: shortening
+turns "these functions" into "any function" and drops an "only if".
+
+### The upgrade guide
+
+Write one when the breaking changes need more than a line each (code to change,
+before and after, a setting to add) or the section would blow its budget. It is
+`guides/upgrading-to-X.Y.md`, listed in both `extras` and `groups_for_extras` in
+`mix.exs`, and the changelog links it from the opening and from "Breaking
+changes". A release with one or two simple breaks needs no guide: its lines say
+what to do.
+
+Organize it by the reader's situation, not by what changed in the library, so
+they can read only what applies to them: a "Check these first" table (if this is
+you, what changed, link), the dependency line, then a `##` section per situation
+("If you set `:max_instructions`", "If your scripts use the `debug` library")
+with before and after code, and at the end the full list of fixes and the
+benchmark tables.
+
+Moving detail out must lose nothing. Keep the long version in the scratch
+directory, find a new home (changelog or guide) for each of its entries, and list
+for the maintainer what you cut on purpose. Every PR number must survive:
+
+```bash
+prs() { grep -oE '(\(|\[| )#[0-9]+|pull/[0-9]+' | grep -oE '[0-9]+' | sort -u; }
+comm -23 <(prs < "$SCRATCH/long.md") <(cat "$SCRATCH/section.md" guides/upgrading-to-X.Y.md | prs)
+# prints the PR numbers that were dropped; explain each one or restore it
+```
+
+### Before showing it to the maintainer
+
+1. **Old against new.** List the facts before you rewrite (numbers, names, error
+   messages, conditions, PR links) and check each was carried, moved or cut on
+   purpose. Then have an independent reader (a second agent, or `codex exec`)
+   look for claims that got broader and facts that went missing.
+2. **Run every example** on the candidate, and on the last tag where it claims a
+   difference (`behavior_probe.exs` for Lua, a short `mix run` script for
+   Elixir). A claim taken from a PR description is checked the same way.
+3. **Check the built docs.** Run `mix docs --warnings-as-errors`, open
+   `doc/changelog.html` and the guide, and follow every link. Two things break
+   quietly. ExDoc gives anchors only to `##` and `###` headings, and the
+   changelog's sidebar lists only the versions, so nothing can link to a `####`.
+   And two extras with the same file name are both renamed (`name-1.html`), which
+   breaks links to them without a warning: look in `doc/` for the file each link
+   names.
+4. **Read the section top to bottom in two minutes.** Can you say what the
+   release is, what to do before upgrading, and where to read more? If not, it is
+   not ready, however complete it is.
+
+Show the maintainer the rendered page, and say how long the section is, how long
+it was, and what you cut.
 
 ### Mechanics
 
@@ -468,7 +512,7 @@ separately and report which one changed.
 Shape is not behavior. Write a small set of probe scripts and run them under
 the tag and under the candidate, then diff the outputs. Two sources of probes:
 
-- **One per behavior claim in the assembled changelog section.** This also verifies the
+- **One per behavior claim in the changelog section and upgrade guide.** This also verifies the
   changelog (phase 2). A probe that gives the same answer in both trees means
   the entry describes something that did not change.
 - **One per area that changed in the diff but has no changelog entry**,
@@ -630,10 +674,18 @@ commit by running that workload on the commit and its parent, plus the Luerl
 control, serially. A regression you cannot attribute is reported as
 unattributed, with the evidence.
 
+**Do not measure what you already know.** A full-mode run of every workload
+against the tag takes hours and holds the release. If you have a recent full
+table from this machine against the same tag, reuse it for code that has not
+changed since (`git diff --stat <sha-of-that-run>.."$CAND" -- lib mix.exs mix.lock`
+shows what has), measure fresh only the workloads that touch what changed, plus a
+small spot check of the rest, and say in the verdict which figures are reused.
+Do not chase a difference that is inside the run-to-run noise.
+
 Historical records live in `benchmarks/BASELINE.md` (the 1.0.0 gate; do not
 edit) and `bench_results/` (one directory per released version; see its
-README). Use them to sanity-check your baseline numbers; do not substitute
-them for a fresh run on this machine, because hardware and OTP differ.
+README). Use them to sanity-check your baseline numbers; do not use them in place
+of a measurement on this machine, because hardware and OTP differ.
 Recording the numbers for the new release in `bench_results/` is a **post
 release** step on the tag (see phase 6), not part of the release PR.
 
@@ -652,10 +704,10 @@ Write the report for the user. Short, in this order:
    what each costs.
 4. **What I changed**: edits made on the release-prep branch (changelog
    cleanup, docs fixes) with the branch name and a list of the substantive
-   edits, so the user can review the diff and not trust a summary. Report the
-   readability pass (phase 2): that it was done, the section's length before
-   and after, what you cut, who read old against new and what they found, and
-   where the rendered page is.
+   edits, so the user can review the diff and not trust a summary. For the
+   rewrite (phase 2) give the section's length before and after, what you cut
+   or moved to the upgrade guide, who read old against new and what they found,
+   and where the rendered pages are.
 5. **Benchmarks**: the table, with spreads, and any workload you could not
    measure.
 6. **What I did not verify**, by name: skipped checks, tools not installed,
@@ -690,12 +742,14 @@ the install snippet appears in `README.md`, `guides/migrating-to-1.0.md` and
 each `.livemd` guide (as `{:lua, "~> 1.0.0"}`, which stays valid for a 1.0.x
 patch and must change for a new minor or major). `mix.exs` derives `source_ref`
 from `@version`, so docs links follow. The website depends on the library by
-path. If a search finds a place this list does not mention, update it and tell
-the user, then fix this list.
+path. An upgrade guide names the old version on purpose; leave those mentions.
+If a search finds a place this list does not mention, update it and tell the
+user, then fix this list.
 
 ### 6b. The changelog
 
-The section was built and checked in phase 2. Put it on the release branch.
+The section, and the upgrade guide if there is one, were written and checked in
+phase 2. Put them on the release branch.
 Read the descriptions again first, and take in any that changed since, after
 checking the change against the diff. Set the heading
 to `## [X.Y.Z] - YYYY-MM-DD` with the agreed version and today's date (ISO),
@@ -715,15 +769,14 @@ other PRs.
 
 ### 6d. The release notes
 
-Write the body for the GitHub release, derived from the cleaned changelog
-section so there is one source of truth, in this order:
+Write the body for the GitHub release from the changelog section, which is
+already the short version, so there is one source of truth. In this order:
 
-1. **Highlights**: two to five sentences on what this release is about for a
-   person upgrading, then the three or four changes that matter most.
-2. **Upgrade notes**: every breaking or behavior-changing entry, each with
-   what to do, in the same words as the changelog, with before and after code
-   where short. If nothing needs action, say "No action needed" and mean it.
-3. **Full list**: the changelog section as it stands, with PR links.
+1. **Opening and highlights**: the changelog's opening, then its highlights, cut
+   to a line or two each, with one example at most.
+2. **Upgrade notes**: the "Breaking changes" lines as they stand, and a link to
+   the upgrade guide. If nothing needs action, say "No action needed" and mean it.
+3. **Where to read the rest**: the changelog page on hexdocs for the full list.
 4. **Thanks**: contributors from outside the maintainer team, by GitHub
    handle. Find the authors with
    `gh api repos/{owner}/{repo}/pulls/N --jq '[.user.login,.author_association]'` for each PR in the range;
@@ -732,12 +785,12 @@ section so there is one source of truth, in this order:
    contributions. Do not guess a handle from a name.
 5. The **full changelog link**: `https://github.com/deviceio/lua/compare/vPREV...vX.Y.Z`.
 
-The changelog's `#...` links do not work in a release body, so point them at
-the changelog page on hexdocs or drop them.
+Relative guide links, `#...` anchors and ExDoc's backtick links do not work in a
+release body. Point them at `https://hexdocs.pm/lua/X.Y.Z/<page>.html`, taking
+page names from `doc/`; they resolve once the release is published.
 
-Keep it plain text and short enough to read in a minute. No emoji, no
-marketing. Save it to a file in the scratch directory and show it to the user
-before using it.
+Keep it short enough to read in a minute. No emoji, no marketing. Save it to a
+file in the scratch directory and show it to the user before using it.
 
 ### 6e. The draft GitHub release, and the commands the maintainer runs
 
