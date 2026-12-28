@@ -75,4 +75,120 @@ defmodule Lua.ChunkCompatibilityTest do
   test "the chunk under test has no format key, as 1.1.0 wrote it" do
     refute Map.has_key?(old_chunk(), :format)
   end
+
+  # Each of these was also compiled by 1.1.0, under the name "stored.lua". The
+  # calls sit inside functions, where compiled bytecode runs, and inside the
+  # blocks that have bytecode of their own.
+  @nested [
+    nested_calls: {
+      ~S"""
+      local function run()
+        local i, total = 0, 0
+        repeat i = i + 1 until math.max(i, 0) >= 3
+        for k, v in ipairs({ 4, 5 }) do total = total + math.max(v, k) end
+        return i, total
+      end
+      return run()
+      """,
+      """
+      g1AAAAlreJytVk2P0zAQbRI7H91WAi0SJzggcYMe4M4FVuKAECeu1jT1Num6cbCdevn1MHbSkKa72+6KXhw58/nmvUnNZDIJ7ZQxbVST
+      G8bssytR3pZq8a2BxeeiqW5sVitppPldc4PWczsrq9a6lJUWeEWL0KZCworxageTIrIXWjYq50yUFYdgizZTbaTiq4VoAN8nuZC6URzC
+      Y/NkbE4tyUEIZ7v8gz/MRoXEK2cYqaba2LgNMPI86OvVsC+5rUvB1eLHvjOMiLl1EUIAiZ1v4ZYpvi614UoDFliDgi3LZVMZmNjLpt6B
+      aDhbcZ2rssaMemOzUrMd2qm1JZiV22kPnIcpuAe+l2MEwmPA5h7eHD0MYAnEwza6pP6SbOWOwwRI/xwAHWeIxhmIvVC85mCYkLJ2VUUn
+      failsFqxG5cYgoOpBOWgErpx8RK0f77mhl2XXKxYh6DzdQ5kC6bAEPFayGUbo72iNuudsG3qZ47jucv2CJF4gIhDZ88kglwK8A31YR8V
+      kkKEYM3XyF3kBuO/GhCYByvbQDyGjBxDdgcESQtBXNZQKn1Yxf6S2KzilhlYCg5ZJ5tRaVM/89HlBQ6f2lRjVoF0Rt9p593CkkLWw5Ig
+      VaK78+/NCSQDRNP+OcYwyKE1r7gqc3YtFZCbSRhGbvTp03DJHkMN7OPhObZ1ZhD1zwhE33p6NiNiGyHrMVCA7Q85T1HqIGxUlWIgvWwz
+      bp4eq3uP7ZCtrppYcdOoyvH1v+64EOh4x83O2XF+i2FdMzTlldsV2Hs3JXb1/efBDqTXIPTBEtzYdPnb8FyueHFZRIiOb9ktKH+Sdm3h
+      6VYWgQ+oKBwRfLpnw3gHWuBmgS+nFwnO+NT+wLxxV4mriMBXL6mTpHCk8l3gboAX7TrwRZ0j7RBeo3icvxcwnl6z8OafVjGe02kM7x/Q
+      aAedV6hvIPWnUyaFj/jWzT3q0DqpLUx4SlIY3MsJTyclh1Z6FloEO8lOKcizIOub2k8F6QfvnCDsbI28wo2ocAlo92md2PmesxVsu2/u
+      gJtJS0y9GfIQsezY99Zj7TC+948G/jV4eta/nODRAA==
+      """
+    },
+    error_in_repeat_condition: {
+      ~S"""
+      local function check(n) error("boom " .. n) end
+      local function run()
+        local i = 0
+        repeat i = i + 1 until check(i)
+      end
+      run()
+      """,
+      """
+      g1AAAAbTeJytlE2P0zAQhhMnaXe7rQTijMRlr0XiB3CBFQKhFSeu1jSZbZI6cWQ79e6/Z+ykoU1bWqE99ND4nQ8/845NEATMzjjXRrWp
+      4dy+eRDFc6GWP1tYfsnbemNvGyWNNC8NGlIv7LyoO3Uhay3o0zRn9kZIyDjWWwjyyN5p2aoUuShqhLAizUwbqTBbihbofJoKqVtFZ8dy
+      9g95BOFYPhnLExunIARpA0rObCIk/XeqSLV1aSdd9CjsgMH7fQayagqBavlrR4EyUmGdM+p+YhcVPHOF60IbVBpie9eAgoqnsq0NBPZd
+      22xBtMgz1KkqGqqoS3tbaL4lnVrbmKqinQ2QPVJ2BnVyEW5i367R8KcCRcb72g6z0yWolFTEZLIWctVB6b9FduEnmFIhA9R55A9XUlYf
+      croUfU/BYE0/YI7twDn0QzyR85VRhxdQhydRO2jOM3OSYm24N0NHI+YPj78PRpE8gdAHsyjtzerFYCozzOM8ga/XoCTNAT342COL4QcZ
+      +EQMNT9fU01uqA002k0/sIvdfWqoOluEe31Pu6Z1ea1VouPFGs2828a4kluk5TlatXicgCagsEFwWGXjikYXYxKbQJbxDSEJPIy/+xkW
+      e9VZOeRzft5z8iBiIxe6bNNe6NmmOaabEsJXdWJExhs5Mbpm6U87Mdxr9HorRt5kngXEnmMMn9z9yaKfz5D1QuZDJ0Mo8678dgYd3fR6
+      W+4uMfjycHcYJL7mfV/73j/mMXyH6OiRpmf1/9fhD9mmJ2w=
+      """
+    },
+    traceback_in_nested_blocks: {
+      ~S"""
+      local function where() return debug.traceback() end
+      local function run()
+        local seen = {}
+        repeat until where() ~= nil
+        for _, v in ipairs({ 1 }) do seen[v] = where() end
+        return seen[1]
+      end
+      return run()
+      """,
+      """
+      g1AAAAnneJytVk2P2jAQzYedBHaRtmrVS9UPVdpjObQ/od2eqqqnXq0heElYE6e2g3d/fTt2AguBdNEKDhA5bzwzb948YYIgiOyYMW1U
+      kxvG7NWNKO9LNf3RwPRr0VR3dlQraaR5qLlB9MRellWLLmWlBR6lRWQzIWHOeLWGoIjthZaNyjkTZcUhXCFmrI1UfD4VDeD7NBdSNwrf
+      HcKj/8BjCPvwrA+nluQgBGKD2V/8YHFUSDxywFg11dIm7QW9yD0a3u7SIFd1Kbia/toQgTdibl1E2EBmJyu4Z4ovSm240kDsRQ0KViyX
+      TWUgsC+beg2i4WzOda7KGjPqpR2Vmq0RpxaWYFZux1uePavRANvkSX6pfbHght2WXMxZl9sx7XB0zmfNAjlJFkLOWlK6M2pH2zAI2mtH
+      RkHOZ5DfDYS0XAcbrmNLffzTsWeeQtifQnTKFByfTlGXCOWVYV4nLVGE3fz8vTclegtC741pabPZg+G5nPMiLih8O4VlyE4kN4FPzyEW
+      qbhcYIXMYNHcaCejwE423VewavUV7nSZti3q5YDmXvU1F/c1R+yo4hZzzoRb08DvNVnJNcfnuB9ODsMvFK85uBHIernVuRPkRsF46+5y
+      oxVENu1e+vZtwRUOwk68F+VYuwEcPbFxVQpfoTSM/2lwxBRvIEug/cLoSbuUtPNLyhpKpfeHsDncIyTrjK5X2Qh7oDbTmECgbBE26oAt
+      cylk244xJ/J4NNUGHkOyfSaQbp9Rco7gBa+4KnN2KxXEd0EURkft5ICC3hjSnTGkw2NAN3F9tf0HEEG6Z8REc14t+7mTw9w9ymJPmTeq
+      9mri9XVwNUYmiptGVYgIz2o2SHPfbManmk10YDbhnnTPYERXWOI7t3IdNQQ+o86DAgeNInJLROC7p+xwauBA4XZj4HW7KN7aThG9y5z5
+      K7y04eOjpJ0i8Z0ztWEpu4VEoBcy/noR47cTMIUvLghDkUPfStq1kh5vhWLIhyHl+URhqyZ4PyiiCN4gGSfZafSY+pix7k6I4L3Uc3Ld
+      cXPtK3HcDP5rwf8Zz7f1fyXTGAQ=
+      """
+    },
+    error_in_for_in_body: {
+      ~S"""
+      local function check(n) error("boom " .. n) end
+      local function run()
+        for _, v in ipairs({ 7 }) do check(v) end
+      end
+      run()
+      """,
+      """
+      g1AAAAereJytVctu2zAQlKiHH4mBFj23KArkWPfQT2hzaBEUPfVKrOWNRYcSBZIyk7/vkpJVy3ESo8jBoEwOubszs6SNooi5OefG6raw
+      nLs311LcC728aWH5rWzrOzdrtLLKPjRoCb1wl6Lu0ELVRtLUpGRuKhWsOdY7iMrEXRjV6gK5FDVCXBFmbqzSuF7KFmh9UkhlWk1rj+Hs
+      GXgC8TE8O4ZnLi1ASsJGdDhzmVT036MS3dZbl3e7j7aNOHh/yIGqGiFRL3/vWaATKbApGWWfuUUF91zjRhiL2kDqLhrQUPFCtbWFyL1r
+      mx3IFvkaTaFFQxHN1s2E4TvC6Y1LKSq6+UByoJQ9QXX2IrmZe7tBy28FyjXvY3uaPS5DrZUmTvKNVKuOlH4ucYugYEGBLFDmSVhcKVV9
+      LKkomi/AYk0/YJ7bgec4iHjizFemOn6B6vgk1Z4075lLgmJteTBDx0bKr3/9GUmR3YI0Iy22brp6sFioNZZpmcH3c6gkzIg9+NJTlsJP
+      MvCJPZT85YZicktpoDVe/cgt9vXUUHW2iA/ynnRJm+0TVrk4tkpyllWyrr5cNCC0GSe7n0zdrEZHya4kwqRv4iP/TGFCAaaGAkgSjGDT
+      HphWaoeQh/XOQpln7HSoPZxBNnwnkA/fKR1DRthgjVoU/Ja4ZHcRi2JPQfoiBYnfaofi83C/dCdTXUOCee/xSQ8MyhUlFnfbV3V5Asmx
+      y2fnXCjhynjG5Y+W4oMKzu+AeeiAcxzC4AMJ4zsh+AA+/dOfJPPa5/D5Gd1p2gOD6jQGxWlMw2FfgVGAyGtFs3mnml+j0bdYflKpQO5Z
+      XcYG3g5ZGvptfCcwzweFv+qruwqPVAo/QmXjx4eei/9v87+0BGO7
+      """
+    }
+  ]
+
+  for {name, {source, encoded}} <- @nested do
+    test "a chunk compiled by 1.1.0 behaves as a new one: #{name}" do
+      {:ok, ast} = Lua.Parser.parse_structured(unquote(source))
+      {:ok, prototype} = Lua.Compiler.compile(ast, source: "stored.lua")
+      old_chunk = unquote(encoded) |> Base.decode64!(ignore: :whitespace) |> :erlang.binary_to_term()
+
+      expected = outcome(%Lua.Chunk{prototype: prototype})
+
+      assert outcome(old_chunk) == expected
+      assert inspect(expected) =~ "stored.lua" or match?({:ok, [3, 9]}, expected)
+    end
+  end
+
+  # What a script gives back, or what a host can read from its error.
+  defp outcome(chunk) do
+    {values, _lua} = Lua.eval!(Lua.new(), chunk)
+    {:ok, values}
+  rescue
+    error in [Lua.RuntimeException] -> {:error, Exception.message(error), error.call_stack}
+  end
 end
