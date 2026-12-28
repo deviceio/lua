@@ -373,7 +373,7 @@
                       <span class="text-base-content/30 select-none w-6 text-right shrink-0">
                         {String.pad_leading(Integer.to_string(ins.pc), 2, "0")}
                       </span>
-                      <span class="truncate">
+                      <span class="truncate" style={"padding-left: #{ins.depth}rem"}>
                         <span class={DemoWeb.Bytecode.op_class(ins.op)}>{ins.op}</span> {DemoWeb.Bytecode.format_args(
                           ins.op,
                           ins.args
