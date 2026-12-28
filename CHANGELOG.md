@@ -49,14 +49,71 @@ is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
 ## [1.2.0] - 2026-12-28
 
-A Lua state that lives for a long time can now give memory back: turn on garbage collection with
-`Lua.new(gc: :auto)`. This release also makes it easier to choose which functions a script can call,
-and to pass Elixir structs and maps to scripts and back.
+**Lua states can now give memory back.** Until now a state kept every table a script ever created, even
+when nothing used it any more. If your state lives for a long time, such as a server process with one Lua
+state per customer, a user session or a game world, it could only grow. Now you can turn on a garbage
+collector:
 
-It fixes a security problem in `require`, and brings numbers, patterns and argument checks closer to
-Lua 5.3. Some of that changes results. Scripts and host code that worked on 1.1.0 can now raise, or
-give a different answer, so read the breaking changes before you upgrade. Several of them correct
-behavior that did not match Lua 5.3. They are listed as breaking because a script could rely on them.
+```elixir
+lua = Lua.new(gc: :auto)
+{_, lua} = Lua.eval!(lua, "function handle(id) local request = {id = id}; return request.id end")
+
+lua =
+  Enum.reduce(1..200_000, lua, fn id, lua ->
+    {[^id], lua} = Lua.call_function!(lua, [:handle], [id])
+    lua
+  end)
+
+map_size(lua.state.tables)
+# without gc: :auto    200013 tables, in a process of 50 MB
+# with gc: :auto           22 tables, in a process of 0.01 MB
+```
+
+The collector is generational: it makes frequent small passes over what is new, and a full pass over
+everything when the state has grown enough. It works between your calls and also during a long script.
+You can collect by hand with `Lua.gc/2`, and watch each pass through `:telemetry` events. It is off
+unless you ask for it, and there is a rule to know first if your Elixir code holds on to Lua tables or
+functions: see "Garbage collection" under [Added](#added). (#511, #575)
+
+Also new, each with its own entry under [Added](#added):
+
+- **Weak tables.** With the collector on, a script can keep a cache that does not hold on to its
+  contents. Once nothing else uses a key, a full pass removes its entry. (#582)
+
+  ```lua
+  local cache = setmetatable({}, { __mode = "k" })
+  ```
+
+- **`Lua.Sandbox`.** Choose what a script can call, by name or with ready-made sets. (#534)
+
+  ```elixir
+  Lua.new(sandbox: Lua.Sandbox.allow("os.getenv"))              # the safe default, and one more
+  Lua.new(sandbox: Lua.Sandbox.only([:base, :string, :table]))  # nothing but these
+  ```
+
+- **`Lua.Encoder` and `Lua.decode!/3`.** Pass a struct to a script, showing only the fields you name, and
+  turn a table back into a struct, a map or a list. (#549, #570)
+
+  ```elixir
+  Lua.decode!(lua, ref, into: User)    # a %User{} struct
+  Lua.decode!(lua, ref, into: :map)    # %{"id" => 1, "name" => "Ada"}
+  ```
+
+- **`Lua.set_deadline/2`.** Give a script a time limit. (#520)
+
+  ```elixir
+  Lua.new() |> Lua.set_deadline(100) |> Lua.eval!("while true do end")
+  # after 100 ms, raises "deadline exceeded"
+  ```
+
+Some slow spots are gone. Adding and removing 2,000 items on a table used as a stack takes 98% less
+time: 1.2 ms, down from 66. Finding text at the far end of a long string takes 87% less, and `Lua.new/1`
+takes 46% less. A few things are slightly slower. [Performance](#performance) lists both. (#586, #588)
+
+**Before you upgrade, read [Upgrading from 1.1.0](#upgrading-from-1-1-0).** This release fixes a
+[security problem in `require`](#security), which matters if you turned `require` on for scripts
+you do not trust. Numbers, patterns and argument checks now follow Lua 5.3 more closely, so scripts and
+Elixir code that worked on 1.1.0 can raise, or give a different answer.
 
 In this file, *host* means your Elixir code, and *instructions* are the steps counted by the
 `:max_instructions` option of `Lua.new/1`.
