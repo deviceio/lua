@@ -1075,7 +1075,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_zero, base, arg_count, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             callee_regs = init_callee_regs(max_registers, param_count, regs, base + 1, arg_count)
             # Compiled callees may be vararg functions. Testing `is_vararg`
             # here keeps the common non-vararg call to one field read.
@@ -1127,7 +1129,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_one, base, arg_count, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             callee_regs = init_callee_regs(max_registers, param_count, regs, base + 1, arg_count)
 
             callee_proto =
@@ -1192,7 +1196,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_one_0, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             callee_regs = mkregs0(max(max_registers, param_count))
 
             callee_proto =
@@ -1244,7 +1250,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_one_1, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             a1 = :erlang.element(base + 2, regs)
             callee_regs = mkregs1(max(max_registers, param_count), param_count, a1)
 
@@ -1297,7 +1305,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_one_2, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             a1 = :erlang.element(base + 2, regs)
             a2 = :erlang.element(base + 3, regs)
             callee_regs = mkregs2(max(max_registers, param_count), param_count, a1, a2)
@@ -1351,7 +1361,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_zero_0, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             callee_regs = mkregs0(max(max_registers, param_count))
 
             callee_proto =
@@ -1402,7 +1414,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_zero_1, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             a1 = :erlang.element(base + 2, regs)
             callee_regs = mkregs1(max(max_registers, param_count), param_count, a1)
 
@@ -1454,7 +1468,9 @@ defmodule Lua.VM.Dispatcher do
       {@op_call_zero_2, base, call_info, line} ->
         case :erlang.element(base + 1, regs) do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             a1 = :erlang.element(base + 2, regs)
             a2 = :erlang.element(base + 3, regs)
             callee_regs = mkregs2(max(max_registers, param_count), param_count, a1, a2)
@@ -2071,7 +2087,9 @@ defmodule Lua.VM.Dispatcher do
 
         case func_value do
           {:compiled_closure, callee_proto, callee_upvalues} ->
-            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} = callee_proto
+            %{max_registers: max_registers, param_count: param_count, is_vararg: is_vararg, bytecode: bytecode} =
+              callee_proto
+
             callee_regs = init_callee_regs(max_registers, param_count, regs, base + 1, total_args)
 
             callee_proto =
@@ -2899,7 +2917,8 @@ defmodule Lua.VM.Dispatcher do
        ) do
     state = sync(state, cs, cd, instruction_count)
 
-    {_results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, :erlang.element(3, call_info), line)
+    {_results, state} =
+      Executor.dispatcher_call_function(func_value, args, state, proto, :erlang.element(3, call_info), line)
 
     instruction_count = state.instruction_count
     resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
@@ -2961,7 +2980,8 @@ defmodule Lua.VM.Dispatcher do
        ) do
     state = sync(state, cs, cd, instruction_count)
 
-    {results, state} = Executor.dispatcher_call_function(func_value, args, state, proto, :erlang.element(3, call_info), line)
+    {results, state} =
+      Executor.dispatcher_call_function(func_value, args, state, proto, :erlang.element(3, call_info), line)
 
     instruction_count = state.instruction_count
     regs = :erlang.setelement(base + 1, regs, first_result(results))
