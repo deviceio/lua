@@ -71,7 +71,8 @@ defmodule Lua.VM.Stdlib.Pattern do
       start_pos when fuel >= byte_size(pattern) ->
         {anchored, pattern_elems} = compile(pattern)
         last_start = if anchored, do: start_pos, else: len
-        find_from(subject, start_pos, last_start, pattern_elems, fuel - byte_size(pattern))
+        limit = stride_limit(start_pos, last_start)
+        find_from(subject, start_pos, limit, last_start, pattern_elems, fuel - byte_size(pattern))
 
       _start_pos ->
         {:nomatch, fuel - byte_size(pattern)}
@@ -87,26 +88,33 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp normalize_init(init, len) when init < 0, do: max(len + init, 0)
   defp normalize_init(_init, _len), do: 0
 
-  defp find_from(_subject, pos, last_start, _pattern, fuel) when pos > last_start, do: {:nomatch, fuel}
-
-  defp find_from(subject, pos, last_start, pattern, fuel) do
+  # Positions up to `limit` are tried one by one, so that the loop over them
+  # makes a single comparison of its own at each.
+  defp find_from(subject, pos, limit, last_start, pattern, fuel) when pos <= limit do
     case match_pattern(subject, pos, pattern, fuel) do
       {:match, end_pos, captures, fuel} ->
         if :unfinished in captures,
           do: {:nomatch, {:fault, "unfinished capture", fuel}},
           else: {{pos + 1, end_pos, captures}, fuel}
 
-      fuel when is_fuel_left(fuel) and is_stride_end(pos) and pos < last_start ->
-        {next, fuel} = skip_ahead(subject, pos + 1, pattern, fuel)
-        find_from(subject, next, last_start, pattern, fuel)
-
       fuel when is_fuel_left(fuel) ->
-        find_from(subject, pos + 1, last_start, pattern, fuel)
+        find_from(subject, pos + 1, limit, last_start, pattern, fuel)
 
       stop ->
         {:nomatch, stop}
     end
   end
+
+  defp find_from(_subject, pos, _limit, last_start, _pattern, fuel) when pos > last_start, do: {:nomatch, fuel}
+
+  # The last position of a stretch of 64 has failed.
+  defp find_from(subject, pos, _limit, last_start, pattern, fuel) do
+    {pos, fuel} = skip_ahead(subject, pos, pattern, fuel)
+    find_from(subject, pos, stride_limit(pos, last_start), last_start, pattern, fuel)
+  end
+
+  # The last position to try before looking ahead again.
+  defp stride_limit(pos, last_start), do: min(pos ||| 63, last_start)
 
   @doc """
   Match pattern against subject, returning captures or :nomatch.

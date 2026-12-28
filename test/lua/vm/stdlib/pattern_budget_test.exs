@@ -410,6 +410,7 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
     for {code, values, tally} <- [
           {"return string.find(s, 'a%d')", [65, 66], 5},
           {"return string.find(s, 'a%d', 66)", [129, 130], 5},
+          {"return string.find(s, 'a%d', 100)", [129, 130], 3},
           {"local t = {} for w in string.gmatch(s, 'a%d') do t[#t + 1] = w end return table.concat(t, ' ')", ["a1 a2"],
            20}
         ] do
