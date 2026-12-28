@@ -7,7 +7,8 @@ runtime dependency — and the public API is now frozen.
 This guide is written for the jump straight from `0.4.0` (the last public
 release) to `1.0.0`. If you tracked the release candidates, you have
 already absorbed most of this; the per-rc detail lives in the
-[CHANGELOG](CHANGELOG.md).
+[CHANGELOG](CHANGELOG.md). Its `1.0.0-rc.0` and `1.0.0` entries list the
+breaking changes.
 
 The good news first: **most code built on the high-level `Lua` API keeps
 working unchanged.** `Lua.new/1`, `Lua.eval!/2`, `Lua.set!/3`, `deflua`,
@@ -114,7 +115,9 @@ internal VM error structs (`Lua.VM.RuntimeError`, `Lua.VM.TypeError`,
 are wrapped into `Lua.RuntimeException` before crossing any API boundary.
 To discriminate a failure, read the wrapper's `:kind` field
 (`:error | :type | :argument | :assertion | :internal`); the underlying VM
-struct is on `:original`.
+struct is on `:original`. Source that does not compile raises
+`Lua.CompilerException`. Both exceptions are public and documented, so your
+code can rescue them and pattern-match on them.
 
 The `{:error, _}`-returning APIs now hand back the exception struct itself
 rather than a pre-rendered message string, so the caller owns rendering:

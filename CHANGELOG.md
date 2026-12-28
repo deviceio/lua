@@ -5,47 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> Upgrading from a Luerl-based `0.x` release? See
-> [Upgrading from 0.x](#upgrading-from-0x-luerl-based-versions) below, or the
-> full [Migrating to 1.0](guides/migrating-to-1.0.md) guide for step-by-step
-> before/after code.
-
-## Upgrading from 0.x (Luerl-based versions)
-
-`1.0.0` replaces the Luerl backend with an Elixir-native Lua 5.3 VM, and
-Luerl is no longer a runtime dependency. Most code built on the high-level
-`Lua` API (`Lua.new/1`, `Lua.eval!/2`, `Lua.set!/3`, `deflua`,
-`Lua.load_api/2`) keeps working unchanged. The breaking changes are all at
-the value-encoding and error boundaries:
-
-- **Encoded table / userdata / function tags changed.** Values that carried
-  Luerl's internal tags now use the new VM's representation: tables are
-  `{:tref, integer()}` (was `:luerl.tref()`), userdata is
-  `{:udref, integer()}` (was `:luerl.usdref()`), and Elixir-defined Lua
-  callables are `{:native_func, fun}` (was `:luerl.erl_func()`); compiled Lua
-  functions are `{:lua_closure, _, _}`. If you pattern-matched the old
-  tuples, update the patterns — better still, treat encoded refs as opaque
-  and round-trip them through `Lua.decode!/2`.
-- **MFA callback encoding was removed.** `Lua.encode!/2` no longer accepts the
-  `{module(), atom(), list()}` MFA tuple form. Replace it with a function
-  literal or a `deflua` callback.
-- **Parser error messages have a new format.** The Luerl-style
-  `"Line 1: syntax error before: ';'"` is gone; the native parser produces
-  messages like `"Expected expression"`, with rich structured data available
-  via `Lua.Parser.parse_structured/1`. Assertions that string-matched the old
-  wording need updating.
-- **64-bit integers wrap on overflow.** Arithmetic and bitwise ops follow Lua
-  5.3 §3.4.1 (wrap-around at 2^63) instead of widening to bignums as Luerl
-  did. Code depending on arbitrary-precision integer results will now see
-  wrapped values.
-- **Chunks are self-contained.** `Lua.Chunk` now holds a compiled prototype
-  and is reusable across `Lua.eval!/2` calls; there is no separate load step.
-- **Exceptions are public.** `Lua.RuntimeException` and `Lua.CompilerException`
-  are documented, so user code can rescue and pattern-match them.
-
-Everything else — the default sandbox, `_G`/`_ENV` semantics, metatables, and
-the standard-library surface — is compatible. The full breaking-change list
-is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
+**Upgrading?** From 1.1, see [Upgrading to 1.2](guides/upgrading-to-1.2.md).
+From a Luerl-based 0.x release, see [Migrating to 1.0](guides/migrating-to-1.0.md).
 
 ## [1.2.0] - 2026-12-28
 
