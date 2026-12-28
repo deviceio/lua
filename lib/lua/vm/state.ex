@@ -126,9 +126,6 @@ defmodule Lua.VM.State do
             # scanned and spec-parsed once, not every call. Threaded in the
             # struct (not ETS/process dictionary) to preserve value semantics;
             # bounded in `Lua.VM.Stdlib.String`.
-            # `Lua.VM.Stdlib.Pattern` keeps compiled patterns here too, under
-            # `{:pattern, pattern}`: this struct holds as many fields as a map can
-            # before each update stops being one flat copy.
             format_cache: %{},
             # Seeded on first draw: a seed set here would be shared by every
             # VM built from the memoized bootstrap template.
@@ -185,7 +182,7 @@ defmodule Lua.VM.State do
             major_id: non_neg_integer(),
             requested: nil | :major | :step
           },
-          format_cache: %{optional(binary() | nonempty_improper_list(:pattern, binary())) => list() | {boolean(), list()}},
+          format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil,
           module_paths: String.t(),
           sandbox: {:trusted | Lua.Sandbox.t(), [term()]},

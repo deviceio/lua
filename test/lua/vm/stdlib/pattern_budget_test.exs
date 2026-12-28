@@ -374,5 +374,26 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
         assert lua.state.instruction_count == unquote(tally)
       end
     end
+
+    # An anchored pattern has one position to try, so nothing after it is read.
+    # The call starts at the last of 64 positions, where a search that may move
+    # on looks for a stretch to pass over.
+    test "are not looked for by an anchored pattern" do
+      lua = Lua.set!(budgeted(), [:s], String.duplicate("x", 1000))
+      {[nil], lua} = Lua.eval!(lua, "return string.find(s, '^a%d', 64)")
+      assert lua.state.instruction_count == 1
+    end
+
+    test "do not keep a spent budget walking" do
+      lua = [max_instructions: 100] |> Lua.new() |> Lua.set!([:subject], String.duplicate("x", 10_000_000))
+      {:reductions, before} = Process.info(self(), :reductions)
+
+      assert_raise Lua.RuntimeException, ~r/instruction/, fn ->
+        Lua.eval!(lua, ~S|return string.find(subject, "a%d")|)
+      end
+
+      {:reductions, after_call} = Process.info(self(), :reductions)
+      assert after_call - before < 1_000_000
+    end
   end
 end
