@@ -78,15 +78,14 @@ map_size(lua.state.tables)
 # with gc: :auto           22 tables, in a process of 0.01 MB
 ```
 
-It is off unless you ask for it. Before you turn it on, read
-[what to check first](guides/upgrading-to-1.2.md#if-you-turn-on-garbage-collection). `Lua.gc/2` has the
-full rules, and the `:telemetry` events that report each collection.
-([#511](https://github.com/deviceio/lua/pull/511), [#575](https://github.com/deviceio/lua/pull/575))
+It is off unless you ask for it. ([#511](https://github.com/deviceio/lua/pull/511), [#575](https://github.com/deviceio/lua/pull/575))
+
+Read more: [The full rules and `:telemetry` events, in `Lua.gc/2`](`Lua.gc/2`), [Memory over time](guides/untrusted-scripts.md#memory-over-time) and [What to check before you turn it on](guides/upgrading-to-1.2.md#if-you-turn-on-garbage-collection).
 
 #### Weak tables
 
 A cache normally keeps everything you put in it. With the collector on, a script can make a cache that
-forgets an object once the rest of the script has:
+forgets an object once the rest of the script has. ([#582](https://github.com/deviceio/lua/pull/582))
 
 ```lua
 local reports = setmetatable({}, { __mode = "k" })  -- "k": do not keep the keys alive
@@ -101,7 +100,7 @@ return next(reports)
 -- without __mode    the user and the report stay for as long as the cache does
 ```
 
-`Lua.gc/2` lists what is removed, and when. ([#582](https://github.com/deviceio/lua/pull/582))
+Read more: [Weak tables, in `Lua.gc/2`](`m:Lua#gc/2-weak-tables`).
 
 #### Choose what scripts can call
 
@@ -111,6 +110,8 @@ return next(reports)
 Lua.new(sandbox: Lua.Sandbox.allow("os.getenv"))              # the safe default, and one more
 Lua.new(sandbox: Lua.Sandbox.only([:base, :string, :table]))  # nothing but these
 ```
+
+Read more: [`Lua.Sandbox`](`Lua.Sandbox`) and [Security and sandboxing](guides/sandboxing.md).
 
 #### Structs in, structs out
 
@@ -139,6 +140,8 @@ Lua.decode!(lua, table, into: User)
 # %User{id: 1, name: "ADA", password_hash: nil}
 ```
 
+Read more: [Structs in, with `Lua.Encoder`](`Lua.Encoder`) and [Structs out, with `Lua.decode!/3`](`Lua.decode!/3`).
+
 #### A time limit
 
 `Lua.set_deadline/2` stops a script that runs too long. It is not exact, so also run untrusted scripts in
@@ -148,6 +151,8 @@ a process you can kill. ([#520](https://github.com/deviceio/lua/pull/520))
 Lua.new() |> Lua.set_deadline(100) |> Lua.eval!("while true do end")
 # after 100 ms, raises "deadline exceeded"
 ```
+
+Read more: [`Lua.set_deadline/2`](`Lua.set_deadline/2`), [What a script can spend](guides/untrusted-scripts.md#what-a-script-can-spend) and [When you still need a process](guides/untrusted-scripts.md#when-you-still-need-a-process).
 
 ### Performance
 
