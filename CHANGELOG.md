@@ -47,7 +47,7 @@ Everything else — the default sandbox, `_G`/`_ENV` semantics, metatables, and
 the standard-library surface — is compatible. The full breaking-change list
 is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
 
-## [1.2.0] - 2026-12-27
+## [1.2.0] - 2026-12-28
 
 A Lua state that lives for a long time can now give memory back: turn on garbage collection with
 `Lua.new(gc: :auto)`. This release also makes it easier to choose which functions a script can call,
@@ -422,6 +422,27 @@ an example under Added, below. (#582)
 Elixir function is different too, and two large ones can show the same address. Compare functions with
 `==`, not by their text. (#529, #559)
 
+### Changed: compiled scripts you saved
+
+`Lua.load_chunk!/2` compiles a script once so that you can run it many times. If you save the compiled
+script, for example in a file or a database, or send it to another machine, note that what is inside it
+changed in this release:
+
+- **Compiled by 1.1.0, run on 1.2.0:** works, with the same results. You do not need to compile it again.
+  Each run converts it first, which took 1 to 6 microseconds for the scripts we tried.
+- **Compiled by 1.2.0, run on 1.1.0:** do not do this. The scripts we tried gave the right results, but
+  some errors came out wrong:
+
+```lua
+local function f() undefinedfn() end
+f()
+-- on 1.2.0: attempt to call a nil value (global 'undefinedfn')
+-- on 1.1.0: no function clause matching in Lua.VM.Executor.format_target_hint/1
+```
+
+This matters if you might go back to 1.1.0, or if some of your machines still run it. Keep the source of
+each script, so that you can compile it again. (#586)
+
 ### Added
 
 #### Garbage collection
@@ -572,24 +593,31 @@ in a process you can kill. (#520)
 
 ### Performance
 
-Many scripts run 4 to 15% slower than on 1.1.0, in our benchmarks on one machine. Formatting short
-strings was the slowest, at 15 to 17%. The new checks and garbage collection support account for part of
-this, even with collection off.
+Most scripts run at about the same speed as on 1.1.0. We measured each case below on one machine, with
+1.1.0 and then this release.
 
 Faster:
 
-- Decoding a list of tables is about 1.4 to 2 times as fast. (#528)
-- Very large scripts compile much faster. A generated script with 16,000 small functions took about
-  15 seconds and now takes 0.2. (#539)
+- **Using a table as a stack**, with `t[#t + 1] = x` to add and `t[#t] = nil` to remove. 1.1.0 looked
+  through the whole table after each removal, so a long stack was very slow. Adding and removing 2,000
+  items went from about 66 ms to 1.2 ms. Setting an item to a new value and then reading `#t` had the
+  same problem: doing that 2,000 times went from about 44 ms to 1 ms. (#586)
+- **Finding text far into a long string.** `string.find` with a pattern that matches only at the end of
+  the string took 62 microseconds and now takes 8. Loops with `string.gmatch` and `string.gsub` take
+  about 5 to 18% less time. (#586, #593)
+- **Creating a state.** `Lua.new/1` takes 0.3 microseconds, down from 0.5. With the old `:exclude` option
+  it takes 1.3, down from 6.8. (#583, #588)
+- **Function calls.** A script that does little but call functions takes about 7% less time. (#583, #586)
+- **Decoding a list of tables** takes about 20 to 35% less time. (#528, #590)
+- **Compiling very large scripts.** A generated script with 16,000 small functions took about 15 seconds
+  and now takes 0.2. (#539)
 
 Slower:
 
-- Appending to a string in a loop takes about 50 to 70% longer if you set `:max_instructions`, and about
-  15% longer if you do not. We measured strings of 1,000 to 30,000 bytes, built 10 bytes at a time. Most
-  of the extra time under a budget is the new charge for building strings. (#581)
-- `Lua.new/1` with the old `:exclude` option takes about 18 microseconds, up from 7. A plain `Lua.new/1`
-  takes 0.6, up from 0.5, and a new state uses about 30% more memory. (#511, #527)
-- Encoding maps nested inside each other, many deep, takes about 15% longer.
+- **Appending to a string in a loop**, `s = s .. "0123456789"`, takes up to about 6% longer. Part of this
+  is the new charge for building strings. We have not found the cause of the rest. (#581)
+- **Creating closures** (functions made inside other functions) and **calling methods that call other
+  methods on `self`** take about 5% longer in our tests. We have not found the cause.
 
 ### Fixed
 
