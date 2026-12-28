@@ -515,15 +515,16 @@ defmodule Lua do
       | max_call_depth: max_call_depth,
         max_string_bytes: max_string_bytes,
         max_instructions: max_instructions,
-        cold: %{
-          lua.state.cold
-          | max_nesting_depth: max_nesting_depth,
-            max_source_bytes: max_source_bytes,
-            max_table_elements: max_table_elements,
-            max_decode_nodes: max_decode_nodes,
-            max_shared_function_words: max_shared_function_words,
-            max_function_terms: max_function_terms
-        },
+        cold:
+          with_limits(
+            lua.state.cold,
+            max_nesting_depth,
+            max_source_bytes,
+            max_table_elements,
+            max_decode_nodes,
+            max_shared_function_words,
+            max_function_terms
+          ),
         gc_at: if(gc_auto?, do: 0, else: lua.state.gc_at),
         gc: %{
           lua.state.gc
@@ -535,6 +536,43 @@ defmodule Lua do
 
     %{lua | debug: debug, gc_auto?: gc_auto?, state: if(gc_auto?, do: GC.start_pacing(state), else: state)}
   end
+
+  # The template's own map when the limits are its own, so that nothing is copied.
+  defp with_limits(
+         %{
+           max_nesting_depth: max_nesting_depth,
+           max_source_bytes: max_source_bytes,
+           max_table_elements: max_table_elements,
+           max_decode_nodes: max_decode_nodes,
+           max_shared_function_words: max_shared_function_words,
+           max_function_terms: max_function_terms
+         } = cold,
+         max_nesting_depth,
+         max_source_bytes,
+         max_table_elements,
+         max_decode_nodes,
+         max_shared_function_words,
+         max_function_terms
+       ), do: cold
+
+  defp with_limits(
+         cold,
+         max_nesting_depth,
+         max_source_bytes,
+         max_table_elements,
+         max_decode_nodes,
+         max_shared_function_words,
+         max_function_terms
+       ),
+       do: %{
+         cold
+         | max_nesting_depth: max_nesting_depth,
+           max_source_bytes: max_source_bytes,
+           max_table_elements: max_table_elements,
+           max_decode_nodes: max_decode_nodes,
+           max_shared_function_words: max_shared_function_words,
+           max_function_terms: max_function_terms
+       }
 
   # A freshly built VM is a pure function of the sandbox options — the limits
   # and `:debug` are patched onto the finished struct above, and every later
