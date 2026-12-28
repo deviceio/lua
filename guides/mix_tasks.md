@@ -50,7 +50,7 @@ The following tasks are only available when working inside a checkout
 of this repository. They are not shipped to Hex and won't be visible
 to projects that depend on `:lua`.
 
-### `mix lua.suite` — run the Lua 5.3 official suite
+### The `lua.suite` task — run the Lua 5.3 official suite
 
 Runs every `.lua` file in `test/lua53_tests/` **unmodified** against this
 VM and prints a pass / fail / timeout summary. Because it applies no skip
@@ -109,7 +109,7 @@ Unlike `mix test --only lua53`, this task does **not** apply the per-file
 skip ranges in `test/lua53_skips.exs` or the `@deferred_permanent` list in
 `test/lua53_suite_test.exs` — it just runs everything raw. Use
 `mix test --only lua53` for the canonical green-bar set (**20/29** files
-passing, with the 9 documented exclusions), and use `mix lua.suite` (and
+passing, with the 9 documented exclusions), and use the `lua.suite` task (and
 its `--status` / `--audit` modes) for exploration and triage.
 
 Exit status:
@@ -118,7 +118,7 @@ Exit status:
 - `1` — directory missing, filter matched nothing, or no files
   passed.
 
-### `mix lua.bench` — run benchmark workloads
+### The `lua.bench` task — run benchmark workloads
 
 Wraps the Benchee scripts under `benchmarks/`. Each script compares
 this VM against [Luerl](https://github.com/rvirding/luerl), and

@@ -58,8 +58,8 @@ defmodule Lua.MixProject do
         # Render only the curated public surface; keep internals in source/IEx.
         filter_modules: fn module, _meta -> module in @public_modules end,
         # Docs (CHANGELOG, moduledocs) name internal plumbing that stays
-        # filtered — the VM exception structs behind `Lua.RuntimeException` and
-        # their helpers. Render those references as plain code instead of
+        # filtered, such as the VM exception structs behind `Lua.RuntimeException`
+        # and their helpers. Render those references as plain code instead of
         # autolinking to filtered pages, which errors under
         # `--warnings-as-errors`.
         skip_code_autolink_to: [
@@ -70,7 +70,13 @@ defmodule Lua.MixProject do
           "Lua.VM.TypeError",
           "Lua.VM.ArgumentError",
           "Lua.VM.AssertionError",
-          "Lua.VM.InternalError"
+          "Lua.VM.InternalError",
+          "Lua.AST.PrettyPrinter",
+          "Lua.Compiler.GotoResolution",
+          "Lua.Parser.parse_structured/1",
+          "Lua.VM.Display.Table",
+          "Lua.VM.State",
+          "Lua.VM.State.tick!/2"
         ],
         groups_for_modules: [
           Core: [Lua, Lua.API, Lua.Encoder, Lua.Decoder, Lua.Sandbox, Lua.Table, Lua.Chunk],
@@ -91,7 +97,9 @@ defmodule Lua.MixProject do
           "guides/examples/quickstart.livemd": [title: "Quickstart"],
           "guides/examples/userdata.livemd": [title: "Userdata"],
           "guides/examples/custom_stdlib.livemd": [title: "Custom stdlib"],
-          "guides/examples/sandboxing.livemd": [title: "Sandboxing"],
+          # Same base name as guides/sandboxing.md: without a file name of its own,
+          # ExDoc renames both pages and every link to the guide breaks.
+          "guides/examples/sandboxing.livemd": [title: "Sandboxing", filename: "sandboxing-example"],
           "guides/examples/chunks.livemd": [title: "Chunks"],
           "guides/examples/error_handling.livemd": [title: "Error handling"],
           "CHANGELOG.md": []
