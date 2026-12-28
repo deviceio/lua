@@ -84,6 +84,7 @@ defmodule Lua.MixProject do
         extras: [
           "guides/working-with-lua.livemd": [title: "Working with Lua"],
           "guides/migrating-to-1.0.md": [title: "Migrating to 1.0"],
+          "guides/upgrading-to-1.2.md": [title: "Upgrading to 1.2"],
           "guides/sandboxing.md": [title: "Security & Sandboxing"],
           "guides/untrusted-scripts.md": [title: "Running Untrusted Scripts"],
           "guides/require-and-libraries.md": [title: "require & Libraries"],
@@ -100,6 +101,7 @@ defmodule Lua.MixProject do
           Guides: [
             "guides/working-with-lua.livemd",
             "guides/migrating-to-1.0.md",
+            "guides/upgrading-to-1.2.md",
             "guides/sandboxing.md",
             "guides/untrusted-scripts.md",
             "guides/require-and-libraries.md",
