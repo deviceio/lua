@@ -320,6 +320,41 @@ defmodule Lua.VM.ArithmeticTest do
       assert eval_int("local x = -0x8000000000000000; return -x") == @minint
     end
 
+    test "+, - and * on registers and constants wrap at the int64 limits, and at the word's" do
+      # Results on both sides of the integers the BEAM keeps in one word
+      # (60 bits) and of int64, taken as arguments so that nothing is folded.
+      edges =
+        for limit <- [0, 0x7FFFFFFFFFFFFFF, @maxint], edge <- [limit, -limit - 1], delta <- -1..1, uniq: true do
+          wrap(edge + delta)
+        end
+
+      small = [-3, -1, 0, 1, 2, 3, 0x100000000]
+
+      for a <- edges, b <- Enum.uniq(edges ++ small), {op, fun} <- [{"+", &+/2}, {"-", &-/2}, {"*", &*/2}] do
+        # A numeral with a sign is a negation, so write the bits in hexadecimal.
+        literal = "0x" <> Integer.to_string(Bitwise.band(b, 0xFFFFFFFFFFFFFFFF), 16)
+
+        code = """
+        local function registers(x, y) return x #{op} y end
+        local function constant(x) return x #{op} #{literal} end
+        local x, y = ...
+        return registers(x, y), constant(x)
+        """
+
+        expected = wrap(fun.(a, b))
+        lua = Lua.set!(Lua.new(), [:a], a)
+        lua = Lua.set!(lua, [:b], b)
+
+        {results, _} = Lua.eval!(lua, String.replace(code, "local x, y = ...", "local x, y = a, b"))
+        assert results == [expected, expected], "#{a} #{op} #{b}: #{inspect(results)}, not #{expected}"
+      end
+    end
+
+    defp wrap(n) do
+      <<signed::signed-64>> = <<n::64>>
+      signed
+    end
+
     test "float arithmetic is unaffected by wrapping" do
       # 2^53 is the largest exact integer in IEEE 754 doubles. As a float
       # result it must not get masked through the int64 wrapping path —
