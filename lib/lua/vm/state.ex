@@ -14,42 +14,6 @@ defmodule Lua.VM.State do
   # repeats the number to avoid a compile-time dependency on this module.
   @deadline_stride 256
 
-  # The settings and records that nothing reads or writes while instructions
-  # run. They share one field of the struct because every change of a struct
-  # copies all of its fields, so each field the VM does not need costs time in
-  # every call and every table write. Put a new field here unless the executor
-  # or the dispatcher needs it on each step.
-  @cold %{
-    max_nesting_depth: :infinity,
-    max_source_bytes: :infinity,
-    # Read only when decoding results to Elixir, never by the executor.
-    max_decode_nodes: Limits.max_decode_nodes(),
-    # The limits on the Elixir functions a script has made. See
-    # `Lua.VM.FunctionSize`.
-    max_shared_function_words: Limits.max_shared_function_words(),
-    max_function_terms: Limits.max_function_terms(),
-    max_table_elements: Limits.max_element_count(),
-    # A reference set on the state a host callback is handed, so that an
-    # error raised from a state made from it can be told apart from one
-    # raised elsewhere. See `Lua.VM.ProtectedCall.leave_callback/3`.
-    callback_mark: nil,
-    # Seeded on first draw: a seed set here would be shared by every
-    # VM built from the memoized bootstrap template.
-    rand_state: nil,
-    # The patterns `require` searches, `;` between them. Set by the host
-    # with `Lua.set_lua_paths/2` and out of a script's reach; empty, the
-    # default, searches no files.
-    module_paths: "",
-    # What the host lets scripts call, for `Lua.Sandbox.of/1`: what the
-    # state started as (`:trusted` or a `Lua.Sandbox`) and the paths
-    # `Lua.sandbox/2` has blocked since. A record only; the functions in
-    # `tables` are what a script gets.
-    sandbox: {:trusted, []},
-    # Names of the modules `require` is loading. Control state: a
-    # protected call that traps a failed load restores it.
-    loading: %{}
-  }
-
   # `call_stack`, `call_depth` and `open_upvalues` are control state, not
   # heap state. The interpreter keeps them here; the dispatcher threads
   # them as loop parameters (the same discipline as `instruction_count`
@@ -59,7 +23,42 @@ defmodule Lua.VM.State do
   # outside the loop that reads them (`debug.getinfo`, `error(msg, level)`,
   # traceback formatting, `check_call_depth!/1`) therefore still sees live
   # values.
-  defstruct cold: @cold,
+  #
+  # The settings and records that nothing reads or writes while instructions
+  # run. They share one field of the struct because every change of a struct
+  # copies all of its fields, so each field the VM does not need costs time in
+  # every call and every table write. Put a new field here unless the executor
+  # or the dispatcher needs it on each step.
+  defstruct cold: %{
+              max_nesting_depth: :infinity,
+              max_source_bytes: :infinity,
+              # Read only when decoding results to Elixir, never by the executor.
+              max_decode_nodes: Limits.max_decode_nodes(),
+              # The limits on the Elixir functions a script has made. See
+              # `Lua.VM.FunctionSize`.
+              max_shared_function_words: Limits.max_shared_function_words(),
+              max_function_terms: Limits.max_function_terms(),
+              max_table_elements: Limits.max_element_count(),
+              # A reference set on the state a host callback is handed, so that an
+              # error raised from a state made from it can be told apart from one
+              # raised elsewhere. See `Lua.VM.ProtectedCall.leave_callback/3`.
+              callback_mark: nil,
+              # Seeded on first draw: a seed set here would be shared by every
+              # VM built from the memoized bootstrap template.
+              rand_state: nil,
+              # The patterns `require` searches, `;` between them. Set by the host
+              # with `Lua.set_lua_paths/2` and out of a script's reach; empty, the
+              # default, searches no files.
+              module_paths: "",
+              # What the host lets scripts call, for `Lua.Sandbox.of/1`: what the
+              # state started as (`:trusted` or a `Lua.Sandbox`) and the paths
+              # `Lua.sandbox/2` has blocked since. A record only; the functions in
+              # `tables` are what a script gets.
+              sandbox: {:trusted, []},
+              # Names of the modules `require` is loading. Control state: a
+              # protected call that traps a failed load restores it.
+              loading: %{}
+            },
             call_stack: [],
             # Call depth tracked as an O(1) counter that moves in lockstep
             # with `call_stack` — `length(call_stack)` would be O(depth) per

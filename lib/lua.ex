@@ -454,7 +454,15 @@ defmodule Lua do
   purged.
   """
   @spec new(keyword()) :: t()
-  def new(opts \\ []) do
+  def new(opts \\ [])
+
+  # A VM made with no options is the same value every time, so it is built once
+  # and the options are not read again.
+  def new([]), do: Bootstrap.fetch({__MODULE__, :new_lua}, fn -> build([]) end)
+
+  def new(opts), do: build(opts)
+
+  defp build(opts) do
     given = opts
 
     opts =

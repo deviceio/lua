@@ -40,7 +40,7 @@ defmodule Lua.VM.GCWriteSitesTest do
     ],
     userdata: [{"lua/vm/state.ex", :alloc_userdata}, {"lua/vm/state.ex", :unwind_to}],
     gc: [
-      {"lua.ex", :new},
+      {"lua.ex", :build},
       {"lua/vm/state.ex", :put_table},
       {"lua/vm/state.ex", :put_private},
       {"lua/vm/state.ex", :delete_private},
