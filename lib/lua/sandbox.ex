@@ -320,7 +320,7 @@ defmodule Lua.Sandbox do
   `Lua.set_lua_paths/2`.
   """
   @spec of(Lua.t()) :: t()
-  def of(%Lua{state: %State{sandbox: {started_as, paths}, module_paths: module_paths}}) do
+  def of(%Lua{state: %State{cold: %{sandbox: {started_as, paths}, module_paths: module_paths}}}) do
     sandbox = if started_as == :trusted, do: trusted(), else: started_as
     sandbox = if paths == [], do: sandbox, else: put(sandbox, closed_by(sandbox, paths), :block)
 

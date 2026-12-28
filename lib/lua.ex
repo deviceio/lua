@@ -506,13 +506,16 @@ defmodule Lua do
       lua.state
       | max_call_depth: max_call_depth,
         max_string_bytes: max_string_bytes,
-        max_nesting_depth: max_nesting_depth,
-        max_source_bytes: max_source_bytes,
         max_instructions: max_instructions,
-        max_table_elements: max_table_elements,
-        max_decode_nodes: max_decode_nodes,
-        max_shared_function_words: max_shared_function_words,
-        max_function_terms: max_function_terms,
+        cold: %{
+          lua.state.cold
+          | max_nesting_depth: max_nesting_depth,
+            max_source_bytes: max_source_bytes,
+            max_table_elements: max_table_elements,
+            max_decode_nodes: max_decode_nodes,
+            max_shared_function_words: max_shared_function_words,
+            max_function_terms: max_function_terms
+        },
         gc_at: if(gc_auto?, do: 0, else: lua.state.gc_at),
         gc: %{
           lua.state.gc
@@ -564,7 +567,7 @@ defmodule Lua do
         true -> apply_changes(template(@default_sandbox, []), Sandbox.changes(default, sandbox))
       end
 
-    lua = %{lua | state: %{lua.state | sandbox: {sandbox, []}}}
+    lua = %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {sandbox, []}}}}
 
     case sandbox.require_paths do
       [] -> lua
@@ -730,8 +733,8 @@ defmodule Lua do
       end)
 
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
-    {started_as, paths} = lua.state.sandbox
-    %{lua | state: %{lua.state | sandbox: {started_as, [path | paths]}}}
+    {started_as, paths} = lua.state.cold.sandbox
+    %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, [path | paths]}}}}
   end
 
   @doc """
@@ -781,7 +784,7 @@ defmodule Lua do
     # The copy scripts read. It raises when `package` is sandboxed.
     lua = set!(lua, ["package", "path"], paths)
 
-    %{lua | state: %{lua.state | module_paths: paths}}
+    %{lua | state: %{lua.state | cold: %{lua.state.cold | module_paths: paths}}}
   end
 
   @doc """
@@ -1022,11 +1025,11 @@ defmodule Lua do
   def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
-    with {:error, msg} <- Limits.check_source_size(byte_size(script), state.max_source_bytes) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(script), state.cold.max_source_bytes) do
       raise Lua.CompilerException, msg
     end
 
-    case Lua.Parser.parse_structured(script, max_nesting_depth: state.max_nesting_depth) do
+    case Lua.Parser.parse_structured(script, max_nesting_depth: state.cold.max_nesting_depth) do
       {:ok, ast} ->
         case Lua.Compiler.compile(ast, source: opts[:source]) do
           {:ok, proto} ->
@@ -1226,11 +1229,11 @@ defmodule Lua do
   """
   @spec load_chunk!(t(), String.t() | Lua.Chunk.t()) :: {Lua.Chunk.t(), t()}
   def load_chunk!(%__MODULE__{} = lua, code) when is_binary(code) do
-    with {:error, msg} <- Limits.check_source_size(byte_size(code), lua.state.max_source_bytes) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(code), lua.state.cold.max_source_bytes) do
       raise Lua.CompilerException, msg
     end
 
-    case parse_chunk(code, max_nesting_depth: lua.state.max_nesting_depth) do
+    case parse_chunk(code, max_nesting_depth: lua.state.cold.max_nesting_depth) do
       {:ok, chunk} -> {chunk, lua}
       {:error, %Lua.CompilerException{} = exception} -> raise exception
     end
@@ -2315,7 +2318,7 @@ defmodule Lua do
          callback_mark = make_ref()
 
          lua = %{
-           wrap(%{state | callback_mark: callback_mark})
+           wrap(%{state | cold: %{state.cold | callback_mark: callback_mark}})
            | measured: FunctionSize.hint(func, size),
              floor: state.next_id
          }
@@ -2331,10 +2334,10 @@ defmodule Lua do
                # Built directly on the common path: an extra tuple here shows in
                # a loop of calls.
                if Util.list_encoded?(value) do
-                 {value, %{lua.state | callback_mark: state.callback_mark}}
+                 {value, %{lua.state | cold: %{lua.state.cold | callback_mark: state.cold.callback_mark}}}
                else
                  {value, returned} = encode_returns(value, lua.state, lua.measured, function_name, scope)
-                 {value, %{returned | callback_mark: state.callback_mark}}
+                 {value, %{returned | cold: %{returned.cold | callback_mark: state.cold.callback_mark}}}
                end
 
              value ->
@@ -2359,7 +2362,7 @@ defmodule Lua do
   # that gives up cannot tell how much it shares, and is let through.
   defp measure_callback!(
          _func,
-         %State{max_shared_function_words: :infinity, max_function_terms: :infinity} = state,
+         %State{cold: %{max_shared_function_words: :infinity, max_function_terms: :infinity}} = state,
          _hint,
          _function_name,
          _scope
@@ -2368,11 +2371,11 @@ defmodule Lua do
   end
 
   defp measure_callback!(func, %State{running: running} = state, hint, function_name, scope) do
-    {result, walked} = FunctionSize.measure(func, state.max_function_terms, hint, max_walk(state))
+    {result, walked} = FunctionSize.measure(func, state.cold.max_function_terms, hint, max_walk(state))
     state = if running, do: Limits.charge!(state, walked), else: state
 
     cond do
-      result != :too_large and FunctionSize.excess(result) <= state.max_shared_function_words ->
+      result != :too_large and FunctionSize.excess(result) <= state.cold.max_shared_function_words ->
         {result, state}
 
       result == :too_large and not running ->
@@ -2392,12 +2395,12 @@ defmodule Lua do
 
   defp max_walk(_state), do: :infinity
 
-  defp too_shared_message(%State{max_shared_function_words: limit}) do
+  defp too_shared_message(%State{cold: %{max_shared_function_words: limit}}) do
     "the function captures other functions too many times over: " <>
       "what it captures more than once would pass :max_shared_function_words (#{limit})"
   end
 
-  defp too_large_message(%State{max_function_terms: limit}) do
+  defp too_large_message(%State{cold: %{max_function_terms: limit}}) do
     "the function captures more than :max_function_terms (#{limit}) terms"
   end
 
@@ -2432,10 +2435,10 @@ defmodule Lua do
   # measuring, marking the state if there is a function. If there is one,
   # everything else has now encoded, and a second pass measures it.
   defp encode_measured(values, state, fun_wrapper) do
-    marker = fn _fun, state -> {nil, %{state | callback_mark: :function_returned}} end
+    marker = fn _fun, state -> {nil, %{state | cold: %{state.cold | callback_mark: :function_returned}}} end
 
     case encode_values(values, state, marker) do
-      {_values, %{callback_mark: :function_returned}} -> encode_values(values, state, fun_wrapper)
+      {_values, %{cold: %{callback_mark: :function_returned}}} -> encode_values(values, state, fun_wrapper)
       encoded -> encoded
     end
   end

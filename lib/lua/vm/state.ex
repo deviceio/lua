@@ -14,6 +14,42 @@ defmodule Lua.VM.State do
   # repeats the number to avoid a compile-time dependency on this module.
   @deadline_stride 256
 
+  # The settings and records that nothing reads or writes while instructions
+  # run. They share one field of the struct because every change of a struct
+  # copies all of its fields, so each field the VM does not need costs time in
+  # every call and every table write. Put a new field here unless the executor
+  # or the dispatcher needs it on each step.
+  @cold %{
+    max_nesting_depth: :infinity,
+    max_source_bytes: :infinity,
+    # Read only when decoding results to Elixir, never by the executor.
+    max_decode_nodes: Limits.max_decode_nodes(),
+    # The limits on the Elixir functions a script has made. See
+    # `Lua.VM.FunctionSize`.
+    max_shared_function_words: Limits.max_shared_function_words(),
+    max_function_terms: Limits.max_function_terms(),
+    max_table_elements: Limits.max_element_count(),
+    # A reference set on the state a host callback is handed, so that an
+    # error raised from a state made from it can be told apart from one
+    # raised elsewhere. See `Lua.VM.ProtectedCall.leave_callback/3`.
+    callback_mark: nil,
+    # Seeded on first draw: a seed set here would be shared by every
+    # VM built from the memoized bootstrap template.
+    rand_state: nil,
+    # The patterns `require` searches, `;` between them. Set by the host
+    # with `Lua.set_lua_paths/2` and out of a script's reach; empty, the
+    # default, searches no files.
+    module_paths: "",
+    # What the host lets scripts call, for `Lua.Sandbox.of/1`: what the
+    # state started as (`:trusted` or a `Lua.Sandbox`) and the paths
+    # `Lua.sandbox/2` has blocked since. A record only; the functions in
+    # `tables` are what a script gets.
+    sandbox: {:trusted, []},
+    # Names of the modules `require` is loading. Control state: a
+    # protected call that traps a failed load restores it.
+    loading: %{}
+  }
+
   # `call_stack`, `call_depth` and `open_upvalues` are control state, not
   # heap state. The interpreter keeps them here; the dispatcher threads
   # them as loop parameters (the same discipline as `instruction_count`
@@ -23,7 +59,8 @@ defmodule Lua.VM.State do
   # outside the loop that reads them (`debug.getinfo`, `error(msg, level)`,
   # traceback formatting, `check_call_depth!/1`) therefore still sees live
   # values.
-  defstruct call_stack: [],
+  defstruct cold: @cold,
+            call_stack: [],
             # Call depth tracked as an O(1) counter that moves in lockstep
             # with `call_stack` — `length(call_stack)` would be O(depth) per
             # call — plus host calls into Lua, which push no frame (see
@@ -38,14 +75,6 @@ defmodule Lua.VM.State do
             # cap so an allocation bomb is refused deterministically instead
             # of racing the GC-time heap check.
             max_string_bytes: Limits.max_string_bytes(),
-            max_nesting_depth: :infinity,
-            max_source_bytes: :infinity,
-            # Read only when decoding results to Elixir, never by the executor.
-            max_decode_nodes: Limits.max_decode_nodes(),
-            # The limits on the Elixir functions a script has made. See
-            # `Lua.VM.FunctionSize`.
-            max_shared_function_words: Limits.max_shared_function_words(),
-            max_function_terms: Limits.max_function_terms(),
             # `max_instructions` is the configured instruction ceiling; `:infinity`
             # (the default) means no limit. The running tally is NOT stored
             # here on the per-opcode hot path — it is threaded as a parameter
@@ -63,7 +92,6 @@ defmodule Lua.VM.State do
             # instant, `:infinity` (the default) for never, or `:passed` once
             # that instant has been found in the past. See `check_deadline!/1`.
             deadline: :infinity,
-            max_table_elements: Limits.max_element_count(),
             # `true` while Lua code is running on this state (set by
             # `Lua.VM.execute/3` and by a top-level `Lua.call_function/3`).
             # A host callback re-entering Lua sees it and keeps charging the
@@ -72,10 +100,6 @@ defmodule Lua.VM.State do
             # `Lua.VM.GC` refuses to collect while it is `true`. `call_stack`
             # cannot serve instead: some native callbacks see it empty.
             running: false,
-            # A reference set on the state a host callback is handed, so that an
-            # error raised from a state made from it can be told apart from one
-            # raised elsewhere. See `Lua.VM.ProtectedCall.leave_callback/3`.
-            callback_mark: nil,
             metatables: %{},
             upvalue_cells: %{},
             open_upvalues: %{},
@@ -126,39 +150,33 @@ defmodule Lua.VM.State do
             # scanned and spec-parsed once, not every call. Threaded in the
             # struct (not ETS/process dictionary) to preserve value semantics;
             # bounded in `Lua.VM.Stdlib.String`.
-            format_cache: %{},
-            # Seeded on first draw: a seed set here would be shared by every
-            # VM built from the memoized bootstrap template.
-            rand_state: nil,
-            # The patterns `require` searches, `;` between them. Set by the host
-            # with `Lua.set_lua_paths/2` and out of a script's reach; empty, the
-            # default, searches no files.
-            module_paths: "",
-            # What the host lets scripts call, for `Lua.Sandbox.of/1`: what the
-            # state started as (`:trusted` or a `Lua.Sandbox`) and the paths
-            # `Lua.sandbox/2` has blocked since. A record only; the functions in
-            # `tables` are what a script gets.
-            sandbox: {:trusted, []},
-            # Names of the modules `require` is loading. Control state: a
-            # protected call that traps a failed load restores it.
-            loading: %{}
+            format_cache: %{}
 
-  @type t :: %__MODULE__{
-          call_stack: list(),
-          call_depth: non_neg_integer(),
-          max_call_depth: pos_integer() | :infinity,
-          max_string_bytes: pos_integer() | :infinity,
+  @typedoc false
+  @type cold :: %{
           max_nesting_depth: pos_integer() | :infinity,
           max_source_bytes: pos_integer() | :infinity,
           max_decode_nodes: pos_integer() | :infinity,
           max_shared_function_words: pos_integer() | :infinity,
           max_function_terms: pos_integer() | :infinity,
+          max_table_elements: pos_integer() | :infinity,
+          callback_mark: reference() | nil,
+          rand_state: :rand.state() | nil,
+          module_paths: String.t(),
+          sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
+          loading: %{optional(binary()) => true}
+        }
+
+  @type t :: %__MODULE__{
+          cold: cold(),
+          call_stack: list(),
+          call_depth: non_neg_integer(),
+          max_call_depth: pos_integer() | :infinity,
+          max_string_bytes: pos_integer() | :infinity,
           max_instructions: pos_integer() | :infinity,
           instruction_count: non_neg_integer(),
           deadline: integer() | :infinity | :passed,
-          max_table_elements: pos_integer() | :infinity,
           running: boolean(),
-          callback_mark: reference() | nil,
           metatables: map(),
           upvalue_cells: %{optional(cell_id()) => term()},
           tables: %{optional(non_neg_integer()) => Table.t()},
@@ -182,11 +200,7 @@ defmodule Lua.VM.State do
             major_id: non_neg_integer(),
             requested: nil | :major | :step
           },
-          format_cache: %{optional(binary()) => list()},
-          rand_state: :rand.state() | nil,
-          module_paths: String.t(),
-          sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
-          loading: %{optional(binary()) => true}
+          format_cache: %{optional(binary()) => list()}
         }
 
   @doc """
@@ -405,8 +419,7 @@ defmodule Lua.VM.State do
         upvalue_cells: raised.upvalue_cells,
         private: raised.private,
         gc: raised.gc,
-        rand_state: raised.rand_state,
-        sandbox: raised.sandbox,
+        cold: %{entry.cold | rand_state: raised.cold.rand_state, sandbox: raised.cold.sandbox},
         instruction_count: max(entry.instruction_count, raised.instruction_count),
         deadline: kept_deadline(entry.deadline, raised.deadline)
     }

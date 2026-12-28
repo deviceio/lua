@@ -612,7 +612,7 @@ defmodule Lua.VM.Stdlib do
 
         # The source limit refuses as soon as the pieces pass it, with load's
         # own `(nil, message)`, and before anything is joined.
-        case Limits.check_source_size(size, state.max_source_bytes) do
+        case Limits.check_source_size(size, state.cold.max_source_bytes) do
           :ok ->
             Limits.check_string_size!(size, state.max_string_bytes)
             collect_reader_chunks(reader, floor, state, [piece | acc], size)
@@ -627,14 +627,14 @@ defmodule Lua.VM.Stdlib do
   end
 
   defp compile_loaded_chunk(source, env, state) do
-    case Limits.check_source_size(byte_size(source), state.max_source_bytes) do
+    case Limits.check_source_size(byte_size(source), state.cold.max_source_bytes) do
       :ok -> compile_chunk(source, env, Limits.charge_compile!(state, source))
       {:error, msg} -> {[nil, msg], state}
     end
   end
 
   defp compile_chunk(source, env, state) do
-    with {:ok, ast} <- Lua.Parser.parse(source, max_nesting_depth: state.max_nesting_depth),
+    with {:ok, ast} <- Lua.Parser.parse(source, max_nesting_depth: state.cold.max_nesting_depth),
          {:ok, prototype} <- Lua.Compiler.compile(ast) do
       # A loaded chunk's sole upvalue is `_ENV`. Back it with a real cell
       # holding `env` so `load_env` sources it (instead of `_G`), the chunk's
@@ -769,9 +769,9 @@ defmodule Lua.VM.Stdlib do
       "loaded" => loaded_tref,
       "preload" => preload_tref,
       "searchers" => searchers_tref,
-      # A copy of `state.module_paths` for scripts to read; `require` does not
+      # A copy of `state.cold.module_paths` for scripts to read; `require` does not
       # search by it.
-      "path" => state.module_paths,
+      "path" => state.cold.module_paths,
       # Directory separator, path separator, substitution mark, executable
       # directory mark and ignore mark, one to a line (Lua 5.3 §6.3).
       "config" => "/\n;\n?\n!\n-\n"
@@ -795,7 +795,7 @@ defmodule Lua.VM.Stdlib do
       {:tref, loaded_id} ->
         case Table.get(State.fetch_table!(state, loaded_id), modname) do
           # As in PUC-Lua, `false` counts as not loaded.
-          missing when missing in [nil, false] and is_map_key(state.loading, modname) ->
+          missing when missing in [nil, false] and is_map_key(state.cold.loading, modname) ->
             # A module that requires itself, directly or through others, gets
             # `true` instead of running again without end (e.g. a test file named
             # `utf8.lua` calling `require'utf8'`).
@@ -816,17 +816,17 @@ defmodule Lua.VM.Stdlib do
 
   defp lua_require(args, state), do: lua_require([Args.string(args, 1, "require")], state)
 
-  # Loads a module with its name in `state.loading`. A load that raises needs no
+  # Loads a module with its name in `state.cold.loading`. A load that raises needs no
   # cleanup: a protected call restores that field with the rest of the control
   # state, and nothing has gone into `package.loaded`, so `require` tries again.
   defp load_unloaded(modname, package, state) do
-    state = %{state | loading: Map.put(state.loading, modname, true)}
+    state = %{state | cold: %{state.cold | loading: Map.put(state.cold.loading, modname, true)}}
 
     {loader, extra, state} = find_loader(modname, package, state)
     {results, state} = Executor.call_function(loader, [modname, extra], state)
     {result, state} = store_loaded(state, modname, List.first(results))
 
-    {[result], %{state | loading: Map.delete(state.loading, modname)}}
+    {[result], %{state | cold: %{state.cold | loading: Map.delete(state.cold.loading, modname)}}}
   end
 
   defp fetch_package!(state) do
@@ -899,12 +899,12 @@ defmodule Lua.VM.Stdlib do
 
   # What the host blocked, read from the state, not from the `require` global,
   # which a script may wrap or replace.
-  defp require_sandboxed?(%{sandbox: {_started_as, paths}}) do
+  defp require_sandboxed?(%{cold: %{sandbox: {_started_as, paths}}}) do
     Enum.any?(paths, fn path -> Enum.map(path, &to_string/1) in [["require"], ["_G", "require"]] end)
   end
 
   defp search_files(modname, state) do
-    patterns = String.split(state.module_paths, ";", trim: true)
+    patterns = String.split(state.cold.module_paths, ";", trim: true)
 
     case find_module_file(modname, patterns) do
       {:ok, file_path, content} ->
@@ -933,7 +933,7 @@ defmodule Lua.VM.Stdlib do
   # loader's arguments as `...`. A file that does not compile, or is over
   # `max_source_bytes`, fails the search.
   defp file_loader(modname, file_path, content, state) do
-    case Limits.check_source_size(byte_size(content), state.max_source_bytes) do
+    case Limits.check_source_size(byte_size(content), state.cold.max_source_bytes) do
       :ok -> compile_module(modname, file_path, content, Limits.charge_compile!(state, content))
       {:error, msg} -> raise_load_error(modname, file_path, msg, state)
     end
@@ -942,7 +942,7 @@ defmodule Lua.VM.Stdlib do
   # Takes the state already charged, so a module that does not compile keeps the
   # charge on the error it raises.
   defp compile_module(modname, file_path, content, state) do
-    with {:ok, ast} <- Lua.Parser.parse(content, max_nesting_depth: state.max_nesting_depth),
+    with {:ok, ast} <- Lua.Parser.parse(content, max_nesting_depth: state.cold.max_nesting_depth),
          {:ok, proto} <- Lua.Compiler.compile(ast) do
       {{:native_func, &run_module(&1, &2, proto)}, state}
     else

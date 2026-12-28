@@ -338,12 +338,12 @@ defmodule Lua.VM.Stdlib.Math do
   # math.random([m [, n]])
   defp math_random([], state) do
     {float, rand_state} = :rand.uniform_s(generator(state))
-    {[float], %{state | rand_state: rand_state}}
+    {[float], %{state | cold: %{state.cold | rand_state: rand_state}}}
   end
 
   defp math_random([m], state) when is_integer(m) and m > 0 do
     {integer, rand_state} = :rand.uniform_s(m, generator(state))
-    {[integer], %{state | rand_state: rand_state}}
+    {[integer], %{state | cold: %{state.cold | rand_state: rand_state}}}
   end
 
   defp math_random([m, n], _state) when is_integer(m) and is_integer(n) and m <= n and n - m > @max_int do
@@ -354,7 +354,7 @@ defmodule Lua.VM.Stdlib.Math do
 
   defp math_random([m, n], state) when is_integer(m) and is_integer(n) and m <= n do
     {offset, rand_state} = :rand.uniform_s(n - m + 1, generator(state))
-    {[m + offset - 1], %{state | rand_state: rand_state}}
+    {[m + offset - 1], %{state | cold: %{state.cold | rand_state: rand_state}}}
   end
 
   defp math_random(args, _state)
@@ -391,10 +391,10 @@ defmodule Lua.VM.Stdlib.Math do
     end
   end
 
-  defp seed_generator(state, seed), do: %{state | rand_state: :rand.seed_s(:exsss, seed)}
+  defp seed_generator(state, seed), do: %{state | cold: %{state.cold | rand_state: :rand.seed_s(:exsss, seed)}}
 
-  defp generator(%State{rand_state: nil}), do: :rand.seed_s(:exsss, unpredictable_seed())
-  defp generator(%State{rand_state: rand_state}), do: rand_state
+  defp generator(%State{cold: %{rand_state: nil}}), do: :rand.seed_s(:exsss, unpredictable_seed())
+  defp generator(%State{cold: %{rand_state: rand_state}}), do: rand_state
 
   defp unpredictable_seed do
     <<a::64, b::64, c::64>> = :crypto.strong_rand_bytes(24)

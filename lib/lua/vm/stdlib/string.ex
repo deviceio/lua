@@ -255,7 +255,7 @@ defmodule Lua.VM.Stdlib.String do
       {[], state}
     else
       count = posj - posi + 1
-      Limits.check_slice_count!(count, state.max_table_elements)
+      Limits.check_slice_count!(count, state.cold.max_table_elements)
       state = Limits.charge!(state, count)
       {:binary.bin_to_list(str, posi - 1, count), state}
     end
@@ -1206,7 +1206,7 @@ defmodule Lua.VM.Stdlib.String do
     pos = start_position(rest)
 
     state = Limits.charge!(state, byte_size(fmt))
-    {Pack.unpack(fmt, s, pos, state.max_table_elements), state}
+    {Pack.unpack(fmt, s, pos, state.cold.max_table_elements), state}
   end
 
   defp string_unpack(args, state) do

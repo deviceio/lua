@@ -84,7 +84,7 @@ defmodule Lua.VM.Stdlib.Table do
 
     # `len` may come from `__len`.
     shift_count = len - pos + 1
-    Limits.check_range_count!(shift_count, state.max_table_elements, "table.insert")
+    Limits.check_range_count!(shift_count, state.cold.max_table_elements, "table.insert")
     state = Limits.charge!(state, shift_count)
 
     # Shift t[pos..len] up by one (top-down so reads stay coherent), then
@@ -182,7 +182,7 @@ defmodule Lua.VM.Stdlib.Table do
     state =
       if pos < len do
         shift_count = len - pos
-        Limits.check_range_count!(shift_count, state.max_table_elements, "table.remove")
+        Limits.check_range_count!(shift_count, state.cold.max_table_elements, "table.remove")
 
         Enum.reduce((pos + 1)..len//1, Limits.charge!(state, shift_count), fn i, st ->
           {v, st} = Executor.table_index(tref, i, st)
@@ -216,7 +216,7 @@ defmodule Lua.VM.Stdlib.Table do
     table = State.fetch_table!(state, id)
 
     # Refuse an oversized range before allocating the result list.
-    if i <= j, do: Limits.check_range_count!(j - i + 1, state.max_table_elements, "table.concat")
+    if i <= j, do: Limits.check_range_count!(j - i + 1, state.cold.max_table_elements, "table.concat")
     state = Limits.charge!(state, j - i + 1)
 
     {elements, state} =
@@ -289,7 +289,7 @@ defmodule Lua.VM.Stdlib.Table do
 
     # ltablib.c rejects at INT_MAX; `sort_via_metamethods` materialises every
     # slot up front, so the element ceiling applies too.
-    if (len > 1 and len >= @max_sort_length) or len > state.max_table_elements do
+    if (len > 1 and len >= @max_sort_length) or len > state.cold.max_table_elements do
       raise ArgumentError,
         function_name: "table.sort",
         arg_num: 1,
@@ -482,7 +482,7 @@ defmodule Lua.VM.Stdlib.Table do
 
     # Reject an oversized result count before materialising anything, with
     # the message `lua_checkstack` gives at PUC's stack limit.
-    if i <= j and j - i >= state.max_table_elements do
+    if i <= j and j - i >= state.cold.max_table_elements do
       raise RuntimeError.exception(value: "too many results to unpack")
     end
 
@@ -590,7 +590,7 @@ defmodule Lua.VM.Stdlib.Table do
     # *does* take the ceiling: sort eagerly materialises every slot before
     # any comparator runs, so it has no per-step abort to rely on.)
     if plain_tables?(tref1, tref2, state) do
-      Limits.check_range_count!(n, state.max_table_elements, "table.move")
+      Limits.check_range_count!(n, state.cold.max_table_elements, "table.move")
     end
 
     state = Limits.charge!(state, n)

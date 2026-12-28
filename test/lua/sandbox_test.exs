@@ -65,7 +65,7 @@ defmodule Lua.SandboxTest do
   end
 
   # A state without the record of what its sandbox is.
-  defp heap(lua), do: %{lua.state | sandbox: nil}
+  defp heap(lua), do: put_in(lua.state.cold.sandbox, nil)
 
   defp package?(lua), do: match?({:tref, _}, State.get_global(lua.state, "package"))
 
