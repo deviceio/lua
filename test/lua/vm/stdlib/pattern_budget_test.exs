@@ -396,4 +396,47 @@ defmodule Lua.VM.Stdlib.PatternBudgetTest do
       assert after_call - before < 1_000_000
     end
   end
+
+  # A search looks for a stretch to pass over after a position that is the last
+  # of its 64, so a match right after one is the easiest to lose.
+  describe "matches at multiples of 64" do
+    # "a1" at byte offset 64, "a2" at 128, and 255 bytes in all, so the end of
+    # the subject is itself the last of 64 positions.
+    defp with_matches_at_64_and_128 do
+      x = &String.duplicate("x", &1)
+      Lua.set!(budgeted(), [:s], x.(64) <> "a1" <> x.(62) <> "a2" <> x.(125))
+    end
+
+    for {code, values, tally} <- [
+          {"return string.find(s, 'a%d')", [65, 66], 5},
+          {"return string.find(s, 'a%d', 66)", [129, 130], 5},
+          {"local t = {} for w in string.gmatch(s, 'a%d') do t[#t + 1] = w end return table.concat(t, ' ')", ["a1 a2"],
+           20}
+        ] do
+      test "are found and charged: #{code}" do
+        {values, lua} = Lua.eval!(with_matches_at_64_and_128(), unquote(code))
+        assert values == unquote(values)
+        assert lua.state.instruction_count == unquote(tally)
+      end
+    end
+
+    # The tally counts matcher steps in sixteens, so one step too many or too
+    # few shows only next to a multiple of 16. Each longer replacement adds one
+    # step, which puts such a boundary between the first two calls.
+    test "are replaced and charged by gsub" do
+      tallies =
+        for extra <- 0..15 do
+          code = """
+          local out, n = string.gsub(s, 'a%d', {a1 = string.rep('y', ...), a2 = ''})
+          return #out, n
+          """
+
+          {values, lua} = Lua.eval!(with_matches_at_64_and_128(), String.replace(code, "...", "#{extra}"))
+          assert values == [251 + extra, 2]
+          lua.state.instruction_count
+        end
+
+      assert tallies == [32 | List.duplicate(33, 15)]
+    end
+  end
 end

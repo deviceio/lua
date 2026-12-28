@@ -168,6 +168,99 @@ defmodule Lua.ChunkCompatibilityTest do
       y2fnXCjhynjG5Y+W4oMKzu+AeeiAcxzC4AMJ4zsh+AA+/dOfJPPa5/D5Gd1p2gOD6jQGxWlMw2FfgVGAyGtFs3mnml+j0bdYflKpQO5Z
       XcYG3g5ZGvptfCcwzweFv+qruwqPVAo/QmXjx4eei/9v87+0BGO7
       """
+    },
+    traceback_in_while_condition: {
+      ~S"""
+      local seen
+      local function where() seen = debug.traceback() return true end
+      local function run()
+        local n = 0
+        local function more() where() return n < 1 end
+        while more() do n = n + 1 end
+        return seen
+      end
+      return run()
+      """,
+      """
+      g1AAAAsmeJy1lt9v0zAQxxPnR3+t0xCPiMcBL1RC4hkJwSYhIcQTr9Y1MU06N65sp97+ejg7TdamTZuh0UpVY9/Zdx/f92LteR4xY0qV
+      lmWiKTVXNzy/z+XsewmzL1lZ3JnRWgot9MOaabSemou8qKxzUSiOQ6OMmCEXkFJWbMDLAjNRopQJozwvGPgrtBkrLSRLZ7wEnJ866wT9
+      NRQafBMUOW/7kUO/QcKFKiXOHW4TnDAPwW+bj9rmkQkT4Bxtvfkf/GBSERc4ZA0DWRZLE1cLtDz38L3exSdW65wzOftZA8QVcW+VEfBh
+      ZKYruKeSLXKlmVQQmckaJKyQS4lQPDNuwDvMpAP/8Cy4yLxYME1/54yntFxvgJd4LOBZuyhl83KBycYLLuZVttuxyIwaN/CqcxxpCQmb
+      Q3LX4VJB9Kw9xhU55x6ONgXcaye4HuVw4cpoLgRnUCCwELkwHI8l06UsbAzPemj4bR8aOXFoSzOcP2iWiJRlcRbB1z7MYdgTdQi3DlJf
+      xECyAN5UZK1+trQIvML/L7fgacpUIvM1cqpqzlLGBFmhqRNDlUBIb378OphyUYeKMZTKtF6wgNW2fBvHHbNRrugG+ckF5gFcMXOxQHxU
+      4wjTyla8ZwaVhVp2CGDSLpXwbMfxDusrOttuwpXY2NIkbde47RqascmwihCMWNccK3eUfqMS4lSy22fQRrIlEOsTn90mMFdWoGLNikY5
+      AYYamQjSlN5BhI/7G/hFE4kHkV1BtVew48Rc2txZPYiFvjw22A5xcBjiZLGja+K6Qq1P8sz6DGHQ1md8pqn6HTU16FEee5l5jvtj9/MQ
+      12A76URoMibZ01f1sZgmnClFdQYFninZttb/BTHCF1ELYtCzyWE9QexyD+FbBwGojTAx+FxLAJsQOdmELredpgGzx/RIi/K7m1DlVhs9
+      rQXtpos1Ytupa6jXVY+wNw1URQgf8Je4Z+IyvbXPbaFD7JC9rUQLnzr0aq8kDtu7Spvw0S7mfi1K0gvgPiJyAl+PNv5I8J/6+H7N2JLz
+      HMr6HtjQvHY3txjed9/K8B51LO1jofvNG2gvYPcePBnvX/WOiLA=
+      """
+    },
+    traceback_in_while_body: {
+      ~S"""
+      local seen
+      local function where() seen = debug.traceback() return true end
+      local function run()
+        local n = 0
+        while n < 1 do where() n = n + 1 end
+        return seen
+      end
+      return run()
+      """,
+      """
+      g1AAAAiTeJytlU1vEzEQhvfD3iZpI4E4Io5wIxJ/AAlBkZAqxImrNdk1u5s69sr2xu2vh7G9iZJt06SoySGRPTOeeWZe2yZJkrkZY8bq
+      vrSMuVfXor1r9eKmh8XXppe3btppZZW977hF67m7amW0bpU0ApemTeYmQkHFuNxA0uTu0qhel5yJVnJI12gzM1ZpXi1ED7g/D9Yl+luQ
+      FlKXy1aM/bKHfhelUKbXuPfwmPwJcwLp2HwyNqeOlCAE2ibLv/jBoqhQuOQNc93LlStigJHnAb53+/jUumsF14tfW4AYEc82TQYpTNx8
+      DXdM87o1lmsD1F12oGGNXHqEkrjZDnzAnB3BPzkJjrrXNbfsT8tFxfpuA6LHtkDi7WjFl32NxRa1UMtY7bBG3XTnBkns49RqKPkSytsj
+      LhFi4u0xLxqcz3D0JeBZe8mdMQ5XYYyWSgkOEoER5MJxvdDc9lr6HF60afgdNy17omkrN1neW16qijdFQ+HbOcxhciZqAt8DpHMRQ9bk
+      8CGS9foZaGXwFv+/GcCziptStx1yijPnKWOBXFoWxBALIOz65+8HWyFrYjhHqcy3ASWsh/HdOe6ZTVvDNshP11gHCMPdVY34mMUVbo2f
+      +MRdRAuzOlcA5PSNE9CRtdrwYVIPAtBxAOJmrsGxwEpV589McelScGOYbUCyW08Upw0yv1mcjIf79d6455jOVjq5Fw828GLYDB10Ddf8
+      ZFTqKFQVJkNCUfsXWCr36iWrcajiRIJpYLTVVfrCuiJQPOcy3NcVxWFOh6GOVRP4hKPuf7/EpjQE94rAmMAPyB9lCxSl9/kIuLAco3gQ
+      XjLpMySTHbTw2ZqJnv8tmkNaGdDAKt09uvA+vqb465/JAj4efwLx0Xqs7MdST3dyP0g4XDpP5vsPjOC3zA==
+      """
+    },
+    traceback_in_numeric_for_body: {
+      ~S"""
+      local seen
+      local function where() seen = debug.traceback() return true end
+      local function run()
+        for i = 1, 1 do where() end
+        return seen
+      end
+      return run()
+      """,
+      """
+      g1AAAAgMeJytld9v0zAQx9PEaZt2lUA8It6AN/pPwJCQEOKJV+ua3pJ0rl35x7z99XC229Jl3RYm2odE57vz3cffi22WZbmfcW6sdrXl
+      3L+6FN1tp5ffHSw/t05e+2qnlVX2boeWvBf+opPJu1PSCDJVbe6nQsGao7yBrC383Cina+SikwijLfnMjFUa10vhgNYX0bumeAvSwsgX
+      shP9uPxh3KQWyjhNaw+3KZ5wZzDqu0/67qVnNQhBvtnqN/2oqVIoMgXHQju58eOUoBd5D9+7U3xqu+sE6uXPA0DKSHubNocRTPxiC7dc
+      Y9MZi9pA6ec70LAlLo6gZH52BB8x54/gnz4LrvSvG7T8qkOx5m53A8LRsUAW/Mo1rlxDzY4boVap272t9NUxDLJ0jpXVUOMK6utHQhLE
+      LPhTXWUMHhAYWqC9ToobIIeLKKOVUgJBEjBGXJDsY43WaRlq+K+HRv/+oeVPHNrGT1d3Fmu1xnbclvBlCHOYDkTN4GuENBQx5G0BHxPZ
+      MD97Wjm8pfc3e/B8jabW3Y44Jc0FytQgSsvjMKQGGL/88evBUqyaGUQalcUhoYTtXr7HwBO3qjP8hvjphvoAYdBfNISPW7KgNUHxmZ8k
+      D7MZOgDs2S9OEdXZM7JzxpKMzM+l26Luan6lNAVnYdtiwLbz5kTUFaE/DEgVRoSOabJfjOfkW9S46actn0mbejlovvjPmmf0XeppfjZY
+      81RMKo+ebP+MQOF9oNgGSY4jFwbfoDrLA1h0CmmCVot/0Gr+N8tLxJoiX6zWUxQl1V7GyRsdbzv4kK4xegY2Y/j0+N1Dt8W5ts+VPjrO
+      2b2C47Q/We8fblCT3A==
+      """
+    },
+    traceback_in_else_branch: {
+      ~S"""
+      local seen
+      local function where() seen = debug.traceback() return true end
+      local function run(flag)
+        if flag then return "then" else where() end
+        return seen
+      end
+      return run(false)
+      """,
+      """
+      g1AAAAg3eJytVU1v2zAMtfyVpG2ADbsMGHbcbsuf2DpgwDD0tKvA2KztVJECSa7aX79RspMlzueKJofE1CNNPj6KNoqi2F1xbqxuC8u5
+      e3MrmqdGz362MPtat/LBTVZaWWWfV2gJPXU3jezQjZJGkOmqjt1YKCg5ykeI6sRdG9XqArloJAJbeoyxSmM5Ey3Q+TSgC/K3IC0wl8hG
+      DP3ifb9RIZRpNZ3tvyY5AU+BDeGjffhNyGqulECQkLnsHoTBOnNpAUL4IPM/9KFqM6HI5CMkupULl3eRByF3eP24zatarhqBena3ZpYi
+      UlKmjoHByE2X8MQ1Vo2xqA3k7noFGpZEWEtsRe5q05HAf3ykL+OzjGbubYWW3zcoSt6uHkG01C+IPC4rcd5WVGxeCTXvqu1tmZts3CDq
+      GjyxGgqcQ/FwxKUjMfJ4yisLzhc4+hLoXVvJXaCT3U5GLiVekOy5Rttq6XN41abRd9i0+ETTFm48f7ZYqBLrvM7g2yWcw/hCqlP4Hki6
+      lGKI6wQ+d8z6werZiuED/X/XE89LNIVuVsRTpznPMhWI0vIwDF0BKb/99XvvKGSdGkQalek6oIRlL9+N4xZs0hj+SPzpqh9Dd1MRfdyS
+      Ba3xio/cqEOYxZEByIZSSYdSSalYpEso8vDkLHz/5gop2xrllroYqevSeNfVQNzrQWF+VKhdo/4w9MvVqHExDJudDcsG2b2m9lO6KU9r
+      nx3TfkJafe+rJOGxbS699lgw54GUFH745wNkQNqDWOf0H4KN/0V5iWI7zxdLdvcOiCEL48c2uxA+dUuOfsP2oqfNRsrhy/FtRPvjEAeH
+      6mCbydvJPsz/yeT/AoGkn7Y=
+      """
     }
   ]
 
