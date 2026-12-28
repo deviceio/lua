@@ -37,15 +37,13 @@ defmodule Lua.VM.Dispatcher do
   # The module-attribute form lets each case branch match a constant
   # integer, which the BEAM collapses to a jump table.
 
-  # The integers that the BEAM keeps in one word. A result in this range is
-  # inside Lua 5.3's signed int64 range too, and `to_signed_int64/1` takes the
-  # rest. Int64's own limits don't fit in a word, and comparing with them is a
-  # call into the runtime system each time.
-  #
-  # Each branch ends in its own tail call: code shared after the `if` would
-  # cost every operation a stack frame.
-  @max_small 0x7FFFFFFFFFFFFFF
-  @min_small -0x800000000000000
+  # Lua 5.3 signed-int64 bounds — duplicated from `Lua.VM.Numeric` to
+  # make the in-range check a guard-eligible compile-time constant.
+  # `to_signed_int64/1` is still called for the (rare) overflow path;
+  # the guard short-circuits the common case where the sum is already
+  # in range, saving one function call per integer-arithmetic opcode.
+  @max_int 0x7FFFFFFFFFFFFFFF
+  @min_int -0x8000000000000000
 
   @op_load_constant 1
   @op_load_boolean 2
@@ -479,14 +477,9 @@ defmodule Lua.VM.Dispatcher do
         cond do
           is_integer(va) and is_integer(vb) ->
             sum = va + vb
-
-            if sum >= @min_small and sum <= @max_small do
-              regs = :erlang.setelement(dest + 1, regs, sum)
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            else
-              regs = :erlang.setelement(dest + 1, regs, Numeric.to_signed_int64(sum))
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            end
+            wrapped = if sum >= @min_int and sum <= @max_int, do: sum, else: Numeric.to_signed_int64(sum)
+            regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(vb) ->
             result =
@@ -514,14 +507,9 @@ defmodule Lua.VM.Dispatcher do
         cond do
           is_integer(va) and is_integer(vb) ->
             diff = va - vb
-
-            if diff >= @min_small and diff <= @max_small do
-              regs = :erlang.setelement(dest + 1, regs, diff)
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            else
-              regs = :erlang.setelement(dest + 1, regs, Numeric.to_signed_int64(diff))
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            end
+            wrapped = if diff >= @min_int and diff <= @max_int, do: diff, else: Numeric.to_signed_int64(diff)
+            regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(vb) ->
             result =
@@ -549,14 +537,9 @@ defmodule Lua.VM.Dispatcher do
         cond do
           is_integer(va) and is_integer(vb) ->
             prod = va * vb
-
-            if prod >= @min_small and prod <= @max_small do
-              regs = :erlang.setelement(dest + 1, regs, prod)
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            else
-              regs = :erlang.setelement(dest + 1, regs, Numeric.to_signed_int64(prod))
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            end
+            wrapped = if prod >= @min_int and prod <= @max_int, do: prod, else: Numeric.to_signed_int64(prod)
+            regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(vb) ->
             result =
@@ -590,14 +573,9 @@ defmodule Lua.VM.Dispatcher do
         cond do
           is_integer(va) and is_integer(k) ->
             sum = va + k
-
-            if sum >= @min_small and sum <= @max_small do
-              regs = :erlang.setelement(dest + 1, regs, sum)
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            else
-              regs = :erlang.setelement(dest + 1, regs, Numeric.to_signed_int64(sum))
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            end
+            wrapped = if sum >= @min_int and sum <= @max_int, do: sum, else: Numeric.to_signed_int64(sum)
+            regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(k) ->
             result =
@@ -624,14 +602,9 @@ defmodule Lua.VM.Dispatcher do
         cond do
           is_integer(va) and is_integer(k) ->
             diff = va - k
-
-            if diff >= @min_small and diff <= @max_small do
-              regs = :erlang.setelement(dest + 1, regs, diff)
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            else
-              regs = :erlang.setelement(dest + 1, regs, Numeric.to_signed_int64(diff))
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            end
+            wrapped = if diff >= @min_int and diff <= @max_int, do: diff, else: Numeric.to_signed_int64(diff)
+            regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(k) ->
             result =
@@ -658,14 +631,9 @@ defmodule Lua.VM.Dispatcher do
         cond do
           is_integer(va) and is_integer(k) ->
             prod = va * k
-
-            if prod >= @min_small and prod <= @max_small do
-              regs = :erlang.setelement(dest + 1, regs, prod)
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            else
-              regs = :erlang.setelement(dest + 1, regs, Numeric.to_signed_int64(prod))
-              dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
-            end
+            wrapped = if prod >= @min_int and prod <= @max_int, do: prod, else: Numeric.to_signed_int64(prod)
+            regs = :erlang.setelement(dest + 1, regs, wrapped)
+            dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
           is_number(va) and is_number(k) ->
             result =
