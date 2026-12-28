@@ -568,8 +568,10 @@ defmodule Lua.VM.Stdlib.Pattern do
         {compiled, state}
 
       _ when map_size(cache) < @cache_limit and byte_size(pattern) <= @cached_pattern_max_bytes ->
+        # A pattern cut from a longer string keeps all of that string alive.
+        pattern = :binary.copy(pattern)
         compiled = compile(pattern)
-        {compiled, %{state | format_cache: Map.put(cache, key, compiled)}}
+        {compiled, %{state | format_cache: Map.put(cache, {:pattern, pattern}, compiled)}}
 
       _ ->
         {compile(pattern), state}
@@ -786,8 +788,9 @@ defmodule Lua.VM.Stdlib.Pattern do
         {pos, fuel}
 
       {elem, cost} ->
-        <<_::binary-size(^pos), rest::binary>> = subject
-        start = skip_unmatched(rest, elem, pos)
+        # No further than the first position the budget can't pay for.
+        window = min(byte_size(subject) - pos, div(max(fuel, 0), cost) + 1)
+        start = skip_unmatched(binary_part(subject, pos, window), elem, pos)
         # A spent budget reads as it would have at the position that spent it.
         {start, max(fuel - (start - pos) * cost, -1)}
     end

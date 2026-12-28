@@ -55,4 +55,27 @@ defmodule Lua.VM.Stdlib.PatternCacheTest do
     assert results == [1, 1000]
     assert patterns(cache) == []
   end
+
+  test "a pattern cut from a longer string does not keep that string alive" do
+    {_, _, cache} =
+      run(~S"""
+      local long = string.rep("p", 1000000)
+      return string.match("subject", string.sub(long, 1, 100))
+      """)
+
+    assert [pattern] = patterns(cache)
+    assert :binary.referenced_byte_size(pattern) == 100
+  end
+
+  test "a spent budget stops the walk to the first possible start" do
+    lua = [max_instructions: 100] |> Lua.new() |> Lua.set!([:subject], String.duplicate("x", 10_000_000))
+    {:reductions, before} = Process.info(self(), :reductions)
+
+    assert_raise Lua.RuntimeException, ~r/instruction/, fn ->
+      Lua.eval!(lua, ~S|return string.find(subject, "a%d")|)
+    end
+
+    {:reductions, after_call} = Process.info(self(), :reductions)
+    assert after_call - before < 1_000_000
+  end
 end
