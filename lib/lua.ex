@@ -2190,10 +2190,12 @@ defmodule Lua do
         collection. Older garbage waits for a major collection.
       * `:major` - traces and frees the whole heap.
 
-        iex> lua = Lua.new()
-        iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
-        iex> lua = Lua.gc(lua, mode: :major)
-        iex> {[42], _} = Lua.eval!(lua, "return 42")
+  ```elixir
+  iex> lua = Lua.new()
+  iex> {_, lua} = Lua.eval!(lua, "for i = 1, 100 do local t = {i} end")
+  iex> lua = Lua.gc(lua, mode: :major)
+  iex> {[42], _} = Lua.eval!(lua, "return 42")
+  ```
 
   ## Telemetry
 

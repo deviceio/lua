@@ -221,10 +221,12 @@ and raise catchable runtime errors, so `pcall` recovers from them in-band:
 - `:max_instructions` caps the number of VM instructions a single evaluation may
   execute; exceeding it raises `"instruction budget exceeded"`.
 
-    iex> lua = Lua.new(max_instructions: 1000)
-    iex> {[false, message], _lua} = Lua.eval!(lua, ~S[return pcall(function() while true do end end)])
-    iex> message =~ "instruction budget exceeded"
-    true
+```elixir
+iex> lua = Lua.new(max_instructions: 1000)
+iex> {[false, message], _lua} = Lua.eval!(lua, ~S[return pcall(function() while true do end end)])
+iex> message =~ "instruction budget exceeded"
+true
+```
 
 See the runnable [Sandboxing example](guides/examples/sandboxing.livemd), or
 the [Security and sandboxing](guides/sandboxing.md) guide, for details.
