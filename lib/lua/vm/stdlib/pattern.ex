@@ -549,9 +549,14 @@ defmodule Lua.VM.Stdlib.Pattern do
 
   # --- Pattern Compiler ---
 
-  # As many as `Lua.VM.Stdlib.String` keeps of formats, with which patterns share
-  # `format_cache`. Past it, a pattern not kept yet is compiled at each call.
-  @cache_limit 512
+  # `format_cache` is shared with `Lua.VM.Stdlib.String`, which keeps up to 512
+  # formats. Patterns take no more than half of that, so that a script that makes
+  # up patterns as it goes leaves room for formats. A long pattern is not kept:
+  # its compiled list takes many times the bytes of the string, and a script
+  # chooses both the length and how many there are. Past either limit a pattern
+  # is compiled at each call.
+  @cache_limit 256
+  @cached_pattern_max_bytes 128
 
   # `compile/1`, kept in the state: most scripts use a pattern many times. The key
   # is not a string, so that a format with the same text is another entry.
@@ -562,7 +567,7 @@ defmodule Lua.VM.Stdlib.Pattern do
       %{^key => compiled} ->
         {compiled, state}
 
-      _ when map_size(cache) < @cache_limit ->
+      _ when map_size(cache) < @cache_limit and byte_size(pattern) <= @cached_pattern_max_bytes ->
         compiled = compile(pattern)
         {compiled, %{state | format_cache: Map.put(cache, key, compiled)}}
 
