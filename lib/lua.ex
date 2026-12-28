@@ -1069,11 +1069,12 @@ defmodule Lua do
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
-  def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{prototype: proto}, opts) do
+  def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
     # `:source` is accepted for symmetry with the string clause but ignored: a
     # chunk was already compiled with its source name baked into the prototype,
     # and that name wins. Pass `:source` at `load_chunk!/2`/compile time to set it.
     opts = Keyword.validate!(opts, decode: true, source: nil)
+    proto = current_prototype(chunk)
 
     {:ok, results, new_state} = Lua.VM.execute(proto, state)
 
@@ -1105,6 +1106,9 @@ defmodule Lua do
     e ->
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
+
+  defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
+  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)

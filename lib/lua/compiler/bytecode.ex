@@ -187,6 +187,51 @@ defmodule Lua.Compiler.Bytecode do
     end
   end
 
+  # The call opcodes that carry a call stack entry, second from the end.
+  @call_opcodes [@op_call_one, @op_call_zero, @op_call_multi, @op_call_self | @static_arity_calls]
+
+  @doc """
+  Bring the bytecode of a prototype from an earlier release up to date.
+
+  Up to 1.1.0 a call opcode carried the name hint of the callee. It now carries
+  the whole call stack entry, `{source, 0, name_hint}`. A chunk that was
+  compiled by an earlier release and kept, for example with
+  `:erlang.term_to_binary/1`, has the old form and needs this before it runs.
+
+  Call it once, and only on a prototype in the old form.
+  """
+  @spec upgrade(Prototype.t()) :: Prototype.t()
+  def upgrade(%Prototype{} = proto) do
+    bytecode = proto.bytecode && upgrade_code(proto.bytecode, proto.source)
+    %{proto | bytecode: bytecode, prototypes: Enum.map(proto.prototypes, &upgrade/1)}
+  end
+
+  defp upgrade_code(code, source) do
+    code |> Tuple.to_list() |> Enum.map(&upgrade_entry(&1, source)) |> List.to_tuple()
+  end
+
+  defp upgrade_entry(entry, source) when elem(entry, 0) in @call_opcodes do
+    hint_at = tuple_size(entry) - 2
+    put_elem(entry, hint_at, {source, 0, elem(entry, hint_at)})
+  end
+
+  defp upgrade_entry({@op_test, reg, then_code, else_code}, source),
+    do: {@op_test, reg, upgrade_code(then_code, source), upgrade_code(else_code, source)}
+
+  defp upgrade_entry({@op_numeric_for, base, loop_var, body}, source),
+    do: {@op_numeric_for, base, loop_var, upgrade_code(body, source)}
+
+  defp upgrade_entry({@op_while_loop, test_reg, cond_code, body}, source),
+    do: {@op_while_loop, test_reg, upgrade_code(cond_code, source), upgrade_code(body, source)}
+
+  defp upgrade_entry({@op_repeat_loop, test_reg, body, cond_code}, source),
+    do: {@op_repeat_loop, test_reg, upgrade_code(body, source), upgrade_code(cond_code, source)}
+
+  defp upgrade_entry({@op_generic_for, base, var_regs, body, line}, source),
+    do: {@op_generic_for, base, var_regs, upgrade_code(body, source), line}
+
+  defp upgrade_entry(other, _source), do: other
+
   @doc """
   True when `proto` and every prototype nested within it carry a `bytecode`
   encoding — i.e. nothing in the tree fell back to the interpreter.
