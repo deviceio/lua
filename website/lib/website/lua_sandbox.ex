@@ -459,11 +459,17 @@ defmodule Website.LuaSandbox do
         is_vararg: true,
         max_registers: 4,
         instructions: [
-          %{pc: 0, line: nil, op: :load_env, args: [0], pretty: "load_env r0"},
+          %{pc: 0, line: nil, op: :load_env, args: [0], depth: 0, section: nil},
           ...
         ],
         omitted: 0
       }
+
+  Loops, branches and short-circuit tests hold blocks of instructions. Those
+  follow their owner as further rows, one `depth` deeper, and `args` keeps only
+  the owner's other operands. The first row of a block names it in `section`
+  (`"body"`, `"else"`, ...). `pc` counts rows from the top of the function, in
+  the order they are listed.
 
   The listing stops after #{@max_listed_instructions} instructions in all and #{@max_listed_blocks} blocks. `omitted` is
   how many of a block's instructions were left out.
@@ -482,20 +488,7 @@ defmodule Website.LuaSandbox do
   end
 
   defp walk_proto(%Prototype{} = proto, name, next_index, acc) do
-    {instrs, _last_line} =
-      Enum.map_reduce(Enum.with_index(proto.instructions), nil, fn {ins, pc}, line ->
-        case ins do
-          {:source_line, ln, _file} ->
-            {%{pc: pc, line: ln, op: :source_line, args: [ln], pretty: "; line #{ln}"}, ln}
-
-          tuple when is_tuple(tuple) ->
-            [op | args] = Tuple.to_list(tuple)
-            {%{pc: pc, line: line, op: op, args: args, pretty: pretty_ins(op, args)}, line}
-
-          atom when is_atom(atom) ->
-            {%{pc: pc, line: line, op: atom, args: [], pretty: Atom.to_string(atom)}, line}
-        end
-      end)
+    {rows, _pc, _line} = list_rows(proto.instructions, proto.goto_targets, 0, nil, {[], 0, nil})
 
     block = %{
       index: next_index,
@@ -506,7 +499,7 @@ defmodule Website.LuaSandbox do
       upvalue_count: length(proto.upvalue_descriptors),
       source: proto.source,
       lines: proto.lines,
-      instructions: instrs,
+      instructions: Enum.reverse(rows),
       omitted: 0
     }
 
@@ -520,95 +513,72 @@ defmodule Website.LuaSandbox do
     end)
   end
 
-  defp pretty_ins(op, args), do: "#{op} #{format_op_args(op, args)}"
+  # Adds `instructions` to `{rows, next_pc, current_line}`, with `rows` newest
+  # first. `section` names the block these instructions make up, if any.
+  defp list_rows(instructions, goto_targets, depth, section, acc) do
+    instructions
+    |> Enum.reduce({acc, section}, fn instruction, {{rows, pc, line}, section} ->
+      {op, args, blocks} = split_instruction(instruction, goto_targets)
+      line = if op == :source_line, do: hd(args), else: line
+      row = %{pc: pc, line: line, op: op, args: args, depth: depth, section: section}
+      acc = {[row | rows], pc + 1, line}
 
-  # All-register triadic arithmetic and comparison ops
-  defp format_op_args(op, [a, b, c])
-       when op in [
-              :add,
-              :subtract,
-              :multiply,
-              :divide,
-              :floor_divide,
-              :modulo,
-              :power,
-              :concatenate,
-              :bitwise_and,
-              :bitwise_or,
-              :bitwise_xor,
-              :shift_left,
-              :shift_right,
-              :equal,
-              :less_than,
-              :less_equal
-            ],
-       do: "r#{a}, r#{b}, r#{c}"
+      {list_blocks(op, blocks, goto_targets, depth + 1, acc), nil}
+    end)
+    |> elem(0)
+  end
 
-  defp format_op_args(op, [a, b])
-       when op in [:negate, :not, :length, :bitwise_not, :move],
-       do: "r#{a}, r#{b}"
+  defp list_blocks(op, blocks, goto_targets, depth, {_rows, _pc, owner_line} = acc) do
+    {rows, pc, _line} =
+      Enum.reduce(blocks, acc, fn {section, instructions}, {rows, pc, line} ->
+        # An `until` condition runs straight after the loop body, so it keeps
+        # the body's last line. Any other block starts on its owner's line.
+        line = if op == :repeat_loop, do: line, else: owner_line
+        list_rows(instructions, goto_targets, depth, section, {rows, pc, line})
+      end)
 
-  defp format_op_args(:load_constant, [d, val]), do: "r#{d}, #{format_lit(val)}"
-  defp format_op_args(:load_nil, [d, count]), do: "r#{d}, #{count}"
-  defp format_op_args(:load_boolean, [d, v]), do: "r#{d}, #{v}"
-  defp format_op_args(:load_env, [d]), do: "r#{d}"
-  defp format_op_args(:get_upvalue, [d, idx]), do: "r#{d}, up[#{idx}]"
-  defp format_op_args(:set_upvalue, [idx, s]), do: "up[#{idx}], r#{s}"
-  defp format_op_args(:get_open_upvalue, [d, r]), do: "r#{d}, r#{r}"
-  defp format_op_args(:set_open_upvalue, [r, s]), do: "r#{r}, r#{s}"
-  defp format_op_args(:get_global, [d, name]), do: ~s|r#{d}, _G["#{name}"]|
-  defp format_op_args(:set_global, [name, s]), do: ~s|_G["#{name}"], r#{s}|
-  defp format_op_args(:new_table, [d, a, h]), do: "r#{d}, array=#{a}, hash=#{h}"
-  defp format_op_args(:get_table, [d, t, k | _]), do: "r#{d}, r#{t}[#{pretty_arg(k)}]"
-  defp format_op_args(:set_table, [t, k, v | _]), do: "r#{t}[#{pretty_arg(k)}], r#{v}"
-  defp format_op_args(:get_field, [d, t, name | _]), do: ~s|r#{d}, r#{t}.#{name}|
-  defp format_op_args(:set_field, [t, name, v | _]), do: ~s|r#{t}.#{name}, r#{v}|
+    {rows, pc, owner_line}
+  end
 
-  # Peephole fusions: the `_k` family's right operand is an inline literal,
-  # and the upvalue-field pair indexes the upvalue table rather than a
-  # register.
-  defp format_op_args(op, [d, a, k | _])
-       when op in [:add_k, :subtract_k, :multiply_k, :equal_k, :less_than_k, :less_equal_k],
-       do: "r#{d}, r#{a}, #{format_lit(k)}"
+  # Splits an instruction into its name, its plain operands and the labelled
+  # blocks of instructions it holds.
+  defp split_instruction({:test, reg, then_body, else_body}, _),
+    do: {:test, [reg], [{"then", then_body}, {"else", else_body}]}
 
-  defp format_op_args(:get_field_upvalue, [d, idx, name | _]), do: ~s|r#{d}, up[#{idx}].#{name}|
-  defp format_op_args(:set_field_upvalue, [idx, name, v | _]), do: ~s|up[#{idx}].#{name}, r#{v}|
+  defp split_instruction({:test_and, dest, source, rest}, _),
+    do: {:test_and, [dest, source], [{"if truthy", rest}]}
 
-  defp format_op_args(:set_list, [t, s, c, o]),
-    do: "r#{t}, start=#{s}, count=#{count(c)}, off=#{o}"
+  defp split_instruction({:test_or, dest, source, rest}, _),
+    do: {:test_or, [dest, source], [{"if falsy", rest}]}
 
-  defp format_op_args(:call, [b, ac, rc | _]),
-    do: "r#{b}, args=#{count(ac)}, results=#{count(rc)}"
+  defp split_instruction({:while_loop, condition, reg, body}, _),
+    do: {:while_loop, [reg], [{"condition", condition}, {"body", body}]}
 
-  defp format_op_args(:tail_call, [b, ac | _]), do: "r#{b}, args=#{count(ac)}"
-  defp format_op_args(:return, [b, c]), do: "r#{b}, count=#{count(c)}"
-  defp format_op_args(:return_vararg, _), do: "(varargs)"
-  defp format_op_args(:vararg, [b, c]), do: "r#{b}, count=#{count(c)}"
-  defp format_op_args(:self, [b, o, name | _]), do: "r#{b}, r#{o}, .#{name}"
-  defp format_op_args(:closure, [d, idx]), do: "r#{d}, proto[#{idx}]"
-  defp format_op_args(:test, [r | _]), do: "r#{r}"
-  defp format_op_args(:test_true, [r | _]), do: "r#{r}"
-  defp format_op_args(:test_and, [d, s | _]), do: "r#{d}, r#{s}"
-  defp format_op_args(:test_or, [d, s | _]), do: "r#{d}, r#{s}"
-  defp format_op_args(:numeric_for, [b | _]), do: "r#{b}"
-  defp format_op_args(:generic_for, [b, vc | _]), do: "r#{b}, vars=#{vc}"
-  defp format_op_args(:scope, [n | _]), do: "registers=#{n}"
-  defp format_op_args(:source_line, [ln]), do: "line #{ln}"
-  defp format_op_args(_op, args), do: args |> Enum.map(&pretty_arg/1) |> Enum.join(", ")
+  defp split_instruction({:repeat_loop, body, condition, reg}, _),
+    do: {:repeat_loop, [reg], [{"body", body}, {"until", condition}]}
 
-  defp pretty_arg({:constant, val}), do: format_lit(val)
-  defp pretty_arg({:global, name}), do: ~s|<#{name}>|
-  defp pretty_arg(atom) when is_atom(atom), do: inspect(atom)
-  defp pretty_arg(n) when is_integer(n), do: Integer.to_string(n)
-  defp pretty_arg(other), do: inspect(other, limit: 25)
+  defp split_instruction({:numeric_for, base, var, body}, _),
+    do: {:numeric_for, [base, var], [{"body", body}]}
 
-  defp format_lit(val) when is_binary(val), do: inspect(val)
-  defp format_lit(val), do: inspect(val, limit: 20)
+  defp split_instruction({:generic_for, base, vars, body}, _),
+    do: {:generic_for, [base, vars], [{"body", body}]}
 
-  defp count({:multi, n}), do: "multi(#{n})"
-  defp count(:varargs), do: "..."
-  defp count(n) when is_integer(n), do: Integer.to_string(n)
-  defp count(other), do: inspect(other)
+  defp split_instruction({:source_line, line, _file}, _), do: {:source_line, [line], []}
+  defp split_instruction({:label, name, _level, _path}, _), do: {:label, [name], []}
+
+  # A resolved `goto` carries only an id; the direction of the jump is on the
+  # prototype.
+  defp split_instruction({:goto, id}, goto_targets) do
+    {_depth, _level, _target, direction} = Map.fetch!(goto_targets, id)
+    {:goto, [direction], []}
+  end
+
+  defp split_instruction(instruction, _) when is_tuple(instruction) do
+    [op | args] = Tuple.to_list(instruction)
+    {op, args, []}
+  end
+
+  defp split_instruction(op, _) when is_atom(op), do: {op, [], []}
 
   @doc """
   Returns the Lua snippets that are rendered on the marketing home page
