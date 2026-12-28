@@ -460,7 +460,18 @@ defmodule Lua do
   # and the options are not read again.
   def new([]), do: Bootstrap.fetch({__MODULE__, :new_lua}, fn -> build([]) end)
 
+  # With one sandbox option every limit is at its default, so there is nothing
+  # to validate. The templates carry them all but the nesting limit.
+  def new(sandboxed: sandboxed), do: sandboxed |> template([]) |> limit_nesting()
+  def new(exclude: exclude), do: @default_sandbox |> template(exclude) |> limit_nesting()
+
   def new(opts), do: build(opts)
+
+  defp limit_nesting(%{state: %{cold: cold} = state} = lua) do
+    %{lua | state: %{state | cold: %{cold | max_nesting_depth: default_max_nesting_depth()}}}
+  end
+
+  defp default_max_nesting_depth, do: 200
 
   defp build(opts) do
     given = opts
@@ -473,7 +484,7 @@ defmodule Lua do
         debug: false,
         max_call_depth: :infinity,
         max_string_bytes: Limits.max_string_bytes(),
-        max_nesting_depth: 200,
+        max_nesting_depth: default_max_nesting_depth(),
         max_source_bytes: :infinity,
         max_instructions: :infinity,
         max_table_elements: Limits.max_element_count(),
