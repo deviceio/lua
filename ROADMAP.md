@@ -2,15 +2,13 @@
 
 This is the strategic overview. For per-PR detail, see [`.agents/plans/`](.agents/plans).
 
-## Status: 2026-12-23
+## Status: 2026-12-28
 
-- **Version**: `1.1.0` is the latest release. It put size limits on by
-  default, made the instruction and call-depth limits count work that used to
-  be free, and brought many behaviours in line with PUC-Lua 5.3.
-- **On `main`, not yet released**: a host-set deadline for running scripts, a
-  generational garbage collector that runs between host calls
-  (`Lua.new(gc: :auto)`, `Lua.gc/2`), `Lua.Sandbox` for choosing what scripts
-  can call, and infinity and NaN as `:inf`, `:neg_inf` and `:nan`.
+- **Version**: `1.2.0` is the latest release. It added a garbage collector
+  (`Lua.new(gc: :auto)`, `Lua.gc/2`), a host-set deadline for running scripts,
+  `Lua.Sandbox` for choosing what scripts can call, `Lua.Encoder` and
+  `Lua.decode!/3` for structs, and infinity and NaN as `:inf`, `:neg_inf` and
+  `:nan`.
 - **Lua 5.3 official suite**: 20 of the 29 files pass, some with documented
   line ranges skipped (`test/lua53_skips.exs`, `mix lua.suite --status`). The
   other 9 are 5 files skipped whole (`big`, `closure`, `coroutine`, `db`,
@@ -20,23 +18,21 @@ This is the strategic overview. For per-PR detail, see [`.agents/plans/`](.agent
 
 - **1.0.0** froze the public API around the completed Luerl to Elixir-native
   rewrite.
-- **1.1.0** was the safety and conformance release described above. It did not
-  include `Lua.Encoder` or a virtual filesystem, both once expected in it.
+- **1.1.0** was the safety and conformance release. It put size limits on by
+  default, made the instruction and call-depth limits count work that used to
+  be free, and brought many behaviours in line with PUC-Lua 5.3.
+- **1.2.0** is the release described above. It does not include a virtual
+  filesystem.
 - [`CHANGELOG.md`](CHANGELOG.md) is the record of what each release holds.
 
 ## Planned, not scheduled
 
-None of these has a release or a date.
+This has no release or date.
 
 - **Virtual filesystem**: route the IO behind `os` and `require` through an
   in-memory filesystem (#297). Opening `os` and `io` to scripts by default
   against it would change observable behaviour, so that step needs a major
   release.
-- **Garbage collection during an evaluation**: today the collector runs only
-  between host calls, so a single long evaluation still grows until it returns
-  (#429).
-- **`Lua.Encoder`**: a protocol for encoding and decoding Elixir values, with
-  auto-marshalling in `deflua` (#341).
 
 ## Done
 

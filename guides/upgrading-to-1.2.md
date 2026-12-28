@@ -439,7 +439,7 @@ in 2.0. New code should use `:sandbox` with `Lua.Sandbox`, and cannot combine it
 
 ## If you copied the `SafeLua` recipe
 
-Copy it again from the [sandboxing guide](https://github.com/deviceio/lua/blob/main/guides/sandboxing.md#limiting-wall-clock-time-and-total-memory). The
+Copy it again from the [sandboxing guide](sandboxing.md#limiting-wall-clock-time-and-total-memory). The
 old one killed the process that called it when a script ran out of time. ([#534](https://github.com/deviceio/lua/pull/534))
 
 ## If you worked around a bug

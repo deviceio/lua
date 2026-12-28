@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Upgrading?** From 1.1, see [Upgrading to 1.2](guides/upgrading-to-1.2.md).
 From a Luerl-based 0.x release, see [Migrating to 1.0](guides/migrating-to-1.0.md).
 
+## [Unreleased]
+
 ## [1.2.0] - 2026-12-28
 
 This release adds a garbage collector, so a Lua state that lives for a long time no longer has to grow
@@ -45,7 +47,7 @@ Read more: [The full rules and `:telemetry` events, in `Lua.gc/2`](`Lua.gc/2`), 
 
 #### Weak tables
 
-A cache normally keeps everything you put in it. With the collector on, a script can make a cache that
+A cache normally keeps everything you put in it. With `gc: :auto`, a script can make a cache that
 forgets an object once the rest of the script has. ([#582](https://github.com/deviceio/lua/pull/582))
 
 ```lua

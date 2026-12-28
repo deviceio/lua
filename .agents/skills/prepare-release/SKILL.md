@@ -742,7 +742,9 @@ the install snippet appears in `README.md`, `guides/migrating-to-1.0.md` and
 each `.livemd` guide (as `{:lua, "~> 1.0.0"}`, which stays valid for a 1.0.x
 patch and must change for a new minor or major). `mix.exs` derives `source_ref`
 from `@version`, so docs links follow. The website depends on the library by
-path. An upgrade guide names the old version on purpose; leave those mentions.
+path. `ROADMAP.md` names the latest release, says what is on `main` and what is
+planned; make all three true for the new version. An upgrade guide names the old
+version on purpose; leave those mentions.
 If a search finds a place this list does not mention, update it and tell the
 user, then fix this list.
 
