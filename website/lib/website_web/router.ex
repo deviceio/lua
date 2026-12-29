@@ -11,6 +11,11 @@ defmodule DemoWeb.Router do
     plug DemoWeb.Plugs.Visitor
   end
 
+  # The mailbox preview posts a form. It exists in development only.
+  pipeline :dev_forms do
+    plug Plug.Parsers, parsers: [:urlencoded]
+  end
+
   pipeline :api do
     plug :accepts, ["json"]
   end
@@ -49,7 +54,7 @@ defmodule DemoWeb.Router do
     import Phoenix.LiveDashboard.Router
 
     scope "/dev" do
-      pipe_through :browser
+      pipe_through [:dev_forms, :browser]
 
       live_dashboard "/dashboard", metrics: DemoWeb.Telemetry
       forward "/mailbox", Plug.Swoosh.MailboxPreview
