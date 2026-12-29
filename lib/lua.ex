@@ -766,7 +766,13 @@ defmodule Lua do
     %{lua | state: state}
   end
 
-  defp base_state do
+  @doc false
+  # The paths `new/1` closes when it is given no `:sandboxed`.
+  def default_sandbox_paths, do: Enum.map(@default_sandbox, fn path -> Enum.map(path, &Atom.to_string/1) end)
+
+  @doc false
+  # The standard library with nothing closed, as `Lua.new/1` starts from it.
+  def base_state do
     Bootstrap.fetch({__MODULE__, :base_state}, fn -> Lua.VM.Stdlib.install(State.new()) end)
   end
 
@@ -900,9 +906,14 @@ defmodule Lua do
 
     lua = block_docs(lua, before, path)
 
+    # Kept so that the docs can tell this stand-in from a function a host set.
+    stub = Lua.Doc.value_at(lua.state, Enum.map(List.wrap(path), &to_string/1))
+
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
     {started_as, paths} = lua.state.cold.sandbox
-    %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, [path | paths]}}}}
+    cold = lua.state.cold
+    cold = %{cold | sandbox: {started_as, [path | paths]}, sandbox_stubs: [stub | cold.sandbox_stubs]}
+    %{lua | state: %{lua.state | cold: cold}}
   end
 
   # A state with no API loaded, as every template is, has no docs to mark.
@@ -2211,20 +2222,33 @@ defmodule Lua do
   end
 
   @doc """
-  The documentation of the Elixir functions loaded into `lua` with `load_api/3`,
-  sorted by name. See `Lua.Doc`.
+  The documentation of what a script running on `lua` can call, sorted by name:
+  the Elixir functions loaded with `load_api/3`, and every function and constant
+  of the standard library. See `Lua.Doc`.
+
+  `source` is `:host` for the former and `:stdlib` for the latter, so your own
+  functions are one `Enum.filter/2` away:
 
       iex> lua = Lua.load_api(Lua.new(), Lua.API.Help)
-      iex> for doc <- Lua.docs(lua), signature <- doc.signatures, do: signature.signature
+      iex> own = Enum.filter(Lua.docs(lua), &(&1.source == :host))
+      iex> Enum.flat_map(own, fn doc -> Enum.map(doc.signatures, & &1.signature) end)
       ["help.get(name)", "help.search([query])"]
       iex> lua = Lua.sandbox(lua, [:help, :get])
-      iex> Enum.map(Lua.docs(lua), & &1.status)
+      iex> Enum.map(Enum.filter(Lua.docs(lua), &(&1.source == :host)), & &1.status)
       [:sandboxed, :available]
 
-  Only what a script can still call is listed: a function which `set!/3`, a
-  script or a later load has replaced or removed is left out, and one blocked
-  with `sandbox/2` has the status `:sandboxed`. Functions set with `set!/3`,
-  also those an `c:Lua.API.install/3` callback sets, are not listed.
+  `status` and `compatibility` say what this state does with a standard library
+  function, and how it differs from PUC Lua 5.3:
+
+      iex> docs = Map.new(Lua.docs(Lua.new()), &{&1.name, &1})
+      iex> {docs["string.len"].status, docs["os.getenv"].status, docs["lfs.dir"].status}
+      {:available, :sandboxed, :unavailable}
+
+  A host function is listed while a script can still call it: one which
+  `set!/3`, a script or a later load has replaced or removed is left out. A
+  standard library name stays, as `:removed`, or as `:host` when something else
+  was put under it. Other functions set with `set!/3`, also those an
+  `c:Lua.API.install/3` callback sets, are not listed.
   """
   @spec docs(t()) :: [Lua.Doc.t()]
   def docs(%__MODULE__{state: state}), do: Lua.Doc.of_state(state)

@@ -1,7 +1,7 @@
 defmodule Lua.API.Help do
   @moduledoc """
-  Lets scripts read the documentation of the Elixir functions loaded into their
-  Lua state.
+  Lets scripts read the documentation of what they can call: the Elixir
+  functions loaded into their Lua state, and the standard library.
 
   It is not loaded unless you load it:
 
@@ -23,14 +23,16 @@ defmodule Lua.API.Help do
   > loaded with `Lua.load_api/3` which is not hidden and not blocked. Load it
   > only when what you wrote there is meant for whoever writes the scripts.
 
-  `help` tells of what the script can call. A function which has since been
-  replaced or removed is not there. Of one blocked with `Lua.sandbox/2` it gives
-  the `name` and the `status`, and nothing of its doc.
+  `help` tells of what the script can call. A loaded function which has since
+  been replaced or removed is not there. Of a function the sandbox has closed,
+  and of a standard library name which was removed, it gives the `name`, the
+  `source` and the `status`, and nothing of its doc.
 
   ## Limits
 
   A call is charged to `:max_instructions`, one instruction for each 16 bytes
-  searched or returned and 16 for each loaded function. A result obeys
+  searched or returned and 16 for each function listed, the standard library's
+  included. A result obeys
   `:max_string_bytes` and `:max_table_elements`: a doc longer than the one, or
   more matches than the other, raises an error.
 
@@ -49,15 +51,20 @@ defmodule Lua.API.Help do
   # 16 instructions.
   @function_units 256
 
+  # A function a script cannot call because the host closed it.
+  @closed [:sandboxed, :removed]
+
   @doc """
   Lists the functions whose signature or documentation contains `query`, or all
   of them. The search ignores the case of ASCII letters and takes `query` as
   plain text, not as a Lua pattern. It holds at most #{@max_query_bytes} bytes.
 
-  Each result has a `name`, a `summary`, a `status` and `signatures`, one for
-  each arity, each with a `signature` and `params`. The `status` is
-  `"sandboxed"` for a blocked function, which is found by its name alone and has
-  only `name` and `status`, and `"available"` otherwise.
+  Each result has a `name`, a `source`, a `summary`, a `status` and
+  `signatures`, one for each arity, each with a `signature` and `params`. The
+  `source` is `"host"` or `"stdlib"`. The `status` is `"available"`,
+  `"unavailable"`, `"sandboxed"` or `"removed"`, as in `Lua.Doc`. A result of
+  one of the last two is found by its name alone and has only `name`, `source`
+  and `status`.
 
   ```lua
   for _, f in ipairs(help.search("help")) do print(f.name, f.summary) end
@@ -86,8 +93,9 @@ defmodule Lua.API.Help do
   Reads about one function, by its name such as `"help.search"`. Returns `nil`
   when there is no function of that name.
 
-  Beside what `help.search` returns there is `doc`, the list of `examples` and
-  `variadic`. Of a blocked function there is only `name` and `status`.
+  Beside what `help.search` returns there is `doc`, the list of `examples`,
+  `variadic` and `compatibility`. Of a sandboxed or removed function there is
+  only `name`, `source` and `status`.
 
   ```lua
   print(help.get("help.search").doc)
@@ -101,17 +109,19 @@ defmodule Lua.API.Help do
         nil ->
           {[nil], state}
 
-        {_, _, :sandboxed} = found ->
+        {_, _, status} = found when status in @closed ->
           state = charge(state, byte_size(name))
           {[result(state, found)], state}
 
         {_, entry, _} = found ->
-          state = charge(state, found_bytes(found) + size(entry.doc) + sum(entry.examples, &byte_size/1))
+          compatibility = Lua.Doc.compatibility(name, entry)
+          notes = for {_key, text} <- compatibility, is_binary(text), do: text
+          state = charge(state, found_bytes(found) + size(entry.doc) + sum(entry.examples ++ notes, &byte_size/1))
           check_elements!(state, entry.examples)
           Enum.each([entry.doc | entry.examples], &check_string!(state, &1))
 
-          full =
-            Map.merge(result(state, found), %{doc: entry.doc, examples: entry.examples, variadic: entry.variadic?})
+          extra = %{doc: entry.doc, examples: entry.examples, variadic: entry.variadic?, compatibility: compatibility}
+          full = Map.merge(result(state, found), extra)
 
           {[full], state}
       end
@@ -124,9 +134,9 @@ defmodule Lua.API.Help do
   defp query?(query), do: is_binary(query) and byte_size(query) <= @max_query_bytes
 
   defp matches?(_found, ""), do: true
-  defp matches?({name, _entry, :sandboxed}, needle), do: contains?(name, needle)
+  defp matches?({name, _entry, status}, needle) when status in @closed, do: contains?(name, needle)
 
-  defp matches?({name, entry, :available}, needle) do
+  defp matches?({name, entry, _status}, needle) do
     String.contains?(entry.search, needle) or
       Enum.any?(Lua.Doc.signatures(name, entry), &contains?(&1.signature, needle))
   end
@@ -134,10 +144,10 @@ defmodule Lua.API.Help do
   defp contains?(text, needle), do: text |> String.downcase(:ascii) |> String.contains?(needle)
 
   # What a search of one function reads, and what a result holds beside the doc.
-  defp searched_bytes({name, _entry, :sandboxed}), do: byte_size(name)
+  defp searched_bytes({name, _entry, status}) when status in @closed, do: byte_size(name)
   defp searched_bytes({name, entry, _}), do: signature_bytes(name, entry) + byte_size(entry.search)
 
-  defp found_bytes({name, _entry, :sandboxed}), do: byte_size(name)
+  defp found_bytes({name, _entry, status}) when status in @closed, do: byte_size(name)
   defp found_bytes({name, entry, _}), do: byte_size(name) + signature_bytes(name, entry) + size(entry.summary)
 
   defp signature_bytes(name, entry), do: sum(entry.arities, &(byte_size(name) + byte_size(&1.arguments) + 2))
@@ -147,9 +157,9 @@ defmodule Lua.API.Help do
 
   defp sum(list, bytes), do: Enum.reduce(list, 0, &(bytes.(&1) + &2))
 
-  defp result(state, {name, _entry, :sandboxed}) do
+  defp result(state, {name, entry, status}) when status in @closed do
     check_string!(state, name)
-    %{name: name, status: :sandboxed}
+    %{name: name, status: status, source: Lua.Doc.source(entry)}
   end
 
   defp result(state, {name, entry, status}) do
@@ -163,7 +173,7 @@ defmodule Lua.API.Help do
     check_elements!(state, signatures)
     check_string!(state, entry.summary)
 
-    %{name: name, signatures: signatures, summary: entry.summary, status: status}
+    %{name: name, signatures: signatures, summary: entry.summary, status: status, source: Lua.Doc.source(entry)}
   end
 
   defp charge(lua, units), do: %{lua | state: Limits.charge!(lua.state, units)}

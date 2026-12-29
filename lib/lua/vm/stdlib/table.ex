@@ -48,6 +48,26 @@ defmodule Lua.VM.Stdlib.Table do
   @impl true
   def lib_name, do: "table"
 
+  @doc false
+  def docs do
+    [
+      {"table.concat", "list [, sep [, i [, j]]]", "Joins the strings and numbers of a list into one string.",
+       limits: "max_string_bytes and the instruction budget"},
+      {"table.insert", ["list, value", "list, pos, value"], "Inserts a value at the end of a list, or at pos.",
+       limits: "the instruction budget"},
+      {"table.move", "a1, f, e, t [, a2]", "Copies the elements f to e of a1 to position t of a2, or of a1.",
+       limits: "the instruction budget"},
+      {"table.pack", "...", "Returns a table of the arguments, with their count in field n.", []},
+      {"table.remove", "list [, pos]", "Removes and returns the last element of a list, or the one at pos.",
+       limits: "the instruction budget"},
+      {"table.sort", "list [, comp]", "Sorts a list in place, with comp as the less-than test if given.",
+       differs: "An inconsistent comp is not reported as \"invalid order function\".",
+       limits: "the instruction budget and a maximum length"},
+      {"table.unpack", "list [, i [, j]]", "Returns the elements i to j of a list as separate values.",
+       limits: "max_table_elements"}
+    ]
+  end
+
   @impl true
   def install(state) do
     table_table = %{

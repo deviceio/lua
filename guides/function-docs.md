@@ -34,14 +34,16 @@ end
 
 ## Read it from your application
 
-`Lua.docs/1` lists the functions loaded into a Lua state, under the names a
-script calls them by:
+`Lua.docs/1` lists what a script can call, under the names it calls them by: the
+functions you loaded, and the standard library. `source` tells them apart,
+`:host` for yours:
 
 ```elixir
 # read
 lua = Lua.load_api(Lua.new(), PagesAPI)
 
-signatures = for doc <- Lua.docs(lua), signature <- doc.signatures, do: signature.signature
+own = Enum.filter(Lua.docs(lua), &(&1.source == :host))
+signatures = for doc <- own, signature <- doc.signatures, do: signature.signature
 #=> ["docs.count()", "docs.search(query [, limit])"]
 
 search = Enum.find(Lua.docs(lua), &(&1.name == "docs.search"))
@@ -66,7 +68,10 @@ A list of the functions for a prompt or a help page is one line:
 lua = Lua.load_api(Lua.new(), PagesAPI)
 
 text =
-  Enum.map_join(Lua.docs(lua), "\n", fn doc ->
+  lua
+  |> Lua.docs()
+  |> Enum.filter(&(&1.source == :host))
+  |> Enum.map_join("\n", fn doc ->
     "#{Enum.map_join(doc.signatures, " or ", & &1.signature)} -- #{doc.summary}"
   end)
 
@@ -100,15 +105,53 @@ Tell whoever writes the scripts, a person or a model, that `help` is there:
 A script which can call `help` reads the whole `@doc` of every listed function
 which is not blocked. Do not put there what a script must not see.
 
-Both return `name`, `summary`, `status` and `signatures`, each of those with
+Both return `name`, `source`, `summary`, `status` and `signatures`, each of those with
 `signature` and `params` (`name` and `optional`). `help.get` adds `doc`,
-`examples` and `variadic`. Of a blocked function a script gets only `name` and
-`status`, and `help.search` finds it by its name alone.
+`examples`, `variadic` and `compatibility`. Of a blocked or removed function a
+script gets only `name`, `source` and `status`, and `help.search` finds it by its
+name alone.
 
 `help` obeys the limits of the state. A call is charged to `:max_instructions`,
-one instruction for each 16 bytes searched or returned and 16 for each loaded
-function. A doc, summary or example longer than `:max_string_bytes`, or a list
+one instruction for each 16 bytes searched or returned and 16 for each function
+listed, the standard library's included. A search looks at all of them, so it
+costs a few thousand instructions whatever it finds, and `help.search()` with no
+query about 6,000. `help.get(name)` costs only what it returns. A doc, summary or example longer than `:max_string_bytes`, or a list
 longer than `:max_table_elements`, raises an error.
+
+## The standard library
+
+Every function and constant of the standard library has an entry, so a script
+can ask before it calls:
+
+```elixir
+# stdlib
+lua = Lua.load_api(Lua.new(), Lua.API.Help)
+
+{results, _lua} =
+  Lua.eval!(lua, ~S"""
+  local format = help.get("string.format")
+  local thread = help.get("coroutine.create")
+  return format.signatures[1].signature, format.status, thread.status
+  """)
+
+results
+#=> ["string.format(formatstring, ...)", "available", "unavailable"]
+```
+
+`status` is what this state does with the name:
+
+| Status | Meaning |
+| --- | --- |
+| `:available` | It can be called. |
+| `:sandboxed` | The sandbox closed it. |
+| `:removed` | The host or a script took the name away. |
+| `:unavailable` | The library does not have it, or it needs a filesystem and none was given. |
+
+`compatibility` says what to watch for, with only the keys that apply:
+`:differs` (how it differs from PUC Lua 5.3), `:partial`, `:limits`,
+`:filesystem`, and `default_sandbox: :blocked` when `Lua.new/1` closes it unless
+told otherwise. A function you or a script put under a built-in name is listed
+as `:host`, without the library's text.
 
 ## Choose what is listed
 

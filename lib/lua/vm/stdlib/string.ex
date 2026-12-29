@@ -45,6 +45,42 @@ defmodule Lua.VM.Stdlib.String do
   @impl true
   def lib_name, do: "string"
 
+  @doc false
+  def docs do
+    [
+      {"string.byte", "s [, i [, j]]", "Returns the byte values of s from position i to j.", []},
+      {"string.char", "...", "Returns a string made of the given byte values.", limits: "max_string_bytes"},
+      {"string.find", "s, pattern [, init [, plain]]",
+       "Finds the first match of a Lua pattern in s and returns its start, end and captures, or nil.",
+       limits: "the instruction budget"},
+      {"string.format", "formatstring, ...", "Formats values into a string, as C printf does.",
+       differs: "%s and %10s do not call __tostring or read __name: a table formats as \"table\".",
+       limits: "max_string_bytes and the instruction budget"},
+      {"string.gmatch", "s, pattern", "Returns an iterator over the matches of pattern in s.",
+       limits: "the instruction budget"},
+      {"string.gsub", "s, pattern, repl [, n]",
+       "Returns s with matches of pattern replaced by a string, table or function, and the number of matches.",
+       limits: "max_string_bytes and the instruction budget"},
+      {"string.len", "s", "Returns the length of s in bytes.", []},
+      {"string.lower", "s", "Returns s with letters in lower case.",
+       differs: "Letters outside ASCII in UTF-8 text are converted too; PUC Lua in the C locale leaves them alone."},
+      {"string.match", "s, pattern [, init]", "Returns the captures of the first match of pattern in s, or nil.",
+       limits: "the instruction budget"},
+      {"string.pack", "fmt, ...", "Packs values into a binary string described by fmt.", limits: "max_string_bytes"},
+      {"string.packsize", "fmt", "Returns the size of a string packed with a fixed-size fmt.", []},
+      {"string.rep", "s, n [, sep]", "Returns n copies of s, separated by sep.",
+       limits: "max_string_bytes and the instruction budget"},
+      {"string.reverse", "s", "Returns s with its bytes in reverse order.", []},
+      {"string.sub", "s, i [, j]", "Returns the part of s from position i to j. Negative positions count from the end.",
+       []},
+      {"string.unpack", "fmt, s [, pos]", "Reads the values packed in s according to fmt, then the next position.",
+       limits: "max_table_elements"},
+      {"string.upper", "s", "Returns s with letters in upper case.",
+       differs: "Letters outside ASCII in UTF-8 text are converted too; PUC Lua in the C locale leaves them alone."},
+      {"string.dump", "function [, strip]", "Returns a binary form of a function.", missing: true}
+    ]
+  end
+
   @impl true
   def install(%State{} = state) do
     # Create string table with all functions

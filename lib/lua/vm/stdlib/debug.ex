@@ -38,6 +38,33 @@ defmodule Lua.VM.Stdlib.Debug do
   @impl true
   def lib_name, do: "debug"
 
+  @doc false
+  def docs do
+    stub = "It is a placeholder and does nothing useful."
+
+    [
+      {"debug.getinfo", "[thread,] f [, what]", "Returns a table about a function or a level of the call stack.",
+       partial: "Only some fields are filled (no func or short_src) and the what argument is ignored."},
+      {"debug.getlocal", "[thread,] f, local", "Reads a local variable of a stack level.", partial: stub},
+      {"debug.getmetatable", "value", "Returns the metatable of a value, ignoring __metatable.", []},
+      {"debug.getupvalue", "f, up", "Returns the name and value of an upvalue of a function.", []},
+      {"debug.gethook", "[thread]", "Returns the current hook.", partial: stub},
+      {"debug.sethook", "[thread,] hook, mask [, count]", "Sets a hook function.", partial: stub},
+      {"debug.setlocal", "[thread,] level, local, value", "Sets a local variable of a stack level.", partial: stub},
+      {"debug.setmetatable", "value, table", "Sets the metatable of a value.",
+       partial: "It only changes tables; for other types it does nothing."},
+      {"debug.setupvalue", "f, up, value", "Sets the value of an upvalue of a function.", []},
+      {"debug.traceback", "[thread,] [message [, level]]", "Returns a string with a traceback of the call stack.",
+       differs: "The lines of the traceback name less than PUC Lua's do."},
+      {"debug.upvalueid", "f, n", "Returns an identifier for an upvalue of a function.", []},
+      {"debug.debug", "", "Starts an interactive prompt.", missing: true},
+      {"debug.getregistry", "", "Returns the registry table.", missing: true},
+      {"debug.getuservalue", "u", "Returns the value associated with a userdata.", missing: true},
+      {"debug.setuservalue", "udata, value", "Associates a value with a userdata.", missing: true},
+      {"debug.upvaluejoin", "f1, n1, f2, n2", "Makes two closures share an upvalue.", missing: true}
+    ]
+  end
+
   @impl true
   def install(state) do
     {tref, state} = State.alloc_table(state, functions())

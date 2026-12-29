@@ -1,0 +1,281 @@
+defmodule Lua.StdlibDocsTest do
+  use ExUnit.Case, async: true
+
+  alias Lua.API.Help
+  alias Lua.VM.Stdlib.Docs
+
+  # A call for each signature, by the name and the arguments it is written with.
+  @calls %{
+    "assert" => ["assert(true, 'm')"],
+    "collectgarbage" => ["collectgarbage('count')"],
+    "error" => ["pcall(error, 'm', 1)"],
+    "getmetatable" => ["getmetatable('s')"],
+    "ipairs" => ["ipairs({})"],
+    "load" => ["load('return 1', 'c', 't', {})"],
+    "next" => ["next({a = 1}, nil)"],
+    "pairs" => ["pairs({})"],
+    "pcall" => ["pcall(type, 1)"],
+    "print" => ["print()"],
+    "rawequal" => ["rawequal(1, 1)"],
+    "rawget" => ["rawget({}, 1)"],
+    "rawlen" => ["rawlen({})"],
+    "rawset" => ["rawset({}, 1, 2)"],
+    "require" => ["package.preload.m = function() return 1 end require('m')"],
+    "select" => ["select('#', 1)"],
+    "setmetatable" => ["setmetatable({}, {})"],
+    "tonumber" => ["tonumber('ff', 16)"],
+    "tostring" => ["tostring(1)"],
+    "type" => ["type(1)"],
+    "unpack" => ["unpack({1}, 1, 1)"],
+    "xpcall" => ["xpcall(type, print, 1)"],
+    "string.byte" => ["string.byte('ab', 1, 2)"],
+    "string.char" => ["string.char(65)"],
+    "string.find" => ["string.find('ab', 'b', 1, true)"],
+    "string.format" => ["string.format('%d', 1)"],
+    "string.gmatch" => ["string.gmatch('ab', '.')"],
+    "string.gsub" => ["string.gsub('ab', '.', 'x', 1)"],
+    "string.len" => ["string.len('a')"],
+    "string.lower" => ["string.lower('A')"],
+    "string.match" => ["string.match('ab', 'b', 1)"],
+    "string.pack" => ["string.pack('i4', 1)"],
+    "string.packsize" => ["string.packsize('i4')"],
+    "string.rep" => ["string.rep('a', 2, ',')"],
+    "string.reverse" => ["string.reverse('ab')"],
+    "string.sub" => ["string.sub('ab', 1, 2)"],
+    "string.unpack" => ["string.unpack('i1', 'a', 1)"],
+    "string.upper" => ["string.upper('a')"],
+    "table.concat" => ["table.concat({1, 2}, ',', 1, 2)"],
+    "table.insert" => ["table.insert({}, 1)", "table.insert({}, 1, 2)"],
+    "table.move" => ["table.move({1}, 1, 1, 2, {})"],
+    "table.pack" => ["table.pack(1)"],
+    "table.remove" => ["table.remove({1}, 1)"],
+    "table.sort" => ["table.sort({2, 1}, function(a, b) return a < b end)"],
+    "table.unpack" => ["table.unpack({1}, 1, 1)"],
+    "math.abs" => ["math.abs(-1)"],
+    "math.acos" => ["math.acos(1)"],
+    "math.asin" => ["math.asin(1)"],
+    "math.atan" => ["math.atan(1, 2)"],
+    "math.ceil" => ["math.ceil(1.5)"],
+    "math.cos" => ["math.cos(1)"],
+    "math.deg" => ["math.deg(1)"],
+    "math.exp" => ["math.exp(1)"],
+    "math.floor" => ["math.floor(1.5)"],
+    "math.fmod" => ["math.fmod(5, 2)"],
+    "math.log" => ["math.log(8, 2)"],
+    "math.max" => ["math.max(1, 2)"],
+    "math.min" => ["math.min(1, 2)"],
+    "math.modf" => ["math.modf(1.5)"],
+    "math.rad" => ["math.rad(1)"],
+    "math.random" => ["math.random()", "math.random(2)", "math.random(1, 2)"],
+    "math.randomseed" => ["math.randomseed(1)"],
+    "math.sin" => ["math.sin(1)"],
+    "math.sqrt" => ["math.sqrt(1)"],
+    "math.tan" => ["math.tan(1)"],
+    "math.tointeger" => ["math.tointeger(1.0)"],
+    "math.type" => ["math.type(1)"],
+    "math.ult" => ["math.ult(1, 2)"],
+    "utf8.char" => ["utf8.char(65)"],
+    "utf8.codepoint" => ["utf8.codepoint('ab', 1, 2)"],
+    "utf8.codes" => ["utf8.codes('ab')"],
+    "utf8.len" => ["utf8.len('ab', 1, 2)"],
+    "utf8.offset" => ["utf8.offset('ab', 2, 1)"],
+    "os.clock" => ["os.clock()"],
+    "os.date" => ["os.date('*t', 0)"],
+    "os.difftime" => ["os.difftime(2, 1)"],
+    "os.exit" => ["assert(not pcall(os.exit, 0))"],
+    "os.getenv" => ["os.getenv('HOME')"],
+    "os.remove" => ["os.remove('a')"],
+    "os.rename" => ["os.rename('b', 'c')"],
+    "os.setlocale" => ["os.setlocale('C', 'all')"],
+    "os.time" => ["os.time({year = 2000, month = 1, day = 1})"],
+    "os.time_ms" => ["os.time_ms()"],
+    "os.time_us" => ["os.time_us()"],
+    "os.tmpname" => ["os.tmpname()"],
+    "debug.getinfo" => ["debug.getinfo(1, 'S')"],
+    "debug.getlocal" => ["debug.getlocal(1, 1)"],
+    "debug.getmetatable" => ["debug.getmetatable('a')"],
+    "debug.getupvalue" => ["local u = 1 debug.getupvalue(function() return u end, 1)"],
+    "debug.gethook" => ["debug.gethook()"],
+    "debug.sethook" => ["debug.sethook()"],
+    "debug.setlocal" => ["debug.setlocal(1, 1, 1)"],
+    "debug.setmetatable" => ["debug.setmetatable({}, {})"],
+    "debug.setupvalue" => ["local u = 1 debug.setupvalue(function() return u end, 1, 2)"],
+    "debug.traceback" => ["debug.traceback('m', 1)"],
+    "debug.upvalueid" => ["local u = 1 debug.upvalueid(function() return u end, 1)"],
+    "io.close" => ["io.close(io.tmpfile())"],
+    "io.flush" => ["io.flush()"],
+    "io.input" => ["io.input('a')"],
+    "io.lines" => ["for _ in io.lines('a') do end"],
+    "io.open" => ["assert(io.open('a', 'r'))"],
+    "io.output" => ["io.output('o')"],
+    "io.read" => ["io.read('l')"],
+    "io.tmpfile" => ["assert(io.tmpfile())"],
+    "io.type" => ["io.type(io.stdin)"],
+    "io.write" => ["io.write('x')"],
+    "file:close" => ["io.open('a'):close()"],
+    "file:flush" => ["io.tmpfile():flush()"],
+    "file:lines" => ["io.open('a'):lines('l')"],
+    "file:read" => ["io.open('a'):read('a')"],
+    "file:seek" => ["io.open('a'):seek('set', 0)"],
+    "file:setvbuf" => ["io.tmpfile():setvbuf('no', 1)"],
+    "file:write" => ["io.tmpfile():write('x')"],
+    "lfs.attributes" => ["lfs.attributes('a', 'mode')"],
+    "lfs.currentdir" => ["lfs.currentdir()"],
+    "lfs.dir" => ["for _ in lfs.dir('/') do end"],
+    "lfs.mkdir" => ["lfs.mkdir('d')"],
+    "lfs.rmdir" => ["lfs.rmdir('e')"]
+  }
+
+  # Every name a script can reach: the globals, what is in a library, and the
+  # methods of files. A library table itself has no entry.
+  @walk """
+  local names, libraries = {}, {string = 1, table = 1, math = 1, os = 1, io = 1, debug = 1,
+    utf8 = 1, package = 1, lfs = 1, help = 1}
+  for name, value in pairs(_G) do
+    if libraries[name] and type(value) == "table" then
+      for key in pairs(value) do names[#names + 1] = name .. "." .. key end
+    elseif not libraries[name] then
+      names[#names + 1] = name
+    end
+  end
+  if type(io) == "table" and type(io.stdin) == "userdata" then
+    for key in pairs(getmetatable(io.stdin) and getmetatable(io.stdin).__index or {}) do
+      names[#names + 1] = "file:" .. key
+    end
+  end
+  return names
+  """
+
+  defp with_files, do: Lua.new(sandbox: Lua.Sandbox.files(Lua.Sandbox.trusted(), %{"/a" => "1\n", "/e/f" => ""}))
+
+  defp docs(lua), do: Map.new(Lua.docs(lua), &{&1.name, &1})
+
+  defp reachable(lua) do
+    {[names], _} = Lua.eval!(lua, @walk)
+    Enum.map(names, &elem(&1, 1))
+  end
+
+  describe "what a script can reach" do
+    for {label, lua} <- [
+          default: quote(do: Lua.new()),
+          open: quote(do: Lua.new(sandboxed: [])),
+          files: quote(do: with_files())
+        ] do
+      test "has an entry in the #{label} state" do
+        lua = unquote(lua)
+
+        assert reachable(lua) -- Map.keys(docs(lua)) == []
+      end
+    end
+
+    test "includes the methods of files" do
+      assert "file:read" in reachable(with_files())
+    end
+  end
+
+  describe "signatures" do
+    test "every function that can be called has a call for each" do
+      lua = with_files()
+
+      for %{source: :stdlib, status: :available, name: name, signatures: signatures} <- Lua.docs(lua),
+          Docs.entries()[name].constant? == false do
+        calls = Map.get(@calls, name, [])
+        assert length(calls) == length(signatures), "#{name} needs a call for each signature"
+
+        for call <- calls do
+          assert {:ok, _, _} = Lua.eval(lua, call), "#{name}: #{call}"
+        end
+      end
+    end
+
+    test "are written as the manual writes them" do
+      assert %{signatures: [%{signature: "string.sub(s, i [, j])", params: params}]} = docs(Lua.new())["string.sub"]
+      assert Enum.map(params, &{&1.name, &1.optional?}) == [{"s", false}, {"i", false}, {"j", true}]
+      assert [%{signature: "math.pi", params: []}] = docs(Lua.new())["math.pi"].signatures
+    end
+  end
+
+  describe "status" do
+    test "says what the default sandbox closes, and what needs a filesystem" do
+      docs = docs(Lua.new())
+
+      assert %{status: :sandboxed, compatibility: %{default_sandbox: :blocked}} = docs["os.getenv"]
+      assert %{status: :sandboxed, compatibility: %{filesystem: true}} = docs["io.open"]
+      assert %{status: :unavailable} = docs["lfs.dir"]
+      assert %{status: :unavailable} = docs["file:read"]
+      assert %{status: :unavailable} = docs["coroutine.create"]
+      assert %{status: :unavailable} = docs["io.popen"]
+      assert %{status: :sandboxed, compatibility: %{default_sandbox: :blocked}} = docs["package.path"]
+      assert %{status: :available, source: :stdlib} = docs["string.len"]
+
+      open = docs(Lua.new(sandboxed: []))
+      assert %{status: :unavailable} = open["io.open"]
+      assert %{status: :available} = open["os.getenv"]
+
+      files = docs(with_files())
+      assert %{status: :available} = files["io.open"]
+      assert %{status: :available} = files["file:read"]
+      assert %{status: :available} = files["lfs.dir"]
+      assert %{status: :available} = files["os.tmpname"]
+    end
+
+    test "follows Lua.sandbox/2, for a function and for a library" do
+      assert %{status: :sandboxed} = docs(Lua.sandbox(Lua.new(), [:string, :len]))["string.len"]
+      assert %{status: :sandboxed} = docs(Lua.sandbox(Lua.new(), [:math]))["math.floor"]
+    end
+
+    test "says a removed name is removed" do
+      {_, lua} = Lua.eval!(Lua.new(), "string.len = nil")
+
+      assert %{status: :removed} = docs(lua)["string.len"]
+    end
+
+    test "shows a function the host or a script put there as the host's" do
+      lua = Lua.set!(Lua.new(), [:os, :exit], fn _ -> [] end)
+      assert %{source: :host, status: :available, compatibility: %{}} = docs(lua)["os.exit"]
+
+      {_, lua} = Lua.eval!(Lua.new(), "string.len = string.upper")
+      assert %{source: :host} = docs(lua)["string.len"]
+    end
+
+    test "leaves a host to filter to its own functions" do
+      assert Enum.filter(Lua.docs(Lua.new()), &(&1.source == :host)) == []
+    end
+  end
+
+  describe "help" do
+    setup do
+      %{lua: Lua.load_api(Lua.new(), Help)}
+    end
+
+    test "answers for a built-in", %{lua: lua} do
+      assert {["available", "stdlib", "string.format(formatstring, ...)", differs], _} =
+               Lua.eval!(lua, """
+               local f = help.get("string.format")
+               return f.status, f.source, f.signatures[1].signature, f.compatibility.differs
+               """)
+
+      assert differs =~ "__tostring"
+    end
+
+    test "answers for what the library does not have", %{lua: lua} do
+      assert {["unavailable", doc], _} =
+               Lua.eval!(lua, "local f = help.get('coroutine.create') return f.status, f.doc")
+
+      assert doc =~ "Not available"
+    end
+
+    test "gives only the name and status of a closed one", %{lua: lua} do
+      assert {["sandboxed", nil], _} = Lua.eval!(lua, "local f = help.get('io.open') return f.status, f.doc")
+    end
+
+    test "charges a search for all it looks at and returns" do
+      lua = Lua.load_api(Lua.new(max_instructions: 2_000), Help)
+
+      assert {[true, false, false], _} =
+               Lua.eval!(lua, """
+               return (pcall(help.get, "string.format")), (pcall(help.search)), (pcall(help.search, "zzzz"))
+               """)
+    end
+  end
+end

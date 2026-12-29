@@ -21,7 +21,7 @@ defmodule FunctionDocsGuideTest do
   end
 
   test "every block in the guide has a test here" do
-    assert Enum.map(@blocks, &hd(String.split(&1, "\n"))) == ["# api", "# read", "# list", "# help"]
+    assert Enum.map(@blocks, &hd(String.split(&1, "\n"))) == ["# api", "# read", "# list", "# help", "# stdlib"]
   end
 
   test "reads the docs" do
@@ -36,6 +36,10 @@ defmodule FunctionDocsGuideTest do
     assert run("list").text ==
              "docs.count() -- Counts the pages.\n" <>
                "docs.search(query [, limit]) -- Finds pages whose title contains `query`, at most `limit` of them."
+  end
+
+  test "looks up the standard library" do
+    assert run("stdlib").results == ["string.format(formatstring, ...)", "available", "unavailable"]
   end
 
   test "looks them up from Lua" do
