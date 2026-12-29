@@ -107,7 +107,8 @@ defmodule Lua.ApiDocsTest do
     deflua(main(), do: 1)
   end
 
-  defp signatures(docs), do: Enum.map(docs, & &1.signature)
+  defp signatures(docs), do: Enum.flat_map(docs, &lines/1)
+  defp lines(doc), do: Enum.map(doc.signatures, & &1.signature)
 
   defp by_name(docs, name), do: Enum.find(docs, &(&1.name == name))
 
@@ -126,7 +127,7 @@ defmodule Lua.ApiDocsTest do
       assert doc.summary == "Finds pages whose title contains `query`."
       assert doc.doc =~ "At most `limit` pages."
       assert doc.examples == ["return #docs.search(\"install\")\n--> 1\n", "return 1\n  + 1\n"]
-      assert doc.params == [%{name: "query", optional?: false}, %{name: "limit", optional?: true}]
+      assert [%{params: [%{name: "query", optional?: false}, %{name: "limit", optional?: true}]}] = doc.signatures
       assert doc.status == :available
       refute doc.variadic?
     end
@@ -138,42 +139,48 @@ defmodule Lua.ApiDocsTest do
     end
 
     test "a variadic function takes ..." do
-      assert %Lua.Doc{variadic?: true, params: []} = by_name(Lua.API.docs(Pages), "docs.count")
+      assert %Lua.Doc{variadic?: true, signatures: [%{params: []}]} = by_name(Lua.API.docs(Pages), "docs.count")
     end
 
     test "has one signature for each arity, and the first text" do
       doc = by_name(Lua.API.docs(Shapes), "fetch")
 
-      assert doc.signature == "fetch(id)\nfetch(name, id)"
       assert doc.doc == "Fetches by id."
-      assert doc.params == [%{name: "name", optional?: false}, %{name: "id", optional?: true}]
+
+      assert doc.signatures == [
+               %{signature: "fetch(id)", params: [%{name: "id", optional?: false}]},
+               %{
+                 signature: "fetch(name, id)",
+                 params: [%{name: "name", optional?: false}, %{name: "id", optional?: false}]
+               }
+             ]
     end
 
     test "has one entry for several clauses, named by the clauses that name the argument" do
       doc = by_name(Lua.API.docs(Shapes), "kind")
 
-      assert doc.signature == "kind(value)"
+      assert lines(doc) == ["kind(value)"]
       assert doc.doc == "Says what kind of value it is."
-      assert by_name(Lua.API.docs(Shapes), "matched").signature == "matched(table)"
+      assert lines(by_name(Lua.API.docs(Shapes), "matched")) == ["matched(table)"]
     end
 
     test "names arguments written as patterns, or numbers them" do
-      assert by_name(Lua.API.docs(Shapes), "patterns").signature == "patterns(opts, arg2, arg3)"
+      assert lines(by_name(Lua.API.docs(Shapes), "patterns")) == ["patterns(opts, arg2, arg3)"]
     end
 
     test "brackets optional arguments" do
       docs = Lua.API.docs(Shapes)
 
-      assert by_name(docs, "trailing").signature == "trailing(a [, b [, c]])"
-      assert by_name(docs, "leading").signature == "leading([a,] b)"
-      assert by_name(docs, "optional").signature == "optional([a])"
-      assert by_name(docs, "ready?").signature == "ready?()"
+      assert lines(by_name(docs, "trailing")) == ["trailing(a [, b [, c]])"]
+      assert lines(by_name(docs, "leading")) == ["leading([a,] b)"]
+      assert lines(by_name(docs, "optional")) == ["optional([a])"]
+      assert lines(by_name(docs, "ready?")) == ["ready?()"]
     end
 
     test "leaves out the arity that @doc false hides" do
       doc = by_name(Lua.API.docs(Shapes), "half")
 
-      assert doc.signature == "half(a, b)"
+      assert lines(doc) == ["half(a, b)"]
       assert doc.doc == "The shown arity."
     end
 
@@ -207,7 +214,7 @@ defmodule Lua.ApiDocsTest do
         deflua(fetch(id, table), do: [id, table])
       end
 
-      assert [%{signature: "fetch(id, table)", doc: nil}] = Lua.API.docs(Partly)
+      assert [%{signatures: [%{signature: "fetch(id, table)"}], doc: nil}] = Lua.API.docs(Partly)
     end
 
     test "names them under the given scope" do
@@ -359,7 +366,7 @@ defmodule Lua.ApiDocsTest do
     end
 
     test "gives the signature, summary and status of each result", %{lua: lua} do
-      code = ~S|local f = help.search("title contains")[1] return f.signature, f.summary, f.status|
+      code = ~S|local f = help.search("title contains")[1] return f.signatures[1].signature, f.summary, f.status|
 
       assert run(lua, code) == [
                "docs.search(query [, limit])",
@@ -371,7 +378,7 @@ defmodule Lua.ApiDocsTest do
     test "reads about one function", %{lua: lua} do
       code = """
       local f = help.get("docs.search")
-      return f.doc:sub(1, 11), #f.examples, f.params[2].name, f.params[2].optional, f.variadic
+      return f.doc:sub(1, 11), #f.examples, f.signatures[1].params[2].name, f.signatures[1].params[2].optional, f.variadic
       """
 
       assert run(lua, code) == ["Finds pages", 2, "limit", true, false]
@@ -398,7 +405,229 @@ defmodule Lua.ApiDocsTest do
     test "takes another scope" do
       lua = Lua.load_api(Lua.new(), Help, scope: ["manual"])
 
-      assert run(lua, ~S|return manual.get("manual.get").signature|) == ["manual.get(name)"]
+      assert run(lua, ~S|return manual.get("manual.get").signatures[1].signature|) == ["manual.get(name)"]
+    end
+  end
+
+  defmodule Huge do
+    @moduledoc false
+    use Lua.API, scope: "huge"
+
+    @doc String.duplicate("x", 5_000)
+    deflua(big(a), do: a)
+
+    @doc "Small.\n\n```lua\n" <> String.duplicate("y = 1\n", 200) <> "```\n"
+    deflua(example(), do: 1)
+  end
+
+  defmodule Loader do
+    @moduledoc false
+    use Lua.API
+
+    deflua(enable(), state, do: {[], Lua.load_api(state, Pages)})
+  end
+
+  describe "what help costs" do
+    defp loaded(modules, opts), do: Enum.reduce(modules, Lua.new(opts), &Lua.load_api(&2, &1))
+
+    test "a loop of searches stops at the instruction budget" do
+      for body <- ["help.search('')", "help.search('text')", "help.get('huge.big')", "pcall(help.search, '')"] do
+        lua = loaded([Huge, Help], max_instructions: 10_000)
+        code = "local n = 0 while true do #{body} n = n + 1 end"
+
+        assert {:error, error, _} = Lua.eval(lua, code)
+        assert Exception.message(error) =~ "instruction budget"
+      end
+    end
+
+    test "a call is charged for what it reads and returns" do
+      budget = fn modules, code ->
+        match?({:ok, _, _}, Lua.eval(loaded(modules, max_instructions: 300), code))
+      end
+
+      # 5,000 bytes are 312 instructions.
+      refute budget.([Huge, Help], "return help.get('huge.big')")
+      refute budget.([Huge, Help], "return help.search('nothing like it')")
+      assert budget.([Huge, Help], "return help.get('huge.nothing')")
+      assert budget.([Help], "return help.search('')")
+    end
+
+    test "what pcall catches is still paid for" do
+      lua = loaded([Huge, Help], max_instructions: 100_000, max_string_bytes: 1_024)
+      code = "while true do pcall(help.get, 'huge.big') end"
+
+      assert {:error, error, _} = Lua.eval(lua, code)
+      assert Exception.message(error) =~ "instruction budget"
+    end
+
+    test "a doc longer than max_string_bytes is not returned" do
+      lua = loaded([Huge, Help], max_string_bytes: 1_024)
+
+      for name <- ["huge.big", "huge.example"] do
+        assert {[false, message], _} = Lua.eval!(lua, "return pcall(help.get, '#{name}')")
+        assert message =~ "resulting string too large"
+      end
+
+      # A summary is a string as well.
+      assert {[false], _} = Lua.eval!(lua, "return (pcall(help.search, 'huge'))")
+      assert {[_], _} = Lua.eval!(lua, "return help.search('huge.example')")
+    end
+
+    test "more matches than max_table_elements are not returned" do
+      lua = loaded([Huge, Help], max_table_elements: 3)
+
+      assert {[false, message], _} = Lua.eval!(lua, "return pcall(help.search, '')")
+      assert message =~ "too many results"
+      assert {[2], _} = Lua.eval!(lua, "return #help.search('huge')")
+    end
+  end
+
+  describe "after a failed pcall" do
+    setup do
+      %{lua: Lua.new() |> Lua.load_api(Loader) |> Lua.load_api(Help)}
+    end
+
+    test "lists an API loaded inside it", %{lua: lua} do
+      code = """
+      pcall(function() enable(); error("x") end)
+      return docs.search("install")[1], help.get("docs.search").status
+      """
+
+      assert {["install", "available"], lua} = Lua.eval!(lua, code)
+      assert "docs.search" in Enum.map(Lua.docs(lua), & &1.name)
+    end
+
+    test "lists a function blocked and loaded again inside it", %{lua: lua} do
+      lua = lua |> Lua.load_api(Pages) |> Lua.sandbox([:docs, :search])
+
+      assert {["available"], _} =
+               Lua.eval!(lua, ~S|pcall(function() enable(); error("x") end) return help.get("docs.search").status|)
+    end
+
+    test "lists as blocked what was blocked inside it", %{lua: lua} do
+      lua =
+        lua
+        |> Lua.load_api(Pages)
+        |> Lua.set!([:block], fn _, lua -> {[], Lua.sandbox(lua, [:docs, :search])} end)
+
+      assert {["sandboxed"], _} =
+               Lua.eval!(lua, ~S|pcall(function() block(); error("x") end) return help.get("docs.search").status|)
+    end
+  end
+
+  describe "what a script can call" do
+    setup do
+      %{lua: Lua.new() |> Lua.load_api(Pages) |> Lua.load_api(Help)}
+    end
+
+    defp names(lua), do: Enum.map(Lua.docs(lua), & &1.name)
+
+    test "leaves out what set!/3 removed or replaced", %{lua: lua} do
+      for changed <- [
+            Lua.set!(lua, [:docs, :search], nil),
+            Lua.set!(lua, [:docs, :search], fn _ -> [] end),
+            Lua.set!(lua, [:docs, :search], "text")
+          ] do
+        refute "docs.search" in names(changed)
+        assert "docs.ping" in names(changed)
+        assert {[nil], _} = Lua.eval!(changed, ~S|return help.get("docs.search")|)
+        assert {[0], _} = Lua.eval!(changed, ~S|return #help.search("title contains")|)
+      end
+
+      assert names(Lua.set!(lua, [:docs], %{})) == ["help.get", "help.search"]
+    end
+
+    test "leaves out what the script replaced, and finds what it put back", %{lua: lua} do
+      assert {[nil], lua} = Lua.eval!(lua, ~S|kept = docs.search docs.search = nil return help.get("docs.search")|)
+      refute "docs.search" in names(lua)
+
+      assert {["available"], _} = Lua.eval!(lua, ~S|docs.search = kept return help.get("docs.search").status|)
+    end
+
+    test "leaves out a blocked function which was then replaced", %{lua: lua} do
+      lua = lua |> Lua.sandbox([:docs, :search]) |> Lua.set!([:docs, :search], fn _ -> [] end)
+
+      refute "docs.search" in names(lua)
+    end
+
+    test "leaves out what was gone before its scope was blocked", %{lua: lua} do
+      lua = lua |> Lua.set!([:docs, :search], nil) |> Lua.sandbox([:docs])
+
+      assert names(lua) == ["docs.count", "docs.ping", "help.get", "help.search"]
+      assert Enum.map(Lua.docs(lua), & &1.status) == [:sandboxed, :sandboxed, :available, :available]
+    end
+
+    test "keeps an earlier block through a block of the whole scope", %{lua: lua} do
+      lua = Lua.sandbox(lua, [:docs, :search])
+      {_, lua} = Lua.eval!(lua, "kept = docs")
+      lua = Lua.sandbox(lua, [:docs])
+
+      assert {["sandboxed"], lua} = Lua.eval!(lua, ~S|return help.get("docs.search").status|)
+
+      assert {["sandboxed", "available"], _} =
+               Lua.eval!(lua, ~S|docs = kept return help.get("docs.search").status, help.get("docs.ping").status|)
+    end
+
+    test "tells a script only the name and status of a blocked function", %{lua: lua} do
+      lua = Lua.sandbox(lua, [:docs, :search])
+
+      code = """
+      local f = help.get("docs.search")
+      local keys = {}
+      for key in pairs(f) do keys[#keys + 1] = key end
+      table.sort(keys)
+      return table.concat(keys, " "), f.status, #help.search("title contains"), help.search("docs.search")[1].summary
+      """
+
+      assert {["name status", "sandboxed", 0, nil], _} = Lua.eval!(lua, code)
+      assert %{doc: "Finds pages" <> _} = Enum.find(Lua.docs(lua), &(&1.name == "docs.search"))
+    end
+  end
+
+  describe "the text" do
+    defmodule Fences do
+      @moduledoc false
+      use Lua.API
+
+      @doc """
+      A summary over
+      two lines.
+
+      ```Lua
+      one()
+      ```
+
+      ``` lua title="two"
+      two()
+      ```
+
+      ~~~lua
+      three()
+      ~~~
+
+      ````lua
+      four()
+      ````
+
+      ````markdown
+      ```lua
+      not_one()
+      ```
+      ````
+
+      ```luau
+      nor_this()
+      ```
+      """
+      deflua(fenced(), do: 1)
+    end
+
+    test "has a summary on one line" do
+      assert [%{summary: "A summary over two lines."}] = Lua.API.docs(Fences)
+    end
+
+    test "gives the lua blocks however the fence is written" do
+      assert [%{examples: ["one()\n", "two()\n", "three()\n", "four()\n"]}] = Lua.API.docs(Fences)
     end
   end
 
@@ -425,7 +654,15 @@ defmodule Lua.ApiDocsTest do
       :code.delete(module)
       {:module, ^module} = :code.load_abs(String.to_charlist(Path.rootname(path)))
 
-      assert [%{signature: "survive(value)", doc: "Survives."}] = Lua.API.docs(module)
+      assert [%{signatures: [%{signature: "survive(value)"}], doc: "Survives."}] = Lua.API.docs(module)
+
+      lua = Lua.load_api(Lua.new(), module)
+      :code.purge(module)
+      :code.delete(module)
+      true = Code.prepend_path(dir)
+
+      assert [%{name: "survive"}] = Lua.docs(lua)
+      Code.delete_path(dir)
 
       :code.purge(module)
       :code.delete(module)
