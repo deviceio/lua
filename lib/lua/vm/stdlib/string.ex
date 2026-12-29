@@ -58,8 +58,7 @@ defmodule Lua.VM.Stdlib.String do
        differs:
          ~s{%d, %i, %u, %o, %x and %X ignore a precision ("%.3d" of 5 gives "5", "%05.3d" gives "00005"),} <>
            ~s{ and # is ignored for %o, %x and %X ("%#x" of 255 gives "ff"). %a and %A raise with a precision.} <>
-           " %s does not call __tostring or read __name: a table formats as \"table\". %c raises outside 0 to 255." <>
-           " Flags and precisions that PUC Lua rejects are accepted.", partial: "%p is not supported.",
+           " %s does not call __tostring or read __name: a table formats as \"table\". %c raises outside 0 to 255.",
        limits: "max_string_bytes and the instruction budget"},
       {"string.gmatch", "s, pattern", "Returns an iterator over the matches of pattern in s.",
        limits: "the instruction budget"},

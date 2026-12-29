@@ -13,7 +13,7 @@ defmodule Lua.API.Help do
   A script can then find a function and read about it:
 
   ```lua
-  for _, f in ipairs(help.search("page")) do print(f.name, f.summary) end
+  for _, f in ipairs(help.search("page")) do print(f.name, f.status, f.summary) end
   print(help.get("docs.search").doc)
   ```
 
@@ -69,7 +69,7 @@ defmodule Lua.API.Help do
   and `status`.
 
   ```lua
-  for _, f in ipairs(help.search("help")) do print(f.name, f.summary) end
+  for _, f in ipairs(help.search("help")) do print(f.name, f.status, f.summary) end
   ```
   """
   deflua search(query \\ nil), state do

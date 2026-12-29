@@ -21,7 +21,8 @@ defmodule Lua.VM.Stdlib.BaseDocs do
        differs: "It raises for a value that is not a table, where PUC Lua takes any value."},
       {"load", "chunk [, chunkname [, mode [, env]]]", "Compiles a string or a reader function into a function.",
        differs:
-         "chunkname and mode are ignored, a syntax error message spans several lines, and a nil env means the globals.",
+         "chunkname and mode are ignored, a syntax error message spans several lines, and a nil env means the globals." <>
+           " An error raised by a reader function goes through load, where PUC Lua returns nil and the message.",
        limits: "max_source_bytes, max_string_bytes and the instruction budget"},
       {"loadfile", "[filename [, mode [, env]]]", "Compiles a Lua file.", missing: true},
       {"next", "table [, index]", "Returns the next key of a table and its value.", []},
@@ -46,7 +47,9 @@ defmodule Lua.VM.Stdlib.BaseDocs do
       {"unpack", "list [, i [, j]]", "The same as table.unpack.", differs: "Not a global in Lua 5.3.",
        limits: "max_table_elements"},
       {"xpcall", "f, msgh, ...", "Like pcall, with msgh called to handle the error.",
-       differs: "An error raised inside msgh is dropped, and the first error comes back.", limits: "max_call_depth"},
+       differs:
+         "An error raised inside msgh is dropped, and the first error comes back." <>
+           " All the values msgh returns come back, where PUC Lua gives only the first.", limits: "max_call_depth"},
       {"package.config", nil, "The separators used in file patterns.", []},
       {"package.loaded", nil, "The modules already loaded, by name.", partial: "It has no _G entry."},
       {"package.path", nil, "A list of file patterns, as in PUC Lua.",
