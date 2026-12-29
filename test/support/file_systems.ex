@@ -9,7 +9,18 @@ defmodule Lua.TestFiles do
   #   * `:ignores_range` hands back the whole file whatever range is asked for
   #   * `:endless` lists a directory without end
   #   * `:empty_chunks` streams nothing, forever
-  defstruct [:kind, :files]
+  #   * `:raising`, `:throwing`, `:exiting` and `:malformed` fail that way in the
+  #     operations listed in `on`, where `:create` is the writing of an empty file
+  defstruct [:kind, :files, on: [:write_file]]
+
+  @secret "connection to db.internal.example lost"
+  def secret, do: @secret
+
+  @doc false
+  def fail(:raising), do: raise(@secret)
+  def fail(:throwing), do: throw({:oops, @secret})
+  def fail(:exiting), do: exit({:oops, @secret})
+  def fail(:malformed), do: {:oops, @secret}
 end
 
 defimpl VFS.Mountable, for: Lua.TestFiles do
@@ -17,30 +28,47 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
 
   alias VFS.Mountable
 
+  @failing [:raising, :throwing, :exiting, :malformed]
+
+  defmacrop failing(fs, operation, do: otherwise) do
+    quote do
+      if unquote(fs).kind in @failing and unquote(operation) in unquote(fs).on,
+        do: Lua.TestFiles.fail(unquote(fs).kind),
+        else: unquote(otherwise)
+    end
+  end
+
   def exists?(fs, path) do
     {found, files} = Mountable.exists?(fs.files, path)
     {found, %{fs | files: files}}
   end
 
-  def stat(fs, path), do: wrap(fs, Mountable.stat(fs.files, path))
+  def stat(fs, path), do: failing(fs, :stat, do: wrap(fs, Mountable.stat(fs.files, path)))
 
   def readdir(%{kind: :endless} = fs, _path), do: {:ok, Stream.repeatedly(fn -> "again" end), fs}
   def readdir(fs, path), do: wrap(fs, Mountable.readdir(fs.files, path))
 
   def stream_read(%{kind: :ignores_range} = fs, path, _opts), do: wrap(fs, Mountable.stream_read(fs.files, path, []))
   def stream_read(%{kind: :empty_chunks} = fs, _path, _opts), do: {:ok, Stream.repeatedly(fn -> "" end), fs}
-  def stream_read(fs, path, opts), do: wrap(fs, Mountable.stream_read(fs.files, path, opts))
 
-  def mkdir(fs, path, opts), do: change(fs, path, &Mountable.mkdir(&1, path, opts))
-  def rm(fs, path, opts), do: change(fs, path, &Mountable.rm(&1, path, opts))
+  def stream_read(fs, path, opts),
+    do: failing(fs, :stream_read, do: wrap(fs, Mountable.stream_read(fs.files, path, opts)))
+
+  def mkdir(fs, path, opts), do: failing(fs, :mkdir, do: change(fs, path, &Mountable.mkdir(&1, path, opts)))
+  def rm(fs, path, opts), do: failing(fs, :rm, do: change(fs, path, &Mountable.rm(&1, path, opts)))
 
   def write_file(%{kind: :refusing}, path, content, _opts) when content != "",
     do: {:error, VFS.Error.new(:enospc, path: path)}
 
-  def write_file(fs, path, content, opts), do: change(fs, path, &Mountable.write_file(&1, path, content, opts))
+  def write_file(fs, path, content, opts),
+    do: failing(fs, writing(content), do: change(fs, path, &Mountable.write_file(&1, path, content, opts)))
 
   def capabilities(%{kind: :read_only}), do: MapSet.new([:read])
-  def capabilities(_fs), do: MapSet.new([:read, :write, :mkdir])
+  def capabilities(fs), do: failing(fs, :capabilities, do: MapSet.new([:read, :write, :mkdir]))
+
+  # Writing nothing is what makes or truncates a file at `open`.
+  defp writing(""), do: :create
+  defp writing(_content), do: :write_file
 
   defp change(%{kind: :read_only}, path, _fun), do: {:error, VFS.Error.new(:erofs, path: path)}
 

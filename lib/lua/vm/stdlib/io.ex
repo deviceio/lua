@@ -45,7 +45,8 @@ defmodule Lua.VM.Stdlib.Io do
     end
   end
 
-  defp native(name), do: {:native_func, fn args, state -> run(name, args, state) end}
+  # Every use is charged before anything is looked at, also one that is refused.
+  defp native(name), do: {:native_func, fn args, state -> run(name, args, Files.charge_use(state)) end}
 
   @doc "What `tostring` gives for a file."
   def describe({:udref, id} = file, state) do
@@ -198,7 +199,7 @@ defmodule Lua.VM.Stdlib.Io do
   defp read_each(state, _id, [], _n, acc), do: {Enum.reverse(acc), state}
 
   defp read_each(state, id, [format | rest], n, acc) do
-    case read_one(state, id, format, n) do
+    case read_one(Files.charge_use(state), id, format, n) do
       {:ok, nil, state} -> {Enum.reverse([nil | acc]), state}
       {:ok, value, state} -> read_each(state, id, rest, n + 1, [value | acc])
       {:error, kind, state} -> {Files.failure(kind), state}
@@ -266,6 +267,8 @@ defmodule Lua.VM.Stdlib.Io do
   defp lines({:udref, id} = file, formats, close?) do
     {:native_func,
      fn _args, state ->
+       state = Files.charge_use(state)
+
        if !Files.fetch(state, file), do: raise(RuntimeError, value: "file is already closed", state: state)
 
        case read(state, file, formats) do
@@ -288,7 +291,8 @@ defmodule Lua.VM.Stdlib.Io do
   defp integer(value) when is_integer(value), do: {:ok, value}
   defp integer(value) when is_float(value) and value == trunc(value), do: {:ok, trunc(value)}
 
-  defp integer(value) when is_binary(value) do
+  # A numeral longer than this is not read, as parsing a very long one is slow.
+  defp integer(value) when is_binary(value) and byte_size(value) <= 200 do
     case Value.parse_number(value) do
       nil -> :error
       number -> integer(number)

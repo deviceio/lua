@@ -15,6 +15,7 @@ defmodule Lua.VM.Files do
   # of files it opens.
 
   alias Lua.Files.Backend
+  alias Lua.Files.BackendError
   alias Lua.VM.FileHandle
   alias Lua.VM.Limits
   alias Lua.VM.State
@@ -25,12 +26,37 @@ defmodule Lua.VM.Files do
   # And for each entry the file system may look through to answer: half an
   # instruction, about the time one comparison of paths takes.
   @entry_units 8
+  # And for each open file that may be looked at, when one is saved.
+  @handle_units 8
+  # What any use of a file costs, also one that is refused.
+  @op_units 256
+  # Checking and normalizing one byte of a path, or working out why not.
+  @path_byte_units 32
 
   @enforce_keys [:fs, :limits]
-  # `handles` by userdata id, and `pending` the ids of those with something to
-  # save. `bytes` and `files` are what scripts added, net. `unsaved` is what
-  # could not be saved and no script was told about.
-  defstruct [:fs, :limits, :input, :output, :std, handles: %{}, pending: %{}, bytes: 0, files: 0, temps: 0, unsaved: []]
+  # `handles` by userdata id. `pending` maps a path to the id of the handle with
+  # something to save there (there is at most one), `whole` is the id of the one
+  # that holds its file whole, and `waiting` what saving them all would add.
+  # These three are kept as handles change, so no use of a file walks them all.
+  # `bytes` and `files` are what scripts added, net. `unsaved` is what could not
+  # be saved and no script was told about. `failure` is the last
+  # `Lua.Files.BackendError`.
+  defstruct [
+    :fs,
+    :limits,
+    :input,
+    :output,
+    :std,
+    :whole,
+    :failure,
+    handles: %{},
+    pending: %{},
+    waiting: 0,
+    bytes: 0,
+    files: 0,
+    temps: 0,
+    unsaved: []
+  ]
 
   defmodule Handle do
     @moduledoc false
@@ -106,9 +132,12 @@ defmodule Lua.VM.Files do
         | fs: fs,
           handles: Map.take(files.handles, standard),
           pending: %{},
+          whole: nil,
+          waiting: 0,
           bytes: 0,
           files: 0,
           unsaved: [],
+          failure: nil,
           input: stdin,
           output: stdout
       }
@@ -134,20 +163,38 @@ defmodule Lua.VM.Files do
   def file?(state, {:udref, id}), do: match?(%{^id => %FileHandle{}}, state.userdata)
   def file?(_state, _other), do: false
 
-  def put(state, id, handle) do
-    update(state, fn files ->
-      pending =
-        if pending?(handle),
-          do: Map.put(files.pending, id, true),
-          else: Map.delete(files.pending, id)
+  def put(state, id, handle), do: update(state, &track(&1, id, handle))
 
-      %{files | handles: Map.put(files.handles, id, handle), pending: pending}
-    end)
+  defp drop(state, id), do: update(state, &track(&1, id, nil))
+
+  # Puts a handle in, or takes it out with `nil`, and keeps the sums right.
+  defp track(files, id, new) do
+    old = Map.get(files.handles, id)
+
+    pending =
+      case old do
+        %{path: path} when is_map_key(files.pending, path) ->
+          if files.pending[path] == id, do: Map.delete(files.pending, path), else: files.pending
+
+        _ ->
+          files.pending
+      end
+
+    pending = if pending?(new), do: Map.put(pending, new.path, id), else: pending
+
+    whole =
+      cond do
+        match?(%{type: :update}, new) and pending?(new) -> id
+        files.whole == id -> nil
+        true -> files.whole
+      end
+
+    handles = if new, do: Map.put(files.handles, id, new), else: Map.delete(files.handles, id)
+
+    %{files | handles: handles, pending: pending, whole: whole, waiting: files.waiting - grows(old) + grows(new)}
   end
 
-  defp drop(state, id) do
-    update(state, &%{&1 | handles: Map.delete(&1.handles, id), pending: Map.delete(&1.pending, id)})
-  end
+  defp grows(handle), do: if(pending?(handle), do: max(handle.size - handle.saved, 0), else: 0)
 
   defp pending?(%{type: :write, out: out}), do: out != ""
   defp pending?(%{type: :update, buffer: buffer}), do: buffer != nil
@@ -180,46 +227,60 @@ defmodule Lua.VM.Files do
 
   # ── paths ──────────────────────────────────────────────────────────────────
 
+  @doc "Charges for one use of a file. Call it before anything is looked at."
+  def charge_use(state), do: Limits.charge!(state, @op_units)
+
   @doc "The absolute path a script means. `..` stops at `/`."
-  def resolve(%{cold: %{files: %{limits: limits}}}, path) do
+  def resolve(%{cold: %{files: %{limits: limits}}} = state, path) do
+    size = byte_size(path)
+    # A path that is too long is not looked at.
+    looked_at = if size > limits.max_path_bytes, do: 0, else: size
+    state = state |> Limits.charge!(@call_units + @path_byte_units * looked_at) |> State.check_deadline!()
+
     cond do
       path == "" ->
-        {:error, :enoent, path}
+        {:error, :enoent, path, state}
 
-      byte_size(path) > limits.max_path_bytes ->
-        {:error, :enametoolong, inspect(binary_part(path, 0, min(32, byte_size(path)))) <> "..."}
+      size > limits.max_path_bytes ->
+        {:error, :enametoolong, inspect(binary_part(path, 0, min(32, size))) <> "...", state}
 
       String.contains?(path, <<0>>) or not String.valid?(path) ->
-        {:error, :einval, inspect(path)}
+        {:error, :einval, inspect(path), state}
 
       true ->
         absolute = Backend.normalize("/" <> path)
 
         if length(Backend.split(absolute)) > limits.max_path_depth,
-          do: {:error, :enametoolong, path},
-          else: {:ok, absolute}
+          do: {:error, :enametoolong, path, state},
+          else: {:ok, absolute, state}
     end
   end
 
   # ── the file system ────────────────────────────────────────────────────────
 
   # One call to the file system: charged, and the deadline looked at on both
-  # sides of it. `path` is what is looked up, or `nil` for a read, which finds
-  # its file without looking through the others.
-  defp call(state, units, path, fun) do
-    state = state |> Limits.charge!(@call_units + units + scan_units(state, path)) |> State.check_deadline!()
+  # sides of it. `lookup` is `{:stat | :write, path}` for a call that may look
+  # through the other files to find its way, or `nil`.
+  defp call(state, units, lookup, fun) do
+    state = state |> Limits.charge!(@call_units + units + scan_units(state, lookup)) |> State.check_deadline!()
 
     case fun.(state.cold.files.fs) do
       {:ok, fs} -> {:ok, state |> update(&%{&1 | fs: fs}) |> State.check_deadline!()}
       {:ok, value, fs} -> {:ok, value, state |> update(&%{&1 | fs: fs}) |> State.check_deadline!()}
+      {:error, %BackendError{} = failure} -> {:error, :eio, state |> record(failure) |> State.check_deadline!()}
       {:error, kind} -> {:error, kind, State.check_deadline!(state)}
     end
   end
 
-  defp scan_units(_state, nil), do: 0
-  defp scan_units(state, path), do: @entry_units * Backend.scan_size(state.cold.files.fs, path)
+  defp record(state, failure), do: update(state, &%{&1 | failure: failure})
 
-  defp stat(state, path), do: call(state, 0, path, &Backend.stat(&1, path))
+  defp scan_units(_state, nil), do: 0
+
+  defp scan_units(state, {operation, path}), do: @entry_units * Backend.scan_size(state.cold.files.fs, path, operation)
+
+  defp walk_units(state), do: @handle_units * map_size(state.cold.files.handles)
+
+  defp stat(state, path), do: call(state, 0, {:stat, path}, &Backend.stat(&1, path))
 
   # The size of the file at `path`, or `nil` when there is nothing there.
   defp size_of(state, path) do
@@ -245,7 +306,7 @@ defmodule Lua.VM.Files do
          more_bytes = size - (old || 0),
          more_files = if(old, do: 0, else: 1),
          :ok <- allowed(state.cold.files, size, more_bytes, more_files),
-         {:ok, state} <- call(state, size, path, &Backend.write(&1, path, content)) do
+         {:ok, state} <- call(state, size, {:write, path}, &Backend.write(&1, path, content)) do
       state = update(state, &%{&1 | bytes: max(&1.bytes + more_bytes, 0), files: &1.files + more_files})
       {:ok, refresh(state, path, size, writer)}
     else
@@ -282,15 +343,7 @@ defmodule Lua.VM.Files do
   # Before a write is taken: what would this file and all of them come to,
   # counting what other open files have not saved yet?
   defp room(%{cold: %{files: files}}, id, size, saved) do
-    waiting =
-      Enum.reduce(files.pending, 0, fn
-        {^id, true}, sum ->
-          sum
-
-        {other, true}, sum ->
-          %{size: size, saved: saved} = files.handles[other]
-          sum + max(size - saved, 0)
-      end)
+    waiting = files.waiting - grows(files.handles[id])
 
     cond do
       size > files.limits.max_file_bytes -> {:error, :efbig}
@@ -312,17 +365,19 @@ defmodule Lua.VM.Files do
   @doc "Opens `path`. `mode` is one of `r w a r+ w+ a+`. A failure names the path as written."
   def open(state, path, mode) do
     case resolve(state, path) do
-      {:ok, absolute} ->
+      {:ok, absolute, state} ->
         with {:error, kind, _absolute, state} <- open_at(state, absolute, mode), do: {:error, kind, path, state}
 
-      {:error, kind, shown} ->
+      {:error, kind, shown, state} ->
         {:error, kind, shown, state}
     end
   end
 
   defp open_at(state, path, mode) do
     state = flush_path(state, path, nil)
-    state = if full?(state), do: sweep(state), else: state
+    state = if full?(state), do: state |> Limits.charge!(walk_units(state)) |> sweep(), else: state
+    # A mode that writes may look at every open file.
+    state = if mode == "r", do: state, else: Limits.charge!(state, walk_units(state))
 
     with :ok <- if(full?(state), do: {:error, :emfile}, else: :ok),
          :ok <- changeable(state, path, mode),
@@ -342,7 +397,11 @@ defmodule Lua.VM.Files do
   defp changeable(_state, _path, "r"), do: :ok
 
   defp changeable(state, path, _mode) do
-    if Backend.writable?(state.cold.files.fs, path), do: :ok, else: {:error, :erofs}
+    case Backend.writable?(state.cold.files.fs, path) do
+      true -> :ok
+      false -> {:error, :erofs}
+      {:error, failure} -> {:error, :eio, record(state, failure)}
+    end
   end
 
   defp start(state, path, mode) when mode in ["r", "r+"] do
@@ -377,7 +436,7 @@ defmodule Lua.VM.Files do
 
   defp remove_temporary(state, path) do
     with {:ok, size, state} when is_integer(size) <- size_of(state, path),
-         {:ok, state} <- call(state, 0, path, &Backend.rm(&1, path)) do
+         {:ok, state} <- call(state, 0, nil, &Backend.rm(&1, path)) do
       update(state, &%{&1 | bytes: max(&1.bytes - size, 0), files: max(&1.files - 1, 0)})
     else
       {:ok, nil, state} -> state
@@ -402,6 +461,8 @@ defmodule Lua.VM.Files do
 
   @doc "Writes a string to an open file."
   def write(state, id, data) do
+    state = charge_use(state)
+
     case state.cold.files.handles[id] do
       %{type: :stdout} ->
         state = Limits.charge!(state, byte_size(data))
@@ -488,8 +549,11 @@ defmodule Lua.VM.Files do
     handle = state.cold.files.handles[id]
 
     if pending?(handle) do
-      # A save looks the file up and writes it.
-      units = 4 * @call_units + max(handle.size, handle.file_size) + 3 * scan_units(state, handle.path)
+      # A save looks the file up, writes it, and tells the other open files.
+      units =
+        4 * @call_units + max(handle.size, handle.file_size) + scan_units(state, {:write, handle.path}) +
+          walk_units(state)
+
       state = state |> Limits.charge!(units) |> State.check_deadline!()
       unlimited(state, &save_handle(&1, id, handle))
     else
@@ -502,8 +566,12 @@ defmodule Lua.VM.Files do
     path = state.cold.files.handles[id].path
 
     case flush(state, id) do
-      {:ok, state} -> state
-      {:error, kind, state} -> update(state, &%{&1 | unsaved: [{path, kind} | &1.unsaved]})
+      {:ok, state} ->
+        state
+
+      {:error, kind, state} ->
+        cause = if kind == :eio, do: state.cold.files.failure
+        update(state, &%{&1 | unsaved: [{path, kind, cause} | &1.unsaved]})
     end
   end
 
@@ -516,42 +584,43 @@ defmodule Lua.VM.Files do
   end
 
   defp flush_path(state, path, except) do
-    flush_where(state, fn id, handle -> id != except and handle.path == path end)
+    case state.cold.files.pending do
+      %{^path => id} when id != except -> flush_quietly(state, id)
+      _ -> state
+    end
   end
 
   defp flush_updates(state, except) do
-    flush_where(state, fn id, handle -> id != except and handle.type == :update end)
+    case state.cold.files.whole do
+      id when id in [nil, except] -> state
+      id -> flush_quietly(state, id)
+    end
   end
 
-  defp flush_where(%{cold: %{files: %{pending: pending}}} = state, fun) when map_size(pending) > 0 do
-    %{handles: handles} = state.cold.files
-
-    pending
-    |> Map.keys()
-    |> Enum.filter(&fun.(&1, handles[&1]))
-    |> Enum.reduce(state, &flush_quietly(&2, &1))
+  defp flush_all(state) do
+    state.cold.files.pending |> Map.values() |> Enum.sort() |> Enum.reduce(state, &flush_quietly(&2, &1))
   end
-
-  defp flush_where(state, _fun), do: state
 
   @doc """
   Saves every open file after an evaluation, also one that ran out of budget or
-  time. Returns `{:error, message, state}` when something written is lost.
+  time. Returns `{:error, {message, cause}, state}` when something written is
+  lost, where `cause` is the `Lua.Files.BackendError` behind it, or `nil`.
   """
   def save(%{cold: %{files: nil}} = state), do: {:ok, state}
 
   def save(%{cold: %{files: %{pending: pending, unsaved: []}}} = state) when map_size(pending) == 0, do: {:ok, state}
 
   def save(state) do
-    {:ok, state} = unlimited(state, &{:ok, flush_where(&1, fn _id, _handle -> true end)})
+    {:ok, state} = unlimited(state, &{:ok, flush_all(&1)})
 
-    case state.cold.files.unsaved do
+    case Enum.reverse(state.cold.files.unsaved) do
       [] ->
         {:ok, state}
 
       unsaved ->
-        lost = unsaved |> Enum.reverse() |> Enum.map_join(", ", fn {path, kind} -> "#{path} (#{message(kind)})" end)
-        {:error, "could not save " <> lost, update(state, &%{&1 | unsaved: []})}
+        lost = Enum.map_join(unsaved, ", ", fn {path, kind, _cause} -> "#{path} (#{message(kind)})" end)
+        cause = Enum.find_value(unsaved, fn {_path, _kind, cause} -> cause end)
+        {:error, {"could not save " <> lost, cause}, update(state, &%{&1 | unsaved: []})}
     end
   end
 
@@ -642,8 +711,9 @@ defmodule Lua.VM.Files do
               {:ok, nil, put(state, id, handle)}
 
             {window, start, have} ->
-              data = own(binary_part(window, start, min(count, have)))
-              state = Limits.charge!(state, byte_size(data))
+              taken = min(count, have)
+              state = Limits.charge!(state, taken)
+              data = own(binary_part(window, start, taken))
               {:ok, data, put(state, id, %{handle | pos: handle.pos + byte_size(data)})}
           end
         end
@@ -674,34 +744,37 @@ defmodule Lua.VM.Files do
   end
 
   # `searched` bytes from the place have no newline. `want` doubles until one is
-  # found or the file ends.
+  # found or the file ends, and no more than that is looked through at a time,
+  # also when all of the file is at hand.
   defp find_line(state, id, searched, want, keep?) do
     with {:ok, handle, state} <- fill(state, state.cold.files.handles[id], want) do
       {window, start, have} = ahead(handle)
       state = put(state, id, handle)
+      seen = min(have, max(want, @chunk))
 
-      case :binary.match(window, "\n", scope: {start + searched, have - searched}) do
+      case :binary.match(window, "\n", scope: {start + searched, seen - searched}) do
         {found, 1} ->
           length = found - start
-          take_line(state, id, binary_part(window, start, if(keep?, do: length + 1, else: length)), length + 1)
+          take_line(state, id, window, start, if(keep?, do: length + 1, else: length), length + 1)
 
-        :nomatch when have < want or handle.pos + have >= handle.size ->
+        :nomatch when seen == have and (have < want or handle.pos + have >= handle.size) ->
           if have == 0,
             do: {:ok, nil, state},
-            else: take_line(state, id, binary_part(window, start, have), have)
+            else: take_line(state, id, window, start, have, have)
 
         :nomatch ->
-          Limits.check_string_size!(have + 1, state.max_string_bytes, state)
-          find_line(state, id, have, have * 2, keep?)
+          state = Limits.charge!(state, seen - searched)
+          Limits.check_string_size!(seen + 1, state.max_string_bytes, state)
+          find_line(state, id, seen, seen * 2, keep?)
       end
     end
   end
 
-  defp take_line(state, id, line, used) do
-    Limits.check_string_size!(byte_size(line), state.max_string_bytes, state)
-    handle = state.cold.files.handles[id]
+  defp take_line(state, id, window, start, length, used) do
     state = Limits.charge!(state, used)
-    {:ok, own(line), put(state, id, %{handle | pos: handle.pos + used})}
+    Limits.check_string_size!(length, state.max_string_bytes, state)
+    handle = state.cold.files.handles[id]
+    {:ok, own(binary_part(window, start, length)), put(state, id, %{handle | pos: handle.pos + used})}
   end
 
   # What there is to read from: the binary, the offset of the place in it, and
@@ -807,7 +880,7 @@ defmodule Lua.VM.Files do
   defp errno(:enotdir), do: {20, "Not a directory"}
   defp errno(:eisdir), do: {21, "Is a directory"}
   defp errno(:einval), do: {22, "Invalid argument"}
-  defp errno(:emfile), do: {24, "Too many open files"}
+  defp errno(:emfile), do: {24, "Too many open files (close the ones you are done with)"}
   defp errno(:efbig), do: {27, "File too large"}
   defp errno(:enospc), do: {28, "No space left on device"}
   defp errno(:espipe), do: {29, "Illegal seek"}

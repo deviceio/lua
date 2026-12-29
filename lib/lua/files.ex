@@ -18,11 +18,34 @@ defmodule Lua.Files do
       Lua.Files.read(Lua.files(lua), "/notes.txt")
       #=> {:ok, "buy milk\\ncall Ada\\n"}
 
+  ## Open files
+
+  A script should close what it opens. `:max_open` of `Lua.Sandbox.files/3`
+  counts the files not closed yet, and one the script no longer refers to is
+  given back only when the Lua state is garbage collected, which `Lua.new/1`
+  leaves to the host unless it is given `gc: :auto`.
+
+  A handle belongs to the script. One returned to the host says only that it is
+  a file, and reads as closed when given back. Return what was read instead.
+
+  ## A file system that fails
+
+  A file system of your own that raises, throws or exits while a script uses it
+  gives the script an input or output error. A write that cannot be saved makes
+  the evaluation return an error, and the state is kept. Neither names what went
+  wrong inside: see `Lua.file_error/1`.
+
   ## What file work costs
 
-  Under `:max_instructions`, a script pays for the bytes it reads and writes,
-  and for every call that looks up a path it pays for the number of files held
-  in memory, because finding out that a path is not there looks at all of them.
+  Under `:max_instructions`, a script pays before the work is done:
+
+    * a small amount for every use of a file, also one that is refused
+    * for each byte of a path it names, of what it reads and writes, and of
+      what is looked through for the end of a line
+    * to save a file, its whole size, as it is written whole
+    * for the number of files held in memory, when it writes one, or names a
+      path that is not there or is a directory. Finding that out looks at all
+      of them. Opening and reading a file that is there does not.
 
   The files the host supplies do not count toward the limits of
   `Lua.Sandbox.files/3`, which hold what scripts add. They do make each call of

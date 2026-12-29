@@ -308,8 +308,16 @@ defmodule Lua.Sandbox do
       "hello world"
 
   It allows every `io` function but `io.popen`. Call `block/2` or `remove/2`
-  afterwards to take one away. What scripts write is limited, and each limit is
-  an option:
+  afterwards to take one away. Five functions open a file by its path:
+  `io.open`, `io.lines`, `io.input`, `io.output` and `io.tmpfile`. To stop
+  scripts from opening files, block all of them, as blocking `io.open` alone
+  leaves the others.
+
+  A script should close the files it opens. One it no longer refers to stays
+  open until the Lua state is garbage collected (see `Lua.gc/2`), so a loop of
+  `io.open(path):read("a")` can reach `:max_open`.
+
+  What scripts write is limited, and each limit is an option:
 
   | Option | Default | |
   | --- | --- | --- |

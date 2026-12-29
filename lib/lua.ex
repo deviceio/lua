@@ -1302,7 +1302,9 @@ defmodule Lua do
     end
   end
 
-  defp lost(message), do: Lua.RuntimeException.exception(RuntimeError.exception(value: message))
+  defp lost({message, cause}) do
+    %{Lua.RuntimeException.exception(RuntimeError.exception(value: message)) | cause: cause}
+  end
 
   defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
   defp eval_prototype(_state, %Lua.Chunk{} = chunk, _source), do: current_prototype(chunk)
@@ -2442,6 +2444,22 @@ defmodule Lua do
       {:ok, saved} -> saved.cold.files.fs
       {:error, message, _state} -> raise lost(message)
     end
+  end
+
+  @doc """
+  What last went wrong inside the file system of a state, or `nil`.
+
+  A file system of your own that raises, throws, exits or returns something
+  that is not an answer gives the script an input or output error, which it may
+  handle and carry on. The original is kept here, as a
+  `Lua.Files.BackendError`, for the host to log or raise. Raises
+  `ArgumentError` when the state has no file system.
+  """
+  @spec file_error(t()) :: Lua.Files.BackendError.t() | nil
+  def file_error(%__MODULE__{state: state}) do
+    has_files!(state)
+
+    state.cold.files.failure
   end
 
   @doc """

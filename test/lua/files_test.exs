@@ -2,6 +2,7 @@ defmodule Lua.FilesTest do
   use ExUnit.Case, async: true
 
   alias Lua.Files
+  alias Lua.Files.BackendError
   alias Lua.Sandbox
 
   doctest Files
@@ -321,7 +322,7 @@ defmodule Lua.FilesTest do
     test "open files, and closed or forgotten ones give their place back" do
       lua = new(%{"/f" => ""}, [max_open: 3], gc: :auto)
 
-      assert {[nil, "f: Too many open files", 24], _lua} =
+      assert {[nil, "f: Too many open files (close the ones you are done with)", 24], _lua} =
                run(lua, ~S[a, b, c = io.open("f"), io.open("f"), io.open("f") return io.open("f")])
 
       assert {[], _lua} = run(lua, ~S[for i = 1, 20 do io.open("f"):close() end])
@@ -388,6 +389,46 @@ defmodule Lua.FilesTest do
 
       assert Exception.message(error) =~ "deadline"
       assert microseconds < 1_000_000
+    end
+
+    test "work on paths, open files and long lines is paid for before it is done" do
+      time = fn lua, script ->
+        {microseconds, {:error, error, _lua}} = :timer.tc(fn -> Lua.eval(lua, script) end)
+        assert Exception.message(error) =~ "instruction budget"
+        microseconds
+      end
+
+      budget = [max_instructions: 1_000_000]
+      plain = time.(new(%{}, [], budget), ~S[while true do end])
+
+      many_open = ~S|local t = {} for i = 1, 250 do t[i] = io.open("f" .. i, "w") t[i]:write("x") end |
+
+      loops = [
+        {%{}, [], ~S|local p = ("a/"):rep(500) while true do io.open(p) end|},
+        {%{}, [], ~S|local p = ("a"):rep(999) .. "\0" while true do io.open(p) end|},
+        {%{}, [], ~S|local p = ("\255"):rep(1000) while true do io.open(p) end|},
+        {%{}, [], ~S|local p = ("abcdefghijklmnopqrstuvwxyz01234/"):rep(30) while true do io.open(p .. "x", "w") end|},
+        {%{}, [], many_open <> ~S|local f = t[1] while true do f:write("x") end|},
+        {%{"/r" => "a"}, [], ~S|local f = io.open("r") while true do f:read(0) end|},
+        {%{"/r" => "a"}, [], ~S|local f = io.open("r") while true do f:seek("set") f:read("n") end|},
+        {%{}, [max_string_bytes: 1_000_000],
+         ~S|local f = io.open("b", "w+") for i = 1, 16 do f:write(("a"):rep(1000000)) end
+            f:seek("set") while true do pcall(f.read, f, "l") end|}
+      ]
+
+      for {files, lua_opts, script} <- loops do
+        assert time.(new(files, [], budget ++ lua_opts), script) < 10 * plain + 100_000, script
+      end
+    end
+
+    test "opening a file that is there does not pay for the other files" do
+      files = for i <- 1..20_000, into: %{}, do: {"/dir/file#{i}", ""}
+      lua = new(struct(Files.memory(), tree: files), [], max_instructions: 1_000_000)
+
+      {:error, _error, lua} =
+        Lua.eval(lua, ~S[n = 0 while true do io.open("dir/file1"):close() n = n + 1 end])
+
+      assert Lua.get!(lua, [:n]) > 1_000
     end
 
     test "writes made before the budget ran out are saved" do
@@ -583,6 +624,171 @@ defmodule Lua.FilesTest do
       {_, lua} = run(lua, ~S[io.open("edit", "a"):write("2"):close() io.open("add", "w"):write("3"):close()])
 
       assert Files.diff(before, Lua.files(lua)) == %{added: %{"/add" => "3"}, changed: %{"/edit" => "12"}, removed: []}
+    end
+  end
+
+  describe "a file system that raises, throws, exits or answers nonsense" do
+    @kinds [:raising, :throwing, :exiting, :malformed]
+
+    defp failing(kind, on \\ [:write_file], files \\ %{}),
+      do: new(%Lua.TestFiles{kind: kind, on: on, files: Files.memory(files)})
+
+    defp assert_hidden(text) do
+      refute text =~ "db.internal"
+      refute text =~ "oops"
+    end
+
+    defp assert_cause(cause, kind) do
+      assert %BackendError{operation: :write, path: "/x"} = cause
+      assert Exception.message(cause) =~ Lua.TestFiles.secret()
+
+      assert cause.kind ==
+               %{raising: :error, throwing: :throw, exiting: :exit, malformed: :error}[kind]
+    end
+
+    test "when an evaluation ends with a write to save, it returns an error and keeps the state" do
+      for kind <- @kinds do
+        lua = failing(kind)
+
+        assert {:error, error, lua} = Lua.eval(lua, ~S[kept = 1 f = io.open("x", "w") f:write("a") return 1])
+        assert Exception.message(error) =~ "could not save /x (Input/output error)"
+        assert_hidden(Exception.message(error))
+        assert_cause(error.cause, kind)
+        assert_cause(Lua.file_error(lua), kind)
+
+        # The write was dropped, so the state goes on.
+        assert {:ok, [1], _lua} = Lua.eval(lua, ~S[return kept])
+      end
+    end
+
+    test "when the script closes the file, close says so" do
+      for kind <- @kinds do
+        script = ~S[f = io.open("x", "w") f:write("a") return f:close()]
+
+        assert {:ok, [nil, message, 5], lua} = Lua.eval(failing(kind), script)
+        assert message =~ "Input/output error"
+        assert_hidden(message)
+        assert_cause(Lua.file_error(lua), kind)
+        assert {:ok, [], _lua} = Lua.eval(lua, "")
+      end
+    end
+
+    test "when the close is inside pcall" do
+      for kind <- @kinds do
+        script = ~S[f = io.open("x", "w") f:write("a") return pcall(f.close, f)]
+
+        assert {:ok, [true, nil, message, 5], _lua} = Lua.eval(failing(kind), script)
+        assert_hidden(message)
+      end
+    end
+
+    test "the error of the script stays its own" do
+      for kind <- @kinds do
+        script = ~S[f = io.open("x", "w") f:write("a") error("mine")]
+
+        assert {:error, error, lua} = Lua.eval(failing(kind), script)
+        assert Exception.message(error) =~ "mine"
+        assert_hidden(Exception.message(error))
+        assert_cause(Lua.file_error(lua), kind)
+        assert_raise Lua.RuntimeException, ~r/mine/, fn -> Lua.eval!(failing(kind), script) end
+      end
+    end
+
+    test "through call_function and the bang functions" do
+      for kind <- @kinds do
+        {_, lua} = run(failing(kind), ~S[function save() f = io.open("x", "w") f:write("a") return 1 end])
+
+        assert {:error, error, _lua} = Lua.call_function(lua, [:save], [])
+        assert Exception.message(error) =~ "could not save /x"
+        assert_cause(error.cause, kind)
+
+        error = assert_raise Lua.RuntimeException, ~r/could not save/, fn -> Lua.call_function!(lua, [:save], []) end
+        assert_cause(error.cause, kind)
+
+        error = assert_raise Lua.RuntimeException, ~r/could not save/, fn -> Lua.eval!(lua, "save()") end
+        assert_cause(error.cause, kind)
+        assert_hidden(Exception.message(error))
+      end
+    end
+
+    test "Lua.files/1 and Lua.gc/2" do
+      test = self()
+
+      lua =
+        Lua.set!(failing(:raising), [:peek], fn _args, state ->
+          try do
+            Lua.files(state)
+          rescue
+            e in Lua.RuntimeException -> send(test, {:raised, e})
+          end
+
+          {[], state}
+        end)
+
+      # The host function asked for the files and was told. The write is still
+      # to be saved, so the end of the evaluation says it too.
+      assert {:error, _error, _lua} = Lua.eval(lua, ~S[local f = io.open("x", "w") f:write("a") peek()])
+      assert_received {:raised, error}
+      assert_cause(error.cause, :raising)
+
+      {:error, _error, lua} = Lua.eval(failing(:raising), ~S[io.open("x", "w"):write("a")])
+      assert %Lua{} = Lua.gc(lua)
+    end
+
+    test "while looking up, reading or opening" do
+      for kind <- @kinds, operation <- [:stat, :stream_read, :capabilities, :create] do
+        lua = failing(kind, [operation], %{"/x" => "data"})
+        mode = %{capabilities: "r+", create: "w"}[operation] || "r"
+        script = "local f, m, n = io.open('x', '#{mode}') if not f then return m, n end return select(2, f:read('a'))"
+
+        assert {:ok, results, lua} = Lua.eval(lua, script)
+        assert_hidden(inspect(results))
+        assert Enum.any?(results, &(&1 == 5 or (is_binary(&1) and &1 =~ "Input/output error")))
+        assert %BackendError{} = Lua.file_error(lua)
+      end
+    end
+
+    test "while making the directories of a new file" do
+      for kind <- @kinds do
+        fs = %Lua.TestFiles{kind: kind, on: [:mkdir], files: %Lua.TestFiles{kind: :read_only, files: Files.memory()}}
+        assert {:ok, [_value], _lua} = Lua.eval(new(fs), ~S[return (io.open("a/b", "w"))])
+      end
+    end
+
+    test "Lua.file_error/1 is nil when nothing went wrong" do
+      assert Lua.file_error(new()) == nil
+      assert_raise ArgumentError, ~r/no file system/, fn -> Lua.file_error(Lua.new()) end
+    end
+  end
+
+  describe "host mistakes are reported in our own words" do
+    test "without the name of the package behind them" do
+      mistakes = [
+        fn -> Files.memory(%{"notes.txt" => "x"}) end,
+        fn -> Files.memory(%{"/n" => :x}) end,
+        fn -> Files.memory(%{"/a" => "f", "/a/b" => "c"}) end,
+        fn -> Files.mounts(%{"/" => %{}}) end,
+        fn -> Files.mounts(%{"data" => Files.memory()}) end,
+        fn -> Files.diff(%{}, %{}) end
+      ]
+
+      for mistake <- mistakes do
+        error = assert_raise ArgumentError, mistake
+        refute error.message =~ "VFS"
+      end
+
+      assert Files.read(Files.memory(), "a") == {:error, :einval}
+    end
+  end
+
+  describe "modes that read and write, on a file system that cannot be written" do
+    test "w+ and a+ are refused at open" do
+      fs = %Lua.TestFiles{kind: :read_only, files: Files.memory(%{"/f" => "x"})}
+
+      for mode <- ["w+", "a+"], path <- ["f", "new"] do
+        assert {[nil, message, 30], _lua} = run(new(fs), "return io.open('#{path}', '#{mode}')")
+        assert message == "#{path}: Read-only file system"
+      end
     end
   end
 
