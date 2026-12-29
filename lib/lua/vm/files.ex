@@ -296,6 +296,17 @@ defmodule Lua.VM.Files do
   defp read_range(state, _path, _start, 0), do: {:ok, "", state}
   defp read_range(state, path, start, length), do: call(state, length, nil, &Backend.read(&1, path, start, length))
 
+  # The whole of a file that is about to be written back. A file system whose
+  # size and bytes do not agree would have part of the file saved as all of it,
+  # so that is an error. One byte more is asked for, to catch a size too small.
+  defp read_whole(state, path, size) do
+    case read_range(state, path, 0, size + 1) do
+      {:ok, content, state} when byte_size(content) == size -> {:ok, content, state}
+      {:ok, _other, state} -> {:error, :eio, state}
+      error -> error
+    end
+  end
+
   # Writes a whole file, if the limits allow what it adds. Open files other than
   # `writer` see the new one.
   defp store(state, path, content, writer) do
@@ -542,7 +553,7 @@ defmodule Lua.VM.Files do
   defp whole(state, %{buffer: nil, size: size, path: path}) do
     if size > state.cold.files.limits.max_file_bytes,
       do: {:error, :efbig, state},
-      else: read_range(state, path, 0, size)
+      else: read_whole(state, path, size)
   end
 
   defp whole(state, %{buffer: buffer}), do: {:ok, buffer, state}
@@ -652,8 +663,7 @@ defmodule Lua.VM.Files do
   defp save_handle(state, id, %{type: :write, path: path, out: out} = handle) do
     result =
       with {:ok, current, state} <- size_of(state, path),
-           current = current || 0,
-           {:ok, old, state} <- read_range(state, path, 0, current) do
+           {:ok, old, state} <- if(current, do: read_whole(state, path, current), else: {:ok, "", state}) do
         at = if handle.append?, do: byte_size(old), else: handle.at
         stop = at + byte_size(out)
 
