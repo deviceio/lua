@@ -24,6 +24,23 @@ defmodule Lua.VM.TableConstructorOrderTest do
 
   defp positional(range), do: Enum.map_join(range, "", &"#{&1},")
 
+  test "compiling nested constructor keys takes time linear in their depth" do
+    reductions = fn depth ->
+      source = "return " <> String.duplicate("{[", depth) <> "1" <> String.duplicate("]=1}", depth)
+      {:ok, ast} = Lua.Parser.parse(source)
+      ast = Lua.AST.Ids.assign(ast)
+      {:ok, scope} = Lua.Compiler.Scope.resolve(ast)
+
+      {:reductions, before} = Process.info(self(), :reductions)
+      {:ok, _prototype} = Lua.Compiler.Codegen.generate(ast, scope)
+      {:reductions, later} = Process.info(self(), :reductions)
+      later - before
+    end
+
+    # Eight times the depth: about 8 times the work when linear, 64 when quadratic.
+    assert reductions.(8_000) < reductions.(1_000) * 24
+  end
+
   for {engine, wrap} <- @engines do
     describe "#{engine}" do
       @wrap wrap

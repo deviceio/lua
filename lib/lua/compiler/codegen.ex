@@ -1716,16 +1716,20 @@ defmodule Lua.Compiler.Codegen do
     {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
     {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
 
+    # A captured local used as a key is read when the field is stored, after the
+    # value, as PUC-Lua reads a local's register.
     evaluation =
-      case List.flatten(key_instructions) do
-        # A captured local used as a key is read when the field is stored, after
-        # the value, as PUC-Lua reads a local's register.
-        [{:get_open_upvalue, _, _}] -> [value_instructions, key_instructions]
-        _ -> [key_instructions, value_instructions]
-      end
+      if captured_local?(key_expr, key_instructions),
+        do: [value_instructions, key_instructions],
+        else: [key_instructions, value_instructions]
 
     {[evaluation, Instruction.set_table(dest, key_reg, val_reg)], ctx}
   end
+
+  # Only a name is looked into: flattening the code of every key would make
+  # nested constructor keys quadratic to compile.
+  defp captured_local?(%Expr.Var{}, instructions), do: match?([{:get_open_upvalue, _, _}], List.flatten(instructions))
+  defp captured_local?(_key_expr, _instructions), do: false
 
   defp gen_constructor_tail(nil, _group, _dest, _start_reg, _offset, ctx), do: {[], ctx}
 
