@@ -1198,7 +1198,10 @@ defmodule Lua do
       [{"code", "forbidden"}]
 
   `exception` is a `Lua.CompilerException` when the script cannot be parsed or
-  compiled, in which case nothing ran and the state is the one passed in.
+  compiled, in which case nothing ran and the state is the one passed in. A
+  host function that evaluates source which does not compile also ends in a
+  `Lua.CompilerException`; the script had then already started, and what it did
+  before the error is kept.
   Otherwise it is a `Lua.RuntimeException` with the same message, `:line` and
   `:source` as the one `eval!/3` raises. That includes a host function which
   raised, and a script stopped by `:max_instructions`, a deadline or a memory
@@ -1206,8 +1209,9 @@ defmodule Lua do
 
       iex> {:error, %Lua.CompilerException{}, _lua} = Lua.eval(Lua.new(), "return (")
 
-  Instructions spent before an error stay spent, and a deadline that passed
-  stays passed until `set_deadline/2` is called again.
+  Instructions spent before an error stay spent in the evaluation they were
+  spent in, and the next call from the host starts with a full budget again. A
+  deadline that passed stays passed until `set_deadline/2` is called again.
 
   An option that `eval!/3` does not accept raises an `ArgumentError`.
   """
