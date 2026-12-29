@@ -299,6 +299,14 @@ defmodule Lua.VM.Files do
   # The whole of a file that is about to be written back. A file system whose
   # size and bytes do not agree would have part of the file saved as all of it,
   # so that is an error. One byte more is asked for, to catch a size too small.
+  defp read_whole(state, path, 0) do
+    case call(state, 1, nil, &Backend.first_byte(&1, path)) do
+      {:ok, "", state} -> {:ok, "", state}
+      {:ok, _more, state} -> {:error, :eio, state}
+      error -> error
+    end
+  end
+
   defp read_whole(state, path, size) do
     case read_range(state, path, 0, size + 1) do
       {:ok, content, state} when byte_size(content) == size -> {:ok, content, state}

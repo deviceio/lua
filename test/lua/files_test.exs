@@ -635,6 +635,25 @@ defmodule Lua.FilesTest do
     end
   end
 
+  describe "a file system that refuses a range past the end of a file" do
+    for mode <- ["a", "a+", "r+"] do
+      test "an empty file is written to in mode #{mode}" do
+        lua = new(%TestFiles{kind: :strict_range, files: VFS.Memory.new(%{"/empty" => ""})})
+
+        {[true], lua} =
+          run(lua, "local f = assert(io.open('/empty', '#{unquote(mode)}')) f:write('x') return f:close()")
+
+        assert Lua.files(lua).files |> VFS.read_file("/empty") |> elem(1) == "x"
+      end
+    end
+
+    test "an empty file is read" do
+      lua = new(%TestFiles{kind: :strict_range, files: VFS.Memory.new(%{"/empty" => ""})})
+
+      assert {["", nil], _lua} = run(lua, ~S[return io.open("empty"):read("a"), io.open("empty"):read("l")])
+    end
+  end
+
   describe "the state is a value" do
     test "two copies of a state go their own ways" do
       {_, lua} = run(new(), ~S[f = io.open("f", "w") f:write("a")])

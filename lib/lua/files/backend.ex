@@ -69,9 +69,17 @@ defmodule Lua.Files.Backend do
   @max_empty_chunks 1_000
 
   @doc "At most `length` bytes from `start`."
-  def read(fs, path, start, length) do
+  def read(fs, path, start, length), do: stream(fs, path, length, byte_range: {start, length}, chunk_size: max(length, 1))
+
+  @doc """
+  The first byte, if there is one, of a file said to be empty. No range is asked
+  for, as a store may refuse one that starts at the end of a file.
+  """
+  def first_byte(fs, path), do: stream(fs, path, 1, chunk_size: 1)
+
+  defp stream(fs, path, length, opts) do
     guard(:read, path, fn ->
-      case VFS.stream_read(fs, path, byte_range: {start, length}, chunk_size: max(length, 1)) do
+      case VFS.stream_read(fs, path, opts) do
         {:ok, stream, fs} -> {:ok, take_bytes(stream, length), fs!(fs)}
         error -> error(error)
       end
