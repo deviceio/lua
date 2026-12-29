@@ -127,6 +127,7 @@ defmodule Lua.Sandbox do
     math:
       ~w(math.abs math.acos math.asin math.atan math.ceil math.cos math.deg math.exp math.floor math.fmod math.log math.max math.min math.modf math.rad math.random math.randomseed math.sin math.sqrt math.tan math.tointeger math.type math.ult),
     utf8: ~w(utf8.char utf8.codepoint utf8.codes utf8.len utf8.offset),
+    lfs: ~w(lfs.attributes lfs.currentdir lfs.dir lfs.mkdir lfs.rmdir),
     os:
       ~w(os.clock os.date os.difftime os.execute os.exit os.getenv os.remove os.rename os.setlocale os.time os.time_ms os.time_us os.tmpname),
     debug:
@@ -148,10 +149,13 @@ defmodule Lua.Sandbox do
 
   # Real Lua has these and this library does not. The default blocks them, which
   # gives a script a clear error; there is nothing to allow.
-  @unimplemented @libraries.io ++ ~w(file loadfile loadstring os.execute os.remove os.rename)
+  @unimplemented @libraries.io ++ @libraries.lfs ++ ~w(file loadfile loadstring os.execute os.remove os.rename)
 
   # What a sandbox with a file system implements on top of the rest.
-  @file_functions @libraries.io -- ["io.popen"]
+  @file_functions (@libraries.io -- ["io.popen"]) ++ @libraries.lfs ++ ~w(os.remove os.rename os.tmpname)
+
+  # Not there at all without a file system, rather than there and raising.
+  @absent @libraries.lfs
 
   # Written out, not built from the sets above: a function added to a set stays
   # blocked here until someone adds it to this list too.
@@ -169,8 +173,11 @@ defmodule Lua.Sandbox do
     debug.getinfo debug.traceback
   )
 
-  @default_functions Map.new(@names, &{&1, if(&1 in @default_allowed, do: :allow, else: :block)})
-  @none_functions Map.new(@names, &{&1, :block})
+  @default_functions Map.new(
+                       @names,
+                       &{&1, if(&1 in @default_allowed, do: :allow, else: if(&1 in @absent, do: :remove, else: :block))}
+                     )
+  @none_functions Map.new(@names, &{&1, if(&1 in @absent, do: :remove, else: :block)})
   @trusted_functions Map.new(@names, &{&1, if(&1 in @unimplemented, do: :remove, else: :allow)})
 
   # One function under two names, and `require` with the table it works on.
@@ -307,8 +314,27 @@ defmodule Lua.Sandbox do
       iex> Lua.Files.contents(Lua.files(lua))["/out/greeting.txt"]
       "hello world"
 
-  It allows every `io` function but `io.popen`. Call `block/2` or `remove/2`
-  afterwards to take one away. Five functions open a file by its path:
+  It allows every `io` function but `io.popen`, and `os.remove`, `os.rename`
+  and `os.tmpname`, which work on the same files. It also adds `lfs`, which is
+  part of [LuaFileSystem](https://lunarmodules.github.io/luafilesystem/):
+
+  | Function | |
+  | --- | --- |
+  | `lfs.dir(path)` | the names in a directory, `.` and `..` among them, from the top with no path |
+  | `lfs.attributes(path)` | a table with `mode` (`"file"` or `"directory"`), `size` and `modification` |
+  | `lfs.mkdir(path)` | makes a directory in one that is there |
+  | `lfs.rmdir(path)` | removes a directory with nothing in it |
+  | `lfs.currentdir()` | always `"/"`, as there is no changing directory |
+
+  `require("lfs")` gives the same table, if `require` is allowed. Without a
+  file system there is no `lfs` at all. Writing a file makes the directories
+  above it. The directories a script makes are limited to `:max_files`, apart
+  from its files. `os.rename` moves files, over one
+  that is there, and not directories; it copies the file and removes the old
+  one, so it takes time in proportion to the size.
+
+  Call `block/2` or `remove/2` afterwards to take a function away. Five
+  functions open a file by its path:
   `io.open`, `io.lines`, `io.input`, `io.output` and `io.tmpfile`. To stop
   scripts from opening files, block all of them, as blocking `io.open` alone
   leaves the others.

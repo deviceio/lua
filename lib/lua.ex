@@ -680,11 +680,13 @@ defmodule Lua do
   # What `apply_changes/2` has to do. The functions over a file system are not
   # copied from the base state: `Lua.VM.Stdlib.Io.attach/2` puts them in.
   defp own_changes(default, %Sandbox{files: files} = sandbox) do
-    for {path, status} = change <- Sandbox.changes(default, sandbox),
-        files == nil or status != :allow or Enum.join(path, ".") not in Sandbox.file_functions() do
-      change
-    end
+    Enum.reject(Sandbox.changes(default, sandbox), &attached?(&1, files))
   end
+
+  # `lfs` is in no state without a file system, so there is nothing to block.
+  defp attached?({["lfs" | _], status}, files), do: files == nil or status != :block
+  defp attached?({_path, _status}, nil), do: false
+  defp attached?({path, status}, _files), do: status == :allow and Enum.join(path, ".") in Sandbox.file_functions()
 
   # Starts from the default template, so a sandbox costs what it changes.
   defp apply_changes(lua, changes) do

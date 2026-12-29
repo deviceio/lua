@@ -1,0 +1,351 @@
+defmodule Lua.FileNamesTest do
+  use ExUnit.Case, async: true
+
+  alias Lua.Files
+  alias Lua.Sandbox
+  alias Lua.TestFiles
+
+  defp new(files \\ %{}, opts \\ [], lua_opts \\ []) do
+    Lua.new([sandbox: Sandbox.files(files, opts)] ++ lua_opts)
+  end
+
+  defp run(lua, script), do: Lua.eval!(lua, script)
+  defp results(files, script), do: files |> new() |> run(script) |> elem(0)
+  defp contents(lua), do: lua |> Lua.files() |> Files.contents()
+
+  describe "os.remove" do
+    test "removes a file, and an empty directory" do
+      lua = new(%{"/d/a" => "1"})
+
+      {[true, true, nil | _], lua} =
+        run(lua, ~S[return os.remove("d/a"), lfs.mkdir("e") and os.remove("e"), io.open("d/a")])
+
+      assert contents(lua) == %{}
+    end
+
+    test "answers with the path and the number of what is wrong" do
+      files = %{"/d/a" => "1"}
+
+      assert [nil, "nope: No such file or directory", 2] = results(files, ~S[return os.remove("nope")])
+      assert [nil, "d: Directory not empty", 39] = results(files, ~S[return os.remove("d")])
+      assert [nil, "/: Permission denied", 13] = results(files, ~S[return os.remove("/")])
+      assert [nil, "d/a/b: " <> _, _] = results(files, ~S[return os.remove("d/a/b")])
+    end
+
+    test "a file that was open cannot be used any more, and stays removed" do
+      lua = new()
+
+      {results, lua} =
+        run(lua, ~S"""
+        local f = io.open("a", "w")
+        f:write("lost")
+        os.remove("a")
+        local a, b = f:write("more")
+        local c, d = f:read()
+        return a, b, c, d, f:close()
+        """)
+
+      assert [nil, "Bad file descriptor", nil, "Bad file descriptor", true] = results
+      assert contents(lua) == %{}
+    end
+
+    test "gives the room back" do
+      lua = new(%{}, max_files: 1, max_total_bytes: 4)
+
+      script = ~S"""
+      for i = 1, 20 do
+        io.open("f" .. i, "w"):write("four"):close()
+        assert(os.remove("f" .. i))
+      end
+      """
+
+      assert {[], _lua} = run(lua, script)
+    end
+  end
+
+  describe "os.rename" do
+    test "moves a file, over another, and makes the directories" do
+      lua = new(%{"/a" => "new", "/b" => "old"})
+      {[true, true], lua} = run(lua, ~S[return os.rename("a", "b"), os.rename("b", "x/y/z")])
+
+      assert contents(lua) == %{"/x/y/z" => "new"}
+    end
+
+    test "a file renamed to itself stays" do
+      lua = new(%{"/a" => "kept"})
+      {[true], lua} = run(lua, ~S[return os.rename("a", "/./a")])
+
+      assert contents(lua) == %{"/a" => "kept"}
+    end
+
+    test "names no file in its message" do
+      files = %{"/d/a" => "1"}
+
+      assert [nil, "No such file or directory", 2] = results(files, ~S[return os.rename("nope", "b")])
+      assert [nil, "Operation not supported", 95] = results(files, ~S[return os.rename("d", "e")])
+      assert [nil, "Is a directory", 21] = results(files, ~S[return os.rename("d/a", "d")])
+      assert results(files, ~S[os.rename("d/a", "d/a/b") return io.open("d/a"):read("a")]) == ["1"]
+    end
+
+    test "what was not yet saved moves too, and an open file follows" do
+      lua = new()
+
+      {[], lua} =
+        run(lua, ~S"""
+        local f = io.open("a", "w")
+        f:write("one ")
+        os.rename("a", "b")
+        f:write("two")
+        f:close()
+        """)
+
+      assert contents(lua) == %{"/b" => "one two"}
+    end
+
+    test "at the limits, a file can still be moved, and the count holds" do
+      lua = new(%{}, max_files: 1, max_total_bytes: 4)
+
+      {results, lua} =
+        run(lua, ~S"""
+        io.open("a", "w"):write("four"):close()
+        assert(os.rename("a", "b"))
+        local ok, message = io.open("c", "w")
+        return message
+        """)
+
+      assert ["c: No space left on device"] = results
+      assert contents(lua) == %{"/b" => "four"}
+    end
+
+    test "a file of the host that is over the size limit is not copied" do
+      lua = new(%{"/big" => "12345"}, max_file_bytes: 4)
+
+      assert {[nil, "File too large", 27], lua} = run(lua, ~S[return os.rename("big", "b")])
+      assert contents(lua) == %{"/big" => "12345"}
+    end
+
+    test "leaves both files when the new one cannot be written" do
+      for kind <- [:refusing, :read_only] do
+        files = %TestFiles{kind: kind, files: Files.memory(%{"/a" => "1", "/b" => "2"})}
+        {[nil, _message, _number], lua} = run(new(files), ~S[return os.rename("a", "b")])
+
+        assert contents(lua) == %{"/a" => "1", "/b" => "2"}
+      end
+    end
+  end
+
+  describe "os.tmpname" do
+    test "makes an empty file under /tmp" do
+      {[first, second, ""], lua} =
+        run(new(), ~S[local a, b = os.tmpname(), os.tmpname() return a, b, io.open(a):read("a")])
+
+      assert first != second
+      assert contents(lua) == %{first => "", second => ""}
+    end
+
+    test "raises when there is no room" do
+      lua = new(%{}, max_files: 0)
+
+      assert_raise Lua.RuntimeException, ~r/unable to generate a unique filename/, fn ->
+        run(lua, "os.tmpname()")
+      end
+    end
+  end
+
+  describe "lfs" do
+    test "is not there without files" do
+      assert results(%{}, "return type(lfs)") == ["table"]
+      assert {[nil], _} = Lua.eval!(Lua.new(), "return lfs")
+      assert {[nil], _} = Lua.eval!(Lua.new(sandbox: Sandbox.trusted()), "return lfs")
+      assert_raise ArgumentError, ~r/no file system|does not implement/, fn -> Sandbox.allow(:lfs) end
+    end
+
+    test "require gives it when require is allowed" do
+      sandbox = Sandbox.default() |> Sandbox.allow("require") |> Sandbox.files(%{})
+
+      assert {[true], _} = Lua.eval!(Lua.new(sandbox: sandbox), ~S[return require("lfs") == lfs])
+    end
+
+    test "one function can be blocked or removed" do
+      blocked = %{} |> Sandbox.files() |> Sandbox.block("lfs.mkdir")
+
+      assert_raise Lua.RuntimeException, ~r/lfs.mkdir.*sandboxed/, fn ->
+        Lua.eval!(Lua.new(sandbox: blocked), ~S[lfs.mkdir("a")])
+      end
+
+      removed = %{} |> Sandbox.files() |> Sandbox.remove(:lfs)
+      assert {[nil], _} = Lua.eval!(Lua.new(sandbox: removed), "return lfs")
+    end
+
+    test "the sandbox of a state rebuilds a state with it" do
+      sandbox = %{} |> Sandbox.files() |> Sandbox.block("lfs.mkdir")
+      again = Lua.new(sandbox: Sandbox.of(Lua.new(sandbox: sandbox)))
+
+      assert {["/"], _} = Lua.eval!(again, "return lfs.currentdir()")
+      assert_raise Lua.RuntimeException, ~r/sandboxed/, fn -> Lua.eval!(again, ~S[lfs.mkdir("a")]) end
+    end
+
+    test "dir lists a directory, from the top with no path" do
+      files = %{"/b" => "", "/a/x" => "", "/a/y/z" => ""}
+      script = ~S|local t = {} for name in lfs.dir(...) do t[#t + 1] = name end return table.concat(t, " ")|
+
+      assert {[". .. a b"], _} = Lua.eval!(new(files), script)
+
+      assert results(files, ~S|local t = {} for n in lfs.dir("a") do t[#t+1] = n end return table.concat(t, " ")|) ==
+               [". .. x y"]
+    end
+
+    test "dir raises for what it cannot list" do
+      for {path, message} <- [{"nope", "No such file or directory"}, {"a", "Not a directory"}] do
+        assert_raise Lua.RuntimeException, ~r/cannot open #{path}: #{message}/, fn ->
+          results(%{"/a" => ""}, ~s[lfs.dir("#{path}")])
+        end
+      end
+    end
+
+    test "a listing goes on through collections" do
+      script = ~S"""
+      local t = {}
+      for name in lfs.dir("/") do
+        collectgarbage()
+        t[#t + 1] = name
+      end
+      return table.concat(t, " ")
+      """
+
+      for lua_opts <- [[], [gc: :auto]] do
+        assert {[". .. a b c"], _} = %{"/a" => "", "/b" => "", "/c" => ""} |> new([], lua_opts) |> run(script)
+      end
+    end
+
+    test "a finished listing keeps giving nil" do
+      script = ~S[local next = lfs.dir("/") for i = 1, 5 do next() end return next()]
+
+      assert results(%{"/a" => ""}, script) == [nil]
+    end
+
+    test "attributes gives the type, size and time" do
+      files = %{"/d/a" => "12345"}
+
+      assert ["file", 5, true] =
+               results(files, ~S[local t = lfs.attributes("d/a") return t.mode, t.size, t.modification >= 0])
+
+      assert ["directory"] = results(files, ~S[return lfs.attributes("d", "mode")])
+      assert [true, "file"] = results(files, ~S[local t = {} return lfs.attributes("d/a", t) == t, t.mode])
+
+      assert [nil, "nope: No such file or directory", 2] = results(files, ~S[return lfs.attributes("nope")])
+
+      assert_raise Lua.RuntimeException, ~r/invalid attribute name/, fn ->
+        results(files, ~S[lfs.attributes("d", "inode")])
+      end
+    end
+
+    test "mkdir and rmdir" do
+      lua = new(%{"/f" => ""})
+
+      {results, _lua} =
+        run(lua, ~S"""
+        local made = lfs.mkdir("d")
+        local _, taken = lfs.mkdir("d")
+        local _, deep = lfs.mkdir("x/y")
+        local _, under = lfs.mkdir("f/y")
+        local _, file = lfs.rmdir("f")
+        io.open("d/a", "w"):close()
+        local _, full = lfs.rmdir("d")
+        os.remove("d/a")
+        return made, taken, deep, under, file, full, lfs.rmdir("d"), lfs.attributes("d")
+        """)
+
+      assert [
+               true,
+               "d: File exists",
+               "x/y: No such file or directory",
+               "f/y: Not a directory",
+               "f: Not a directory",
+               "d: Directory not empty",
+               true,
+               nil | _
+             ] = results
+    end
+  end
+
+  describe "limits" do
+    test "directories are limited, however they are made" do
+      lua = new(%{}, max_files: 3)
+
+      assert {[3, "No space left on device"], _} =
+               run(lua, ~S"""
+               local n = 0
+               while lfs.mkdir("d" .. n) do n = n + 1 end
+               return n, select(2, lfs.mkdir("more")):match(": (.*)")
+               """)
+    end
+
+    test "a file system that wants its directories made gets them, within the limit" do
+      files = %TestFiles{kind: :strict, files: Files.memory()}
+
+      {[true], lua} = run(new(files, max_files: 3), ~S[return io.open("a/b/f", "w"):write("x"):close()])
+      assert contents(lua) == %{"/a/b/f" => "x"}
+
+      assert {[nil, "c/d/e/f/g: No space left on device", 28], _} =
+               run(new(files, max_files: 3), ~S[return io.open("c/d/e/f/g", "w")])
+    end
+
+    test "hostile paths are refused the same way everywhere" do
+      long = String.duplicate("n", 5_000)
+
+      for path <- ["", "a\0b", long], call <- ["os.remove", "lfs.mkdir", "lfs.rmdir", "lfs.attributes"] do
+        assert {[nil, message, number], _} = Lua.eval!(Lua.set!(new(), [:path], path), "return #{call}(path)")
+        assert is_binary(message) and is_integer(number)
+      end
+
+      lua = new(%{"/a" => "1"})
+      {[true], lua} = run(lua, ~S[return os.rename("../../a", "/../../etc/passwd")])
+      assert contents(lua) == %{"/etc/passwd" => "1"}
+    end
+
+    test "a loop of name operations ends with the budget" do
+      files = Map.new(1..5_000, &{"/f#{&1}", ""})
+
+      for call <- [~S[lfs.attributes("f1")], ~S[os.rename("f1", "f1b") os.rename("f1b", "f1")], ~S[lfs.dir("/")]] do
+        lua = new(files, [], max_instructions: 1_000_000)
+
+        assert_raise Lua.RuntimeException, ~r/instruction/, fn ->
+          run(lua, "while true do #{call} end")
+        end
+      end
+    end
+
+    test "read-only files are not changed" do
+      files = %TestFiles{kind: :read_only, files: Files.memory(%{"/d/a" => "1"})}
+
+      for script <- [
+            ~S[return os.remove("d/a")],
+            ~S[return os.rename("d/a", "b")],
+            ~S[return lfs.mkdir("e")]
+          ] do
+        assert {[nil, message, 30], lua} = run(new(files), script)
+        assert message =~ "Read-only file system"
+        assert contents(lua) == %{"/d/a" => "1"}
+      end
+    end
+
+    test "a file system that fails says nothing about itself" do
+      for kind <- [:raising, :throwing, :exiting, :malformed],
+          {on, script} <- [
+            {:rm, ~S[return os.remove("a")]},
+            {:rm, ~S[return os.rename("a", "b")]},
+            {:mkdir, ~S[return lfs.mkdir("e")]},
+            {:stat, ~S[return lfs.attributes("a")]},
+            {:readdir, ~S[return pcall(lfs.dir, "/")]}
+          ] do
+        files = %TestFiles{kind: kind, files: Files.memory(%{"/a" => "1"}), on: [on]}
+        {results, _lua} = run(new(files), script)
+
+        assert [first | _] = results
+        assert first in [nil, false]
+        refute inspect(results) =~ TestFiles.secret()
+      end
+    end
+  end
+end

@@ -147,7 +147,7 @@ defmodule Lua.SandboxTest do
     end
 
     test "only/1, for each set and each function alone" do
-      for {set, names} <- Sandbox.sets(), set != :io do
+      for {set, names} <- Sandbox.sets(), set not in [:io, :lfs] do
         assert Sandbox.allowed(Sandbox.only(set)) == Sandbox.allowed(Sandbox.trusted()) -- (all_names() -- names)
       end
 
@@ -172,7 +172,7 @@ defmodule Lua.SandboxTest do
           change.(Sandbox.trusted(), name)
         end
 
-      sets = for {set, _} <- Sandbox.sets(), set != :io, do: Sandbox.only(set)
+      sets = for {set, _} <- Sandbox.sets(), set not in [:io, :lfs], do: Sandbox.only(set)
 
       for sandbox <- [Sandbox.default(), Sandbox.none(), Sandbox.allow("require")] ++ sets ++ sandboxes do
         present = sandbox |> new() |> functions_in() |> MapSet.new()

@@ -57,6 +57,7 @@ defmodule Lua.Files.Backend do
   def normalize(path), do: VFS.Path.normalize(path)
   def split(path), do: VFS.Path.split(path)
   def join(base, name), do: VFS.Path.join(base, name)
+  def dirname(path), do: VFS.Path.dirname(path)
 
   # ── calls ──────────────────────────────────────────────────────────────────
 
@@ -114,25 +115,13 @@ defmodule Lua.Files.Backend do
     chunks |> IO.iodata_to_binary() |> binary_part(0, min(size, length))
   end
 
-  @doc "Writes a whole file, making the directories above it that are missing."
-  def write(fs, path, content) do
-    guard(:write, path, fn ->
-      case VFS.write_file(fs, path, content) do
-        {:ok, fs} ->
-          {:ok, fs!(fs)}
-
-        {:error, %{kind: :enoent}} ->
-          with {:ok, fs} <- mkdir(fs, VFS.Path.dirname(path)) do
-            fs |> VFS.write_file(path, content) |> done()
-          end
-
-        error ->
-          error(error)
-      end
-    end)
-  end
+  @doc "Writes a whole file. `:enoent` when a directory above it is missing."
+  def write(fs, path, content), do: guard(:write, path, fn -> fs |> VFS.write_file(path, content) |> done() end)
 
   def rm(fs, path), do: guard(:remove, path, fn -> fs |> VFS.rm(path, recursive: false) |> done() end)
+
+  @doc "Removes a directory the caller has seen to be empty."
+  def rmdir(fs, path), do: guard(:remove, path, fn -> fs |> VFS.rm(path, recursive: true) |> done() end)
 
   def mkdir(fs, path), do: guard(:make_directory, path, fn -> fs |> VFS.mkdir(path, parents: true) |> done() end)
 

@@ -10,6 +10,7 @@ defmodule Lua.VM.Stdlib.Io do
   alias Lua.VM.Limits
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.FileNames
   alias Lua.VM.Table
   alias Lua.VM.Value
 
@@ -27,10 +28,24 @@ defmodule Lua.VM.Stdlib.Io do
 
     standard = %{"io.stdin" => stdin, "io.stdout" => stdout, "io.stderr" => stderr}
 
-    for name <- Sandbox.file_functions(), Map.get(sandbox.functions, name) == :allow, reduce: state do
-      state ->
-        [library, key] = String.split(name, ".")
-        put_function(state, library, key, Map.get(standard, name) || native(name))
+    state =
+      for name <- Sandbox.file_functions(), Map.get(sandbox.functions, name) == :allow, reduce: state do
+        state ->
+          [library, key] = String.split(name, ".")
+          put_function(state, library, key, Map.get(standard, name) || native(name))
+      end
+
+    loaded(state, "lfs")
+  end
+
+  # So that `require` gives the library too.
+  defp loaded(state, library) do
+    with {:tref, _} = table <- State.get_global(state, library),
+         {:tref, _} = package <- State.get_global(state, "package"),
+         {:tref, _} = loaded <- State.get_table(state, package).data["loaded"] do
+      State.update_table(state, loaded, &Table.put(&1, library, table))
+    else
+      _not_there -> state
     end
   end
 
@@ -46,7 +61,11 @@ defmodule Lua.VM.Stdlib.Io do
   end
 
   # Every use is charged before anything is looked at, also one that is refused.
-  defp native(name), do: {:native_func, fn args, state -> run(name, args, Files.charge_use(state)) end}
+  defp native("io." <> _ = name), do: charged(fn args, state -> run(name, args, state) end)
+  defp native("file:" <> _ = name), do: charged(fn args, state -> run(name, args, state) end)
+  defp native(name), do: charged(fn args, state -> FileNames.run(name, args, state) end)
+
+  defp charged(fun), do: {:native_func, fn args, state -> fun.(args, Files.charge_use(state)) end}
 
   @doc "What `tostring` gives for a file."
   def describe({:udref, id} = file, state) do
