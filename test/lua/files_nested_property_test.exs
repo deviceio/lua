@@ -185,7 +185,7 @@ defmodule Lua.FilesNestedPropertyTest do
     check all(
             steps <- steps(2),
             minor_after <- member_of([1, 3]),
-            max_runs: 300
+            max_runs: 1000
           ) do
       script = script(steps)
       uncollected = run(String.replace(script, ~r/\bcollect(garbage)?\(\)\n/, "\n"), [])

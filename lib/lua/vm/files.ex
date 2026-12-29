@@ -966,6 +966,13 @@ defmodule Lua.VM.Files do
   # function so that printing a trace does not print what is in the files. It goes
   # also with nothing left to save: a state further out may still hold what this
   # one has since written.
+  #
+  # The files go whole, not only what is not saved yet. A host function may turn
+  # the throw or exit into an exception, and the script then goes on with them,
+  # see `Lua.VM.ProtectedCall.adopt_carried/4`. With a file system held in memory,
+  # what was written is nowhere but in that value, and there is no asking it for
+  # the changes only. So a trace sent to another process costs as much as the
+  # files held in memory.
   @carried :"files a script has not saved"
 
   @doc false
