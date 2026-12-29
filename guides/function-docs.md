@@ -41,7 +41,7 @@ script calls them by:
 # read
 lua = Lua.load_api(Lua.new(), PagesAPI)
 
-signatures = Enum.map(Lua.docs(lua), & &1.signature)
+signatures = for doc <- Lua.docs(lua), signature <- doc.signatures, do: signature.signature
 #=> ["docs.count()", "docs.search(query [, limit])"]
 
 search = Enum.find(Lua.docs(lua), &(&1.name == "docs.search"))
@@ -51,8 +51,13 @@ search.examples
 #=> ["for _, title in ipairs(docs.search(\"install\")) do print(title) end\n"]
 ```
 
-Each is a `Lua.Doc`. `Lua.API.docs/2` reads the same from a module, without a
-Lua state.
+Each is a `Lua.Doc`, with one of `signatures` for each arity of the function,
+each with its own `params`. `Lua.API.docs/2` reads the same from a module,
+without a Lua state.
+
+The `summary` is the first paragraph of the `@doc` on one line. The `examples`
+are its fenced blocks marked `lua`, with backticks or tildes. An indented block
+is not taken for an example, so fence yours.
 
 A list of the functions for a prompt or a help page is one line:
 
@@ -60,7 +65,11 @@ A list of the functions for a prompt or a help page is one line:
 # list
 lua = Lua.load_api(Lua.new(), PagesAPI)
 
-text = Enum.map_join(Lua.docs(lua), "\n", &"#{&1.signature} -- #{&1.summary}")
+text =
+  Enum.map_join(Lua.docs(lua), "\n", fn doc ->
+    "#{Enum.map_join(doc.signatures, " or ", & &1.signature)} -- #{doc.summary}"
+  end)
+
 #=> "docs.count() -- Counts the pages.\ndocs.search(query [, limit]) -- Finds pages whose ..."
 ```
 
@@ -76,7 +85,7 @@ lua = Lua.new() |> Lua.load_api(PagesAPI) |> Lua.load_api(Lua.API.Help)
 {results, _lua} =
   Lua.eval!(lua, ~S"""
   local found = help.search("title")[1]
-  return found.signature, help.get(found.name).examples[1]
+  return found.signatures[1].signature, help.get(found.name).examples[1]
   """)
 
 results
@@ -88,8 +97,18 @@ Tell whoever writes the scripts, a person or a model, that `help` is there:
 > Call `help.search("word")` to find functions, then `help.get(name).doc` to
 > read about one before you call it.
 
-A script which can call `help` reads the whole `@doc` of every listed function.
-Do not put there what a script must not see.
+A script which can call `help` reads the whole `@doc` of every listed function
+which is not blocked. Do not put there what a script must not see.
+
+Both return `name`, `summary`, `status` and `signatures`, each of those with
+`signature` and `params` (`name` and `optional`). `help.get` adds `doc`,
+`examples` and `variadic`. Of a blocked function a script gets only `name` and
+`status`, and `help.search` finds it by its name alone.
+
+`help` obeys the limits of the state. A call is charged to `:max_instructions`,
+one instruction for each 16 bytes searched or returned and 16 for each loaded
+function. A doc, summary or example longer than `:max_string_bytes`, or a list
+longer than `:max_table_elements`, raises an error.
 
 ## Choose what is listed
 
@@ -98,6 +117,7 @@ Do not put there what a script must not see.
   not a way to protect a function.
 * `use Lua.API, docs: false` keeps no docs for a module at all.
 * A function blocked with `Lua.sandbox/2` has the status `:sandboxed`.
+  `Lua.docs/1` still gives your application its text.
 
 ## How signatures are made
 
@@ -110,20 +130,25 @@ shown, since a script never passes it.
 | `deflua ping(_opts), state` | `ping(opts)` |
 | `@variadic true` and `deflua count(args)` | `count(...)` |
 | `deflua pair({:tref, _}, value)` | `pair(arg1, value)` |
-| `deflua fetch(id)` and `deflua fetch(name, id)` | `fetch(id)` and `fetch(name, id)` |
+| `deflua fetch(id)` and `deflua fetch(name, id)` | two signatures: `fetch(id)`, `fetch(name, id)` |
 
 Several clauses of one function make one entry, with the text of the first one
 which has a `@doc`.
 
-## What is not listed
+## What is listed
 
-Only `deflua` functions loaded with `Lua.load_api/3` are listed. A value set with
-`Lua.set!/3` is not, also when an `c:Lua.API.install/3` callback sets it, and nor
-is the standard library. The list is what your application loaded: a script which
-assigns over a function does not change it.
+The list is what a script can call of what `Lua.load_api/3` loaded. A function
+which has since been replaced or removed, with `Lua.set!/3`, by the script or by
+a later load, is left out.
+
+A value set with `Lua.set!/3` is not listed, also when an `c:Lua.API.install/3`
+callback sets it, and nor is the standard library. A function is looked for
+where it was loaded: a copy which a script keeps under another name is not
+listed. Loading the module again lists what it loads.
 
 ## Cost
 
 The docs are part of your compiled module, so they are there in a release, also
 one which strips the BEAM files of their documentation chunk. Loading a module
-into a Lua state copies none of the text: a state keeps only the module's name.
+into a Lua state copies none of the text: a state keeps the module's name and
+the functions it set.

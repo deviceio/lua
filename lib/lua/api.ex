@@ -203,8 +203,8 @@ defmodule Lua.API do
   A module with `docs: false`, and a module which is not a `Lua.API`, has none.
 
       iex> [get, search] = Lua.API.docs(Lua.API.Help)
-      iex> {get.signature, search.signature}
-      {"help.get(name)", "help.search([query])"}
+      iex> Enum.map(get.signatures ++ search.signatures, & &1.signature)
+      ["help.get(name)", "help.search([query])"]
       iex> [get, _search] = Lua.API.docs(Lua.API.Help, scope: ["manual"])
       iex> get.name
       "manual.get"
@@ -450,7 +450,7 @@ defmodule Lua.API do
       if Module.get_attribute(env.module, :lua_api_docs) do
         env.module |> Module.get_attribute(:lua_api_head) |> Enum.reverse() |> Lua.Doc.entries()
       else
-        []
+        %{}
       end
 
     quote do

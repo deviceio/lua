@@ -830,15 +830,27 @@ defmodule Lua do
   """
   @spec sandbox(t(), [atom() | String.t()]) :: t()
   def sandbox(lua, path) do
+    before = lua.state
+
     lua =
       set!(lua, path, fn args ->
         raise Lua.RuntimeException,
               "#{Util.format_function(path, Enum.count(args))} is sandboxed"
       end)
 
+    lua = block_docs(lua, before, path)
+
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
     {started_as, paths} = lua.state.cold.sandbox
     %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, [path | paths]}}}}
+  end
+
+  # A state with no API loaded, as every template is, has no docs to mark.
+  defp block_docs(%{state: %{cold: %{apis: []}}} = lua, _before, _path), do: lua
+
+  defp block_docs(%{state: %{cold: cold} = state} = lua, before, path) do
+    apis = Lua.Doc.block(cold.apis, before, state, Enum.map(List.wrap(path), &to_string/1))
+    %{lua | state: %{state | cold: %{cold | apis: apis}}}
   end
 
   @doc """
@@ -2022,20 +2034,19 @@ defmodule Lua do
   sorted by name. See `Lua.Doc`.
 
       iex> lua = Lua.load_api(Lua.new(), Lua.API.Help)
-      iex> Enum.map(Lua.docs(lua), & &1.signature)
+      iex> for doc <- Lua.docs(lua), signature <- doc.signatures, do: signature.signature
       ["help.get(name)", "help.search([query])"]
       iex> lua = Lua.sandbox(lua, [:help, :get])
       iex> Enum.map(Lua.docs(lua), & &1.status)
       [:sandboxed, :available]
 
-  Functions set with `set!/3`, also those an `c:Lua.API.install/3` callback
-  sets, are not listed, and a script which replaces a function does not change
-  what is listed.
+  Only what a script can still call is listed: a function which `set!/3`, a
+  script or a later load has replaced or removed is left out, and one blocked
+  with `sandbox/2` has the status `:sandboxed`. Functions set with `set!/3`,
+  also those an `c:Lua.API.install/3` callback sets, are not listed.
   """
   @spec docs(t()) :: [Lua.Doc.t()]
-  def docs(%__MODULE__{state: %{cold: %{apis: apis, sandbox: {_, blocked}}}}) do
-    Lua.Doc.of_state(apis, blocked)
-  end
+  def docs(%__MODULE__{state: state}), do: Lua.Doc.of_state(state)
 
   @doc """
   Gives Lua code running on `lua` a time limit, in milliseconds from now.
@@ -2470,9 +2481,7 @@ defmodule Lua do
   defp relabel(exception, _stacktrace, _module, _name, _scope), do: exception
 
   defp record_api(%{state: %{cold: cold} = state} = lua, module, scope) do
-    key = {module, scope}
-    {_, blocked} = cold.sandbox
-    apis = [{key, length(blocked)} | List.keydelete(cold.apis, key, 0)]
+    apis = Lua.Doc.record(cold.apis, state, module, scope)
 
     %{lua | state: %{state | cold: %{cold | apis: apis}}}
   end
