@@ -14,8 +14,8 @@ defmodule Lua.VM.Files do
   # held that way, so the copies a script can make do not grow with the number
   # of files it opens.
 
+  alias Lua.FileError
   alias Lua.Files.Backend
-  alias Lua.Files.BackendError
   alias Lua.VM.FileHandle
   alias Lua.VM.Limits
   alias Lua.VM.State
@@ -43,7 +43,7 @@ defmodule Lua.VM.Files do
   # `bytes` and `files` are what scripts added, net, and `directories` the ones
   # they made and have not removed. `unsaved` is what could not
   # be saved and no script was told about. `failure` is the last
-  # `Lua.Files.BackendError`.
+  # `Lua.FileError`.
   defstruct [
     :fs,
     :limits,
@@ -275,7 +275,7 @@ defmodule Lua.VM.Files do
     case fun.(state.cold.files.fs) do
       {:ok, fs} -> {:ok, state |> update(&%{&1 | fs: fs}) |> State.check_deadline!()}
       {:ok, value, fs} -> {:ok, value, state |> update(&%{&1 | fs: fs}) |> State.check_deadline!()}
-      {:error, %BackendError{} = failure} -> {:error, :eio, state |> record(failure) |> State.check_deadline!()}
+      {:error, %FileError{} = failure} -> {:error, :eio, state |> record(failure) |> State.check_deadline!()}
       {:error, kind} -> {:error, kind, State.check_deadline!(state)}
     end
   end
@@ -307,6 +307,14 @@ defmodule Lua.VM.Files do
   # The whole of a file that is about to be written back. A file system whose
   # size and bytes do not agree would have part of the file saved as all of it,
   # so that is an error. One byte more is asked for, to catch a size too small.
+  defp read_whole(state, path, 0) do
+    case call(state, 1, nil, &Backend.first_byte(&1, path)) do
+      {:ok, "", state} -> {:ok, "", state}
+      {:ok, _more, state} -> {:error, :eio, state}
+      error -> error
+    end
+  end
+
   defp read_whole(state, path, size) do
     case read_range(state, path, 0, size + 1) do
       {:ok, content, state} when byte_size(content) == size -> {:ok, content, state}
@@ -932,7 +940,7 @@ defmodule Lua.VM.Files do
   @doc """
   Saves every open file after an evaluation, also one that ran out of budget or
   time. Returns `{:error, {message, cause}, state}` when something written is
-  lost, where `cause` is the `Lua.Files.BackendError` behind it, or `nil`.
+  lost, where `cause` is the `Lua.FileError` behind it, or `nil`.
   """
   def save(%{cold: %{files: nil}} = state), do: {:ok, state}
 

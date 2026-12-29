@@ -189,6 +189,9 @@ defmodule Lua.Sandbox do
   @enforce_keys [:functions]
   defstruct [:functions, require_paths: [], files: nil]
 
+  @typedoc "What scripts are given: a map of paths to contents, or a file system of `vfs`."
+  @type file_system :: VFS.Mountable.t() | %{optional(String.t()) => binary()}
+
   @typedoc """
   Holds a status for every function, where `require` looks, and the file system
   scripts work on. Compare with `==`.
@@ -412,17 +415,17 @@ defmodule Lua.Sandbox do
   The files the host supplies do not count toward the limits above, which hold
   what scripts add. They do make each call of a script cost more.
   """
-  @spec files(VFS.Mountable.t() | %{optional(String.t()) => binary()}) :: t()
+  @spec files(file_system()) :: t()
   def files(fs), do: files(default(), fs, [])
 
   @doc "`files/1` on a sandbox, or with limits."
-  @spec files(t(), term()) :: t()
-  @spec files(term(), keyword()) :: t()
+  @spec files(t(), file_system()) :: t()
+  @spec files(file_system(), keyword()) :: t()
   def files(%__MODULE__{} = sandbox, fs), do: files(sandbox, fs, [])
   def files(fs, opts), do: files(default(), fs, opts)
 
   @doc "`files/1` on a sandbox, with limits."
-  @spec files(t(), term(), keyword()) :: t()
+  @spec files(t(), file_system(), keyword()) :: t()
   def files(sandbox, fs, opts) do
     fs = Lua.Files.Backend.from_host!(fs)
     limits = Lua.VM.Files.limits!(opts)
