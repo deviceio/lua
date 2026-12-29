@@ -1556,6 +1556,12 @@ defmodule Lua do
     do_call_function(func, args, lua)
   end
 
+  # `nil`, a boolean or a number is a value, not a name. A host function gets one
+  # when a script passes it where a function is expected.
+  defp resolve_and_call(%__MODULE__{} = lua, value, args) when is_nil(value) or is_boolean(value) or is_number(value) do
+    do_call_function(value, args, lua)
+  end
+
   defp resolve_and_call(%__MODULE__{} = lua, name, args) when is_function(name) do
     {ref, lua} = encode!(lua, name)
     do_call_function(ref, args, lua)
@@ -1565,14 +1571,21 @@ defmodule Lua do
     keys = name |> List.wrap() |> to_lua_path()
     func = do_get_nested(lua.state, keys)
 
-    if is_tuple(func) do
-      do_call_function(func, args, lua)
-    else
-      # Report the *name that was looked up* — not the resolved `nil` — and
-      # reuse the VM's `attempt to call a <type> value (<namewhat> '<name>')`
-      # phrasing so the programmatic boundary matches an in-Lua call.
-      error = Executor.call_type_error(func, call_target_hint(name), lua.state)
-      {:error, error, lua.state}
+    cond do
+      is_tuple(func) ->
+        do_call_function(func, args, lua)
+
+      # Infinity and NaN are numbers held as atoms. They are also valid names,
+      # so they are read as numbers only when no such name is defined.
+      is_nil(func) and name in [:inf, :neg_inf, :nan] ->
+        do_call_function(name, args, lua)
+
+      true ->
+        # Report the *name that was looked up* — not the resolved `nil` — and
+        # reuse the VM's `attempt to call a <type> value (<namewhat> '<name>')`
+        # phrasing so the programmatic boundary matches an in-Lua call.
+        error = Executor.call_type_error(func, call_target_hint(name), lua.state)
+        {:error, error, lua.state}
     end
   rescue
     # A table on the way to the name was freed by a collection.
@@ -1595,7 +1608,7 @@ defmodule Lua do
   defp do_call_function({:lua_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
   defp do_call_function({:compiled_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
 
-  # A resolved tuple that isn't one of the callable shapes above — e.g. a
+  # A value that isn't one of the callable shapes above, e.g. a number or a
   # table or userdata reference. No name is available at this layer, so the
   # error is reported by type without a name hint.
   #
