@@ -290,9 +290,9 @@ before you encode the result elsewhere.
 A `%Lua{}` is meant to stay in the process that owns it. Sending it in a
 message, storing it in ETS or passing it to `Task.async/1` (in a variable the
 function captures) copies all of it. Such a copy loses the sharing inside the
-term, so it can be many times larger than the state: in one measurement, a state of 2.9 MB
-holding one large function in many places became 1,076 MB. None of the limits
-of `new/1` bounds this. Do not keep a state in `:persistent_term` either:
+term, so it can be many times larger than the state: in one measurement, a state
+of 2.9 MB holding one large function in many places became 1,076 MB. None of the
+limits of `new/1` bounds this. Do not keep a state in `:persistent_term` either:
 replacing or erasing an entry there makes the runtime scan every process.
 
 Instead, keep the state in one process, such as a `GenServer`, and send that
