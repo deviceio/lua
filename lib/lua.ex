@@ -2475,11 +2475,17 @@ defmodule Lua do
     wrapped =
       {:native_func,
        fn args, state when args !== mark and args !== size ->
-         return = List.wrap(func.(args))
+         try do
+           return = List.wrap(func.(args))
 
-         if Util.list_encoded?(return),
-           do: {return, state},
-           else: encode_returns(return, state, FunctionSize.hint(func, size), function_name, scope)
+           if Util.list_encoded?(return),
+             do: {return, state},
+             else: encode_returns(return, state, FunctionSize.hint(func, size), function_name, scope)
+         rescue
+           # This function was handed no state, so no reference it raises can
+           # be shown to be this one's.
+           e -> reraise ProtectedCall.disown(e), __STACKTRACE__
+         end
        end}
 
     {wrapped, state}
