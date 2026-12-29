@@ -18,6 +18,7 @@ defmodule Lua.VM.TableConstructorLimitsTest do
   for {engine, wrap} <- @engines do
     describe "#{engine}" do
       @wrap wrap
+      @base_budget if engine == :dispatcher, do: 2, else: 1
 
       test "a deadline that runs out stops a long constructor" do
         # The time is up only once the script is inside the function that holds
@@ -50,6 +51,31 @@ defmodule Lua.VM.TableConstructorLimitsTest do
         code = script(@wrap, "local n = 0 for i = 1, 20 do local t = {#{list(49)}} n = n + #t end return n")
 
         assert {[980], _lua} = Lua.eval!(Lua.new(max_instructions: 30), code)
+      end
+
+      test "values returned by a trailing call are charged" do
+        code = script(@wrap, "local t = {table.unpack({}, 1, 100000)} return 1")
+
+        assert_raise RuntimeException, ~r/instruction budget exceeded/, fn ->
+          Lua.eval!(Lua.new(max_instructions: 12_000), code)
+        end
+
+        assert {[1], _lua} = Lua.eval!(Lua.new(max_instructions: 12_502), code)
+      end
+
+      test "only a group of 50 or more values is charged" do
+        # The dispatcher case spends one more instruction, on the call to `f`.
+        base = @base_budget
+
+        # 49 values left over after a full group cost nothing; 50 cost 3 more.
+        for {count, budget} <- [{49, base}, {50, base + 3}, {99, base + 3}, {100, base + 6}] do
+          fixed = script(@wrap, "local t = {#{list(count)}} return #t")
+          assert_smallest_budget(fixed, budget, count)
+
+          # The same values, the last of them from a call, which costs one itself.
+          call = "local function one() return 1 end local t = {#{list(count - 1)} one()} return #t"
+          assert_smallest_budget(script(@wrap, call), budget + 1, count)
+        end
       end
 
       test "values keep their positions across batches" do
@@ -91,6 +117,17 @@ defmodule Lua.VM.TableConstructorLimitsTest do
 
     %{prototype: record} = compile("local t = {#{Enum.map_join(1..5000, ",", &"k#{&1} = #{&1}")}}")
     assert record.max_registers < 10
+  end
+
+  defp assert_smallest_budget(code, budget, result) do
+    # A budget of 0 is not accepted, so a cost of 1 has nothing below it.
+    if budget > 1 do
+      assert_raise RuntimeException, ~r/instruction budget exceeded/, fn ->
+        Lua.eval!(Lua.new(max_instructions: budget - 1), code)
+      end
+    end
+
+    assert {[^result], _lua} = Lua.eval!(Lua.new(max_instructions: budget), code)
   end
 
   defp compile(code) do
