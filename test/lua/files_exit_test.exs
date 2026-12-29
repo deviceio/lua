@@ -280,6 +280,115 @@ defmodule Lua.FilesExitTest do
     assert TestStorage.read(storage, "/other") == "c"
   end
 
+  # The exit's Lua and the cleanup started from the same state, so the two gave
+  # the same ids to different objects.
+  test "an error that carries its own state takes no files from the trace of an earlier exit" do
+    {lua, _storage} = new()
+
+    lua =
+      lua
+      |> Lua.set!([:new_userdata], fn _args, state ->
+        {ref, state} = Lua.encode!(state, {:userdata, %{some: "value"}})
+        {[ref], state}
+      end)
+      |> Lua.set!([:safely], fn [f, cleanup], state ->
+        try do
+          Lua.call_function!(state, f, [])
+        catch
+          :exit, :gone ->
+            stacktrace = __STACKTRACE__
+
+            try do
+              Lua.call_function!(state, cleanup, [])
+            rescue
+              error -> reraise error, stacktrace
+            end
+        end
+      end)
+
+    script = ~S"""
+    pcall(safely,
+      function() io.open("/a", "w"); io.open("/b", "w"); stop_exit() end,
+      function()
+        kept = {}
+        for i = 1, 12 do kept[i] = new_userdata() end
+        opened = io.open("/c", "w")
+        error("cleanup failed")
+      end)
+
+    local types = {}
+    for i = 1, 12 do
+      if io.type(kept[i]) then types[#types + 1] = i end
+    end
+
+    return #types, io.type(opened)
+    """
+
+    assert {[0, "file"], _} = Lua.eval!(lua, script)
+  end
+
+  test "a default file closed before a caught exit reads as closed" do
+    {lua, _storage} = new()
+
+    lua =
+      Lua.set!(lua, [:safely], fn [f], state ->
+        try do
+          Lua.call_function!(state, f, [])
+        catch
+          :exit, :gone -> reraise RuntimeError, [message: "stopped"], __STACKTRACE__
+        end
+      end)
+
+    for {current, name} <- [{"io.output", "/out"}, {"io.input", "/f"}] do
+      script = """
+      pcall(safely, function() #{current}("#{name}"); #{current}():close(); stop_exit() end)
+      return io.type(#{current}()), #{current}()
+      """
+
+      assert {["closed file", file], after_script} = Lua.eval!(lua, script, decode: false)
+      assert {["closed file"], _} = Lua.call_function!(after_script, [:io, :type], [file])
+    end
+
+    script = ~S"""
+    pcall(safely, function() io.output("/out"); io.output():close(); stop_exit() end)
+    return pcall(io.write, "x")
+    """
+
+    assert {[false, message], _} = Lua.eval!(lua, script)
+    assert message =~ "closed"
+  end
+
+  test "a trace kept from an earlier run brings no files into a later one" do
+    {lua, storage} = new()
+
+    lua =
+      lua
+      |> Lua.set!([:keep], fn [f], state ->
+        try do
+          Lua.call_function!(state, f, [])
+        catch
+          :exit, :gone -> send(self(), {:trace, __STACKTRACE__})
+        end
+
+        {[], state}
+      end)
+      |> Lua.set!([:raise_again], fn _args ->
+        receive do
+          {:trace, stacktrace} -> :erlang.raise(:exit, :again, stacktrace)
+        end
+      end)
+
+    {_, later} =
+      Lua.eval!(lua, ~S"""
+      keep(function() io.open("/stale", "w"):write("x"); stop_exit() end)
+      kept = {}
+      for i = 1, 20 do kept[i] = {} end
+      """)
+
+    assert outcome(fn -> Lua.eval!(later, "raise_again()") end) == {:exit, :again}
+    assert TestStorage.read(storage, "/stale") == ""
+  end
+
   test "a script a host function runs on the same state" do
     for call <- [&Lua.call_function!/3, &Lua.call_function/3] do
       for line <- ["stop_exit()", "stop_throw()", ~S[error("boom")]] do

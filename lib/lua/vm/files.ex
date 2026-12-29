@@ -974,7 +974,7 @@ defmodule Lua.VM.Files do
       {nil, _} ->
         newer = %{
           files: files,
-          userdata: Map.take(state.userdata, Map.keys(files.handles)),
+          userdata: Map.take(state.userdata, referred(files)),
           next_id: state.next_id,
           mark: state.cold.callback_mark
         }
@@ -989,17 +989,28 @@ defmodule Lua.VM.Files do
 
   def carry(kind, reason, stacktrace, _state), do: :erlang.raise(kind, reason, stacktrace)
 
+  # The ids of the userdata the files refer to: the open ones, and the default
+  # input and output, which stay the default once closed.
+  defp referred(%{handles: handles, input: {:udref, input}, output: {:udref, output}}),
+    do: [input, output | Map.keys(handles)]
+
   @doc false
-  # `state` with what `carry/4` put in a stack trace. The ids go along, so that
-  # no new value takes the id of an open file.
+  # `state` with what `carry/4` put in a stack trace. `state` must be one the
+  # stopped Lua started from. Ids are handed out in order, so two runs from one
+  # state give the same ids to different objects, and what one of them made
+  # would replace what the other did. A state that cannot be such a start, for
+  # having handed out more ids or holding something else at one of these, is
+  # returned as it was. That catches most misuse and not all of it: callers must
+  # still pick the right state.
   def adopt(%{cold: cold} = state, %{files: files, userdata: userdata, next_id: next_id}) do
-    %{
+    if next_id >= state.next_id and Enum.all?(userdata, &fits?(&1, state.userdata)) do
+      %{state | userdata: Map.merge(state.userdata, userdata), next_id: next_id, cold: %{cold | files: files}}
+    else
       state
-      | userdata: Map.merge(state.userdata, userdata),
-        next_id: max(state.next_id, next_id),
-        cold: %{cold | files: files}
-    }
+    end
   end
+
+  defp fits?({id, value}, held), do: Map.get(held, id, value) == value
 
   @doc false
   # For leaving a function that was handed a state marked `mark`: what it ran
