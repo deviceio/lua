@@ -2506,15 +2506,22 @@ defmodule Lua do
   scripts have written to it.
 
       iex> lua = Lua.new(sandbox: Lua.Sandbox.files(%{}))
-      iex> {_, lua} = Lua.eval!(lua, ~S[io.open("/report.txt", "w"):write("done"):close()])
-      iex> Lua.Files.contents(Lua.files(lua))
-      %{"/report.txt" => "done"}
+      iex> {_, lua} = Lua.eval!(lua, ~S[io.open("/out/report.txt", "w"):write("done"):close()])
+      iex> {:ok, names, fs} = VFS.readdir(Lua.files(lua), "/out")
+      iex> Enum.to_list(names)
+      ["report.txt"]
+      iex> {:ok, report, _fs} = VFS.read_file(fs, "/out/report.txt")
+      iex> report
+      "done"
 
-  It is a value: keep it, compare it with `Lua.Files.diff/2`, or give it to the
-  next state. Raises `ArgumentError` when the state has no file system, and
-  `Lua.RuntimeException` when something a script wrote cannot be saved.
+  It is the file system you gave, updated, and a map given comes back as a
+  [`VFS`](https://hexdocs.pm/vfs). Read and write it with `VFS.read_file/2`,
+  `VFS.write_file/3` and the rest, or give it to the next state. To see what a
+  script did, list the directories and read the files you care about. Raises
+  `ArgumentError` when the state has no file system, and `Lua.RuntimeException`
+  when something a script wrote cannot be saved.
   """
-  @spec files(t()) :: Lua.Files.t()
+  @spec files(t()) :: VFS.Mountable.t()
   def files(%__MODULE__{state: state}) do
     has_files!(state)
 
@@ -2547,8 +2554,9 @@ defmodule Lua do
   @doc """
   Gives a state another file system, or the files of a map of paths to contents.
 
-      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(%{}))
-      iex> lua = Lua.put_files(lua, %{"/in.txt" => "42"})
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(VFS.Memory.new()))
+      iex> {:ok, fs} = VFS.write_file(Lua.files(lua), "/in.txt", "42")
+      iex> lua = Lua.put_files(lua, fs)
       iex> {[answer], _lua} = Lua.eval!(lua, ~S[return io.open("/in.txt"):read("n")])
       iex> answer
       42
@@ -2556,11 +2564,11 @@ defmodule Lua do
   Files a script had open are closed, what was not saved in them is dropped, and
   the limits on what scripts write count from zero again.
   """
-  @spec put_files(t(), Lua.Files.t() | %{optional(String.t()) => binary()}) :: t()
+  @spec put_files(t(), VFS.Mountable.t() | %{optional(String.t()) => binary()}) :: t()
   def put_files(%__MODULE__{state: state} = lua, fs) do
     has_files!(state)
 
-    %{lua | state: Files.replace(state, Lua.Files.file_system!(fs))}
+    %{lua | state: Files.replace(state, Lua.Files.Backend.from_host!(fs))}
   end
 
   defp has_files!(%State{cold: %{files: nil}}) do

@@ -20,6 +20,26 @@ defmodule Lua.TestFiles do
   @secret "connection to db.internal.example lost"
   def secret, do: @secret
 
+  @doc "Every file of a file system and what is in it, by path."
+  def contents(fs), do: walk(fs, "/", %{})
+
+  defp walk(fs, path, files) do
+    {:ok, names, fs} = VFS.readdir(fs, path)
+
+    Enum.reduce(names, files, fn name, files ->
+      child = VFS.Path.join(path, name)
+
+      case VFS.stat(fs, child) do
+        {:ok, %{type: :directory}, fs} ->
+          walk(fs, child, files)
+
+        {:ok, %{type: :regular}, fs} ->
+          {:ok, data, _fs} = VFS.read_file(fs, child)
+          Map.put(files, child, data)
+      end
+    end)
+  end
+
   @doc false
   def fail(:raising), do: raise(@secret)
   def fail(:throwing), do: throw({:oops, @secret})

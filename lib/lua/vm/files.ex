@@ -674,6 +674,8 @@ defmodule Lua.VM.Files do
     end
   end
 
+  # VFS WORKAROUND: `vfs` 0.1.0 has no rename, so the file is copied and the
+  # source removed. See https://github.com/elixir-ai-tools/vfs/issues/4.
   defp move_file(state, from, to, size) do
     with {:ok, state} <- within(state, changeable(state, from, "w")),
          {:ok, state} <- within(state, changeable(state, to, "w")),
@@ -950,6 +952,10 @@ defmodule Lua.VM.Files do
   end
 
   # What is past the place written to stays, when another file put it there.
+  #
+  # VFS WORKAROUND: `vfs` 0.1.0 has no append and no write at an offset, so the
+  # file is read whole and written whole. See
+  # https://github.com/elixir-ai-tools/vfs/issues/4.
   defp save_handle(state, id, %{type: :write, path: path, out: out} = handle) do
     result =
       with {:ok, current, state} <- size_of(state, path),

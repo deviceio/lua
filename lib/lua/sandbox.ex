@@ -296,11 +296,15 @@ defmodule Lua.Sandbox do
   @doc """
   Gives scripts a file system, and Lua's `io` to work on it.
 
-  The file system is one you build: `Lua.Files.memory/1` for files that live in
-  the Lua state, or `Lua.Files.mounts/1` for several file systems at different
-  directories. A plain map of paths to contents is shorthand for
-  `Lua.Files.memory/1`. Nothing reaches the disk of
-  the host unless the file system you give does.
+  The file system is a map of absolute paths to contents, for files that live in
+  the Lua state, or a [`vfs`](https://hexdocs.pm/vfs) value that you build:
+  `VFS.Memory.new/1`, `VFS.mount/3` for several file systems at different
+  directories, or any struct of your own that implements `VFS.Mountable`. An
+  application that calls `VFS` itself has to list `{:vfs, "~> 0.1.0"}` in its own
+  dependencies: Mix does not warn when it is missing, and `vfs` is before 1.0, so
+  a new minor version may change it. The same value can be given to anything else built on `vfs`,
+  such as a shell. Nothing reaches the disk of the host unless the file system
+  you give does.
 
       iex> alias Lua.Sandbox
       iex> lua = Lua.new(sandbox: Sandbox.files(%{"/in/name.txt" => "world"}))
@@ -311,7 +315,8 @@ defmodule Lua.Sandbox do
       ...> \""")
       iex> greeting
       "hello world"
-      iex> Lua.Files.contents(Lua.files(lua))["/out/greeting.txt"]
+      iex> {:ok, written, _fs} = VFS.read_file(Lua.files(lua), "/out/greeting.txt")
+      iex> written
       "hello world"
 
   It allows every `io` function but `io.popen`, and `os.remove`, `os.rename`
@@ -376,8 +381,35 @@ defmodule Lua.Sandbox do
 
   A directory on disk has to be asked for by name, with a file system that reads
   it, so a string is refused here.
+
+  ## Open files
+
+  A handle belongs to the script. One returned to the host says only that it is
+  a file, and reads as closed when given back. Return what was read instead.
+
+  ## A file system that fails
+
+  A file system of your own that raises, throws or exits while a script uses it
+  gives the script an input or output error. A write that cannot be saved makes
+  the evaluation return an error, and the state is kept. Neither names what went
+  wrong inside: see `Lua.file_error/1`.
+
+  ## What file work costs
+
+  Under `:max_instructions`, a script pays before the work is done:
+
+    * a small amount for every use of a file, also one that is refused
+    * for each byte of a path it names, of what it reads and writes, and of
+      what is looked through for the end of a line
+    * to save a file, its whole size, as it is written whole
+    * for the number of files a `VFS.Memory` holds, when it writes one, or names
+      a path that is not there or is a directory. Finding that out looks at all
+      of them. Opening and reading a file that is there does not.
+
+  The files the host supplies do not count toward the limits above, which hold
+  what scripts add. They do make each call of a script cost more.
   """
-  @spec files(term()) :: t()
+  @spec files(VFS.Mountable.t() | %{optional(String.t()) => binary()}) :: t()
   def files(fs), do: files(default(), fs, [])
 
   @doc "`files/1` on a sandbox, or with limits."
@@ -389,7 +421,7 @@ defmodule Lua.Sandbox do
   @doc "`files/1` on a sandbox, with limits."
   @spec files(t(), term(), keyword()) :: t()
   def files(sandbox, fs, opts) do
-    fs = Lua.Files.file_system!(fs)
+    fs = Lua.Files.Backend.from_host!(fs)
     limits = Lua.VM.Files.limits!(opts)
     sandbox = sandbox!(sandbox)
     functions = Enum.reduce(@file_functions, sandbox.functions, &Map.replace!(&2, &1, :allow))

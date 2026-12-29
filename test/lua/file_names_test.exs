@@ -1,7 +1,6 @@
 defmodule Lua.FileNamesTest do
   use ExUnit.Case, async: true
 
-  alias Lua.Files
   alias Lua.Sandbox
   alias Lua.TestFiles
 
@@ -9,9 +8,11 @@ defmodule Lua.FileNamesTest do
     Lua.new([sandbox: Sandbox.files(files, opts)] ++ lua_opts)
   end
 
+  defp mounts(table), do: Enum.reduce(table, VFS.new(), fn {at, fs}, vfs -> VFS.mount(vfs, at, fs) end)
+
   defp run(lua, script), do: Lua.eval!(lua, script)
   defp results(files, script), do: files |> new() |> run(script) |> elem(0)
-  defp contents(lua), do: lua |> Lua.files() |> Files.contents()
+  defp contents(lua), do: lua |> Lua.files() |> TestFiles.contents()
 
   describe "os.remove" do
     test "removes a file, and an empty directory" do
@@ -126,7 +127,7 @@ defmodule Lua.FileNamesTest do
 
     test "leaves both files when the new one cannot be written" do
       for kind <- [:refusing, :read_only] do
-        files = %TestFiles{kind: kind, files: Files.memory(%{"/a" => "1", "/b" => "2"})}
+        files = %TestFiles{kind: kind, files: VFS.Memory.new(%{"/a" => "1", "/b" => "2"})}
         {[nil, _message, _number], lua} = run(new(files), ~S[return os.rename("a", "b")])
 
         assert contents(lua) == %{"/a" => "1", "/b" => "2"}
@@ -232,7 +233,7 @@ defmodule Lua.FileNamesTest do
 
     test "rename keeps the source when not all of it can be read" do
       for kind <- [:short_read, :zero_size, :nil_size] do
-        lua = new(%TestFiles{kind: kind, files: Files.memory(%{"/a" => "important data"})})
+        lua = new(%TestFiles{kind: kind, files: VFS.Memory.new(%{"/a" => "important data"})})
 
         assert {[nil, message, 5], lua} = Lua.eval!(lua, ~S|return os.rename("a", "b")|)
         assert message =~ "Input/output error"
@@ -330,7 +331,7 @@ defmodule Lua.FileNamesTest do
     end
 
     test "a file system that wants its directories made gets them, within the limit" do
-      files = %TestFiles{kind: :strict, files: Files.memory()}
+      files = %TestFiles{kind: :strict, files: VFS.Memory.new()}
 
       {[true], lua} = run(new(files, max_files: 3), ~S[return io.open("a/b/f", "w"):write("x"):close()])
       assert contents(lua) == %{"/a/b/f" => "x"}
@@ -365,7 +366,7 @@ defmodule Lua.FileNamesTest do
     end
 
     test "read-only files are not changed" do
-      files = %TestFiles{kind: :read_only, files: Files.memory(%{"/d/a" => "1"})}
+      files = %TestFiles{kind: :read_only, files: VFS.Memory.new(%{"/d/a" => "1"})}
 
       for script <- [
             ~S[return os.remove("d/a")],
@@ -387,7 +388,7 @@ defmodule Lua.FileNamesTest do
             {:stat, ~S[return lfs.attributes("a")]},
             {:readdir, ~S[return pcall(lfs.dir, "/")]}
           ] do
-        files = %TestFiles{kind: kind, files: Files.memory(%{"/a" => "1"}), on: [on]}
+        files = %TestFiles{kind: kind, files: VFS.Memory.new(%{"/a" => "1"}), on: [on]}
         {results, _lua} = run(new(files), script)
 
         assert [first | _] = results
@@ -399,7 +400,7 @@ defmodule Lua.FileNamesTest do
 
   describe "when a file system does less than it should" do
     test "a rename that leaves both files cannot go on past the limits" do
-      files = %TestFiles{kind: :raising, files: Files.memory(%{"/a" => "four"}), on: [:rm]}
+      files = %TestFiles{kind: :raising, files: VFS.Memory.new(%{"/a" => "four"}), on: [:rm]}
       lua = new(files, max_files: 1, max_total_bytes: 4)
 
       {[count], lua} =
@@ -419,7 +420,7 @@ defmodule Lua.FileNamesTest do
     end
 
     test "a check of what can be written that fails is a failure like any other" do
-      files = %TestFiles{kind: :raising, files: Files.memory(%{"/a" => "1", "/d/x" => ""}), on: [:capabilities]}
+      files = %TestFiles{kind: :raising, files: VFS.Memory.new(%{"/a" => "1", "/d/x" => ""}), on: [:capabilities]}
 
       for script <- [
             ~S[return os.remove("a")],
@@ -437,7 +438,7 @@ defmodule Lua.FileNamesTest do
     end
 
     test "a listing takes no more names than the budget pays for" do
-      files = %TestFiles{kind: :endless, files: Files.memory()}
+      files = %TestFiles{kind: :endless, files: VFS.Memory.new()}
 
       {[false, message], _lua} = run(new(files, [], max_instructions: 1_000), ~S[return pcall(lfs.dir, "/")])
       assert message =~ "instruction budget"
@@ -476,7 +477,7 @@ defmodule Lua.FileNamesTest do
     end
 
     test "where a file system is mounted cannot be removed" do
-      mounts = Files.mounts(%{"/" => Files.memory(), "/data" => Files.memory()})
+      mounts = mounts(%{"/" => VFS.Memory.new(), "/data" => VFS.Memory.new()})
 
       for script <- [~S[return os.remove("/data")], ~S[return lfs.rmdir("/data")]] do
         {[nil, message, 13], lua} = run(new(mounts), script)

@@ -20,7 +20,6 @@ defmodule Lua.MixProject do
     Lua.Decoder,
     Lua.Encoder,
     Lua.Sandbox,
-    Lua.Files,
     BackendError,
     Lua.Table,
     Lua.Chunk,
@@ -93,7 +92,6 @@ defmodule Lua.MixProject do
             Lua.Encoder,
             Lua.Decoder,
             Lua.Sandbox,
-            Lua.Files,
             BackendError,
             Lua.Table,
             Lua.Chunk
