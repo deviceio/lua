@@ -486,7 +486,7 @@ defmodule Lua.NestedErrorValueTest do
           try do
             Lua.eval!(other, "g()")
           rescue
-            e -> reraise e.original, __STACKTRACE__
+            e in Lua.RuntimeException -> reraise e.original, __STACKTRACE__
           end
         end
 
