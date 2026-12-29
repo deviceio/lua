@@ -14,6 +14,22 @@ defmodule Website.SharedSourceTest do
     assert SharedSource.decode(link(String.duplicate("a", 20_001))) == :error
   end
 
+  test "a source that does not compress at all still fits in a link" do
+    :rand.seed(:exsss, 1)
+    source = for _ <- 1..20_000, into: "", do: <<Enum.random(0..127)>>
+
+    assert SharedSource.decode(link(source)) == {:ok, source}
+  end
+
+  test "a value over the size a link may be is refused before it is read" do
+    # Empty gzip members unpack to nothing, so only the encoded length refuses
+    # this one.
+    padded = Base.url_encode64(String.duplicate(:zlib.gzip(""), 2_000), padding: false)
+
+    assert byte_size(padded) > SharedSource.max_encoded_bytes()
+    assert SharedSource.decode(padded) == :error
+  end
+
   test "a small link that unpacks into a huge one is refused without unpacking it" do
     bomb = link(:binary.copy(<<0>>, 50_000_000))
     :erlang.garbage_collect()
