@@ -163,4 +163,16 @@ defmodule Lua.FragmentPropertyTest do
     assert reason =~ "is not a Lua name"
     assert_raise Error, fn -> Lua.eval!(lua(), ~LUA[return #{bad}]) end
   end
+
+  test "eval/3 takes fragments and programs, and returns what stops them" do
+    script = ~LUA[return #{"a"}]
+
+    assert {:ok, ["a"], _} = Lua.eval(Lua.new(), script)
+    assert {:ok, ["a"], _} = Lua.eval(Lua.new(), Fragment.compile!(script))
+
+    value = "boom"
+    assert {:error, %Lua.RuntimeException{}, _} = Lua.eval(Lua.new(), ~LUA[error(#{value})])
+
+    assert {:error, %Lua.CompilerException{}, _} = Lua.eval(Lua.new(), Fragment.var("x"))
+  end
 end

@@ -1241,8 +1241,8 @@ defmodule Lua do
 
       iex> {:ok, [42], _lua} = Lua.eval(Lua.new(), "return 42")
 
-  It takes the same scripts, chunks and options as `eval!/3`, and `values` are
-  the values `eval!/3` would return.
+  It takes the same scripts and options as `eval!/3`, and `values` are the
+  values `eval!/3` would return.
 
   ## Errors
 
@@ -1273,9 +1273,11 @@ defmodule Lua do
 
   An option that `eval!/3` does not accept raises an `ArgumentError`.
   """
-  @spec eval(t(), String.t() | Lua.Chunk.t(), keyword()) ::
+  @spec eval(t(), script(), keyword()) ::
           {:ok, [term()], t()} | {:error, Lua.RuntimeException.t() | Lua.CompilerException.t(), t()}
-  def eval(%__MODULE__{} = lua, script, opts \\ []) when is_binary(script) or is_struct(script, Lua.Chunk) do
+  def eval(%__MODULE__{} = lua, script, opts \\ [])
+      when is_binary(script) or is_struct(script, Lua.Chunk) or is_struct(script, Lua.Fragment) or
+             is_struct(script, Lua.Program) do
     # Outside the rescues below: a bad option is the caller's mistake, not the script's.
     opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"))
 
@@ -1316,6 +1318,13 @@ defmodule Lua do
 
   defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
   defp eval_prototype(_state, %Lua.Chunk{} = chunk, _source), do: current_prototype(chunk)
+  defp eval_prototype(state, %Lua.Program{chunk: chunk}, source), do: eval_prototype(state, chunk, source)
+
+  defp eval_prototype(state, %Lua.Fragment{} = fragment, source) do
+    eval_prototype(state, Lua.Fragment.to_chunk(fragment, source), source)
+  rescue
+    error in [Lua.Fragment.Error] -> reraise Lua.CompilerException, Exception.message(error), __STACKTRACE__
+  end
 
   defp compile_source!(%State{} = state, script, source) do
     with {:error, msg} <- Limits.check_source_size(byte_size(script), state.cold.max_source_bytes) do
