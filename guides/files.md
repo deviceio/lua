@@ -5,8 +5,7 @@ let them, with Lua's own `io`, `os` and `lfs` functions, over files that are
 not on your disk. You choose what they see and you read what they wrote.
 
 ```elixir
-files = Lua.Files.memory(%{"/in/prices.csv" => "apple,3\npear,5\n"})
-lua = Lua.new(sandbox: Lua.Sandbox.files(files))
+lua = Lua.new(sandbox: Lua.Sandbox.files(%{"/in/prices.csv" => "apple,3\npear,5\n"}))
 
 {_, lua} =
   Lua.eval!(lua, ~S"""
@@ -19,12 +18,32 @@ lua = Lua.new(sandbox: Lua.Sandbox.files(files))
   out:close()
   """)
 
-{:ok, "8\n"} = Lua.Files.read(Lua.files(lua), "/out/total.txt")
+{:ok, "8\n", _fs} = VFS.read_file(Lua.files(lua), "/out/total.txt")
 ```
 
-A map of paths to contents is shorthand, so `Lua.Sandbox.files(%{})` gives a
-script an empty file system. A path given as a string is refused: no directory
-of your machine is opened by its name.
+A path given as a string is refused: no directory of your machine is opened by
+its name.
+
+## A file system is a `VFS` value
+
+The files are a value of the [`vfs`](https://hexdocs.pm/vfs) package, and you
+read and write them with its functions. A map of paths to contents is shorthand
+for a mount table with one file system in memory. Anything that implements
+`VFS.Mountable` works too, such as what `VFS.Memory.new/1` returns.
+
+If your application calls `VFS` itself, list `{:vfs, "~> 0.1.0"}` in your own
+dependencies. Mix does not warn when it is missing. `vfs` has not reached 1.0,
+so a new minor version may change it.
+
+```elixir
+files =
+  VFS.new()
+  |> VFS.mount("/", VFS.Memory.new())
+  |> VFS.mount("/reference", VFS.Memory.new(%{"/units.txt" => "m,cm,mm"}))
+
+lua = Lua.new(sandbox: Lua.Sandbox.files(files))
+{["m,cm,mm"], _lua} = Lua.eval!(lua, ~S[return io.open("/reference/units.txt"):read("a")])
+```
 
 ## The files are part of the state
 
@@ -38,36 +57,32 @@ of a failed call, with its files.
 
 ## Reading what a script did
 
-| | |
-| --- | --- |
-| `Lua.files(lua)` | the file system, with everything written to it |
-| `Lua.Files.read(fs, path)` | `{:ok, content}` or `{:error, :enoent}` |
-| `Lua.Files.contents(fs)` | every file, as a map |
-| `Lua.Files.diff(before, later)` | what was added, changed and removed |
-| `Lua.put_files(lua, fs)` | gives a state other files |
+`Lua.files/1` returns the file system with everything written to it. Read the
+files you care about with `VFS.read_file/2`, and list a directory with
+`VFS.readdir/2`. To give a state other files, or one more file from your side,
+use `Lua.put_files/2`.
 
 ```elixir
 lua = Lua.new(sandbox: Lua.Sandbox.files(%{"/notes.txt" => "buy milk\n"}))
-before = Lua.files(lua)
-
 {_, lua} = Lua.eval!(lua, ~S[io.open("/notes.txt", "a"):write("call Ada\n"):close()])
 
-%{added: %{}, changed: %{"/notes.txt" => "buy milk\ncall Ada\n"}, removed: []} =
-  Lua.Files.diff(before, Lua.files(lua))
+{:ok, "buy milk\ncall Ada\n", fs} = VFS.read_file(Lua.files(lua), "/notes.txt")
+{:ok, names, fs} = VFS.readdir(fs, "/")
+["notes.txt"] = Enum.to_list(names)
+
+{:ok, fs} = VFS.write_file(fs, "/answer.txt", "42")
+lua = Lua.put_files(lua, fs)
+{[42], _lua} = Lua.eval!(lua, ~S[return io.open("/answer.txt"):read("n")])
 ```
 
-## Mounting several file systems
+## Sharing files with a shell
 
-```elixir
-files =
-  Lua.Files.mounts(%{
-    "/" => Lua.Files.memory(),
-    "/reference" => Lua.Files.memory(%{"/units.txt" => "m,cm,mm"})
-  })
-
-lua = Lua.new(sandbox: Lua.Sandbox.files(files))
-{["m,cm,mm"], _lua} = Lua.eval!(lua, ~S[return io.open("/reference/units.txt"):read("a")])
-```
+Because the files are a `VFS` value, another tool that works on one can be given
+the same files. A shell that keeps its file system as a `VFS` value can write
+some, hand them to a script, and read what the script wrote: pass the shell's
+file system to `Lua.Sandbox.files/3`, and give the shell `Lua.files/1` when the
+script is done. The two do not share changes by themselves, so hand the value
+over each time.
 
 ## What scripts can call
 
@@ -77,13 +92,14 @@ lua = Lua.new(sandbox: Lua.Sandbox.files(files))
 in Lua 5.3 and LuaFileSystem, with these differences:
 
 - The current directory is always `/`, and `..` stops there.
-- Writing a file makes the directories above it.
+- Writing a file makes the directories above it, and they stay when the file
+  goes.
 - `os.rename` moves files, not directories.
 - There are no permissions, links or locks.
 - `require`, `loadfile` and `dofile` do not read these files.
 
-Block or remove what you do not want. Five functions open a file by its path,
-so to stop scripts from opening files, block all five:
+Block or remove what you do not want. To stop scripts opening files, block
+every function that takes a path to open:
 
 ```elixir
 files = %{"/a.txt" => "a"}
@@ -92,6 +108,11 @@ sandbox =
   Lua.Sandbox.files(files)
   |> Lua.Sandbox.block(~w(io.open io.lines io.input io.output io.tmpfile))
 ```
+
+With `os.remove` blocked, `os.rename` and `io.open(path, "w")` can still empty
+or replace a file. To stop scripts changing files, block all of `os.remove`,
+`os.rename`, `os.tmpname`, `lfs.mkdir`, `lfs.rmdir`, `io.open`, `io.output` and
+`io.tmpfile`, which leaves reading through `io.lines` and `io.input`.
 
 ## Closing files
 
@@ -139,17 +160,15 @@ The files you put in do not count. They do make a script's calls cost more.
 With `:max_instructions`, file work is paid for from the same budget as other
 work, before it is done: the bytes named, read and written, the whole size of a
 file that is saved, and the number of files that have to be looked through. See
-`Lua.Files`.
+the documentation of `Lua.Sandbox`.
 
 ## Writing your own file system
 
-This section follows the [`vfs`](https://hex.pm/packages/vfs) package, which
-has not reached 1.0, so it may change with its releases.
+This section follows `vfs`, so it may change with its releases.
 
 To keep files somewhere else, such as a database, implement the
 `VFS.Mountable` protocol for a struct of yours and give that struct to
-`Lua.Sandbox.files/3`, or mount it with `Lua.Files.mounts/1`. Add `vfs` to
-your own dependencies when you do.
+`Lua.Sandbox.files/3`, or mount it with `VFS.mount/3`.
 
 - Your code runs in the process that runs the script, while it waits, and the
   instruction budget cannot stop it. Give your own calls timeouts.
@@ -160,3 +179,5 @@ your own dependencies when you do.
 - If your code raises, throws or exits, the script gets an input or output
   error and `Lua.file_error/1` gives you the original. A write that cannot be
   saved makes the evaluation return an error.
+- Report the true size of a file. One whose bytes do not add up to its size is
+  never written back.
