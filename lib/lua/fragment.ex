@@ -298,7 +298,7 @@ defmodule Lua.Fragment do
   # A tree built by hand can hold anything where a name goes, and names are
   # printed as they are.
   defp check_tree(block) do
-    Fill.deep(block, fn node ->
+    Fill.each(block, fn node ->
       Enum.each(names(node), fn name ->
         if !(name == :vararg or (is_binary(name) and Lexer.name?(name))) do
           throw({:invalid, %{at(node) | reason: "#{inspect(name)} is not a Lua name"}})
@@ -310,8 +310,6 @@ defmodule Lua.Fragment do
            %Statement.Return{} = return <- Enum.find(early, &match?(%Statement.Return{}, &1)) do
         throw({:invalid, %{at(return) | reason: "'return' must be the last statement of its block"}})
       end
-
-      node
     end)
 
     :ok
@@ -349,7 +347,18 @@ defmodule Lua.Fragment do
   end
 
   # Gives each `fresh/1` variable a name, in order of first appearance.
-  defp resolve(ast) do
+  # Most pieces have no fresh name, and finding that out is much cheaper than
+  # collecting every name.
+  defp resolve(ast), do: if(fresh?(ast), do: resolve_fresh(ast), else: ast)
+
+  defp fresh?({:fresh, _, _}), do: true
+  defp fresh?(%Meta{}), do: false
+  defp fresh?(%_{} = node), do: fresh?(Map.values(Map.from_struct(node)))
+  defp fresh?([head | tail]), do: fresh?(head) or fresh?(tail)
+  defp fresh?(tuple) when is_tuple(tuple), do: fresh?(Tuple.to_list(tuple))
+  defp fresh?(_), do: false
+
+  defp resolve_fresh(ast) do
     {used, fresh} = collect_names(ast)
 
     {chosen, _, _} =

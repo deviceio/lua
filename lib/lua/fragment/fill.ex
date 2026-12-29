@@ -29,6 +29,20 @@ defmodule Lua.Fragment.Fill do
   def deep(tuple, fun) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> deep(fun) |> List.to_tuple()
   def deep(other, _fun), do: other
 
+  # Calls `fun` on every node, for checks which change nothing.
+  def each(%_{} = node, fun) do
+    fun.(node)
+    node |> Map.from_struct() |> Map.delete(:meta) |> Map.values() |> each(fun)
+  end
+
+  def each([head | tail], fun) do
+    each(head, fun)
+    each(tail, fun)
+  end
+
+  def each(tuple, fun) when is_tuple(tuple), do: each(Tuple.to_list(tuple), fun)
+  def each(_other, _fun), do: :ok
+
   defp deep_field({:meta, _}, node, _fun), do: node
   defp deep_field({key, value}, node, fun), do: Map.put(node, key, deep(value, fun))
 
