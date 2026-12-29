@@ -196,7 +196,16 @@ defmodule Lua.VM.Stdlib do
   # Where everything a script prints goes: to the host's `:stdout` function
   # when it gave one, and else to its stdout.
   def write_output(%{cold: %{stdout: nil}}, data), do: write_stdout(data)
-  def write_output(%{cold: %{stdout: fun}}, data), do: fun.(data)
+
+  # The function was handed no state, so nothing it raises can name anything in
+  # this one. The script goes on from the state as it was when it wrote, with the
+  # output already charged.
+  def write_output(%{cold: %{stdout: fun}} = state, data) do
+    fun.(data)
+  rescue
+    exception ->
+      reraise Map.put(ProtectedCall.disown(exception), :__lua_state__, state), __STACKTRACE__
+  end
 
   # What reaches the host's stdout.
   #

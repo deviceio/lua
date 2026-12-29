@@ -55,6 +55,36 @@ defmodule Lua.StdoutTest do
     assert_raise Lua.RuntimeException, ~r/closed/, fn -> Lua.eval!(lua, ~S[print("a")]) end
   end
 
+  test "what the function raises brings no reference from another state" do
+    lua = Lua.new(stdout: fn _data -> Lua.eval!(Lua.new(), "error({})") end, sandbox: Sandbox.files(%{}))
+
+    for write <- [~S[print, "a"], ~S[io.write, "a"]] do
+      assert {[false, message], _lua} = Lua.eval!(lua, "local t = {} return pcall(#{write})")
+      assert is_binary(message)
+    end
+  end
+
+  test "work done before the function raises stays done, and charged" do
+    lua = Lua.new(stdout: fn _data -> raise "closed" end, sandbox: Sandbox.files(%{}))
+
+    code = ~S"""
+    local calls = 0
+    local value = setmetatable({}, {__tostring = function() calls = calls + 1 return "v" end})
+    pcall(print, value)
+    return calls
+    """
+
+    assert {[1], _lua} = Lua.eval!(lua, code)
+
+    bounded = Lua.new(stdout: fn _data -> raise "closed" end, max_instructions: 500, sandbox: Sandbox.files(%{}))
+
+    for write <- ["print", "io.write"] do
+      assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+        Lua.eval!(bounded, "local s = string.rep('x', 1600) for i = 1, 20 do pcall(#{write}, s) end")
+      end
+    end
+  end
+
   test "without one, print writes to stdout" do
     assert capture_io(fn -> Lua.eval!(Lua.new(stdout: nil), ~S[print("a")]) end) == "a\n"
   end
