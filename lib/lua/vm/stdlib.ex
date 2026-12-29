@@ -948,10 +948,13 @@ defmodule Lua.VM.Stdlib do
   defp search_files(modname, state) do
     patterns = String.split(state.cold.module_paths, ";", trim: true)
 
-    case find_module_file(modname, patterns) do
+    case find_module_file(modname, patterns, state.cold.max_source_bytes) do
       {:ok, file_path, content} ->
         {loader, state} = file_loader(modname, file_path, content, state)
         {[loader, file_path], state}
+
+      {:too_large, file_path, message} ->
+        raise_load_error(modname, file_path, message, state)
 
       {:error, tried} ->
         {[searcher_reason(Enum.map(tried, &["\n\tno file '", &1, "'"]), state)], state}
@@ -972,13 +975,9 @@ defmodule Lua.VM.Stdlib do
   end
 
   # Compiles a module file into the function that runs it, which receives the
-  # loader's arguments as `...`. A file that does not compile, or is over
-  # `max_source_bytes`, fails the search.
+  # loader's arguments as `...`. A file that does not compile fails the search.
   defp file_loader(modname, file_path, content, state) do
-    case Limits.check_source_size(byte_size(content), state.cold.max_source_bytes) do
-      :ok -> compile_module(modname, file_path, content, Limits.charge_compile!(state, content))
-      {:error, msg} -> raise_load_error(modname, file_path, msg, state)
-    end
+    compile_module(modname, file_path, content, Limits.charge_compile!(state, content))
   end
 
   # Takes the state already charged, so a module that does not compile keeps the
@@ -1042,15 +1041,17 @@ defmodule Lua.VM.Stdlib do
   end
 
   # Find a module file by searching the patterns. When there is none, returns
-  # the file names that were tried.
-  defp find_module_file(modname, patterns) do
+  # the file names that were tried. A file over `max_source_bytes` ends the
+  # search: a later match is not loaded in its place.
+  defp find_module_file(modname, patterns, max_bytes) do
     case module_file_name(modname) do
       {:ok, resolved} ->
         paths = Enum.map(patterns, &String.replace(&1, "?", resolved))
 
         Enum.find_value(paths, {:error, paths}, fn file_path ->
-          case File.read(file_path) do
+          case Limits.read_source(file_path, max_bytes) do
             {:ok, content} -> {:ok, file_path, content}
+            {:too_large, message} -> {:too_large, file_path, message}
             {:error, _} -> nil
           end
         end)

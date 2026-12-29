@@ -203,8 +203,9 @@ defmodule Lua do
   * `:max_source_bytes` - (default `:infinity`) refuses source longer than this many bytes,
     before it is lexed or compiled. It applies to `Lua.eval!/2` and `Lua.load_chunk!/2`,
     which raise `Lua.CompilerException`; to `load` inside a script, which returns
-    `nil, message`; and to `require`, which raises a Lua error. A `load` reader is stopped at
-    the first piece that passes the limit, before the pieces are joined. It does not apply to
+    `nil, message`; to `require`, which raises a Lua error; and to `Lua.load_file!/2`. A file is
+    not read past the limit, and a `load` reader is stopped at
+    the first piece that passes it, before the pieces are joined. It does not apply to
     `Lua.parse_chunk/1` or the `~LUA` sigil, which take no state, or to a chunk that is
     already compiled. Accepts a positive integer or `:infinity` for no limit.
 
@@ -2140,6 +2141,9 @@ defmodule Lua do
   scope are thrown away.
 
   Mimics the functionality of Lua's [dofile](https://www.lua.org/manual/5.3/manual.html#pdf-dofile)
+
+  A file longer than `:max_source_bytes` raises `Lua.CompilerException`, and no
+  more than one byte past the limit is read.
   """
   @spec load_file!(t(), String.t()) :: t()
   def load_file!(%__MODULE__{} = lua, path) when is_binary(path) do
@@ -2151,10 +2155,13 @@ defmodule Lua do
         path <> ".lua"
       end
 
-    case File.read(full_path) do
+    case Limits.read_source(full_path, lua.state.cold.max_source_bytes) do
       {:ok, content} ->
         {_results, lua} = eval!(lua, content)
         lua
+
+      {:too_large, message} ->
+        raise Lua.CompilerException, "#{message} in file #{inspect(full_path)}"
 
       {:error, :enoent} ->
         raise "Cannot load lua file, #{inspect(full_path)} does not exist"

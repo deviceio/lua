@@ -7,6 +7,7 @@ defmodule Lua.VM.SourceLimitTest do
 
   alias Lua.CompilerException
   alias Lua.RuntimeException
+  alias Lua.VM.Limits
 
   # Four instructions for each byte a running script compiles.
   @per_byte 4
@@ -102,6 +103,84 @@ defmodule Lua.VM.SourceLimitTest do
         assert run(unquote(entry), [max_source_bytes: :infinity], source(100_000), dir) == :ok
         assert run(unquote(entry), [], source(100_000), dir) == :ok
       end
+    end
+  end
+
+  describe "a file over the limit" do
+    @describetag :tmp_dir
+
+    # Far more than the memory the process below is allowed.
+    @huge 1024 * 1024 * 1024
+
+    # A file of `@huge` zero bytes that takes no room on disk.
+    defp write_sparse(path) do
+      {:ok, :ok} =
+        File.open(path, [:write, :raw], fn file ->
+          {:ok, _} = :file.position(file, @huge - 1)
+          :ok = IO.binwrite(file, <<0>>)
+        end)
+    end
+
+    # Runs `fun` in a process that is killed past 16 MiB, binaries included,
+    # which reading the whole file would take it far past.
+    defp in_small_process(fun) do
+      heap = %{size: div(16 * 1024 * 1024, 8), kill: true, error_logger: false, include_shared_binaries: true}
+
+      {_pid, ref} = :erlang.spawn_opt(fn -> exit({:done, fun.()}) end, [:monitor, {:max_heap_size, heap}])
+
+      receive do
+        {:DOWN, ^ref, :process, _pid, {:done, result}} -> result
+        {:DOWN, ^ref, :process, _pid, reason} -> reason
+      end
+    end
+
+    test "is refused by load_file! without being read", %{tmp_dir: dir} do
+      path = Path.join(dir, "file.lua")
+      write_sparse(path)
+
+      message = in_small_process(fn -> rescued(fn -> Lua.load_file!(new(max_source_bytes: @limit), path) end) end)
+
+      assert message =~ "#{@refusal} in file #{inspect(path)}"
+    end
+
+    test "is refused by require without being read", %{tmp_dir: dir} do
+      path = Path.join(dir, "mod.lua")
+      write_sparse(path)
+      lua = Lua.set_lua_paths(new(max_source_bytes: @limit), Path.join(dir, "?.lua"))
+
+      message = in_small_process(fn -> rescued(fn -> Lua.eval!(lua, "require('mod')") end) end)
+
+      assert message =~ "error loading module 'mod' from file '#{path}'"
+      assert message =~ @refusal
+    end
+
+    test "does not give way to a later module of the same name", %{tmp_dir: dir} do
+      File.mkdir_p!(Path.join(dir, "later"))
+      File.write!(Path.join(dir, "mod.lua"), source(@limit + 1))
+      File.write!(Path.join(dir, "later/mod.lua"), source(@limit))
+      lua = Lua.set_lua_paths(new(max_source_bytes: @limit), "#{dir}/?.lua;#{dir}/later/?.lua")
+
+      assert rescued(fn -> Lua.eval!(lua, "require('mod')") end) =~ @refusal
+    end
+
+    # A device reports a size of zero and never ends, as a file that grows
+    # after its size is read would.
+    test "is read no further than the limit when its size does not say so" do
+      assert in_small_process(fn -> Limits.read_source("/dev/zero", 100_000) end) ==
+               {:too_large, "source exceeds max_source_bytes (100000 bytes)"}
+    end
+
+    test "takes a whole file of several reads at exactly the limit", %{tmp_dir: dir} do
+      path = Path.join(dir, "long.lua")
+      File.write!(path, source(200_000))
+
+      assert Limits.read_source(path, 200_000) == {:ok, source(200_000)}
+      assert {:too_large, _} = Limits.read_source(path, 199_999)
+    end
+
+    test "leaves a path that cannot be read as it was, however small the limit", %{tmp_dir: dir} do
+      assert Limits.read_source(dir, 1) == {:error, :eisdir}
+      assert Limits.read_source(Path.join(dir, "none.lua"), 1) == {:error, :enoent}
     end
   end
 

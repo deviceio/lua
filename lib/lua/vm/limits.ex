@@ -167,6 +167,47 @@ defmodule Lua.VM.Limits do
   def check_source_size(bytes, max_bytes) when bytes <= max_bytes, do: :ok
   def check_source_size(_bytes, max_bytes), do: {:error, "source exceeds max_source_bytes (#{max_bytes} bytes)"}
 
+  # What one read of a source file asks for, so that a high limit does not
+  # allocate that much before the file is known to hold it.
+  @read_chunk_bytes 64 * 1024
+
+  @doc """
+  Reads a source file without reading past `max_bytes`: an oversized file is
+  refused on its size, and one that grows after that is refused once one byte
+  more than the limit has been read.
+  """
+  @spec read_source(Path.t(), pos_integer() | :infinity) ::
+          {:ok, binary()} | {:too_large, String.t()} | {:error, File.posix()}
+  def read_source(path, :infinity), do: File.read(path)
+
+  def read_source(path, max_bytes) do
+    # Opened before the size is looked at, so a file that cannot be read is
+    # that error whatever its size.
+    with {:ok, result} <- File.open(path, [:read, :binary, :raw], &read_within(&1, path, max_bytes)), do: result
+  end
+
+  defp read_within(file, path, max_bytes) do
+    with {:ok, %{size: size}} <- File.stat(path),
+         :ok <- check_source_size(size, max_bytes),
+         {:ok, source} <- read_up_to(file, max_bytes + 1, []),
+         :ok <- check_source_size(byte_size(source), max_bytes) do
+      {:ok, source}
+    else
+      {:error, message} when is_binary(message) -> {:too_large, message}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp read_up_to(_file, 0, acc), do: {:ok, IO.iodata_to_binary(acc)}
+
+  defp read_up_to(file, left, acc) do
+    case IO.binread(file, min(left, @read_chunk_bytes)) do
+      :eof -> {:ok, IO.iodata_to_binary(acc)}
+      {:error, reason} -> {:error, reason}
+      data -> read_up_to(file, left - byte_size(data), [acc | data])
+    end
+  end
+
   @doc "Like `charge!/2`, one unit per element of `list`."
   @spec charge_elements!(State.t(), list()) :: State.t()
   def charge_elements!(%{max_instructions: :infinity} = state, _list), do: state
