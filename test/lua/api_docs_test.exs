@@ -194,6 +194,22 @@ defmodule Lua.ApiDocsTest do
       assert signatures(Lua.API.docs(Pairs)) == ["pair(arg1, value)"]
     end
 
+    test "never takes the text of a hidden arity for a visible one" do
+      defmodule Partly do
+        @moduledoc false
+        use Lua.API
+
+        @doc "Only for the host."
+        deflua(fetch(id) when is_integer(id), do: id)
+        @doc false
+        deflua(fetch(id), do: id)
+
+        deflua(fetch(id, table), do: [id, table])
+      end
+
+      assert [%{signature: "fetch(id, table)", doc: nil}] = Lua.API.docs(Partly)
+    end
+
     test "names them under the given scope" do
       assert [_, _, %{name: "a.b.search"}] = Lua.API.docs(Pages, scope: ["a", "b"])
       assert [%{name: "count"}, _, _] = Lua.API.docs(Pages, scope: [])
@@ -243,6 +259,20 @@ defmodule Lua.ApiDocsTest do
 
       assert {["nil"], _} = Lua.eval!(lua, "return type(docs.search)")
       assert signatures(Lua.docs(lua)) == ["docs.other()"]
+    end
+
+    test "drops a table of functions which a global function replaced" do
+      defmodule Named do
+        @moduledoc false
+        use Lua.API
+
+        deflua(docs(), do: 1)
+      end
+
+      lua = Lua.new() |> Lua.load_api(Pages) |> Lua.load_api(Named)
+
+      assert {["function"], _} = Lua.eval!(lua, "return type(docs)")
+      assert signatures(Lua.docs(lua)) == ["docs()"]
     end
 
     test "keeps the functions of other global modules" do

@@ -82,21 +82,26 @@ defmodule Lua.Doc do
   defp entry(name, heads) do
     # The clauses of one arity are one Elixir function, and `@doc false` on any
     # of them hides it.
-    shown =
-      heads
-      |> Enum.group_by(&length(elem(&1, 1)))
-      |> Enum.sort()
-      |> Enum.reject(fn {_arity, clauses} -> Enum.any?(clauses, &(elem(&1, 3) == false)) end)
-      |> Enum.map(&elem(&1, 1))
+    hidden = MapSet.new(for {_, params, _, false} <- heads, do: length(params))
 
-    case shown do
+    case Enum.reject(heads, &(length(elem(&1, 1)) in hidden)) do
       [] ->
         []
 
-      _ ->
-        variadic? = Enum.any?(heads, &elem(&1, 2))
-        doc = Enum.find_value(heads, fn {_, _, _, doc} -> is_binary(doc) && doc end)
-        arities = if variadic?, do: [[]], else: Enum.map(shown, &merge_clauses/1)
+      visible ->
+        variadic? = Enum.any?(visible, &elem(&1, 2))
+        # In the order written, and never the text of a hidden arity.
+        doc = Enum.find_value(visible, fn {_, _, _, doc} -> doc end)
+
+        arities =
+          if variadic? do
+            [[]]
+          else
+            visible
+            |> Enum.group_by(&length(elem(&1, 1)))
+            |> Enum.sort()
+            |> Enum.map(fn {_arity, clauses} -> merge_clauses(clauses) end)
+          end
 
         [%{name: name, arities: arities, variadic?: variadic?, doc: doc}]
     end
@@ -155,9 +160,12 @@ defmodule Lua.Doc do
   end
 
   # What `Lua.load_api/3` does to the functions loaded before: a scope gets a
-  # new table, and without one each function replaces the global of its name.
+  # new table, and without one each function replaces the global of its name,
+  # with all that a table of that name held.
   defp drop_replaced(docs, module, []) do
-    Map.drop(docs, for({name, _, _} <- module.__lua_functions__(), do: [Atom.to_string(name)]))
+    names = MapSet.new(module.__lua_functions__(), fn {name, _, _} -> Atom.to_string(name) end)
+
+    Map.reject(docs, fn {[global | _], _} -> global in names end)
   end
 
   defp drop_replaced(docs, _module, scope) do
