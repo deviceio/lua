@@ -7,6 +7,7 @@ defmodule DemoWeb.PageHTML do
   use DemoWeb, :html
 
   alias Website.Benchmarks
+  alias Website.Stdlib
 
   embed_templates "page_html/*"
 
@@ -29,6 +30,22 @@ defmodule DemoWeb.PageHTML do
     </div>
     """
   end
+
+  attr :mark, :atom, required: true
+
+  def stdlib_mark(assigns) do
+    ~H"""
+    <span data-mark={@mark} class={["badge badge-sm badge-soft whitespace-nowrap", mark_color(@mark)]}>
+      {Stdlib.mark_label(@mark)}
+    </span>
+    """
+  end
+
+  defp mark_color(:not_available), do: "badge-error"
+  defp mark_color(:sandboxed), do: "badge-warning"
+  defp mark_color(:filesystem), do: "badge-info"
+  defp mark_color(:differs), do: "badge-secondary"
+  defp mark_color(:partial), do: "badge-accent"
 
   attr :value, :float, default: nil
 

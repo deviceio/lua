@@ -678,6 +678,45 @@ liveSocket.connect()
 // >> liveSocket.disableLatencySim()
 window.liveSocket = liveSocket
 
+// The filter of the standard library reference. The whole list is in the page,
+// so filtering only hides what does not match every word typed.
+const filterStdlib = input => {
+  const page = input.closest("#stdlib")
+  const words = input.value.toLowerCase().split(/\s+/).filter(Boolean)
+  let matches = 0
+
+  page.querySelectorAll("[data-stdlib-module]").forEach(section => {
+    let shown = 0
+    section.querySelectorAll("[data-stdlib-fn]").forEach(card => {
+      card.hidden = !words.every(word => card.dataset.stdlibFn.includes(word))
+      if (!card.hidden) shown += 1
+    })
+    section.hidden = shown === 0
+    const link = page.querySelector(`[data-stdlib-module-link="${section.id}"]`)
+    link.hidden = shown === 0
+    link.querySelector("[data-count]").textContent = shown
+    matches += shown
+  })
+
+  page.querySelector("[data-stdlib-empty]").hidden = matches > 0
+  // The introduction steps aside so that the matches show under the box, also on a phone.
+  page.querySelector("[data-stdlib-intro]").hidden = words.length > 0
+
+  // Someone who typed from further down the page is brought to the first match.
+  const results = page.querySelector("article")
+  if (results.getBoundingClientRect().top < 0) results.scrollIntoView()
+}
+
+document.addEventListener("input", e => {
+  if (e.target.matches("[data-stdlib-filter]")) filterStdlib(e.target)
+})
+
+// A browser going back to the page puts the typed words back in the box.
+window.addEventListener("pageshow", () => {
+  const input = document.querySelector("[data-stdlib-filter]")
+  if (input?.value) filterStdlib(input)
+})
+
 // The lines below enable quality of life phoenix_live_reload
 // development features:
 //

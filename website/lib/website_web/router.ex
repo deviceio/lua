@@ -32,6 +32,7 @@ defmodule DemoWeb.Router do
     live "/tour", TourLive, :index
     live "/tour/:slug", TourLive, :lesson
     live "/reference/opcodes", OpcodesLive, :index
+    get "/reference/stdlib", PageController, :stdlib
   end
 
   # Other scopes may use custom stacks.

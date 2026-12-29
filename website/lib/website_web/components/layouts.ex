@@ -59,11 +59,12 @@ defmodule DemoWeb.Layouts do
           </span>
         </a>
 
-        <nav class="hidden lg:flex items-center gap-1 ml-4">
+        <nav class="hidden lg:flex items-center gap-0 xl:gap-1 ml-0 xl:ml-4">
           <.nav_link href="/playground" active={@active == :playground}>Playground</.nav_link>
           <.nav_link href="/memory" active={@active == :memory}>Memory</.nav_link>
           <.nav_link href="/tour" active={@active == :tour}>Tour</.nav_link>
           <.nav_link href="/reference/opcodes" active={@active == :opcodes}>Opcodes</.nav_link>
+          <.nav_link href="/reference/stdlib" active={@active == :stdlib}>Stdlib</.nav_link>
           <.nav_link href="/benchmarks" active={@active == :benchmarks}>Benchmarks</.nav_link>
           <.nav_link href="/about" active={@active == :about}>About</.nav_link>
           <a
@@ -154,6 +155,14 @@ defmodule DemoWeb.Layouts do
             </li>
             <li>
               <.link
+                navigate="/reference/stdlib"
+                class={@active == :stdlib && "active text-primary bg-primary/10"}
+              >
+                Standard library
+              </.link>
+            </li>
+            <li>
+              <.link
                 navigate="/benchmarks"
                 class={@active == :benchmarks && "active text-primary bg-primary/10"}
               >
@@ -194,7 +203,7 @@ defmodule DemoWeb.Layouts do
     <.link
       navigate={@href}
       class={[
-        "btn btn-ghost btn-sm font-medium",
+        "btn btn-ghost btn-sm font-medium px-2 xl:px-3",
         @active && "text-primary bg-primary/10"
       ]}
     >
@@ -242,6 +251,14 @@ defmodule DemoWeb.Layouts do
                 class="text-base-content/70 hover:text-primary"
               >
                 Opcode reference
+              </.link>
+            </li>
+            <li>
+              <.link
+                navigate={~p"/reference/stdlib"}
+                class="text-base-content/70 hover:text-primary"
+              >
+                Standard library
               </.link>
             </li>
             <li>

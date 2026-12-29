@@ -17,6 +17,13 @@ defmodule DemoWeb.PageController do
     render(conn, :about, page_title: "About")
   end
 
+  # Built once, when this module is compiled: no request asks the library anything.
+  @stdlib Website.Stdlib.build()
+
+  def stdlib(conn, _params) do
+    render(conn, :stdlib, page_title: "Standard library", modules: @stdlib)
+  end
+
   def benchmarks(conn, _params) do
     render(conn, :benchmarks,
       page_title: "Benchmarks",
