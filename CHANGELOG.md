@@ -10,6 +10,151 @@ From a Luerl-based 0.x release, see [Migrating to 1.0](guides/migrating-to-1.0.m
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-30
+
+Scripts can now work with files without touching your disk. You hand a sandboxed script a file system
+that lives inside its Lua state, it uses Lua's normal `io` library, and you read back what it wrote. This
+release also lets you list the functions you give to scripts, with their docs, while your program runs,
+and adds `Lua.eval/3`, which returns errors instead of raising them.
+
+If you set no file system, scripts can reach exactly what they could before. A few fixes can still change
+what your scripts or host code see: read [Breaking changes](#breaking-changes) before you upgrade.
+
+### Highlights
+
+#### Files for sandboxed scripts
+
+Give a script some input, let it write a result, and take the result out. Nothing it does reaches your
+disk. ([#616](https://github.com/deviceio/lua/pull/616), [#632](https://github.com/deviceio/lua/pull/632))
+
+```elixir
+lua = Lua.new(sandbox: Lua.Sandbox.files(%{"/in/prices.csv" => "apple,3\npear,5\n"}))
+
+{_, lua} =
+  Lua.eval!(lua, ~S"""
+  local total = 0
+  for line in io.lines("/in/prices.csv") do
+    total = total + tonumber(line:match(",(%d+)$"))
+  end
+  local out = io.open("/out/total.txt", "w")
+  out:write(total, "\n")
+  out:close()
+  """)
+
+{:ok, total, _fs} = VFS.read_file(Lua.files(lua), "/out/total.txt")
+total
+# "8\n"
+```
+
+Scripts also get `os.remove`, `os.rename`, `os.tmpname`, and `lfs` for directories. How much they can
+write is limited by default. To keep the files somewhere else, such as a database, write your own file
+system for the [`vfs`](https://hexdocs.pm/vfs) package.
+
+Read more: [Giving scripts files](guides/files.md) and [the limits, in `Lua.Sandbox.files/1`](`Lua.Sandbox.files/1`).
+
+#### Docs for the functions you give to scripts
+
+The `@doc` you write on a `deflua` function can now be read while your program runs, also in a release.
+Show it on a help page, or put it in the prompt of a model that writes the scripts. ([#604](https://github.com/deviceio/lua/pull/604), [#617](https://github.com/deviceio/lua/pull/617))
+
+```elixir
+defmodule Pages do
+  use Lua.API, scope: "docs"
+
+  @doc "Finds pages whose title contains `query`."
+  deflua search(query, limit \\ 10), do: Enum.take(["Install: #{query}"], limit)
+end
+
+lua = Lua.load_api(Lua.new(), Pages)
+
+for doc <- Lua.docs(lua), do: {hd(doc.signatures).signature, doc.summary}
+# [{"docs.search(query [, limit])", "Finds pages whose title contains `query`."}]
+```
+
+Load `Lua.API.Help` as well, and scripts can look functions up themselves with `help.search` and `help.get`.
+`@doc false` leaves a function out, and `use Lua.API, docs: false` a whole module.
+
+Read more: [Documenting your functions](guides/function-docs.md).
+
+#### Errors without raising
+
+When a script raises a table, you need the state it left behind to read that table. `Lua.eval!/3` cannot
+give you that state, and `Lua.eval/3` does. ([#601](https://github.com/deviceio/lua/pull/601))
+
+```elixir
+{:error, exception, lua} = Lua.eval(Lua.new(), ~S|error({code = "forbidden"})|)
+
+Lua.decode!(lua, exception.value)
+# [{"code", "forbidden"}]
+```
+
+Read more: [`Lua.eval/3`](`Lua.eval/3`).
+
+### Performance
+
+Most scripts run at the same speed as on 1.2.0. A script that writes out a long table is much faster, because
+the time no longer grows with the square of the length: a table of 8,000 numbers goes from 14 to 0.5 ms, and
+one of 8,000 small tables from about 150 to 4 ms. ([#603](https://github.com/deviceio/lua/pull/603))
+
+### Breaking changes
+
+We judge these to be fixes, but code that relied on the old behavior can notice them.
+
+**Errors that pass through your Elixir functions**
+
+- When a script calls your function, and your function calls back into Lua and lets an error through, the
+  script's `pcall` now gets the value that was raised. It used to get a string that starts with
+  `Lua runtime error:`. A script that joins the error to a string or calls string methods on it should use
+  `tostring(err)` first. ([#602](https://github.com/deviceio/lua/pull/602))
+- A table or function that a `deflua` function returns as `{:error, value}` no longer reaches `pcall`,
+  which gets a string that says so. The same goes for one you raise yourself, as in `raise e.original`.
+  This is about Lua values, such as an argument your function was given; Elixir maps and lists are converted
+  as before. Take the state in your function and return `{:error, value, lua}`. ([#602](https://github.com/deviceio/lua/pull/602))
+
+**Table constructors**
+
+- `{ ... }` evaluates and stores its fields in the order written, as Lua 5.3 does. This changes only
+  constructors that mix plain values with named or keyed fields, or compute their keys:
+  `({[1] = "a", "b"})[1]` is now `"b"`, and in `{f(), done = true}` the call gives one value. Compile
+  saved chunks again to get this. ([#615](https://github.com/deviceio/lua/pull/615))
+- A constructor that stores 50 or more plain values, counting what a call or `...` at its end returns,
+  uses more of `:max_instructions`: about one instruction for every 16 values. Raise the limit if a script runs close to it. ([#603](https://github.com/deviceio/lua/pull/603))
+
+**Host code**
+
+- A module that does `import Lua` and calls a function of its own, or from another import, named `eval/2`, `eval/3`, `docs/1`,
+  `files/1`, `put_files/2` or `file_error/1` no longer compiles. Import only what you use, such as
+  `import Lua, only: [sigil_LUA: 2]`. ([#601](https://github.com/deviceio/lua/pull/601), [#604](https://github.com/deviceio/lua/pull/604), [#616](https://github.com/deviceio/lua/pull/616))
+
+### Changed
+
+- The library now depends on [`vfs`](https://hex.pm/packages/vfs), and needs `telemetry` 1.3 or later (it was 1.1). If your
+  application calls `VFS` itself, also add `{:vfs, "~> 0.1.0"}` to your own dependencies. ([#616](https://github.com/deviceio/lua/pull/616))
+
+### Also added
+
+- `Lua.put_files/2` gives a state other files. When a file system of your own fails, `Lua.file_error/1` gives
+  you the original error, and the new `:cause` of `Lua.RuntimeException` holds it when a write could not
+  be saved. ([#616](https://github.com/deviceio/lua/pull/616))
+- `Lua.new(stdout: fun)` gives your function what scripts print, instead of your stdout.
+  See [What a script prints](guides/files.md#what-a-script-prints). ([#634](https://github.com/deviceio/lua/pull/634))
+- The docs explain why a table or function must never be passed from one Lua state to another, and why a
+  state should [stay in one process](`m:Lua#module-where-a-state-and-its-values-may-go`). The recipes in
+  [Running untrusted scripts](guides/untrusted-scripts.md) and [Security and sandboxing](guides/sandboxing.md)
+  set tighter limits, so compare yours if you copied one. ([#633](https://github.com/deviceio/lua/pull/633))
+- The `Lua.new/1` docs now say that an exception of your own type reaches `pcall` as
+  `error in host function`. ([#607](https://github.com/deviceio/lua/pull/607))
+
+### Fixed
+
+- A long list of plain values in a table constructor now obeys `:max_instructions` and
+  `Lua.set_deadline/2`. Compile saved chunks again to get this. ([#603](https://github.com/deviceio/lua/pull/603))
+- `require` and `Lua.load_file!/2` stop reading a file at `:max_source_bytes`. They used to read all of it before
+  refusing it. ([#638](https://github.com/deviceio/lua/pull/638))
+- `Lua.call_function/3` with `nil`, a boolean or a number as the function gives the normal Lua error, such as
+  `attempt to call a nil value`. When one of your functions made the call and lets the error through, the
+  error names that function. ([#606](https://github.com/deviceio/lua/pull/606))
+
 ## [1.2.0] - 2026-12-28
 
 This release adds a garbage collector, so a Lua state that lives for a long time no longer has to grow
@@ -1330,6 +1475,7 @@ API is intended to be stable. Please report any regressions before final.
 - Upgrade to Luerl 1.4.1
 - Tables must now be explicitly decoded when receiving as arguments `deflua` and other Elixir callbacks
 
+[1.3.0]: https://github.com/deviceio/lua/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/deviceio/lua/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/deviceio/lua/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/deviceio/lua/compare/v1.0.1...v1.0.2
