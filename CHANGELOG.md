@@ -10,6 +10,65 @@ From a Luerl-based 0.x release, see [Migrating to 1.0](guides/migrating-to-1.0.m
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-28
+
+You can now run a script without rescuing exceptions, and read a table it raised as its error. This release
+also fixes `pcall` around your Elixir functions: a script gets the error that was raised, where it used to
+get a text message meant for Elixir. A few scripts and host functions can notice, so read
+[what changed](#changed) before you upgrade.
+
+### Highlights
+
+#### Get the error back instead of an exception
+
+`Lua.eval/3` returns `{:ok, values, lua}` or `{:error, exception, lua}`. The state that comes with an error
+lets you decode a table the script raised, which `Lua.eval!/3` cannot offer. ([#601](https://github.com/deviceio/lua/pull/601))
+
+```elixir
+{:error, exception, lua} = Lua.eval(Lua.new(), ~S|error({code = "forbidden"})|)
+
+Lua.decode!(lua, exception.value)
+#=> [{"code", "forbidden"}]
+```
+
+Read more: [Errors, in `Lua.eval/3`](`m:Lua#eval/3-errors`).
+
+#### `pcall` gets the error that was raised
+
+When a script passes a callback to your function and the callback fails, the script can now read the error,
+as it can in plain Lua. ([#602](https://github.com/deviceio/lua/pull/602))
+
+```elixir
+lua =
+  Lua.set!(Lua.new(), [:transaction], fn [callback], lua ->
+    Lua.call_function!(lua, callback, [])
+  end)
+
+Lua.eval!(lua, """
+local ok, err = pcall(transaction, function() error({ code = "not_found" }) end)
+return type(err), type(err) == "table" and err.code or err
+""")
+# 1.2.0    "string", "Lua runtime error: (error object is a table value) (at <eval>:1)"
+# 1.2.1    "table", "not_found"
+```
+
+Read more: [Errors that pass through an Elixir function](guides/examples/error_handling.livemd#errors-that-pass-through-an-elixir-function).
+
+### Changed
+
+- **The error a script's `pcall` or `xpcall` gets through your Elixir function is no longer always text.** It
+  can be a table, a number or `nil`, so `"failed: " .. err` can raise: write `"failed: " .. tostring(err)`.
+  Text no longer starts with `Lua runtime error:` or ends with `(at file:line)`; `error("boom")` arrives as
+  `file:line: boom`, as in plain Lua. We count this as a fix, because the old text hid the error.
+  ([#602](https://github.com/deviceio/lua/pull/602))
+- **`raise e.original`, or raising a `Lua.VM.*Error` yourself, no longer passes a table, function or userdata
+  to the script.** The script, and your code if it reads the exception, get a message string instead. To pass
+  the value on, call the callback with `Lua.call_function/3` and return `{:error, e.value, lua}` with the
+  state it gave you. ([#602](https://github.com/deviceio/lua/pull/602))
+- **Modules that `import Lua` and call an `eval/2` or `eval/3` of their own** no longer compile. Write
+  `import Lua, except: [eval: 2, eval: 3]`, or import only the sigil: `import Lua, only: [sigil_LUA: 2]`.
+  ([#601](https://github.com/deviceio/lua/pull/601))
+
 ## [1.2.0] - 2026-12-28
 
 This release adds a garbage collector, so a Lua state that lives for a long time no longer has to grow
@@ -1330,6 +1389,7 @@ API is intended to be stable. Please report any regressions before final.
 - Upgrade to Luerl 1.4.1
 - Tables must now be explicitly decoded when receiving as arguments `deflua` and other Elixir callbacks
 
+[1.2.1]: https://github.com/deviceio/lua/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/deviceio/lua/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/deviceio/lua/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/deviceio/lua/compare/v1.0.1...v1.0.2

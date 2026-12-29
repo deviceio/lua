@@ -26,6 +26,65 @@ scripts can recover from failures in-band.
 {false, "something broke"}
 ```
 
+## Errors that pass through an Elixir function
+
+A script can call one of your functions, which calls back into Lua. When that
+callback raises and your function lets the error through, the script's `pcall`
+gets the value that was raised:
+
+```elixir
+lua =
+  Lua.set!(Lua.new(), [:transaction], fn [callback], lua ->
+    Lua.call_function!(lua, callback, [])
+  end)
+
+{result, _lua} =
+  Lua.eval!(lua, """
+  local ok, err = pcall(transaction, function()
+    error({ code = "not_found" })
+  end)
+  return type(err), err.code
+  """)
+
+result
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+["table", "not_found"]
+```
+
+To raise a table from Elixir, return `{:error, value, lua}` from a function that
+takes the state:
+
+```elixir
+lua =
+  Lua.set!(Lua.new(), [:find_user], fn [id], lua ->
+    {error, lua} = Lua.encode!(lua, %{"code" => "not_found", "id" => id})
+    {:error, error, lua}
+  end)
+
+{result, _lua} =
+  Lua.eval!(lua, """
+  local ok, err = pcall(find_user, 7)
+  return err.code, err.id
+  """)
+
+result
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+["not_found", 7]
+```
+
+A table or function only means something in the state that made it. The script
+gets a message instead of one when your function takes no state, or when the
+error came from a separate `Lua.new()`. To rescue an error and pass its value on
+yourself, use `Lua.call_function/3`, which returns the state the value belongs to.
+
 ## Inspecting a structured exception
 
 When an error escapes a script, `Lua.eval!/2` raises `Lua.RuntimeException`
