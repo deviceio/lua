@@ -4,6 +4,21 @@ defmodule Lua.StdlibDocsTest do
   alias Lua.API.Help
   alias Lua.VM.Stdlib.Docs
 
+  defmodule Hidden do
+    @moduledoc false
+    use Lua.API, scope: "string"
+
+    @doc false
+    deflua(len(_s), do: 0)
+  end
+
+  defmodule HiddenGlobal do
+    @moduledoc false
+    use Lua.API, docs: false
+
+    deflua(type(_v), do: "x")
+  end
+
   # A call for each signature, by the name and the arguments it is written with.
   @calls %{
     "assert" => ["assert(true, 'm')"],
@@ -236,6 +251,47 @@ defmodule Lua.StdlibDocsTest do
 
       {_, lua} = Lua.eval!(Lua.new(), "string.len = string.upper")
       assert %{source: :host} = docs(lua)["string.len"]
+    end
+
+    test "leaves out a name an API overrides and hides" do
+      lua = Lua.new() |> Lua.load_api(Hidden) |> Lua.load_api(HiddenGlobal) |> Lua.load_api(Help)
+      docs = docs(lua)
+
+      refute Map.has_key?(docs, "string.len")
+      refute Map.has_key?(docs, "type")
+      assert %{source: :stdlib} = docs["string.sub"]
+      assert {[nil, nil], _} = Lua.eval!(lua, "return help.get('string.len'), help.get('type')")
+
+      closed = docs(Lua.sandbox(lua, [:string, :len]))
+      refute Map.has_key?(closed, "string.len")
+    end
+
+    test "looks at the methods files have now" do
+      {_, lua} =
+        Lua.eval!(with_files(), "local m = getmetatable(io.stdin).__index m.read = nil m.write = print")
+
+      docs = docs(lua)
+
+      assert %{status: :removed} = docs["file:read"]
+      assert %{status: :available, source: :host} = docs["file:write"]
+      assert %{status: :available, source: :stdlib} = docs["file:seek"]
+    end
+
+    test "shows another value under a constant's name as the host's" do
+      lua = Lua.set!(Lua.new(), [:math, :pi], fn _ -> [7] end)
+      assert %{source: :host, signatures: [%{signature: "math.pi(...)"}]} = docs(lua)["math.pi"]
+
+      lua = Lua.set!(Lua.new(), [:math, :pi], 3)
+      assert %{source: :host, signatures: [%{signature: "math.pi"}]} = docs(lua)["math.pi"]
+
+      {_, lua} = Lua.eval!(Lua.new(), "math.floor = 3")
+      assert %{source: :host, signatures: [%{signature: "math.floor"}]} = docs(lua)["math.floor"]
+
+      {_, lua} = Lua.eval!(with_files(), "io.stdin = io.stdout")
+      assert %{source: :stdlib} = docs(lua)["io.stdin"]
+
+      lua = Lua.set_lua_paths(Lua.new(sandboxed: []), "./?.lua")
+      assert %{source: :stdlib} = docs(lua)["package.path"]
     end
 
     test "leaves a host to filter to its own functions" do
