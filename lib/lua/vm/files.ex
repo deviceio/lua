@@ -325,7 +325,7 @@ defmodule Lua.VM.Files do
          more_bytes = size - (old || 0),
          more_files = if(old, do: 0, else: 1),
          {:ok, state} <- within(state, allowed(state.cold.files, size, more_bytes, more_files)),
-         {:ok, state} <- write_making_parents(state, path, content) do
+         {:ok, state} <- write_file(state, path, content, old) do
       state = update(state, &%{&1 | bytes: max(&1.bytes + more_bytes, 0), files: &1.files + more_files})
       {:ok, refresh(state, path, size, writer)}
     end
@@ -336,32 +336,37 @@ defmodule Lua.VM.Files do
   # An answer that already has the state to go on with.
   defp within(_before, {:error, _kind, _after} = error), do: error
 
-  # A file system says `:enoent` when a directory above the file is missing.
-  defp write_making_parents(state, path, content) do
-    write = &call(&1, byte_size(content), {:write, path}, fn fs -> Backend.write(fs, path, content) end)
-
-    case write.(state) do
-      {:error, :enoent, state} ->
-        with {:ok, state} <- make_parents(state, path), do: write.(state)
-
-      result ->
-        result
+  # Writes a file. `old` is the size of what is there, or `nil`. A new file may
+  # come with new directories, which a file system may make without saying so, so
+  # they are looked for and counted before the write.
+  defp write_file(state, path, content, nil) do
+    with {:ok, missing, state} <- missing(state, Backend.dirname(path), []),
+         {:ok, state} <- within(state, directory_room(state, missing)) do
+      write_making_parents(state, path, content, missing)
     end
   end
 
-  # The directories a script makes are limited to as many as its files, and
-  # counted apart from them.
-  defp make_parents(state, path) do
-    with {:ok, [_ | _] = missing, state} <- missing(state, Backend.dirname(path), []),
-         {:ok, state} <- within(state, directory_room(state, length(missing))),
-         deepest = List.last(missing),
-         {:ok, state} <- call(state, 0, {:write, deepest}, &Backend.mkdir(&1, deepest)) do
-      {:ok, made(state, missing)}
-    else
-      {:ok, [], state} -> {:error, :enoent, state}
-      error -> error
+  defp write_file(state, path, content, _old), do: write_call(state, path, content)
+
+  # A file system says `:enoent` when it wants the directories made first.
+  defp write_making_parents(state, path, content, missing) do
+    case write_call(state, path, content) do
+      {:ok, state} ->
+        {:ok, made(state, missing)}
+
+      {:error, :enoent, state} when missing != [] ->
+        deepest = List.last(missing)
+
+        with {:ok, state} <- call(state, 0, {:write, deepest}, &Backend.mkdir(&1, deepest)),
+             do: write_call(made(state, missing), path, content)
+
+      error ->
+        error
     end
   end
+
+  defp write_call(state, path, content),
+    do: call(state, byte_size(content), {:write, path}, &Backend.write(&1, path, content))
 
   # The directories from `path` up that are not there, the highest first.
   defp missing(state, "/", acc), do: {:ok, acc, state}
@@ -375,8 +380,12 @@ defmodule Lua.VM.Files do
     end
   end
 
-  defp directory_room(%{cold: %{files: %{directories: directories, limits: limits}}}, more) do
-    if MapSet.size(directories) + more > limits.max_files, do: {:error, :enospc}, else: :ok
+  # The directories a script makes are limited to as many as its files, and
+  # counted apart from them. One that was counted before is not counted again.
+  defp directory_room(%{cold: %{files: %{directories: directories, limits: limits}}}, paths) do
+    new = Enum.count(paths, &(not MapSet.member?(directories, &1)))
+
+    if new > 0 and MapSet.size(directories) + new > limits.max_files, do: {:error, :enospc}, else: :ok
   end
 
   defp made(state, paths), do: update(state, &%{&1 | directories: Enum.into(paths, &1.directories)})
@@ -512,7 +521,7 @@ defmodule Lua.VM.Files do
   defp remove_temporary(state, path) do
     with {:ok, size, state} when is_integer(size) <- size_of(state, path),
          {:ok, state} <- call(state, 0, nil, &Backend.rm(&1, path)) do
-      release(state, size)
+      state |> release(size) |> keep_directory(Backend.dirname(path))
     else
       {:ok, nil, state} -> state
       {:error, _kind, state} -> state
@@ -599,7 +608,7 @@ defmodule Lua.VM.Files do
   defp make_one(state, path) do
     with {:ok, state} <- within(state, changeable(state, path, "w")),
          {:ok, [], state} <- missing(state, Backend.dirname(path), []),
-         {:ok, state} <- within(state, directory_room(state, 1)),
+         {:ok, state} <- within(state, directory_room(state, [path])),
          {:ok, state} <- call(state, 0, {:write, path}, &Backend.mkdir(&1, path)) do
       {:ok, made(state, [path])}
     else
@@ -617,6 +626,8 @@ defmodule Lua.VM.Files do
 
   # In C a directory stays when the last thing in it goes. A file system may know
   # one only by its files, as `VFS.Memory` does, so it is made if it went too.
+  # This makes nothing new: one a script made was counted when it was made, and
+  # any other was the host's.
   defp keep_directory(state, "/"), do: state
 
   defp keep_directory(state, path) do
@@ -683,7 +694,7 @@ defmodule Lua.VM.Files do
          {:ok, old, state} <- size_of(state, to),
          {:ok, content, state} <- read_whole(state, from, size),
          # The copy takes no room, as the file it is made from goes next.
-         {:ok, state} <- write_making_parents(state, to, own(content)) do
+         {:ok, state} <- write_file(state, to, own(content), old) do
       state = if old, do: state |> release(old) |> detach(to), else: state
 
       case call(state, 0, {:write, from}, &Backend.rm(&1, from)) do
