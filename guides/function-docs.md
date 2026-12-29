@@ -134,12 +134,17 @@ lua = Lua.load_api(Lua.new(), Lua.API.Help)
   Lua.eval!(lua, ~S"""
   local format = help.get("string.format")
   local thread = help.get("coroutine.create")
-  return format.signatures[1].signature, format.status, thread.status
+  return format.signatures[1].signature, format.status, thread.status, help.get("string.rep").examples[1]
   """)
 
 results
-#=> ["string.format(formatstring, ...)", "available", "unavailable"]
+#=> ["string.format(formatstring, ...)", "available", "unavailable", "print(string.rep(\"ab\", 3, \",\")) --> ab,ab,ab\n"]
 ```
+
+Each has one example in `examples`: a few lines which run as they are, with
+what they print in `-->` comments. A function the sandbox closes has one for a
+state that allows it. Of what the library does not have there is one only where
+something else does the job, as `load` does for `dofile`.
 
 `status` is what this state does with the name:
 

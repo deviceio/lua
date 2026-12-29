@@ -96,7 +96,7 @@ defmodule Lua.API.Help do
   when there is no function of that name.
 
   Beside what `help.search` returns there is `doc`, the list of `examples`,
-  `variadic` and `compatibility`. Of a sandboxed or removed function there is
+  which are Lua to read or adapt, `variadic` and `compatibility`. Of a sandboxed or removed function there is
   only `name`, `source` and `status`.
 
   ```lua

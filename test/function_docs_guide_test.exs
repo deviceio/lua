@@ -39,7 +39,12 @@ defmodule FunctionDocsGuideTest do
   end
 
   test "looks up the standard library" do
-    assert run("stdlib").results == ["string.format(formatstring, ...)", "available", "unavailable"]
+    assert run("stdlib").results == [
+             "string.format(formatstring, ...)",
+             "available",
+             "unavailable",
+             ~s{print(string.rep("ab", 3, ",")) --> ab,ab,ab\n}
+           ]
   end
 
   test "looks them up from Lua" do

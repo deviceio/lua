@@ -2,6 +2,7 @@ defmodule Lua.StdlibDocsTest do
   use ExUnit.Case, async: true
 
   alias Lua.API.Help
+  alias Lua.VM.Stdlib.DocExamples
   alias Lua.VM.Stdlib.Docs
 
   defmodule Hidden do
@@ -470,6 +471,56 @@ defmodule Lua.StdlibDocsTest do
       assert Enum.filter(Lua.docs(Lua.new()), &(&1.source == :host)) == []
     end
   end
+
+  describe "examples" do
+    test "are there for every function and constant the library has" do
+      missing = for {name, %{missing?: true}} <- Docs.entries(), do: name
+      present = Map.keys(Docs.entries()) -- missing
+
+      # Where something else does the job of what is not there, it is shown.
+      assert Enum.sort(DocExamples.names()) == Enum.sort(present ++ ["dofile", "loadfile", "os.exit"])
+    end
+
+    test "are short, and print what they say" do
+      docs = docs(Lua.new())
+
+      for name <- DocExamples.names() do
+        example = DocExamples.get(name)
+        assert length(String.split(example, "\n", trim: true)) <= 6, "#{name} is too long"
+
+        expected = for [_, line] <- Regex.scan(~r/-->(.*)$/m, example), do: words(line)
+        assert expected != [], "#{name} says nothing of its result"
+
+        output = ExUnit.CaptureIO.capture_io(fn -> Lua.eval!(state_for(docs[name]), example) end)
+        assert {name, Enum.map(String.split(output, "\n", trim: true), &words/1)} == {name, expected}
+      end
+    end
+
+    test "are what help.get and Lua.docs/1 give" do
+      lua = Lua.load_api(Lua.new(), Help)
+
+      assert {[example], _} = Lua.eval!(lua, "return help.get('string.len').examples[1]")
+      assert example == DocExamples.get("string.len")
+      assert [^example] = docs(lua)["string.len"].examples
+      assert {[nil], _} = Lua.eval!(lua, "return help.search('string.len')[1].examples")
+    end
+
+    test "do not follow a name that holds something else" do
+      lua = Lua.set!(Lua.new(), [:string, :len], fn _ -> [0] end)
+
+      assert docs(lua)["string.len"].examples == []
+    end
+  end
+
+  # The default state where it can call the name, and one that allows it otherwise.
+  defp state_for(%{status: :available}), do: Lua.new()
+
+  defp state_for(%{compatibility: %{filesystem: true}}),
+    do: Lua.new(sandbox: Lua.Sandbox.files(Lua.Sandbox.trusted(), %{}))
+
+  defp state_for(_doc), do: Lua.new(sandboxed: [])
+
+  defp words(line), do: line |> String.split() |> Enum.join(" ")
 
   describe "help" do
     setup do

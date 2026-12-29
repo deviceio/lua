@@ -17,7 +17,10 @@ defmodule Lua.Doc do
     * `:variadic?` - whether it takes any number of arguments
     * `:doc` - the text of `@doc`, as markdown, or `nil` when there is none
     * `:summary` - the first paragraph of `:doc` on one line, or `nil`
-    * `:examples` - the code of each fenced block of `:doc` marked `lua`
+    * `:examples` - Lua that shows the function at work. For yours, the code of
+      each fenced block of `:doc` marked `lua`. For the standard library, one
+      short example, where each `-->` comment is a line it prints; there is none
+      for most of what the library does not have
     * `:status` - what the state does with the name: `:available`, `:sandboxed`
       when the sandbox has closed it, `:removed` when the host or a script took
       it away, or `:unavailable` when the library does not have it or it needs a
@@ -399,6 +402,7 @@ defmodule Lua.Doc do
         search: String.downcase(name <> "\n" <> doc, :ascii),
         constant?: not function?,
         source: source,
+        examples: [],
         compatibility: %{}
     }
   end
