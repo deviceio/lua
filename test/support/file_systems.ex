@@ -10,6 +10,8 @@ defmodule Lua.TestFiles do
   #   * `:endless` lists a directory without end
   #   * `:strict` writes a file only into a directory that was made
   #   * `:empty_chunks` streams nothing, forever
+  #   * `:short_read` stops before the end of what is asked for
+  #   * `:zero_size` and `:nil_size` do not know how long a file is
   #   * `:flaky` raises on looking up `/bad`, and answers a write with `:eio`
   #   * `:raising`, `:throwing`, `:exiting` and `:malformed` fail that way in the
   #     operations listed in `on`, where `:create` is the writing of an empty file
@@ -17,6 +19,26 @@ defmodule Lua.TestFiles do
 
   @secret "connection to db.internal.example lost"
   def secret, do: @secret
+
+  @doc "Every file of a file system and what is in it, by path."
+  def contents(fs), do: walk(fs, "/", %{})
+
+  defp walk(fs, path, files) do
+    {:ok, names, fs} = VFS.readdir(fs, path)
+
+    Enum.reduce(names, files, fn name, files ->
+      child = VFS.Path.join(path, name)
+
+      case VFS.stat(fs, child) do
+        {:ok, %{type: :directory}, fs} ->
+          walk(fs, child, files)
+
+        {:ok, %{type: :regular}, fs} ->
+          {:ok, data, _fs} = VFS.read_file(fs, child)
+          Map.put(files, child, data)
+      end
+    end)
+  end
 
   @doc false
   def fail(:raising), do: raise(@secret)
@@ -46,12 +68,28 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
   end
 
   def stat(%{kind: :flaky}, "/bad"), do: Lua.TestFiles.fail(:raising)
+
+  def stat(%{kind: kind} = fs, path) when kind in [:zero_size, :nil_size] do
+    with {:ok, stat, files} <- Mountable.stat(fs.files, path) do
+      size = if kind == :zero_size, do: 0
+      {:ok, if(stat.type == :regular, do: %{stat | size: size}, else: stat), %{fs | files: files}}
+    end
+  end
+
   def stat(fs, path), do: failing(fs, :stat, do: wrap(fs, Mountable.stat(fs.files, path)))
 
   def readdir(%{kind: :endless} = fs, _path), do: {:ok, Stream.repeatedly(fn -> "again" end), fs}
   def readdir(fs, path), do: failing(fs, :readdir, do: wrap(fs, Mountable.readdir(fs.files, path)))
 
   def stream_read(%{kind: :ignores_range} = fs, path, _opts), do: wrap(fs, Mountable.stream_read(fs.files, path, []))
+
+  def stream_read(%{kind: :short_read} = fs, path, opts) do
+    with {:ok, stream, files} <- Mountable.stream_read(fs.files, path, opts) do
+      data = stream |> Enum.to_list() |> IO.iodata_to_binary()
+      {:ok, [binary_part(data, 0, min(byte_size(data), 7))], %{fs | files: files}}
+    end
+  end
+
   def stream_read(%{kind: :empty_chunks} = fs, _path, _opts), do: {:ok, Stream.repeatedly(fn -> "" end), fs}
 
   def stream_read(fs, path, opts),

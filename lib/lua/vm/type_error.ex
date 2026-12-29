@@ -23,7 +23,9 @@ defmodule Lua.VM.TypeError do
   # rolling back to their entry snapshot. It is out-of-band metadata: it never
   # participates in `message` and stays `nil` when no state was in scope.
   @derive {Inspect, except: [:state]}
-  defexception [:value, :source, :call_stack, :line, :error_kind, :value_type, :state]
+  # `:host_call` is `:unnamed` for a call of a non-function made through
+  # `Lua.call_function/3`, until the host function it was made in is named.
+  defexception [:value, :source, :call_stack, :line, :error_kind, :value_type, :state, :host_call]
 
   @impl true
   def exception(opts) do

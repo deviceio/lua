@@ -296,11 +296,15 @@ defmodule Lua.Sandbox do
   @doc """
   Gives scripts a file system, and Lua's `io` to work on it.
 
-  The file system is one you build: `Lua.Files.memory/1` for files that live in
-  the Lua state, or `Lua.Files.mounts/1` for several file systems at different
-  directories. A plain map of paths to contents is shorthand for
-  `Lua.Files.memory/1`. Nothing reaches the disk of
-  the host unless the file system you give does.
+  The file system is a map of absolute paths to contents, for files that live in
+  the Lua state, or a [`vfs`](https://hexdocs.pm/vfs) value that you build:
+  `VFS.Memory.new/1`, `VFS.mount/3` for several file systems at different
+  directories, or any struct of your own that implements `VFS.Mountable`. An
+  application that calls `VFS` itself has to list `{:vfs, "~> 0.1.0"}` in its own
+  dependencies: Mix does not warn when it is missing, and `vfs` is before 1.0, so
+  a new minor version may change it. The same value can be given to anything else built on `vfs`,
+  such as a shell. Nothing reaches the disk of the host unless the file system
+  you give does.
 
       iex> alias Lua.Sandbox
       iex> lua = Lua.new(sandbox: Sandbox.files(%{"/in/name.txt" => "world"}))
@@ -311,7 +315,8 @@ defmodule Lua.Sandbox do
       ...> \""")
       iex> greeting
       "hello world"
-      iex> Lua.Files.contents(Lua.files(lua))["/out/greeting.txt"]
+      iex> {:ok, written, _fs} = VFS.read_file(Lua.files(lua), "/out/greeting.txt")
+      iex> written
       "hello world"
 
   `io.write` and `io.stderr` go where `print` goes: the host's stdout, or the
@@ -324,7 +329,7 @@ defmodule Lua.Sandbox do
 
   | Function | |
   | --- | --- |
-  | `lfs.dir(path)` | the names in a directory, `.` and `..` among them, from the top with no path |
+  | `lfs.dir(path)` | the names in a directory, `.` and `..` among them, from the top with no path. Returns the iterator and a directory object with `next` and `close` |
   | `lfs.attributes(path)` | a table with `mode` (`"file"` or `"directory"`), `size` and `modification` |
   | `lfs.mkdir(path)` | makes a directory in one that is there |
   | `lfs.rmdir(path)` | removes a directory with nothing in it |
@@ -335,13 +340,25 @@ defmodule Lua.Sandbox do
   above it. The directories a script makes are limited to `:max_files`, apart
   from its files. `os.rename` moves files, over one
   that is there, and not directories; it copies the file and removes the old
-  one, so it takes time in proportion to the size.
+  one, so it takes time in proportion to the size. A directory stays when the
+  last file in it is removed or moved away.
+
+  Two forks of a state give the same names from `os.tmpname`, which matters when
+  both write to one file system outside the state. A deadline is looked at before
+  and after a call to the file system, not during it, so one slow listing can run
+  past it.
 
   Call `block/2` or `remove/2` afterwards to take a function away. Five
   functions open a file by its path:
   `io.open`, `io.lines`, `io.input`, `io.output` and `io.tmpfile`. To stop
   scripts from opening files, block all of them, as blocking `io.open` alone
   leaves the others.
+
+  The same goes for changing files: with `os.remove` blocked, `os.rename` and
+  `io.open(path, "w")` can still empty or replace one. To stop scripts changing
+  files, block all of `os.remove`, `os.rename`, `os.tmpname`, `lfs.mkdir`,
+  `lfs.rmdir`, `io.open`, `io.output` and `io.tmpfile`, which leaves reading
+  through `io.lines` and `io.input`. A read-only file system needs no blocking.
 
   A script should close the files it opens. One it no longer refers to stays
   open until the Lua state is garbage collected (see `Lua.gc/2`), so a loop of
@@ -368,8 +385,35 @@ defmodule Lua.Sandbox do
 
   A directory on disk has to be asked for by name, with a file system that reads
   it, so a string is refused here.
+
+  ## Open files
+
+  A handle belongs to the script. One returned to the host says only that it is
+  a file, and reads as closed when given back. Return what was read instead.
+
+  ## A file system that fails
+
+  A file system of your own that raises, throws or exits while a script uses it
+  gives the script an input or output error. A write that cannot be saved makes
+  the evaluation return an error, and the state is kept. Neither names what went
+  wrong inside: see `Lua.file_error/1`.
+
+  ## What file work costs
+
+  Under `:max_instructions`, a script pays before the work is done:
+
+    * a small amount for every use of a file, also one that is refused
+    * for each byte of a path it names, of what it reads and writes, and of
+      what is looked through for the end of a line
+    * to save a file, its whole size, as it is written whole
+    * for the number of files a `VFS.Memory` holds, when it writes one, or names
+      a path that is not there or is a directory. Finding that out looks at all
+      of them. Opening and reading a file that is there does not.
+
+  The files the host supplies do not count toward the limits above, which hold
+  what scripts add. They do make each call of a script cost more.
   """
-  @spec files(term()) :: t()
+  @spec files(VFS.Mountable.t() | %{optional(String.t()) => binary()}) :: t()
   def files(fs), do: files(default(), fs, [])
 
   @doc "`files/1` on a sandbox, or with limits."
@@ -381,7 +425,7 @@ defmodule Lua.Sandbox do
   @doc "`files/1` on a sandbox, with limits."
   @spec files(t(), term(), keyword()) :: t()
   def files(sandbox, fs, opts) do
-    fs = Lua.Files.file_system!(fs)
+    fs = Lua.Files.Backend.from_host!(fs)
     limits = Lua.VM.Files.limits!(opts)
     sandbox = sandbox!(sandbox)
     functions = Enum.reduce(@file_functions, sandbox.functions, &Map.replace!(&2, &1, :allow))
@@ -568,12 +612,20 @@ defmodule Lua.Sandbox do
   defp implemented!(name, functions, unimplemented) do
     case functions -- unimplemented do
       [] ->
-        raise ArgumentError,
-              "cannot allow #{inspect(name)}: this library does not implement it, so there is nothing to allow. " <>
-                "Lua.set!/3 can give scripts a function of your own under that name"
+        raise ArgumentError, "cannot allow #{inspect(name)}: " <> why_unimplemented(functions)
 
       functions ->
         functions
+    end
+  end
+
+  defp why_unimplemented(functions) do
+    if Enum.any?(functions, &(&1 in @file_functions)) do
+      "it works on the files of a script, and there are none. Give the sandbox a file system " <>
+        "first, with Lua.Sandbox.files/3"
+    else
+      "this library does not implement it, so there is nothing to allow. " <>
+        "Lua.set!/3 can give scripts a function of your own under that name"
     end
   end
 

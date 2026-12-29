@@ -66,8 +66,8 @@ defmodule Lua.VM.State do
               # Where `print` and `io.write` send what a script writes, when the
               # host gave `Lua.new/1` a `:stdout`. `nil` is the host's stdout.
               stdout: nil,
-              # The API modules loaded, newest first, for `Lua.docs/1`:
-              # `{{module, scope}, how_many_paths_were_blocked_then}`.
+              # The API modules loaded, newest first, with what each set, for
+              # `Lua.docs/1`. See `t:Lua.Doc.api/0`.
               apis: [],
               # Names of the modules `require` is loading. Control state: a
               # protected call that traps a failed load restores it.
@@ -179,7 +179,7 @@ defmodule Lua.VM.State do
           sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
           files: struct() | nil,
           stdout: (binary() -> term()) | nil,
-          apis: [{{module(), [String.t()]}, non_neg_integer()}],
+          apis: [Lua.Doc.api()],
           loading: %{optional(binary()) => true}
         }
 
@@ -399,7 +399,7 @@ defmodule Lua.VM.State do
   | `upvalue_cells`                          | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           | `loading`                       |
-  | `gc`, `sandbox`, `files`               | `callback_mark`                 |
+  | `gc`, `sandbox`, `files`, `apis`       | `callback_mark`                 |
 
   The collector's bookkeeping in `gc` (`young_from` and `remembered`)
   describes the heap, so it travels with the heap fields.
@@ -443,14 +443,16 @@ defmodule Lua.VM.State do
 
   # What a protected call keeps from the raise. Most errors change none of it, and
   # then the map already held serves.
-  defp carried_cold(%{rand_state: rand, sandbox: sandbox, files: files} = entry, %{
+  # `apis` describes functions in `tables`, so it goes where they go.
+  defp carried_cold(%{rand_state: rand, sandbox: sandbox, files: files, apis: apis} = entry, %{
          rand_state: rand,
          sandbox: sandbox,
-         files: files
+         files: files,
+         apis: apis
        }), do: entry
 
   defp carried_cold(entry, raised),
-    do: %{entry | rand_state: raised.rand_state, sandbox: raised.sandbox, files: raised.files}
+    do: %{entry | rand_state: raised.rand_state, sandbox: raised.sandbox, files: raised.files, apis: raised.apis}
 
   defp kept_deadline(_entry, :passed), do: :passed
   defp kept_deadline(entry, _raised), do: entry
