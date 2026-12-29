@@ -87,7 +87,9 @@ defmodule DemoWeb.ClientInputTest do
   test "a shared link to a long script keeps only part of its listing", %{conn: conn} do
     encoded = Base.url_encode64(:zlib.gzip(@many_statements), padding: false)
 
-    {:ok, view, html} = live(conn, "/playground?source=" <> encoded, on_error: :warn)
+    {:ok, view, _html} = live(conn, "/playground?source=" <> encoded, on_error: :warn)
+    render_hook(view, "run", %{"source" => @many_statements})
+    html = render_async(view)
 
     assert Enum.sum(Enum.map(assigns(view).blocks, &length(&1.instructions))) == 500
     assert html =~ "more instructions are not shown."

@@ -75,7 +75,9 @@ defmodule DemoWeb.PlaygroundLive do
              socket
              |> assign(:active_example, nil)
              |> assign(:source, source)
-             |> assign(:blocks, compile_blocks(source))
+             # Nothing is compiled here: the listing comes with a run, which
+             # is what holds a visitor's script to its limits.
+             |> assign(:blocks, [])
              |> assign(:result, nil)
              |> assign(:selected_block, 0)
              |> assign(:shared_source?, true)
@@ -601,16 +603,10 @@ defmodule DemoWeb.PlaygroundLive do
         selected={@selected}
         variant={:full}
         max_height="max-h-[520px]"
+        empty_label="Bytecode appears here after a successful run."
       />
     </div>
     """
-  end
-
-  defp compile_blocks(source) do
-    case LuaSandbox.compile(source) do
-      {:ok, _chunk, blocks} -> blocks
-      {:error, _} -> []
-    end
   end
 
   defp format_us(us) when us < 1_000, do: "#{us} µs"
