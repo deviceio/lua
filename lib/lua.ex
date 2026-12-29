@@ -363,8 +363,16 @@ defmodule Lua do
 
   The function runs in the process that runs the script, and what it returns is
   ignored. It cannot change the Lua state, so to collect the output, send it to
-  a process, or write it to an `IO` device such as a `StringIO`. The bytes need
-  not be valid UTF-8. What it raises is an error of the script, as from any host function.
+  a process, or write it to an `IO` device with `IO.binwrite/2`. The bytes need
+  not be valid UTF-8. To keep them as they are in a `StringIO`, open it with
+  `StringIO.open("", encoding: :latin1)`: one opened the default way stores
+  `é` as `Ã©`. What the function raises is an error of the script, as from any
+  host function.
+
+  A call costs a script instructions for itself and for the bytes passed, so
+  `:max_instructions` bounds the output. That budget is for the script's work and
+  is not a size for what you keep: a host that collects output should set a limit
+  of its own on it.
 
   ## Random numbers
 

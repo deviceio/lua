@@ -139,27 +139,27 @@ defmodule Lua.VM.ProtectedCall do
   # wraps. A host function that was handed no state can show nothing about what
   # it raises, so all of it goes through here. The walk down `:original` stops at
   # an exception already disowned, which keeps unwinding linear in the callback
-  # depth.
-  def disown(exception) do
+  # depth. `message` takes the place of an error value that was a reference.
+  def disown(exception, message \\ @unplaced_value_message) do
     exception
-    |> replace_references()
+    |> replace_references(message)
     |> forget_state()
-    |> disown_original()
+    |> disown_original(message)
     |> Map.put(:__lua_disowned__, true)
   end
 
-  defp replace_references(%module{} = exception) when module == Lua.RuntimeException or module in @vm_errors do
+  defp replace_references(%module{} = exception, message) when module == Lua.RuntimeException or module in @vm_errors do
     exception
-    |> Map.replace_lazy(:value, &own_value/1)
+    |> Map.replace_lazy(:value, &own_value(&1, message))
     |> Map.replace_lazy(:lua_value, fn
-      {:encoded_reason, seen} -> {:encoded_reason, own_value(seen)}
-      value -> own_value(value)
+      {:encoded_reason, seen} -> {:encoded_reason, own_value(seen, message)}
+      value -> own_value(value, message)
     end)
   end
 
-  defp replace_references(exception), do: exception
+  defp replace_references(exception, _message), do: exception
 
-  defp own_value(value), do: if(reference?(value), do: @unplaced_value_message, else: value)
+  defp own_value(value, message), do: if(reference?(value), do: message, else: value)
 
   # The instruction count stays: the work was done, whosever state it was.
   defp forget_state(exception) do
@@ -174,12 +174,12 @@ defmodule Lua.VM.ProtectedCall do
     |> clear_state()
   end
 
-  defp disown_original(%{original: %{__lua_disowned__: true}} = exception), do: exception
+  defp disown_original(%{original: %{__lua_disowned__: true}} = exception, _message), do: exception
 
-  defp disown_original(%{original: original} = exception) when is_exception(original),
-    do: %{exception | original: disown(original)}
+  defp disown_original(%{original: original} = exception, message) when is_exception(original),
+    do: %{exception | original: disown(original, message)}
 
-  defp disown_original(exception), do: exception
+  defp disown_original(exception, _message), do: exception
 
   defp raised_after(exception, mark, depth) do
     case {raised_state(exception), exception} do

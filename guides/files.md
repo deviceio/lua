@@ -124,16 +124,21 @@ or make the state with `gc: :auto`).
 ## What a script prints
 
 `print`, `io.write` and `io.stderr` go to your stdout. Give `Lua.new/1` a
-`:stdout` function to take them instead:
+`:stdout` function to take them instead. It is given the bytes a script wrote,
+so a `StringIO` is opened with `encoding: :latin1` to keep them as they are:
 
 ```elixir
-{:ok, out} = StringIO.open("")
+{:ok, out} = StringIO.open("", encoding: :latin1)
 lua = Lua.new(sandbox: Lua.Sandbox.files(%{}), stdout: &IO.binwrite(out, &1))
 
-{_, _lua} = Lua.eval!(lua, ~S[print("one") io.write("two")])
+{_, _lua} = Lua.eval!(lua, ~S[print("café") io.write("two")])
 
-{_, "one\ntwo"} = StringIO.contents(out)
+{_, "café\ntwo"} = StringIO.contents(out)
 ```
+
+Each call costs a script instructions for itself and for the bytes passed, so
+`:max_instructions` bounds the output. A host that collects it should also set a
+limit of its own on what it keeps.
 
 ## Limits
 

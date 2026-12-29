@@ -33,6 +33,36 @@ defmodule Lua.StdoutTest do
     assert taken() == ["a", "1", <<255>>, "b"]
   end
 
+  test "bytes of text that is not ASCII reach a StringIO as they are" do
+    {:ok, out} = StringIO.open("", encoding: :latin1)
+    lua = Lua.new(stdout: &IO.binwrite(out, &1), sandbox: Sandbox.files(%{}))
+    Lua.eval!(lua, ~S[print("café") io.write("\255")])
+
+    assert StringIO.contents(out) == {"", "café\n" <> <<255>>}
+  end
+
+  test "each call is charged, however little it is given" do
+    for write <- [~S[print("x")], ~S[io.write("x")]] do
+      me = self()
+      lua = Lua.new(stdout: &send(me, {:out, &1}), max_instructions: 10_000, sandbox: Sandbox.files(%{}))
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+        Lua.eval!(lua, "while true do #{write} end")
+      end
+
+      assert length(taken()) in 100..625
+    end
+  end
+
+  test "a call is charged for the bytes passed" do
+    lua = taking(max_instructions: 100_000, sandbox: Sandbox.files(%{}))
+    {_, _lua} = Lua.eval!(lua, ~S[local s = string.rep("x", 100000) for i = 1, 5 do io.write(s) end])
+
+    assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+      Lua.eval!(lua, ~S[local s = string.rep("x", 100000) for i = 1, 20 do io.write(s) end])
+    end
+  end
+
   test "writing to a file does not reach it" do
     lua = taking(sandbox: Sandbox.files(%{}))
     Lua.eval!(lua, ~S[io.output("/a.txt") io.write("in the file")])
@@ -60,7 +90,8 @@ defmodule Lua.StdoutTest do
 
     for write <- [~S[print, "a"], ~S[io.write, "a"]] do
       assert {[false, message], _lua} = Lua.eval!(lua, "return pcall(#{write})")
-      assert is_binary(message)
+      assert message =~ "of another Lua state"
+      refute message =~ "return {:error"
     end
   end
 

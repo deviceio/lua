@@ -789,8 +789,7 @@ defmodule Lua.VM.Files do
     case state.cold.files.handles[id] do
       %{type: :stdout} ->
         state = Limits.charge!(state, byte_size(data))
-        Lua.VM.Stdlib.write_output(state, data)
-        {:ok, state}
+        {:ok, Lua.VM.Stdlib.write_output(state, data)}
 
       %{type: type} when type in [:write, :update] and data == "" ->
         {:ok, state}
