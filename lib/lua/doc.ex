@@ -61,10 +61,11 @@ defmodule Lua.Doc do
           search: String.t()
         }
 
-  # A value `Lua.load_api/3` set, and, once `Lua.sandbox/2` has blocked it, the
-  # path blocked and the function put there.
+  # A value `Lua.load_api/3` set, and, once `Lua.sandbox/2` has blocked it, each
+  # path blocked with the function put there. All are kept: a saved table brings
+  # back the function which was in it when it was saved.
   @typedoc false
-  @type loaded :: term() | {:blocked, term(), [String.t()], term()}
+  @type loaded :: term() | {:blocked, term(), [{[String.t()], term()}]}
 
   # The API modules loaded into a state, newest first, with what each set.
   @typedoc false
@@ -241,7 +242,8 @@ defmodule Lua.Doc do
               records
 
             status(before, function_path, record) ->
-              Map.put(records, function, {:blocked, loaded(record), path, stub})
+              {value, blocks} = unblocked(record)
+              Map.put(records, function, {:blocked, value, [{path, stub} | blocks]})
 
             true ->
               Map.delete(records, function)
@@ -252,15 +254,15 @@ defmodule Lua.Doc do
     end)
   end
 
-  defp loaded({:blocked, value, _, _}), do: value
-  defp loaded(value), do: value
+  defp unblocked({:blocked, value, blocks}), do: {value, blocks}
+  defp unblocked(value), do: {value, []}
 
   # `nil` when the path holds something else by now: the host or the script
   # replaced or removed the function.
-  defp status(state, path, {:blocked, value, blocked_path, stub}) do
+  defp status(state, path, {:blocked, value, blocks}) do
     cond do
       value_at(state, path) === value -> :available
-      value_at(state, blocked_path) === stub -> :sandboxed
+      Enum.any?(blocks, fn {path, stub} -> value_at(state, path) === stub end) -> :sandboxed
       true -> nil
     end
   end

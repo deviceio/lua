@@ -557,6 +557,17 @@ defmodule Lua.ApiDocsTest do
       assert Enum.map(Lua.docs(lua), & &1.status) == [:sandboxed, :sandboxed, :available, :available]
     end
 
+    test "keeps an earlier block through a block of the whole scope", %{lua: lua} do
+      lua = Lua.sandbox(lua, [:docs, :search])
+      {_, lua} = Lua.eval!(lua, "kept = docs")
+      lua = Lua.sandbox(lua, [:docs])
+
+      assert {["sandboxed"], lua} = Lua.eval!(lua, ~S|return help.get("docs.search").status|)
+
+      assert {["sandboxed", "available"], _} =
+               Lua.eval!(lua, ~S|docs = kept return help.get("docs.search").status, help.get("docs.ping").status|)
+    end
+
     test "tells a script only the name and status of a blocked function", %{lua: lua} do
       lua = Lua.sandbox(lua, [:docs, :search])
 
