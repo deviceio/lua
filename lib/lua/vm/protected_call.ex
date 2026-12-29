@@ -28,6 +28,8 @@ defmodule Lua.VM.ProtectedCall do
   @vm_errors [RuntimeError, AssertionError, TypeError, ArgumentError]
 
   @host_error_message "error in host function"
+  @unplaced_value_message "error value was raised without the Lua state it belongs to; " <>
+                            "to pass a value of this state to pcall, return {:error, value, lua}"
 
   # How many `:original` links `tally/2`, `raised_after/3` and
   # `forget_inner_states/2` follow. The library records the count and the state
@@ -41,8 +43,27 @@ defmodule Lua.VM.ProtectedCall do
   def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
 
   defp caught_value(%module{} = vm_error, true) when module in @vm_errors, do: error_value(vm_error)
+
+  # A Lua error that a host function let through keeps its value, as it does
+  # through a C function in PUC-Lua. `leave_callback/3` and `disown/1` have
+  # taken out of it any reference that is not this state's.
+  defp caught_value(%Lua.RuntimeException{} = exception, true) do
+    case raised_value(exception) do
+      {:ok, value} -> value
+      :message -> Exception.message(exception)
+    end
+  end
+
   defp caught_value(runtime_exception, true), do: Exception.message(runtime_exception)
   defp caught_value(_host_exception, false), do: @host_error_message
+
+  defp raised_value(%Lua.RuntimeException{original: %Lua.RuntimeException{} = inner}), do: raised_value(inner)
+  defp raised_value(%Lua.RuntimeException{kind: nil}), do: :message
+  defp raised_value(%Lua.RuntimeException{value: value}), do: {:ok, value}
+
+  defp reference?({tag, _}) when tag in [:tref, :udref, :native_func], do: true
+  defp reference?({tag, _, _}) when tag in [:lua_closure, :compiled_closure], do: true
+  defp reference?(_), do: false
 
   defp raised_for_script?(%module{}) when module in @vm_errors, do: true
 
@@ -102,12 +123,11 @@ defmodule Lua.VM.ProtectedCall do
 
   defp forget_inner_states(wrapper, _depth), do: wrapper
 
-  # For an exception leaving a host function which was handed `entry` marked
-  # with `mark`. A raise-time state with that mark continued from the handed
-  # state, so the script can continue from it: everything it could reach is
-  # still there under the same id. Any other one is from another `Lua.new/1`, a
-  # kept state or an earlier call: it is left alone, and a reference it raised
-  # means nothing here, or names some other object.
+  # A reference in an error value is a bare id, which names something else in
+  # another state, or in a copy of this one that went its own way. So it stays in
+  # an exception leaving a host function only when the exception carries a state
+  # marked with `mark`, the one that function was handed: what was raised there
+  # continues from it, and so does the script. Every other exception is disowned.
   def leave_callback(exception, mark, %State{cold: %{callback_mark: outer}}) do
     case raised_after(exception, mark, @original_depth) do
       nil -> disown(exception)
@@ -115,10 +135,51 @@ defmodule Lua.VM.ProtectedCall do
     end
   end
 
-  defp disown(%Lua.RuntimeException{value: {tag, _}} = exception) when tag in [:tref, :udref],
-    do: %{exception | value: "error value is from another Lua state"}
+  # Takes every reference and every state out of an exception and those it
+  # wraps. A host function that was handed no state can show nothing about what
+  # it raises, so all of it goes through here. The walk down `:original` stops at
+  # an exception already disowned, which keeps unwinding linear in the callback
+  # depth.
+  def disown(exception) do
+    exception
+    |> replace_references()
+    |> forget_state()
+    |> disown_original()
+    |> Map.put(:__lua_disowned__, true)
+  end
 
-  defp disown(exception), do: exception
+  defp replace_references(%module{} = exception) when module == Lua.RuntimeException or module in @vm_errors do
+    exception
+    |> Map.replace_lazy(:value, &own_value/1)
+    |> Map.replace_lazy(:lua_value, fn
+      {:encoded_reason, seen} -> {:encoded_reason, own_value(seen)}
+      value -> own_value(value)
+    end)
+  end
+
+  defp replace_references(exception), do: exception
+
+  defp own_value(value), do: if(reference?(value), do: @unplaced_value_message, else: value)
+
+  # The instruction count stays: the work was done, whosever state it was.
+  defp forget_state(exception) do
+    case_result =
+      case tally(exception) do
+        0 -> exception
+        count -> Map.put(exception, :__lua_tally__, count)
+      end
+
+    case_result
+    |> Map.drop([:__lua_nested__, :__lua_state__])
+    |> clear_state()
+  end
+
+  defp disown_original(%{original: %{__lua_disowned__: true}} = exception), do: exception
+
+  defp disown_original(%{original: original} = exception) when is_exception(original),
+    do: %{exception | original: disown(original)}
+
+  defp disown_original(exception), do: exception
 
   defp raised_after(exception, mark, depth) do
     case {raised_state(exception), exception} do
@@ -165,11 +226,18 @@ defmodule Lua.VM.ProtectedCall do
   defp strip(%_{} = exception, depth) do
     exception
     |> Map.drop([:__lua_state__, :__lua_tally__, :__lua_nested__])
+    |> forget_disowned(depth)
     |> clear_state()
     |> strip_original(depth)
   end
 
   defp strip(term, _depth), do: term
+
+  # Only unwinding reads the mark `disown/1` leaves. The outermost call takes it
+  # off; before that, a host function which rescues an error can find the key on
+  # `:original`, as it can the other keys used for unwinding.
+  defp forget_disowned(exception, :all), do: Map.delete(exception, :__lua_disowned__)
+  defp forget_disowned(exception, :outer), do: exception
 
   defp clear_state(%{state: %State{}} = exception), do: %{exception | state: nil}
   defp clear_state(exception), do: exception

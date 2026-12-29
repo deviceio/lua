@@ -244,10 +244,11 @@ defmodule Lua do
     made travel on the error. They are kept when the host function lets the error through,
     or raises an exception that keeps the rescued one: `reraise/2`,
     `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
-    field. A table the failed code raised as its error value is then there for the script's
-    `pcall` or for the host to decode. An exception built from nothing but a message carries
-    neither, and the instructions and changes of the failed call are dropped. So are they
-    when the host function rescues the error and returns.
+    field. The script's `pcall` then gets the error value as the failed code raised it,
+    whatever its type, and not the message the host reads from the exception. A table in it
+    is there for the script or for the host to decode. An exception built from nothing but
+    a message carries neither, and the instructions and changes of the failed call are
+    dropped. So are they when the host function rescues the error and returns.
 
     To rescue the error and hand its value on yourself, use `call_function/3`, which
     returns the state the value belongs to. A table, function or userdata in an error value
@@ -280,6 +281,13 @@ defmodule Lua do
     `debug.traceback`. Following a chain of `__index` or `__newindex` tables costs one unit
     a table, charged in whole instructions. Once the budget is spent, no such work gets
     through, however small.
+
+    A table constructor stores its positional values (`{1, 2, 3, ...}`) 50 at a time, in the
+    order written, the last group holding what is left. A call or `...` written last is not
+    one of those: whatever it returns, however many values that is, is stored with the last
+    group and adds to its size. A group of 50 or more values costs one instruction for every
+    16 of them, rounded down (3 for a group of exactly 50), and checks the deadline. A
+    smaller group costs nothing. Named fields (`{a = 1}`) do not count.
 
     Strings are charged at that rate for the bytes built, by `..` as well as by the
     library, and so is a type or argument error message over 256 bytes that `pcall` or
@@ -2077,7 +2085,29 @@ defmodule Lua do
         set!(lua, List.wrap(scope) ++ [to_string(name)], func)
       end)
 
+    lua = record_api(lua, module, Enum.map(path, &to_string/1))
+
     Lua.API.install(lua, module, scope, opts[:data])
+  end
+
+  @doc """
+  The documentation of the Elixir functions loaded into `lua` with `load_api/3`,
+  sorted by name. See `Lua.Doc`.
+
+      iex> lua = Lua.load_api(Lua.new(), Lua.API.Help)
+      iex> Enum.map(Lua.docs(lua), & &1.signature)
+      ["help.get(name)", "help.search([query])"]
+      iex> lua = Lua.sandbox(lua, [:help, :get])
+      iex> Enum.map(Lua.docs(lua), & &1.status)
+      [:sandboxed, :available]
+
+  Functions set with `set!/3`, also those an `c:Lua.API.install/3` callback
+  sets, are not listed, and a script which replaces a function does not change
+  what is listed.
+  """
+  @spec docs(t()) :: [Lua.Doc.t()]
+  def docs(%__MODULE__{state: %{cold: %{apis: apis, sandbox: {_, blocked}}}}) do
+    Lua.Doc.of_state(apis, blocked)
   end
 
   @doc """
@@ -2512,6 +2542,14 @@ defmodule Lua do
 
   defp relabel(exception, _stacktrace, _module, _name, _scope), do: exception
 
+  defp record_api(%{state: %{cold: cold} = state} = lua, module, scope) do
+    key = {module, scope}
+    {_, blocked} = cold.sandbox
+    apis = [{key, length(blocked)} | List.keydelete(cold.apis, key, 0)]
+
+    %{lua | state: %{state | cold: %{cold | apis: apis}}}
+  end
+
   defp ensure_scope!(lua, []) do
     lua
   end
@@ -2547,11 +2585,17 @@ defmodule Lua do
     wrapped =
       {:native_func,
        fn args, state when args !== mark and args !== size ->
-         return = List.wrap(func.(args))
+         try do
+           return = List.wrap(func.(args))
 
-         if Util.list_encoded?(return),
-           do: {return, state},
-           else: encode_returns(return, state, FunctionSize.hint(func, size), function_name, scope)
+           if Util.list_encoded?(return),
+             do: {return, state},
+             else: encode_returns(return, state, FunctionSize.hint(func, size), function_name, scope)
+         rescue
+           # This function was handed no state, so no reference it raises can
+           # be shown to be this one's.
+           e -> reraise ProtectedCall.disown(e), __STACKTRACE__
+         end
        end}
 
     {wrapped, state}

@@ -972,8 +972,8 @@ defmodule Lua.Compiler.Peephole do
 
   # ── Sole readers ────────────────────────────────────────────────────────
   #
-  # A table constructor or a long expression gives every literal a temporary
-  # of its own that no later instruction writes, so proving one dead by
+  # A long expression gives every literal a temporary of its own that no later
+  # instruction writes, so proving one dead by
   # scanning runs to the end of the function, once per temporary. Counting
   # each register's readers once answers the common case directly.
 

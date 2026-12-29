@@ -60,6 +60,9 @@ defmodule Lua.VM.State do
               # `Lua.sandbox/2` has blocked since. A record only; the functions in
               # `tables` are what a script gets.
               sandbox: {:trusted, []},
+              # The API modules loaded, newest first, for `Lua.docs/1`:
+              # `{{module, scope}, how_many_paths_were_blocked_then}`.
+              apis: [],
               # Names of the modules `require` is loading. Control state: a
               # protected call that traps a failed load restores it.
               loading: %{}
@@ -168,6 +171,7 @@ defmodule Lua.VM.State do
           rand_state: :rand.state() | nil,
           module_paths: String.t(),
           sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
+          apis: [{{module(), [String.t()]}, non_neg_integer()}],
           loading: %{optional(binary()) => true}
         }
 

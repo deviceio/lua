@@ -5,6 +5,8 @@ defmodule Lua.NestedErrorValueTest do
   """
   use ExUnit.Case, async: true
 
+  alias Lua.VM.RuntimeError
+
   @script """
   function g() n = {} error({code = {9}}) end
   function deep() outer_callback() end
@@ -35,7 +37,47 @@ defmodule Lua.NestedErrorValueTest do
     lua
   end
 
+  @refused "error value was raised without the Lua state it belongs to; " <>
+             "to pass a value of this state to pcall, return {:error, value, lua}"
+
   defp call_g(_args, lua), do: Lua.call_function!(lua, [:g], [])
+
+  defp relay([fun], lua), do: Lua.call_function!(lua, fun, [])
+
+  defp safe([fun], lua) do
+    case Lua.call_function(lua, fun, []) do
+      {:ok, values, lua} -> {values, lua}
+      {:error, e, lua} -> {:error, e.value, lua}
+    end
+  end
+
+  # Host functions that each run `code` in a state the script has nothing to do
+  # with, and let its error through.
+  defp foreign_hosts(opts, code) do
+    run = fn -> Lua.eval!(Lua.set!(Lua.new(), [:there], fn _ -> ["ran"] end), code) end
+
+    wrapped = fn _, _ ->
+      try do
+        run.()
+      rescue
+        e -> raise Lua.RuntimeException, e
+      end
+    end
+
+    two_deep = fn _, _ ->
+      other = Lua.set!(Lua.new(), [:relay], &relay/2)
+      Lua.eval!(other, "relay(function() relay(function() #{code} end) end)")
+    end
+
+    opts
+    |> Lua.new()
+    |> Lua.set!([:one_arg], fn _ -> run.() end)
+    |> Lua.set!([:two_arg], fn _, _ -> run.() end)
+    |> Lua.set!([:wrapped], wrapped)
+    |> Lua.set!([:two_deep], two_deep)
+    |> Lua.set!([:relay], &relay/2)
+    |> Lua.set!([:safe], &safe/2)
+  end
 
   defp assert_value_resolves(lua, name) do
     assert {:error, exception, lua} = Lua.call_function(lua, [name], [])
@@ -61,6 +103,7 @@ defmodule Lua.NestedErrorValueTest do
     refute Map.has_key?(exception, :__lua_nested__)
     refute Map.has_key?(exception, :__lua_state__)
     refute match?(%{state: %Lua.VM.State{}}, exception)
+    refute Map.has_key?(exception, :__lua_disowned__)
     assert_no_state(Map.get(exception, :original))
   end
 
@@ -202,6 +245,285 @@ defmodule Lua.NestedErrorValueTest do
                  Lua.eval!(lua(opts, callback), "local ok, e = pcall(cb) local t = {} return ok, e.code[1]")
       end
 
+      test "a script's pcall gets the value the callback let through", %{opts: opts} do
+        script = "local ok, e = pcall(cb) local xok, x = xpcall(cb, function(m) return m end) return e.code[1], x.code[1]"
+        assert {[9, 9], _} = Lua.eval!(lua(opts, &call_g/2), script)
+
+        for {raised, expected} <- [{"'boom', 0", "boom"}, {"42", 42}, {"false", false}, {"", nil}] do
+          lua = lua(opts, &call_g/2)
+          {_, lua} = Lua.eval!(lua, "function g() error(#{raised}) end")
+
+          assert {[^expected], _} = Lua.eval!(lua, "local ok, e = pcall(cb) return e")
+        end
+      end
+
+      test "the value is the same through host functions nested in each other", %{opts: opts} do
+        relay = fn
+          [0], lua -> Lua.call_function!(lua, [:g], [])
+          [n], lua -> Lua.call_function!(lua, [:down], [n - 1])
+        end
+
+        for raised <- ["error({code = 7})", "assert(false, {code = 7})"] do
+          lua = lua(opts, &call_g/2)
+          lua = Lua.set!(lua, [:host], relay)
+          {_, lua} = Lua.eval!(lua, "function g() #{raised} end function down(n) host(n) end")
+
+          assert {["table", 7], _} =
+                   Lua.eval!(lua, "local ok, e = pcall(host, 3) local t = {} return type(e), e.code")
+        end
+      end
+
+      test "a script's pcall gets the value a nested eval!/2 raised", %{opts: opts} do
+        lua = lua(opts, fn _, lua -> Lua.eval!(lua, "raiser()") end)
+
+        for body <- ["error({code = 7})", "assert(false, {code = 7})", "error('boom', 0)", "error(false)", "error()"] do
+          {_, lua} = Lua.eval!(lua, "function raiser() #{body} end")
+
+          probe = fn call ->
+            "local ok, e = pcall(#{call}) local t = {} if type(e) == 'table' then return e.code end return e"
+          end
+
+          {plain, _} = Lua.eval!(lua, probe.("raiser"))
+          assert {^plain, _} = Lua.eval!(lua, probe.("cb"))
+        end
+      end
+
+      test "a script's pcall gets the value a host function passes on from eval/3", %{opts: opts} do
+        reraising = fn _, lua ->
+          case Lua.eval(lua, "raiser()") do
+            {:ok, values, lua} -> {values, lua}
+            {:error, e, _lua} -> raise e
+          end
+        end
+
+        returning = fn _, lua ->
+          case Lua.eval(lua, "raiser()") do
+            {:ok, values, lua} -> {values, lua}
+            {:error, e, lua} -> {:error, e.value, lua}
+          end
+        end
+
+        probe = fn name ->
+          """
+          local ok, e = pcall(#{name})
+          local t = {}
+          if type(e) == 'table' then return ok, type(e), e.code end
+          return ok, type(e), e
+          """
+        end
+
+        bodies = [
+          "error({code = 7})",
+          "assert(false, {code = 7})",
+          "error(42)",
+          "error('boom', 0)",
+          "error('boom')",
+          "error(false)",
+          "error()"
+        ]
+
+        for callback <- [reraising, returning], body <- bodies do
+          {_, lua} = Lua.eval!(lua(opts, callback), "function raiser() #{body} end")
+          {plain, _} = Lua.eval!(lua, probe.("raiser"))
+          assert {^plain, _} = Lua.eval!(lua, probe.("cb"))
+        end
+      end
+
+      test "a script's pcall gets a function it raised, through two host functions", %{opts: opts} do
+        script = """
+        local raised = function() return 7 end
+        local ok, e = pcall(relay, function() relay(function() error(raised) end) end)
+        return ok, rawequal(e, raised)
+        """
+
+        assert {[false, true], _} = Lua.eval!(Lua.set!(Lua.new(opts), [:relay], &relay/2), script)
+      end
+
+      test "the mark left on a disowned exception does not reach the host", %{opts: opts} do
+        lua = Lua.set!(Lua.new(opts), [:cb], fn _ -> Lua.eval!(Lua.new(), "error({})") end)
+
+        assert {:error, exception, _} = Lua.call_function(lua, [:cb], [])
+        assert_no_state(exception)
+
+        exception = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, "cb()") end
+        assert_no_state(exception)
+      end
+
+      test "a script cannot reach a hidden table by raising its id in another state", %{opts: opts} do
+        isolated = fn [code] ->
+          {r, _} = Lua.eval!(Lua.new(), code)
+          r
+        end
+
+        each = fn [list, f], lua ->
+          lua =
+            Enum.reduce(Lua.decode!(lua, list), lua, fn {_, v}, lua ->
+              {_, lua} = Lua.call_function!(lua, f, [v])
+              lua
+            end)
+
+          {[], lua}
+        end
+
+        lua = opts |> Lua.new() |> Lua.set!([:isolated], isolated) |> Lua.set!([:each], each)
+
+        {_, lua} =
+          Lua.eval!(lua, """
+          local secret = {api_key = 'hidden-value'}
+          config = setmetatable({}, {
+            __index = function(_, k) return secret[k] and 'shown:' .. secret[k]:sub(1, 3) end,
+            __metatable = 'locked'
+          })
+          """)
+
+        assert {["not found"], _} =
+                 Lua.eval!(lua, """
+                 for pad = 0, 400 do
+                   local code = "for i = 1, " .. pad .. " do local t = {} end error({})"
+                   local ok, e = pcall(each, {1}, function() isolated(code) end)
+                   if type(e) == "table" and rawget(e, "api_key") then return e.api_key end
+                 end
+                 return "not found"
+                 """)
+      end
+
+      test "another state's value is refused however many host functions it crosses", %{opts: opts} do
+        for leaf <- [:one_arg, :two_arg, :wrapped, :two_deep],
+            raised <- ["{}", "function() end", "there", "print"],
+            pad <- [0, 3, 20] do
+          code = "for i = 1, #{pad} do local t = {} end error(#{raised})"
+          lua = foreign_hosts(opts, code)
+
+          for call <- [
+                "pcall(#{leaf})",
+                "pcall(relay, function() #{leaf}() end)",
+                "pcall(relay, function() relay(function() #{leaf}() end) end)",
+                "pcall(safe, function() #{leaf}() end)",
+                "pcall(relay, function() safe(function() #{leaf}() end) end)"
+              ] do
+            assert {[false, message], _} = Lua.eval!(lua, "return #{call}")
+            # `e.value` is nil on an exception wrapped twice, so `safe` can pass that on.
+            assert message in [@refused, nil], "#{call} with #{code}"
+          end
+        end
+      end
+
+      test "an exception holding another state does not replace the script's", %{opts: opts} do
+        {_, other} = Lua.eval!(Lua.new(opts), "who = 'other'")
+        foreign = fn -> raise RuntimeError, value: "x", state: other.state end
+
+        for callback <- [fn _ -> foreign.() end, fn _, _ -> foreign.() end] do
+          lua = Lua.set!(Lua.new(opts), [:cb], callback)
+
+          assert {[false, "x", "mine"], _} =
+                   Lua.eval!(lua, "who = 'mine' local ok, e = pcall(cb) return ok, e, who")
+        end
+      end
+
+      test "a one-argument host function holding an earlier lua hands on no reference", %{opts: opts} do
+        for body <- ["error({})", "error(function() end)"], call <- ["cb", "stale"] do
+          holding = fn _, lua ->
+            Process.put(:earlier, lua)
+            {_, lua} = Lua.eval!(lua, "who = 'now' local t = {} inner()")
+            {[], lua}
+          end
+
+          inner = fn _ -> Lua.eval!(Process.get(:earlier), "#{body}") end
+
+          lua = opts |> lua(holding) |> Lua.set!([:inner], inner) |> Lua.set!([:relay], &relay/2)
+          {_, lua} = Lua.eval!(lua, "stale = cb")
+
+          for protected <- ["pcall(#{call})", "pcall(relay, function() #{call}() end)"] do
+            # The write made since that `lua` was handed out survives.
+            script = "who = 'before' local ok, e = #{protected} return ok, e, who"
+
+            assert {[false, @refused, "now"], _} = Lua.eval!(lua, script)
+          end
+        end
+      end
+
+      test "a failed call keeps its writes and its instructions", %{opts: opts} do
+        lua = lua([max_instructions: 1000] ++ opts, &call_g/2)
+
+        {_, lua} =
+          Lua.eval!(lua, "function g() for i = 1, 600 do end made = {code = 7} error(made) end")
+
+        assert {[true, 7], _} =
+                 Lua.eval!(lua, "local ok, e = pcall(cb) local t = {} return e == made, made.code")
+
+        assert {[false, message], _} =
+                 Lua.eval!(lua, "return pcall(function() pcall(cb) for i = 1, 600 do end end)")
+
+        assert message =~ "instruction budget exceeded"
+      end
+
+      test "a one-argument host function cannot hand a script another state's value", %{opts: opts} do
+        {_, other} = Lua.eval!(Lua.new(opts), "function g() error(print) end function t() error({}) end")
+
+        for name <- [:g, :t] do
+          lua = Lua.set!(Lua.new(opts), [:cb], fn _ -> Lua.call_function!(other, [name], []) end)
+
+          assert {[false, @refused], _} = Lua.eval!(lua, "return pcall(cb)")
+        end
+      end
+
+      test "userdata raised without its state is not handed to pcall", %{opts: opts} do
+        {userdata, lua} = Lua.encode!(Lua.new(opts), {:userdata, :mine})
+        {:udref, _} = userdata
+        raising = fn -> raise RuntimeError, value: userdata end
+
+        for callback <- [fn _ -> raising.() end, fn _, _ -> raising.() end] do
+          lua = Lua.set!(lua, [:cb], callback)
+
+          assert {[false, @refused], _} = Lua.eval!(lua, "return pcall(cb)")
+        end
+      end
+
+      test "a table returned as {:error, reason} in another state is not handed to pcall", %{opts: opts} do
+        other = Lua.set!(Lua.new(opts), [:g], fn _, lua -> {:error, %{a: 1}, lua} end)
+
+        original = fn ->
+          try do
+            Lua.eval!(other, "g()")
+          rescue
+            e in Lua.RuntimeException -> reraise e.original, __STACKTRACE__
+          end
+        end
+
+        for run <- [fn -> Lua.eval!(other, "g()") end, original],
+            callback <- [fn _ -> run.() end, fn _, _ -> run.() end] do
+          lua = Lua.set!(Lua.new(opts), [:cb], callback)
+
+          assert {[false, @refused], _} = Lua.eval!(lua, "local mine, too = {}, {} return pcall(cb)")
+        end
+      end
+
+      test "the instructions behind a refused error still count", %{opts: opts} do
+        holding = fn _, lua ->
+          Process.put(:earlier, lua)
+          {_, lua} = Lua.eval!(lua, "inner()")
+          {[], lua}
+        end
+
+        burn = fn -> Lua.eval!(Process.get(:earlier), "for i = 1, 600 do end error({})") end
+
+        # The count travels on the wrapper, or only in the state the exception holds.
+        holds_state = fn _ ->
+          {_, after_work} = Lua.eval!(Process.get(:earlier), "for i = 1, 600 do end")
+          raise RuntimeError, value: "x", state: after_work.state
+        end
+
+        for inner <- [fn _ -> burn.() end, holds_state] do
+          lua = lua([max_instructions: 1000] ++ opts, holding)
+          lua = Lua.set!(lua, [:inner], inner)
+
+          assert {[false, message], _} =
+                   Lua.eval!(lua, "return pcall(function() pcall(cb) for i = 1, 600 do end end)")
+
+          assert message =~ "instruction budget exceeded"
+        end
+      end
+
       test "a reference the callback's state does not hold is not handed to pcall", %{opts: opts} do
         stale_state = fn args, lua ->
           try do
@@ -230,10 +552,17 @@ defmodule Lua.NestedErrorValueTest do
           lua = lua(opts, callback)
 
           assert {[message, message], _} = Lua.eval!(lua, script)
-          assert message == "error value is a table that is not in this Lua state"
 
+          # `stale_state` raises the value with a state that does not hold it;
+          # `bare_original` raises it with no state at all.
+          expected =
+            if callback == stale_state,
+              do: "error value is a table that is not in this Lua state",
+              else: @refused
+
+          assert message == expected
           assert {:error, exception, _} = Lua.call_function(lua, [:inner], [])
-          assert exception.value == "error value is a table that is not in this Lua state"
+          assert exception.value == expected
         end
       end
 
@@ -296,7 +625,7 @@ defmodule Lua.NestedErrorValueTest do
 
         # Its table ids name other tables here, so the reference is not handed on.
         assert {:error, exception, _} = Lua.call_function(lua, [:inner], [])
-        assert exception.value == "error value is from another Lua state"
+        assert exception.value == @refused
       end
 
       test "an exception that crossed many host functions holds one heap", %{opts: opts} do

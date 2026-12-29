@@ -124,6 +124,27 @@ defmodule Lua.VM.Limits do
     end
   end
 
+  @doc "Positional fields a table constructor stores at a time."
+  @spec constructor_batch() :: pos_integer()
+  def constructor_batch, do: 50
+
+  @doc """
+  Charges the `count` values a table constructor is about to store against the
+  loop-carried `tally`, reads the clock, and returns the new tally.
+
+  The engines call it for each batch of at least `constructor_batch/0` values;
+  a shorter one is free. A constructor is straight-line code, so nothing else
+  checks the budget or the deadline while a long one runs.
+  """
+  @spec charge_constructor!(State.t(), non_neg_integer(), non_neg_integer()) :: non_neg_integer()
+  def charge_constructor!(%{deadline: :infinity} = state, tally, count), do: charge_built!(state, tally, count)
+
+  def charge_constructor!(state, tally, count) do
+    tally = charge_built!(state, tally, count)
+    State.check_deadline!(State.stamp_tally(state, tally))
+    tally
+  end
+
   @doc """
   Charges for compiling `source`, before the compile starts, when a running
   script asks for one. The deadline is checked first: a compile cannot be
