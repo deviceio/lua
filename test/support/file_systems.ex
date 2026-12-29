@@ -9,6 +9,7 @@ defmodule Lua.TestFiles do
   #   * `:ignores_range` hands back the whole file whatever range is asked for
   #   * `:endless` lists a directory without end
   #   * `:empty_chunks` streams nothing, forever
+  #   * `:flaky` raises on looking up `/bad`, and answers a write with `:eio`
   #   * `:raising`, `:throwing`, `:exiting` and `:malformed` fail that way in the
   #     operations listed in `on`, where `:create` is the writing of an empty file
   defstruct [:kind, :files, on: [:write_file]]
@@ -43,6 +44,7 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
     {found, %{fs | files: files}}
   end
 
+  def stat(%{kind: :flaky}, "/bad"), do: Lua.TestFiles.fail(:raising)
   def stat(fs, path), do: failing(fs, :stat, do: wrap(fs, Mountable.stat(fs.files, path)))
 
   def readdir(%{kind: :endless} = fs, _path), do: {:ok, Stream.repeatedly(fn -> "again" end), fs}
@@ -59,6 +61,8 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
 
   def write_file(%{kind: :refusing}, path, content, _opts) when content != "",
     do: {:error, VFS.Error.new(:enospc, path: path)}
+
+  def write_file(%{kind: :flaky}, path, content, _opts) when content != "", do: {:error, VFS.Error.new(:eio, path: path)}
 
   def write_file(fs, path, content, opts),
     do: failing(fs, writing(content), do: change(fs, path, &Mountable.write_file(&1, path, content, opts)))

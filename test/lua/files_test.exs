@@ -419,6 +419,25 @@ defmodule Lua.FilesTest do
     end
   end
 
+  describe "a line as long as a string may be" do
+    test "is read, when its newline is left out" do
+      length = 65_536
+      lua = new(%{}, [], max_string_bytes: length)
+
+      script = """
+      local f = io.open("/f", "w+")
+      f:write(string.rep("x", #{length})) f:write("\\n") f:flush() f:seek("set", 0)
+      return #f:read("l")
+      """
+
+      assert {[^length], _lua} = run(lua, script)
+
+      assert_raise Lua.RuntimeException, ~r/string too large|length overflow/, fn ->
+        Lua.eval!(lua, String.replace(script, ~S[read("l")], ~S[read("L")]))
+      end
+    end
+  end
+
   describe "budgets" do
     test "file work is charged" do
       lua = new(%{}, [], max_instructions: 100_000)
@@ -913,6 +932,16 @@ defmodule Lua.FilesTest do
       # The same call fails again, and is told again.
       assert {:ok, _results, again} = Lua.call_function(after_eval, :read, [])
       assert %BackendError{} = Lua.file_error(again)
+    end
+
+    test "is not given as the cause of a later write that failed on its own" do
+      lua = failing(:flaky)
+      script = ~S[io.open("bad") local f = io.open("x", "w") f:write("a")]
+
+      assert {:error, error, lua} = Lua.eval(lua, script)
+      assert Exception.message(error) =~ "could not save /x"
+      assert error.cause == nil
+      assert %BackendError{path: "/bad"} = Lua.file_error(lua)
     end
 
     test "is kept when a host function runs something inside the script" do

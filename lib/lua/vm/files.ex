@@ -573,16 +573,21 @@ defmodule Lua.VM.Files do
   # A save nobody asked for: a failure is kept for the end of the evaluation.
   defp flush_quietly(state, id) do
     path = state.cold.files.handles[id].path
+    earlier = state.cold.files.failure
 
-    case flush(state, id) do
+    # Set aside, so that the cause kept below is one of this save.
+    case flush(update(state, &%{&1 | failure: nil}), id) do
       {:ok, state} ->
-        state
+        keep_failure(state, earlier)
 
       {:error, kind, state} ->
         cause = if kind == :eio, do: state.cold.files.failure
-        update(state, &%{&1 | unsaved: [{path, kind, cause} | &1.unsaved]})
+        state = update(state, &%{&1 | unsaved: [{path, kind, cause} | &1.unsaved]})
+        keep_failure(state, earlier)
     end
   end
+
+  defp keep_failure(state, earlier), do: update(state, &%{&1 | failure: &1.failure || earlier})
 
   @doc "Saves what other files open on the same path hold, so this one sees it."
   def settle(state, id) do
@@ -773,7 +778,9 @@ defmodule Lua.VM.Files do
 
         :nomatch ->
           state = Limits.charge!(state, seen - searched)
-          Limits.check_string_size!(seen + 1, state.max_string_bytes, state)
+          # A newline left out of the result does not count against the limit.
+          least = if keep?, do: seen + 1, else: seen
+          Limits.check_string_size!(least, state.max_string_bytes, state)
           find_line(state, id, seen, seen * 2, keep?)
       end
     end
