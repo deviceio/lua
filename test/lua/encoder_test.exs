@@ -586,12 +586,30 @@ defmodule Lua.EncoderTest do
     end
   end
 
+  defmodule Refusing do
+    @moduledoc false
+    use Lua.API
+
+    deflua f do
+      big = Enum.to_list(1..1000)
+      {:error, %{g: fn _ -> big end}}
+    end
+  end
+
   describe "what a refused return leaves behind" do
     # An error which lost the measuring charge would let `pcall` refund it.
     test "a function too large to measure stays charged" do
       big = Enum.to_list(1..1000)
       lua = Lua.new(max_function_terms: 500, max_instructions: 2000)
       lua = Lua.set!(lua, [:f], fn _ -> %{g: fn _ -> big end} end)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
+        Lua.eval!(lua, "for _ = 1, 500 do pcall(f) end")
+      end
+    end
+
+    test "a function too large to measure in an {:error, reason} stays charged" do
+      lua = Lua.load_api(Lua.new(max_function_terms: 500, max_instructions: 2000), Refusing)
 
       assert_raise Lua.RuntimeException, ~r/instruction budget/, fn ->
         Lua.eval!(lua, "for _ = 1, 500 do pcall(f) end")

@@ -2528,7 +2528,7 @@ defmodule Lua do
     e in [Lua.RuntimeException] ->
       # A function refused by `measure_callback!/5` is labeled already, and
       # carries the instructions it cost.
-      if is_map_key(e, :__lua_tally__), do: reraise(e, __STACKTRACE__)
+      if ProtectedCall.tallied?(e), do: reraise(e, __STACKTRACE__)
       reraise_unencodable!(encode_reason(e), function_name, scope, __STACKTRACE__)
   end
 
@@ -2596,7 +2596,7 @@ defmodule Lua do
     {seen, state}
   rescue
     e in [Lua.RuntimeException] ->
-      if is_map_key(e, :__lua_tally__), do: reraise(e, __STACKTRACE__)
+      if ProtectedCall.tallied?(e), do: reraise(e, __STACKTRACE__)
       {ProtectedCall.host_error_message(), state}
   end
 

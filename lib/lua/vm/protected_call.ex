@@ -73,6 +73,11 @@ defmodule Lua.VM.ProtectedCall do
 
   def resolvable(value, _state), do: value
 
+  # Whether an exception already carries an instruction count. The key is not a
+  # field of any exception struct, so this asks through `:maps`: the type checker
+  # takes `is_map_key/2` on a struct to be false for an undeclared key.
+  def tallied?(exception), do: :maps.is_key(:__lua_tally__, exception)
+
   # An error leaving a call back into a running evaluation (`Lua.eval!/2` or
   # `Lua.call_function!/3` inside a host function) is re-wrapped, and the
   # native call site outside it only knows the count and the heap from before

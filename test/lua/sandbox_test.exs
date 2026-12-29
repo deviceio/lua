@@ -410,17 +410,21 @@ defmodule Lua.SandboxTest do
     end
 
     test "something else in the place of the sandbox" do
-      for call <- [
-            fn -> Sandbox.allow("os.time", "os.date") end,
-            fn -> Sandbox.block("os.time", "os.date") end,
-            fn -> Sandbox.remove("os.time", "os.date") end,
-            fn -> Sandbox.require_from("priv/a", "priv/b") end,
-            fn -> Sandbox.allowed?("os.time", "os.date") end,
-            fn -> Sandbox.allowed(Lua.new()) end,
-            fn -> Sandbox.blocked(nil) end,
-            fn -> Sandbox.removed([]) end
+      # The wrong argument is the point. `apply/3` with a name from the list keeps
+      # its type from the compiler, which would otherwise warn about these calls.
+      for {name, args} <- [
+            allow: ["os.time", "os.date"],
+            block: ["os.time", "os.date"],
+            remove: ["os.time", "os.date"],
+            require_from: ["priv/a", "priv/b"],
+            allowed?: ["os.time", "os.date"],
+            allowed: [Lua.new()],
+            blocked: [nil],
+            removed: [[]]
           ] do
-        assert_raise ArgumentError, ~r/expected a Lua.Sandbox as the first argument/, call
+        assert_raise ArgumentError, ~r/expected a Lua.Sandbox as the first argument/, fn ->
+          apply(Sandbox, name, args)
+        end
       end
 
       assert_raise ArgumentError, ~r/expected a Lua state/, fn -> Sandbox.of(Sandbox.default()) end

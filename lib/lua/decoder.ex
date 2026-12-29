@@ -227,7 +227,8 @@ defmodule Lua.Decoder do
     impl = Lua.Encoder.impl_for(module.__struct__())
 
     if impl && Code.ensure_loaded?(impl) && function_exported?(impl, :__fields__, 0) do
-      exposed = impl.__fields__()
+      # Not `impl.__fields__()`: the compiler warns about each implementation without one.
+      exposed = apply(impl, :__fields__, [])
 
       Enum.filter(fields(module), fn {field, _, _} -> field in exposed end)
     else
