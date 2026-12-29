@@ -132,8 +132,8 @@ defmodule Lua.VM.Limits do
   Charges the `count` values a table constructor is about to store against the
   loop-carried `tally`, reads the clock, and returns the new tally.
 
-  The engines call it once a constructor has at least `constructor_batch/0`
-  positional values. A constructor is straight-line code, so nothing else
+  The engines call it for each batch of at least `constructor_batch/0` values;
+  a shorter one is free. A constructor is straight-line code, so nothing else
   checks the budget or the deadline while a long one runs.
   """
   @spec charge_constructor!(State.t(), non_neg_integer(), non_neg_integer()) :: non_neg_integer()

@@ -3040,7 +3040,7 @@ defmodule Lua.VM.Executor do
     {:tref, id} = elem(regs, table_reg)
     total = init_count + state.multi_return_count
 
-    {instruction_count, state} = charge_set_list(state, instruction_count, total, offset)
+    {instruction_count, state} = charge_set_list(state, instruction_count, total)
 
     state =
       State.update_table(state, {:tref, id}, fn table ->
@@ -3066,7 +3066,7 @@ defmodule Lua.VM.Executor do
     {:tref, id} = elem(regs, table_reg)
     total = if count == 0, do: state.multi_return_count, else: count
 
-    {instruction_count, state} = charge_set_list(state, instruction_count, total, offset)
+    {instruction_count, state} = charge_set_list(state, instruction_count, total)
 
     state =
       State.update_table(state, {:tref, id}, fn table ->
@@ -3114,11 +3114,11 @@ defmodule Lua.VM.Executor do
     raise InternalError, value: "unimplemented instruction: #{inspect(instr)}"
   end
 
-  # Charges a long constructor before storing its values; see
+  # Charges a full batch of constructor values before storing it; see
   # `Lua.VM.Limits.charge_constructor!/3`. The charge is stamped at once, as
   # `concat_strings` does.
-  defp charge_set_list(state, instruction_count, total, offset) do
-    if total + offset >= Limits.constructor_batch() do
+  defp charge_set_list(state, instruction_count, total) do
+    if total >= Limits.constructor_batch() do
       instruction_count = Limits.charge_constructor!(state, instruction_count, total)
       {instruction_count, stamp_tally(state, instruction_count)}
     else

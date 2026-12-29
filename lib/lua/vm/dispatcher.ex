@@ -1717,7 +1717,7 @@ defmodule Lua.VM.Dispatcher do
         {:tref, id} = :erlang.element(table_reg + 1, regs)
 
         instruction_count =
-          if count + offset >= Limits.constructor_batch(),
+          if count >= Limits.constructor_batch(),
             do: Limits.charge_constructor!(sync(state, cs, cd), instruction_count, count),
             else: instruction_count
 
@@ -1737,7 +1737,7 @@ defmodule Lua.VM.Dispatcher do
         total = init_count + state.multi_return_count
 
         instruction_count =
-          if total + offset >= Limits.constructor_batch(),
+          if total >= Limits.constructor_batch(),
             do: Limits.charge_constructor!(sync(state, cs, cd), instruction_count, total),
             else: instruction_count
 
