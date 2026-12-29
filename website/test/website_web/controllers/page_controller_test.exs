@@ -26,15 +26,18 @@ defmodule DemoWeb.PageControllerTest do
 
     test "shows each entry's compatibility notes", %{conn: conn} do
       page = conn |> get(~p"/reference/stdlib") |> html_response(200) |> LazyHTML.from_document()
-      card = LazyHTML.query(page, "[id='fn-string.format']")
+      docs = Map.new(Lua.docs(Lua.new()), &{&1.name, &1.compatibility})
 
-      compatibility =
-        Enum.find(Lua.docs(Lua.new()), &(&1.name == "string.format")).compatibility
+      for {name, keys} <- [
+            {"string.format", [:differs, :limits]},
+            {"lfs.attributes", [:differs, :partial]}
+          ] do
+        card = LazyHTML.query(page, "[id='fn-#{name}']")
+        text = card |> LazyHTML.query("[data-note]") |> LazyHTML.text()
 
-      text = card |> LazyHTML.query("[data-note]") |> LazyHTML.text()
-
-      for key <- [:differs, :partial, :limits] do
-        assert text =~ Map.fetch!(compatibility, key)
+        for key <- keys do
+          assert text =~ Map.fetch!(Map.fetch!(docs, name), key)
+        end
       end
     end
 
