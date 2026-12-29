@@ -6,6 +6,12 @@ defmodule Lua.Doc do
   both sorted by `name`. They are built from the `@doc` and the argument names of
   `deflua` functions.
 
+  A function with an `@lua` line has more: each of its `:params` also has a
+  `:type` (see `t:type/0`) and a `:doc`, and its signature has `:returns`, one
+  `%{type: type, doc: doc}` for each declared result. A `@variadic` one has
+  `:varargs`, the name, type and note of its arguments. `tool_schema/1` makes a
+  tool description of them.
+
   ## Fields
 
     * `:name` - what a script calls, such as `"docs.search"`
@@ -21,6 +27,7 @@ defmodule Lua.Doc do
       this state, otherwise `:available`
   """
 
+  alias Lua.API.Types
   alias Lua.VM.State
 
   @enforce_keys [:name, :signatures]
@@ -34,9 +41,36 @@ defmodule Lua.Doc do
     status: :available
   ]
 
-  @type param :: %{name: String.t(), optional?: boolean()}
+  @typedoc "A type as `@lua` declares it. See `Lua.API`."
+  @type type ::
+          :string
+          | :integer
+          | :number
+          | :boolean
+          | :table
+          | :function
+          | :any
+          | {:list, type()}
+          | {:optional, type()}
+          | {:enum, [String.t(), ...]}
+          | %{optional(atom() | String.t()) => type()}
 
-  @type signature :: %{signature: String.t(), params: [param()]}
+  @type param :: %{
+          required(:name) => String.t(),
+          required(:optional?) => boolean(),
+          optional(:type) => type(),
+          optional(:doc) => String.t() | nil
+        }
+
+  @type signature :: %{
+          required(:signature) => String.t(),
+          required(:params) => [param()],
+          optional(:returns) => [%{type: type(), doc: String.t() | nil}],
+          optional(:varargs) => %{name: String.t(), type: type(), doc: String.t() | nil}
+        }
+
+  @typedoc "What `tool_schema/1` returns."
+  @type tool :: %{required(:name) => String.t(), required(:input_schema) => map(), optional(:description) => String.t()}
 
   @type t :: %__MODULE__{
           name: String.t(),
@@ -47,6 +81,59 @@ defmodule Lua.Doc do
           examples: [String.t()],
           status: :available | :sandboxed
         }
+
+  @doc """
+  Describes a function as a tool for a language model, from what its `@lua` line
+  declares. The result is plain maps, with the arguments as a JSON Schema:
+
+      defmodule Pages do
+        use Lua.API, scope: "docs"
+
+        @doc "Finds pages."
+        @lua args: [query: :string, limit: {:integer, doc: "At most."}]
+        deflua search(query, limit \\\\ 10), do: [[query, limit]]
+      end
+
+      [doc] = Lua.API.docs(Pages)
+
+      Lua.Doc.tool_schema(doc)
+      #=> %{
+      #=>   name: "docs_search",
+      #=>   description: "Finds pages.",
+      #=>   input_schema: %{
+      #=>     type: "object",
+      #=>     properties: %{
+      #=>       "query" => %{type: "string"},
+      #=>       "limit" => %{type: "integer", description: "At most."}
+      #=>     },
+      #=>     required: ["query"]
+      #=>   }
+      #=> }
+
+  The `:name` has `_` for each character other than a letter, a digit, `_` or
+  `-`, so keep the name a script calls in `doc.name` to map a tool call back.
+
+  Returns `nil` when the arguments cannot be described:
+
+    * one of them has no declared type, which a function without arguments
+      cannot lack
+    * the function has several signatures, which one tool cannot take
+    * it needs a function as an argument, which JSON cannot give
+  """
+  @spec tool_schema(t()) :: tool() | nil
+  def tool_schema(%__MODULE__{signatures: [signature], variadic?: variadic?} = doc) do
+    varargs = signature[:varargs]
+
+    with true <- (not variadic? or varargs != nil) and Enum.all?(signature.params, &Map.has_key?(&1, :type)),
+         %{} = schema <- Types.input_schema(signature.params, varargs) do
+      tool = %{name: String.replace(doc.name, ~r/[^A-Za-z0-9_-]/, "_"), input_schema: schema}
+      if doc.doc, do: Map.put(tool, :description, String.trim(doc.doc)), else: tool
+    else
+      _ -> nil
+    end
+  end
+
+  def tool_schema(%__MODULE__{}), do: nil
 
   # What a module keeps for one function. All that can be worked out from `@doc`
   # and the heads is worked out when the module is compiled, so that reading it
@@ -73,8 +160,8 @@ defmodule Lua.Doc do
 
   # One function head of a module, as `deflua` saw it, in the order written.
   @doc false
-  @spec capture(module(), atom(), [param()]) :: :ok
-  def capture(module, name, params) do
+  @spec capture(module(), atom(), [param()], map() | nil) :: :ok
+  def capture(module, name, params, declaration) do
     doc =
       case Module.get_attribute(module, :doc) do
         {_line, doc} -> doc
@@ -83,12 +170,14 @@ defmodule Lua.Doc do
 
     variadic? = Module.get_attribute(module, :variadic) == true
 
-    Module.put_attribute(module, :lua_api_head, {name, params, variadic?, doc})
+    Module.put_attribute(module, :lua_api_head, {name, params, variadic?, doc, declaration})
   end
 
   # What a module keeps: one entry for each name that is not hidden.
   @doc false
-  @spec entries([{atom(), [param()], boolean(), String.t() | false | nil}]) :: %{optional(String.t()) => entry()}
+  @spec entries([{atom(), [param()], boolean(), String.t() | false | nil, map() | nil}]) :: %{
+          optional(String.t()) => entry()
+        }
   def entries(heads) do
     heads
     |> Enum.group_by(&elem(&1, 0))
@@ -99,7 +188,7 @@ defmodule Lua.Doc do
   defp entry(name, heads) do
     # The clauses of one arity are one Elixir function, and `@doc false` on any
     # of them hides it.
-    hidden = MapSet.new(for {_, params, _, false} <- heads, do: length(params))
+    hidden = MapSet.new(for {_, params, _, false, _} <- heads, do: length(params))
 
     case Enum.reject(heads, &(length(elem(&1, 1)) in hidden)) do
       [] ->
@@ -108,20 +197,20 @@ defmodule Lua.Doc do
       visible ->
         variadic? = Enum.any?(visible, &elem(&1, 2))
         # In the order written, and never the text of a hidden arity.
-        doc = Enum.find_value(visible, fn {_, _, _, doc} -> doc end)
+        doc = Enum.find_value(visible, fn {_, _, _, doc, _} -> doc end)
 
         arities =
           if variadic? do
-            [[]]
+            [{[], declaration(visible)}]
           else
             visible
             |> Enum.group_by(&length(elem(&1, 1)))
             |> Enum.sort()
-            |> Enum.map(fn {_arity, clauses} -> merge_clauses(clauses) end)
+            |> Enum.map(fn {_arity, clauses} -> {merge_clauses(clauses), declaration(clauses)} end)
           end
 
         entry = %{
-          arities: Enum.map(arities, &%{arguments: arguments(&1, variadic?), params: &1}),
+          arities: Enum.map(arities, fn {params, declaration} -> arity(params, declaration, variadic?) end),
           variadic?: variadic?,
           doc: doc,
           summary: summary(doc),
@@ -131,6 +220,55 @@ defmodule Lua.Doc do
 
         [{Atom.to_string(name), entry}]
     end
+  end
+
+  defp declaration(clauses), do: Enum.find_value(clauses, &elem(&1, 4))
+
+  defp arity(params, nil, variadic?), do: %{arguments: arguments(params, variadic?), params: params}
+
+  # What was declared is put in the two forms it is read in: the terms, for
+  # `Lua.Doc`, and text, for `help`. Both are worked out here.
+  defp arity(params, declaration, variadic?) do
+    params =
+      if variadic?,
+        do: params,
+        else: Enum.zip_with(params, declaration.params, &Map.merge(&1, Map.take(&2, [:name, :type, :doc])))
+
+    typed =
+      %{params: params}
+      |> put_present(:returns, declaration.returns)
+      |> put_present(:varargs, if(variadic?, do: varargs(declaration)))
+
+    Map.merge(typed, %{arguments: arguments(params, variadic?), help: help(typed)})
+  end
+
+  defp varargs(%{params: [param]}), do: Map.take(param, [:name, :type, :doc])
+
+  defp put_present(map, _key, nil), do: map
+  defp put_present(map, key, value), do: Map.put(map, key, value)
+
+  defp help(typed) do
+    params = Enum.map(typed.params, &Map.put(text(&1), :optional, &1.optional?))
+
+    fields =
+      %{params: params}
+      |> put_present(:returns, typed[:returns] && Enum.map(typed.returns, &Types.format(&1.type)))
+      |> put_present(:varargs, typed[:varargs] && text(typed.varargs))
+
+    texts =
+      Enum.flat_map(params ++ List.wrap(fields[:varargs]), &Map.values(Map.take(&1, [:name, :type, :doc]))) ++
+        Map.get(fields, :returns, [])
+
+    sizes = Enum.map(texts, &byte_size/1)
+
+    %{fields: fields, bytes: Enum.sum(sizes), longest: Enum.max(sizes, fn -> 0 end)}
+  end
+
+  defp text(spec) do
+    spec
+    |> Map.take([:name, :doc, :type])
+    |> Map.replace_lazy(:type, &Types.format/1)
+    |> Map.reject(fn {_, value} -> value == nil end)
   end
 
   # Each argument takes the first name any clause of the arity gives it.
@@ -311,7 +449,11 @@ defmodule Lua.Doc do
   @doc false
   @spec signatures(String.t(), entry()) :: [signature()]
   def signatures(name, entry) do
-    Enum.map(entry.arities, &%{signature: "#{name}(#{&1.arguments})", params: &1.params})
+    Enum.map(entry.arities, fn arity ->
+      arity
+      |> Map.take([:params, :returns, :varargs])
+      |> Map.put(:signature, "#{name}(#{arity.arguments})")
+    end)
   end
 
   defp arguments(_params, true), do: "..."

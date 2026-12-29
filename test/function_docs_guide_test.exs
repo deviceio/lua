@@ -10,9 +10,11 @@ defmodule FunctionDocsGuideTest do
           |> Enum.map(&hd/1)
 
   # The API is a module, so it is defined once for the whole file.
-  @blocks
-  |> Enum.find(&String.starts_with?(&1, "# api\n"))
-  |> Code.eval_string()
+  for api <- ["api", "types"] do
+    @blocks
+    |> Enum.find(&String.starts_with?(&1, "# #{api}\n"))
+    |> Code.eval_string()
+  end
 
   defp run(name) do
     code = Enum.find(@blocks, &String.starts_with?(&1, "# #{name}\n"))
@@ -21,7 +23,16 @@ defmodule FunctionDocsGuideTest do
   end
 
   test "every block in the guide has a test here" do
-    assert Enum.map(@blocks, &hd(String.split(&1, "\n"))) == ["# api", "# read", "# list", "# help"]
+    assert Enum.map(@blocks, &hd(String.split(&1, "\n"))) == [
+             "# api",
+             "# read",
+             "# list",
+             "# help",
+             "# types",
+             "# error",
+             "# tool",
+             "# check"
+           ]
   end
 
   test "reads the docs" do
@@ -43,5 +54,28 @@ defmodule FunctionDocsGuideTest do
              "docs.search(query [, limit])",
              "for _, title in ipairs(docs.search(\"install\")) do print(title) end\n"
            ]
+  end
+
+  test "rejects an argument of another type" do
+    assert run("error").message == ~s|bad argument #2 to 'docs.search' (limit: integer expected, got "5")|
+  end
+
+  test "makes a tool schema" do
+    assert run("tool").tool == %{
+             name: "docs_search",
+             description: "Finds pages whose title contains `query`.",
+             input_schema: %{
+               type: "object",
+               properties: %{
+                 "query" => %{type: "string"},
+                 "limit" => %{type: "integer", description: "How many pages at most."}
+               },
+               required: ["query"]
+             }
+           }
+  end
+
+  test "checks the results" do
+    assert run("check").results == [[{1, "Upgrade"}]]
   end
 end

@@ -99,6 +99,56 @@ defmodule Lua.API do
   A function without `@doc` is listed with its signature. `@doc false` leaves
   one out, and `use Lua.API, docs: false` a whole module.
 
+  ## Types of arguments and results
+
+  An `@lua` line above a `deflua` declares what the function takes and returns:
+
+      @doc "Finds pages whose title contains `query`."
+      @lua args: [
+             query: :string,
+             limit: {:integer, doc: "How many pages at most."},
+             sort: {:enum, ["title", "newest"]}
+           ],
+           returns: [{:list, %{title: :string, path: :string}}]
+      deflua search(query, limit \\\\ 10, sort \\\\ "title"), do: ...
+
+  The arguments of a call are then checked before the function runs, and the
+  error names the function, the argument and both types:
+
+      bad argument #2 to 'docs.search' (limit: integer expected, got "5")
+
+  The same declaration is in `Lua.docs/1`, is shown by `Lua.API.Help`, and
+  `Lua.Doc.tool_schema/1` makes the description of a tool for a language model
+  from it. A function without `@lua` is not checked.
+
+  | Type | A script may pass |
+  | --- | --- |
+  | `:string`, `:boolean` | a string, a boolean |
+  | `:number` | an integer or a float |
+  | `:integer` | an integer, or a float such as `5.0`, which arrives as `5` |
+  | `:table`, `{:list, type}`, `%{title: :string}` | a table |
+  | `{:enum, ["a", "b"]}` | one of these strings |
+  | `:function` | a function |
+  | `:any` | anything but `nil` |
+  | `{:optional, type}` | the type, or `nil`, or nothing |
+
+  Write `{type, doc: "..."}` to say more about an argument or a result.
+
+  `:args` names every argument of the function, in order, without the state. It
+  is written once for all clauses of the same arguments, above the first one.
+  A `@variadic` function declares one type, which each argument must have.
+  `:returns` is a list with one type for each result.
+
+  Only the value itself is checked, not what a table holds: the items of a
+  `{:list, type}` and the fields of a map are described, and your function
+  checks what it reads. Results are not checked when a script calls the
+  function: use `check_returns!/3` in a test.
+
+  An argument with a default may be left out, or passed as `nil` when no later
+  argument is given. A script which gives a later one must give it too, unless
+  its type is `{:optional, type}`, and then the function receives `nil`, not the
+  default.
+
   ## Return values
 
   A function may return any value `Lua.encode!/2` accepts, and it is encoded
@@ -159,6 +209,8 @@ defmodule Lua.API do
   > given to `runtime_exception!/1` reaches the script the same way.
   """
 
+  alias Lua.API.Types
+
   defmacro __using__(opts) do
     scope = opts |> Keyword.get(:scope, "") |> String.split(".", trim: true)
     docs = Keyword.get(opts, :docs, true)
@@ -180,6 +232,7 @@ defmodule Lua.API do
 
       Module.register_attribute(__MODULE__, :lua_function, accumulate: true)
       Module.register_attribute(__MODULE__, :lua_api_head, accumulate: true)
+      Module.register_attribute(__MODULE__, :lua_api_type, accumulate: true)
       @lua_api_docs unquote(docs)
       @before_compile Lua.API
 
@@ -219,6 +272,46 @@ defmodule Lua.API do
     case opts[:scope] || (function_exported?(module, :scope, 0) && module.scope()) do
       false -> []
       scope -> Lua.Doc.of_module(module, scope |> List.wrap() |> Enum.map(&to_string/1))
+    end
+  end
+
+  @doc """
+  Calls a function of a Lua state and raises unless its results are what its
+  `@lua` line declares. It is for tests: results are not checked otherwise.
+
+  Returns the results, decoded, and the state, as `Lua.call_function!/3` does.
+  A list must be a table with the keys `1` to `n`, a map must have each field
+  which is not `{:optional, type}` and may have others, and more results than
+  declared are an error. The function needs its docs kept (not `docs: false`).
+
+      iex> lua = Lua.new() |> Lua.load_api(Lua.API.Help)
+      iex> Lua.API.check_returns!(lua, "help.search", [])
+      ** (ArgumentError) help.search declares no :returns, or is not a documented function of this state
+
+  With a module which declares `returns: [{:list, :string}]` for `titles.all`:
+
+      {[titles], _lua} = Lua.API.check_returns!(lua, "titles.all", [])
+  """
+  @spec check_returns!(Lua.t(), String.t() | [String.t() | atom()], [term()]) :: {[term()], Lua.t()}
+  def check_returns!(%Lua{} = lua, name, args) do
+    name = name |> List.wrap() |> Enum.map_join(".", &to_string/1)
+
+    returns =
+      case Enum.find(Lua.docs(lua), &(&1.name == name)) do
+        %{signatures: signatures} -> Enum.find_value(signatures, & &1[:returns])
+        nil -> nil
+      end
+
+    if is_nil(returns) do
+      raise ArgumentError, "#{name} declares no :returns, or is not a documented function of this state"
+    end
+
+    {results, lua} = Lua.call_function!(lua, String.split(name, "."), args)
+    results = Lua.decode_list!(lua, results)
+
+    case Types.check_results(returns, results) do
+      :ok -> {results, lua}
+      {:error, message} -> raise "#{name}: #{message}"
     end
   end
 
@@ -362,7 +455,12 @@ defmodule Lua.API do
       end)
 
     quote do
-      Lua.Doc.capture(__MODULE__, unquote(name), unquote(Macro.escape(params)))
+      Lua.Doc.capture(
+        __MODULE__,
+        unquote(name),
+        unquote(Macro.escape(params)),
+        Lua.API.Types.capture(__ENV__, unquote(name), unquote(Macro.escape(params)))
+      )
 
       @lua_function validate_func!(
                       {unquote(name), true, Module.delete_attribute(__MODULE__, :variadic) || false},
@@ -384,7 +482,12 @@ defmodule Lua.API do
       end
 
     quote do
-      Lua.Doc.capture(__MODULE__, unquote(name), unquote(Macro.escape(params(fa))))
+      Lua.Doc.capture(
+        __MODULE__,
+        unquote(name),
+        unquote(Macro.escape(params(fa))),
+        Lua.API.Types.capture(__ENV__, unquote(name), unquote(Macro.escape(params(fa))))
+      )
 
       @lua_function validate_func!(
                       {unquote(name), false, Module.delete_attribute(__MODULE__, :variadic) || false},
@@ -453,7 +556,23 @@ defmodule Lua.API do
         %{}
       end
 
+    types = Types.declarations!(env)
+
+    # Only a module which declares something has the function, so that loading
+    # one which does not costs nothing.
+    declared =
+      if types != %{} do
+        quote do
+          @doc false
+          def __lua_api_types__ do
+            unquote(Macro.escape(types))
+          end
+        end
+      end
+
     quote do
+      unquote(declared)
+
       def __lua_functions__ do
         unquote(Macro.escape(attributes))
       end

@@ -2066,6 +2066,7 @@ defmodule Lua do
     path = List.wrap(scope)
 
     lua = ensure_scope!(lua, scope)
+    types = declared_types(module)
 
     lua =
       Enum.reduce(module.__lua_functions__(), lua, fn {name, with_state?, variadic?}, lua ->
@@ -2076,6 +2077,12 @@ defmodule Lua do
             wrap_variadic_function(module, path, name, with_state?)
           else
             wrap_function(module, path, name, arities, with_state?)
+          end
+
+        func =
+          case types do
+            %{^name => declarations} -> check_arguments(func, declarations, path, name, arities, with_state?)
+            _ -> func
           end
 
         set!(lua, List.wrap(scope) ++ [to_string(name)], func)
@@ -2454,6 +2461,20 @@ defmodule Lua do
       fn args, lua ->
         execute_function(module, scope, function_name, [args], lua)
       end
+    end
+  end
+
+  defp declared_types(module) do
+    if function_exported?(module, :__lua_api_types__, 0), do: module.__lua_api_types__(), else: %{}
+  end
+
+  # Only a function with an `@lua` line gets this, so no other pays for it.
+  defp check_arguments(func, declarations, path, function_name, arities, with_state?) do
+    lua_name = Enum.map_join(path ++ [function_name], ".", &to_string/1)
+    arities = if with_state?, do: Enum.map(arities, &(&1 - 1)), else: arities
+
+    fn args, lua ->
+      func.(Lua.API.Types.check_arguments!(args, declarations, arities, lua_name), lua)
     end
   end
 

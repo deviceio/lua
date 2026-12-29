@@ -55,7 +55,8 @@ defmodule Lua.API.Help do
   plain text, not as a Lua pattern. It holds at most #{@max_query_bytes} bytes.
 
   Each result has a `name`, a `summary`, a `status` and `signatures`, one for
-  each arity, each with a `signature` and `params`. The `status` is
+  each arity, each with a `signature` and `params`, and with the types of the
+  arguments and results where they are declared. The `status` is
   `"sandboxed"` for a blocked function, which is found by its name alone and has
   only `name` and `status`, and `"available"` otherwise.
 
@@ -140,7 +141,11 @@ defmodule Lua.API.Help do
   defp found_bytes({name, _entry, :sandboxed}), do: byte_size(name)
   defp found_bytes({name, entry, _}), do: byte_size(name) + signature_bytes(name, entry) + size(entry.summary)
 
-  defp signature_bytes(name, entry), do: sum(entry.arities, &(byte_size(name) + byte_size(&1.arguments) + 2))
+  defp signature_bytes(name, entry),
+    do: sum(entry.arities, &(byte_size(name) + byte_size(&1.arguments) + 2 + declared_bytes(&1)))
+
+  defp declared_bytes(%{help: %{bytes: bytes}}), do: bytes
+  defp declared_bytes(_arity), do: 0
 
   defp size(nil), do: 0
   defp size(text), do: byte_size(text)
@@ -154,11 +159,20 @@ defmodule Lua.API.Help do
 
   defp result(state, {name, entry, status}) do
     signatures =
-      for %{signature: signature, params: params} <- Lua.Doc.signatures(name, entry) do
+      Enum.zip_with(entry.arities, Lua.Doc.signatures(name, entry), fn arity, %{signature: signature, params: params} ->
         check_string!(state, signature)
         check_elements!(state, params)
-        %{signature: signature, params: Enum.map(params, &%{name: &1.name, optional: &1.optional?})}
-      end
+
+        case arity do
+          %{help: %{fields: fields, longest: longest}} ->
+            Limits.check_string_size!(longest, state.state.max_string_bytes, state.state)
+            check_elements!(state, Map.get(fields, :returns, []))
+            Map.put(fields, :signature, signature)
+
+          _ ->
+            %{signature: signature, params: Enum.map(params, &%{name: &1.name, optional: &1.optional?})}
+        end
+      end)
 
     check_elements!(state, signatures)
     check_string!(state, entry.summary)

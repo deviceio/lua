@@ -110,6 +110,79 @@ one instruction for each 16 bytes searched or returned and 16 for each loaded
 function. A doc, summary or example longer than `:max_string_bytes`, or a list
 longer than `:max_table_elements`, raises an error.
 
+## Declare the types
+
+An `@lua` line above a `deflua` says what the function takes and returns:
+
+```elixir
+# types
+defmodule SearchAPI do
+  use Lua.API, scope: "docs"
+
+  @doc "Finds pages whose title contains `query`."
+  @lua args: [
+         query: :string,
+         limit: {:integer, doc: "How many pages at most."}
+       ],
+       returns: [{:list, :string}]
+  deflua search(query, limit \\ 10) do
+    titles = ["Install", "Upgrade"]
+    query = String.downcase(query)
+
+    [titles |> Enum.filter(&String.contains?(String.downcase(&1), query)) |> Enum.take(limit)]
+  end
+end
+```
+
+A call with something else does not reach your function:
+
+```elixir
+# error
+lua = Lua.load_api(Lua.new(), SearchAPI)
+
+{[false, message], _lua} = Lua.eval!(lua, ~S[return pcall(docs.search, "install", "5")])
+
+message
+#=> "bad argument #2 to 'docs.search' (limit: integer expected, got \"5\")"
+```
+
+`Lua.Doc.tool_schema/1` turns what `Lua.docs/1` lists into the description of a
+tool for a language model, with the arguments as a JSON Schema:
+
+```elixir
+# tool
+lua = Lua.load_api(Lua.new(), SearchAPI)
+
+tool = lua |> Lua.docs() |> Enum.find(&(&1.name == "docs.search")) |> Lua.Doc.tool_schema()
+#=> %{
+#=>   name: "docs_search",
+#=>   description: "Finds pages whose title contains `query`.",
+#=>   input_schema: %{
+#=>     type: "object",
+#=>     properties: %{
+#=>       "query" => %{type: "string"},
+#=>       "limit" => %{type: "integer", description: "How many pages at most."}
+#=>     },
+#=>     required: ["query"]
+#=>   }
+#=> }
+```
+
+Results are not checked when a script calls a function. Check them in a test
+with `Lua.API.check_returns!/3`:
+
+```elixir
+# check
+lua = Lua.load_api(Lua.new(), SearchAPI)
+
+{results, _lua} = Lua.API.check_returns!(lua, "docs.search", ["up"])
+
+results
+#=> [[{1, "Upgrade"}]]
+```
+
+`Lua.API` lists the types, under "Types of arguments and results".
+
 ## Choose what is listed
 
 * A function without `@doc` is listed with its signature and no text.
