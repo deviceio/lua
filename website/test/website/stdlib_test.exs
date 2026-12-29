@@ -10,8 +10,12 @@ defmodule Website.StdlibTest do
   defp entry(name), do: Enum.find(entries(), &(&1.name == name))
 
   test "lists every entry the docs API returns, once each" do
-    documented = for doc <- Lua.docs(Lua.new()), doc.source == :stdlib, do: doc.name
+    docs = Lua.docs(Lua.new())
+    documented = Enum.map(docs, & &1.name)
 
+    # The page keeps only the standard library's, so a state the site builds
+    # must have nothing else, or entries would be dropped without a word.
+    assert Enum.all?(docs, &(&1.source == :stdlib))
     assert Enum.sort(Enum.map(entries(), & &1.name)) == Enum.sort(documented)
     assert length(Enum.uniq_by(entries(), & &1.id)) == length(documented)
   end
@@ -38,6 +42,17 @@ defmodule Website.StdlibTest do
     assert entry("coroutine.create").marks == [:not_available]
     assert entry("os.execute").marks == [:not_available]
     assert :differs in entry("string.format").marks
+  end
+
+  test "shows the library's compatibility notes with their entries" do
+    for doc <- Lua.docs(Lua.new(sandbox: Lua.Sandbox.files(%{}))), doc.status != :unavailable do
+      expected =
+        for key <- [:differs, :partial, :limits],
+            text = doc.compatibility[key],
+            do: {key, text}
+
+      assert entry(doc.name).notes == expected, doc.name
+    end
   end
 
   test "links to the Playground only for what it can run" do

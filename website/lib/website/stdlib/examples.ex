@@ -8,7 +8,6 @@ defmodule Website.Stdlib.Examples do
   """
 
   @examples %{
-    "_ENV" => "x = 10\nprint(_ENV.x)",
     "_G" => "x = 10\nprint(_G.x)",
     "_VERSION" => "print(_VERSION)",
     "assert" => "print(pcall(assert, 1 + 1 == 3, \"arithmetic\"))",

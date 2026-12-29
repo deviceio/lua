@@ -53,6 +53,7 @@ defmodule Website.Stdlib do
 
   defp entry(doc, status_with_files) do
     marks = marks(doc, status_with_files)
+    notes = notes(doc.compatibility, marks)
 
     %{
       name: doc.name,
@@ -61,11 +62,30 @@ defmodule Website.Stdlib do
       signatures: Enum.map(doc.signatures, & &1.signature),
       paragraphs: String.split(doc.doc, "\n\n", trim: true),
       marks: marks,
+      notes: notes,
       search:
-        String.downcase(Enum.join([doc.name, doc.summary | Enum.map(marks, &mark_label/1)], " ")),
+        String.downcase(
+          Enum.join(
+            [doc.name, doc.summary] ++ Enum.map(marks, &mark_label/1) ++ Keyword.values(notes),
+            " "
+          )
+        ),
       playground: playground(doc)
     }
   end
+
+  # The library's own sentences about an entry, which its description leaves
+  # out. What neither state has needs none.
+  defp notes(_compatibility, [:not_available]), do: []
+
+  defp notes(compatibility, _marks) do
+    for key <- [:differs, :partial, :limits], text = compatibility[key], do: {key, text}
+  end
+
+  @doc "What introduces a note on the page."
+  def note_label(:differs), do: "Differs from Lua 5.3"
+  def note_label(:partial), do: "Partial"
+  def note_label(:limits), do: "Bounded by"
 
   defp module("file:" <> _), do: "file"
 

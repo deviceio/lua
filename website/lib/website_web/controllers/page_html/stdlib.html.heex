@@ -118,6 +118,12 @@
               >
                 {paragraph}
               </p>
+              <dl :if={entry.notes != []} class="mt-2 space-y-1 text-xs text-base-content/60">
+                <div :for={{kind, text} <- entry.notes} data-note={kind} class="break-words">
+                  <dt class="inline font-semibold">{Stdlib.note_label(kind)}:</dt>
+                  <dd class="inline">{text}</dd>
+                </div>
+              </dl>
               <a
                 :if={entry.playground}
                 href={entry.playground}

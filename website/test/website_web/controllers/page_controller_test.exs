@@ -24,6 +24,20 @@ defmodule DemoWeb.PageControllerTest do
       assert Enum.sort(shown) == Enum.sort(documented)
     end
 
+    test "shows each entry's compatibility notes", %{conn: conn} do
+      page = conn |> get(~p"/reference/stdlib") |> html_response(200) |> LazyHTML.from_document()
+      card = LazyHTML.query(page, "[id='fn-string.format']")
+
+      compatibility =
+        Enum.find(Lua.docs(Lua.new()), &(&1.name == "string.format")).compatibility
+
+      text = card |> LazyHTML.query("[data-note]") |> LazyHTML.text()
+
+      for key <- [:differs, :partial, :limits] do
+        assert text =~ Map.fetch!(compatibility, key)
+      end
+    end
+
     test "has a target for every anchor link", %{conn: conn} do
       page = conn |> get(~p"/reference/stdlib") |> html_response(200) |> LazyHTML.from_document()
       ids = page |> LazyHTML.query("#stdlib [id]") |> LazyHTML.attribute("id") |> MapSet.new()
