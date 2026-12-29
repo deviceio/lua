@@ -194,10 +194,11 @@ defmodule Lua.Doc do
   @spec listed(State.t()) :: [{String.t(), entry(), status()}]
   def listed(state) do
     host = loaded(state)
+    hidden = hidden(state)
     base = Lua.base_state()
 
     stdlib =
-      for {name, entry} <- Docs.entries(), not Map.has_key?(host, name) do
+      for {name, entry} <- Docs.entries(), not Map.has_key?(host, name), not MapSet.member?(hidden, name) do
         builtin(state, base, name, entry)
       end
 
@@ -223,6 +224,27 @@ defmodule Lua.Doc do
     end)
   end
 
+  # The names which hold a function its API module keeps out of the docs. One
+  # put over a standard library function is not listed under that name either.
+  defp hidden(%{cold: %{apis: apis}} = state) do
+    MapSet.new(Enum.flat_map(apis, &hidden(state, &1)))
+  end
+
+  defp hidden(state, {{module, scope}, records}) do
+    entries = module_entries(module)
+
+    # A module of an earlier version keeps no docs, and hides nothing.
+    functions = if function_exported?(module, :__lua_api_docs__, 0), do: functions(module), else: []
+
+    for function <- functions,
+        not Map.has_key?(entries, function),
+        %{^function => record} <- [records],
+        path = scope ++ [function],
+        status(state, path, record) != nil do
+      Enum.join(path, ".")
+    end
+  end
+
   @doc false
   @spec lookup(State.t(), String.t()) :: {String.t(), entry(), status()} | nil
   def lookup(%{cold: %{apis: apis}} = state, name) do
@@ -243,14 +265,24 @@ defmodule Lua.Doc do
 
   defp lookup_builtin(state, name) do
     case Docs.entries() do
-      %{^name => entry} -> builtin(state, Lua.base_state(), name, entry)
-      _ -> nil
+      %{^name => entry} ->
+        if not MapSet.member?(hidden(state), name), do: builtin(state, Lua.base_state(), name, entry)
+
+      _ ->
+        nil
     end
   end
 
   # A method of files has no global name to look at.
-  defp builtin(state, _base, "file:" <> _ = name, entry) do
-    {name, entry, if(state.cold.files, do: :available, else: :unavailable)}
+  defp builtin(state, _base, "file:" <> method = name, entry) do
+    if state.cold.files do
+      case file_method(state, method) do
+        nil -> {name, entry, :removed}
+        value -> file_method(name, entry, value)
+      end
+    else
+      {name, entry, :unavailable}
+    end
   end
 
   defp builtin(state, base, name, entry) do
@@ -261,13 +293,42 @@ defmodule Lua.Doc do
     own? = value != nil and (stubbed? or own?(value, base, name, path))
 
     cond do
-      entry.missing? and (value == nil or own?) -> {name, entry, :unavailable}
-      stubbed? -> {name, entry, :sandboxed}
-      value == nil -> {name, entry, if(no_files?, do: :unavailable, else: :removed)}
-      own? or entry.constant? -> {name, entry, if(no_files?, do: :unavailable, else: :available)}
-      true -> {name, replaced(name, entry), :available}
+      entry.missing? and (value == nil or own?) ->
+        {name, entry, :unavailable}
+
+      stubbed? ->
+        {name, entry, :sandboxed}
+
+      value == nil ->
+        {name, entry, if(no_files?, do: :unavailable, else: :removed)}
+
+      own? or (entry.constant? and configured?(name, value)) ->
+        {name, entry, if(no_files?, do: :unavailable, else: :available)}
+
+      true ->
+        {name, replaced(name, entry, value), :available}
     end
   end
+
+  # What a script gets for `file:name` now.
+  defp file_method(state, method) do
+    case state.metatables do
+      %{"FILE*" => metatable} -> data(state, data(state, metatable)["__index"])[method]
+      _ -> nil
+    end
+  end
+
+  defp file_method(name, entry, value) do
+    if value === Io.reference(name),
+      do: {name, entry, :available},
+      else: {name, replaced(name, entry, value), :available}
+  end
+
+  # A constant which a state has its own value of: the host sets the search
+  # path, and each filesystem makes its own three streams.
+  defp configured?("package.path", value), do: is_binary(value)
+  defp configured?("io." <> stream, {:udref, _}), do: stream in ["stdin", "stdout", "stderr"]
+  defp configured?(_name, _value), do: false
 
   defp own?(value, base, name, path) do
     value === value_at(base, path) or (name in Lua.Sandbox.file_functions() and value === Io.reference(name))
@@ -285,15 +346,18 @@ defmodule Lua.Doc do
 
   @replaced "Not the standard library's: the host or a script put its own value under this name."
 
-  defp replaced(name, entry) do
+  defp replaced(name, entry, value) do
+    function? =
+      match?({:native_func, _}, value) or match?({kind, _, _} when kind in [:lua_closure, :compiled_closure], value)
+
     %{
       entry
-      | arities: [%{arguments: "...", params: []}],
-        variadic?: true,
+      | arities: if(function?, do: [%{arguments: "...", params: []}], else: []),
+        variadic?: function?,
         doc: @replaced,
         summary: @replaced,
         search: String.downcase(name <> "\n" <> @replaced, :ascii),
-        constant?: false,
+        constant?: not function?,
         source: :host,
         compatibility: %{}
     }
@@ -329,11 +393,13 @@ defmodule Lua.Doc do
   @spec record([api()], State.t(), module(), [String.t()]) :: [api()]
   def record(apis, state, module, scope) do
     records = table_data(state, scope)
-    records = if scope == [], do: Map.take(records, Map.keys(module_entries(module))), else: records
+    records = if scope == [], do: Map.take(records, functions(module)), else: records
     key = {module, scope}
 
     [{key, records} | List.keydelete(apis, key, 0)]
   end
+
+  defp functions(module), do: Enum.map(module.__lua_functions__(), &Atom.to_string(elem(&1, 0)))
 
   # Marks what `Lua.sandbox/2` blocks, given the state before and after it put its
   # function at `path`. What a script could not call before the block is dropped.
