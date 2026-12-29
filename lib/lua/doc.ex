@@ -374,7 +374,7 @@ defmodule Lua.Doc do
   defp replacement({:native_func, fun}) do
     case Atom.to_string(Function.info(fun)[:module]) do
       "Elixir.Lua.VM." <> _ -> {:script, "Another function of the library was put under this name."}
-      _ -> {:host, "Not the standard library's: the host put its own function under this name."}
+      _ -> {:host, "A function of the host was put under this name."}
     end
   end
 

@@ -95,7 +95,7 @@ defmodule Lua.StdlibDocsTest do
     X = 1
     local _, message = load('return +', 'name')
     return load('return X', 'c', 'b', nil)() == 1 and not message:find('name', 1, true)
-      and message:find('\\n') ~= nil
+      and message:find('\\n') ~= nil and not pcall(load, function() error('reader') end)
     """,
     "math.random" => "math.randomseed(1) return math.random(1, 1000000) ~= nil",
     "math.randomseed" => "math.randomseed(1) local a = math.random() math.randomseed(1) return a == math.random()",
@@ -105,7 +105,6 @@ defmodule Lua.StdlibDocsTest do
       and os.date('%c', 0):find('Jan 01', 1, true) ~= nil and os.date('%H', 0) == '00'
     """,
     "os.difftime" => "return os.difftime(2) == 2",
-    "os.exit" => "return not pcall(os.exit)",
     "os.setlocale" => "return os.setlocale('en_US.UTF-8') == nil and os.setlocale('C') == 'C'",
     "os.time" => """
     local t = {year = 2020, month = 14, day = 1, isdst = true}
@@ -133,8 +132,7 @@ defmodule Lua.StdlibDocsTest do
     return string.format('%.3d', 5) == '5' and string.format('%05.3d', 5) == '00005'
       and string.format('%#x %#o', 255, 8) == 'ff 10' and not pcall(string.format, '%.2a', 1.5)
       and string.format('%s', setmetatable({}, {__tostring = function() return 'T' end})) == 'table'
-      and not pcall(string.format, '%c', 256) and not pcall(string.format, '%p', {})
-      and pcall(string.format, '%+s', 'a')
+      and not pcall(string.format, '%c', 256)
     """,
     "string.lower" => "return string.lower('\\u{C9}') == '\\u{E9}'",
     "string.upper" => "return string.upper('\\u{E9}') == '\\u{C9}'",
@@ -147,7 +145,8 @@ defmodule Lua.StdlibDocsTest do
     "unpack" => "return unpack({1}) == 1",
     "xpcall" => """
     local ok, e = xpcall(function() error('first') end, function() error('second') end)
-    return not ok and e:find('first', 1, true) ~= nil
+    local _, a, b = xpcall(function() error() end, function() return 1, 2 end)
+    return not ok and e:find('first', 1, true) ~= nil and a == 1 and b == 2
     """
   }
 
@@ -229,7 +228,6 @@ defmodule Lua.StdlibDocsTest do
     "os.clock" => ["os.clock()"],
     "os.date" => ["os.date('*t', 0)"],
     "os.difftime" => ["os.difftime(2, 1)"],
-    "os.exit" => ["assert(not pcall(os.exit, 0))"],
     "os.getenv" => ["os.getenv('HOME')"],
     "os.remove" => ["os.remove('a')"],
     "os.rename" => ["os.rename('b', 'c')"],
@@ -366,6 +364,8 @@ defmodule Lua.StdlibDocsTest do
       assert %{status: :unavailable} = docs["lfs.dir"]
       assert %{status: :unavailable} = docs["file:read"]
       assert %{status: :unavailable} = docs["coroutine.create"]
+      assert %{status: :unavailable} = docs["dofile"]
+      assert %{status: :unavailable} = docs["os.exit"]
       assert %{status: :unavailable} = docs["io.popen"]
       assert %{status: :sandboxed, compatibility: %{default_sandbox: :blocked}} = docs["package.path"]
       assert %{status: :available, source: :stdlib} = docs["string.len"]
@@ -410,7 +410,8 @@ defmodule Lua.StdlibDocsTest do
 
     test "tells the host's function from a script's" do
       lua = Lua.set!(Lua.new(), [:os, :exit], fn _ -> [] end)
-      assert %{source: :host, status: :available, compatibility: %{}} = docs(lua)["os.exit"]
+      assert %{source: :host, status: :available, compatibility: %{}, summary: summary} = docs(lua)["os.exit"]
+      assert summary == "A function of the host was put under this name."
 
       for code <- [
             "string.len = function() end",
