@@ -7,9 +7,9 @@ defmodule Lua.Files.Backend do
   #
   # A file system can be the host's own code. In the calls a script reaches,
   # whatever it raises, throws, exits with or wrongly returns comes back as
-  # `{:error, %Lua.Files.BackendError{}}`.
+  # `{:error, %Lua.FileError{}}`.
 
-  alias Lua.Files.BackendError
+  alias Lua.FileError
   alias VFS.Mountable
 
   @doc """
@@ -136,7 +136,7 @@ defmodule Lua.Files.Backend do
         frame -> frame
       end)
 
-    %BackendError{operation: operation, path: path, kind: kind, reason: reason, stacktrace: stacktrace}
+    %FileError{operation: operation, path: path, kind: kind, reason: reason, stacktrace: stacktrace}
   end
 
   @doc """

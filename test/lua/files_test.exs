@@ -2,8 +2,8 @@ defmodule Lua.FilesTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Lua.FileError
   alias Lua.Files.Backend
-  alias Lua.Files.BackendError
   alias Lua.Sandbox
   alias Lua.TestFiles
 
@@ -743,7 +743,7 @@ defmodule Lua.FilesTest do
     end
 
     defp assert_cause(cause, kind) do
-      assert %BackendError{operation: :write, path: "/x"} = cause
+      assert %FileError{operation: :write, path: "/x"} = cause
       assert Exception.message(cause) =~ TestFiles.secret()
 
       assert cause.kind ==
@@ -848,7 +848,7 @@ defmodule Lua.FilesTest do
         assert {:ok, results, lua} = Lua.eval(lua, script)
         assert_hidden(inspect(results))
         assert Enum.any?(results, &(&1 == 5 or (is_binary(&1) and &1 =~ "Input/output error")))
-        assert %BackendError{} = Lua.file_error(lua)
+        assert %FileError{} = Lua.file_error(lua)
       end
     end
 
@@ -918,7 +918,7 @@ defmodule Lua.FilesTest do
     test "is forgotten when the next evaluation starts" do
       lua = failing(:raising, [:stream_read], %{"/x" => "data"})
       {_, lua} = run(lua, ~S[function read() return io.open("x"):read("a") end read()])
-      assert %BackendError{} = Lua.file_error(lua)
+      assert %FileError{} = Lua.file_error(lua)
 
       assert {:ok, [], after_eval} = Lua.eval(lua, "")
       assert Lua.file_error(after_eval) == nil
@@ -937,7 +937,7 @@ defmodule Lua.FilesTest do
 
       # The same call fails again, and is told again.
       assert {:ok, _results, again} = Lua.call_function(after_eval, :read, [])
-      assert %BackendError{} = Lua.file_error(again)
+      assert %FileError{} = Lua.file_error(again)
     end
 
     test "is not given as the cause of a later write that failed on its own" do
@@ -947,7 +947,7 @@ defmodule Lua.FilesTest do
       assert {:error, error, lua} = Lua.eval(lua, script)
       assert Exception.message(error) =~ "could not save /x"
       assert error.cause == nil
-      assert %BackendError{path: "/bad"} = Lua.file_error(lua)
+      assert %FileError{path: "/bad"} = Lua.file_error(lua)
     end
 
     test "is kept when a host function runs something inside the script" do
@@ -960,7 +960,7 @@ defmodule Lua.FilesTest do
         end)
 
       {_, lua} = run(lua, ~S[io.open("x"):read("a") nested()])
-      assert %BackendError{} = Lua.file_error(lua)
+      assert %FileError{} = Lua.file_error(lua)
     end
   end
 
