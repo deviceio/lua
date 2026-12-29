@@ -969,13 +969,29 @@ defmodule Lua.VM.Files do
   @doc false
   def carry(kind, reason, stacktrace, %{running: true, cold: %{files: %{}}} = state) do
     case carried(stacktrace) do
-      {nil, _} -> :erlang.raise(kind, reason, [{__MODULE__, @carried, [fn -> state end], []} | stacktrace])
+      {nil, _} -> :erlang.raise(kind, reason, put_carried(stacktrace, state))
       # The one from further in is newer.
       _ -> :erlang.raise(kind, reason, stacktrace)
     end
   end
 
   def carry(kind, reason, stacktrace, _state), do: :erlang.raise(kind, reason, stacktrace)
+
+  @doc false
+  # For leaving a function that was handed a state marked `mark`: what it ran
+  # further in is from here on what `state` ran, see
+  # `Lua.VM.ProtectedCall.adopt_carried/4`.
+  def hand_out(stacktrace, %{cold: %{callback_mark: outer}}, mark) do
+    case carried(stacktrace) do
+      {%{cold: %{callback_mark: ^mark} = cold} = newer, rest} ->
+        put_carried(rest, %{newer | cold: %{cold | callback_mark: outer}})
+
+      _ ->
+        stacktrace
+    end
+  end
+
+  defp put_carried(stacktrace, state), do: [{__MODULE__, @carried, [fn -> state end], []} | stacktrace]
 
   @doc false
   # The state `carry/4` put in a stack trace, or `nil`, and the trace without it.

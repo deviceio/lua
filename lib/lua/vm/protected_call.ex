@@ -21,6 +21,7 @@ defmodule Lua.VM.ProtectedCall do
   #    `Exception.message/1` (ANSI + location header).
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
+  alias Lua.VM.Files
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.TypeError
@@ -132,6 +133,21 @@ defmodule Lua.VM.ProtectedCall do
     case raised_after(exception, mark, @original_depth) do
       nil -> disown(exception)
       raised -> put_raised(exception, %{raised | cold: %{raised.cold | callback_mark: outer}})
+    end
+  end
+
+  # A host function can turn a `throw` or an `exit` that stopped Lua further in
+  # into an exception. The stack trace then still holds the state of that Lua,
+  # see `Lua.VM.Files.carry/4`. It is newer than any the exception has, so the
+  # exception takes it and the trace gives it up: what is left to save is in one
+  # place, and is saved once.
+  def adopt_carried(exception, stacktrace, mark, %State{cold: %{callback_mark: outer}}) do
+    case Files.carried(stacktrace) do
+      {%State{cold: %{callback_mark: ^mark}} = newer, rest} ->
+        {put_raised(exception, %{newer | cold: %{newer.cold | callback_mark: outer}}), rest}
+
+      {_, rest} ->
+        {exception, rest}
     end
   end
 

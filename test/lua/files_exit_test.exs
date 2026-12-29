@@ -116,6 +116,61 @@ defmodule Lua.FilesExitTest do
     end
   end
 
+  # A host function runs Lua which is stopped by a `throw` or an `exit`, and
+  # turns that into an exception with the same stack trace.
+  for entry <- [:eval, :eval!, :call_function, :call_function!], line <- ["stop_exit()", "stop_throw()"] do
+    test "#{entry}: #{line} turned into an exception saves once" do
+      {lua, storage} = new()
+
+      lua =
+        Lua.set!(lua, [:safely], fn [f], lua ->
+          try do
+            Lua.call_function!(lua, f, [])
+          catch
+            kind, reason -> reraise RuntimeError, [message: "#{kind}: #{inspect(reason)}"], __STACKTRACE__
+          end
+        end)
+
+      script = """
+      local l = io.open("/log", "a")
+      l:write("one")
+      safely(function() l:write("two"); #{unquote(line)} end)
+      """
+
+      outcome(fn -> @entries[unquote(entry)].(lua, script) end)
+
+      assert TestStorage.writes(storage) == [{"/log", "aonetwo"}]
+    end
+  end
+
+  # The same with another host function between the two, which lets it pass.
+  test "what stopped Lua two functions further in is saved once" do
+    for entry <- [:eval, :eval!, :call_function, :call_function!] do
+      {lua, storage} = new()
+
+      lua =
+        lua
+        |> Lua.set!([:safely], fn [f], lua ->
+          try do
+            Lua.call_function!(lua, f, [])
+          catch
+            :exit, reason -> reraise RuntimeError, [message: inspect(reason)], __STACKTRACE__
+          end
+        end)
+        |> Lua.set!([:apply_it], fn [f], lua -> Lua.call_function!(lua, f, []) end)
+
+      script = """
+      local l = io.open("/log", "a")
+      l:write("one")
+      safely(function() l:write("two"); apply_it(function() l:write("three"); stop_exit() end) end)
+      """
+
+      outcome(fn -> @entries[entry].(lua, script) end)
+
+      assert TestStorage.writes(storage) == [{"/log", "aonetwothree"}], "#{entry}"
+    end
+  end
+
   test "a throw and an exit reach the host as they were" do
     for entry <- [:eval, :eval!, :call_function, :call_function!],
         {line, expected} <- [{"stop_throw()", {:exit_or_throw, :throw}}, {"stop_exit()", {:exit_or_throw, :exit}}] do

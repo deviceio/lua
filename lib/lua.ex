@@ -1392,16 +1392,17 @@ defmodule Lua do
       reraise e, __STACKTRACE__
   end
 
-  # A `throw` or an `exit` goes on as it was. The state comes with its stack
-  # trace, see `Lua.VM.Files.carry/4`. A call made from inside a script leaves
-  # it there for the one outside.
+  # One state is saved for one way out. An exception has its own, see
+  # `save_on_raise/2`, and this saves for a `throw` or an `exit` only, which
+  # goes on as it was, its state in the stack trace, see `Lua.VM.Files.carry/4`.
+  # A call made from inside a script leaves it there for the one outside.
   defp save_on_exit(entry, fun) do
     fun.()
   catch
     kind, reason ->
       case Files.carried(__STACKTRACE__) do
-        {%State{} = raised, stacktrace} when not entry.running ->
-          keep_saved(State.unwind_to(entry, raised))
+        {raised, stacktrace} when not entry.running ->
+          if raised && kind != :error, do: keep_saved(State.unwind_to(entry, raised))
           :erlang.raise(kind, reason, stacktrace)
 
         _ ->
@@ -2888,9 +2889,13 @@ defmodule Lua do
          rescue
            e ->
              e = name_host_function(e, scope, function_name, named?)
-             reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
+             e = ProtectedCall.leave_callback(e, callback_mark, state)
+             {e, stacktrace} = ProtectedCall.adopt_carried(e, __STACKTRACE__, callback_mark, state)
+             reraise e, stacktrace
          catch
-           kind, reason -> Files.carry(kind, reason, __STACKTRACE__, state)
+           kind, reason ->
+             stacktrace = Files.hand_out(__STACKTRACE__, state, callback_mark)
+             Files.carry(kind, reason, stacktrace, state)
          end
        end}
 
