@@ -246,6 +246,13 @@ defmodule Lua.FileNamesTest do
       end
     end
 
+    test "an empty file is renamed where a range past the end is refused" do
+      lua = new(%TestFiles{kind: :strict_range, files: VFS.Memory.new(%{"/a" => ""})})
+      {[true], lua} = run(lua, ~S|return os.rename("a", "b")|)
+
+      assert contents(lua) == %{"/b" => ""}
+    end
+
     test "rename keeps the source when not all of it can be read" do
       for kind <- [:short_read, :zero_size, :nil_size] do
         lua = new(%TestFiles{kind: kind, files: VFS.Memory.new(%{"/a" => "important data"})})
@@ -536,7 +543,7 @@ defmodule Lua.FileNamesTest do
 
         assert first in [nil, false]
         refute inspect(results) =~ TestFiles.secret()
-        assert %Lua.Files.BackendError{} = Lua.file_error(lua)
+        assert %Lua.FileError{} = Lua.file_error(lua)
       end
     end
 
