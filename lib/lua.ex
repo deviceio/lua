@@ -1122,34 +1122,11 @@ defmodule Lua do
   def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
-    with {:error, msg} <- Limits.check_source_size(byte_size(script), state.cold.max_source_bytes) do
-      raise Lua.CompilerException, msg
-    end
+    proto = compile_source!(state, script, opts[:source])
+    {:ok, results, new_state} = Lua.VM.execute(proto, state)
+    wrapped = present_results(results, new_state, opts[:decode])
 
-    case Lua.Parser.parse_structured(script, max_nesting_depth: state.cold.max_nesting_depth) do
-      {:ok, ast} ->
-        case Lua.Compiler.compile(ast, source: opts[:source]) do
-          {:ok, proto} ->
-            {:ok, results, new_state} = Lua.VM.execute(proto, state)
-
-            decoded =
-              if opts[:decode] do
-                Value.decode_list(results, new_state)
-              else
-                results
-              end
-
-            wrapped = Display.wrap_results(decoded, new_state, opts[:decode])
-
-            {wrapped, %{lua | state: collect_after_call(lua, new_state, results)}}
-
-          {:error, msg} ->
-            raise Lua.CompilerException, msg
-        end
-
-      {:error, parse_errors} ->
-        raise Lua.CompilerException, {:parse_errors, parse_errors, script}
-    end
+    {wrapped, %{lua | state: collect_after_call(lua, new_state, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -1177,15 +1154,7 @@ defmodule Lua do
     proto = current_prototype(chunk)
 
     {:ok, results, new_state} = Lua.VM.execute(proto, state)
-
-    decoded =
-      if opts[:decode] do
-        Value.decode_list(results, new_state)
-      else
-        results
-      end
-
-    wrapped = Display.wrap_results(decoded, new_state, opts[:decode])
+    wrapped = present_results(results, new_state, opts[:decode])
 
     {wrapped, %{lua | state: collect_after_call(lua, new_state, results)}}
   rescue
@@ -1205,6 +1174,113 @@ defmodule Lua do
 
     e ->
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  @doc """
+  The non-raising variant of `eval!/3`
+
+  Returns `{:ok, values, lua}`, or `{:error, exception, lua}` when the script
+  fails, as `call_function/3` does.
+
+      iex> {:ok, [42], _lua} = Lua.eval(Lua.new(), "return 42")
+
+  It takes the same scripts, chunks and options as `eval!/3`, and `values` are
+  the values `eval!/3` would return.
+
+  ## Errors
+
+  The state returned with an error keeps what the script did before it failed,
+  and can be used for further calls. A value raised with `error` is on
+  `exception.value`. A table is still a reference there, so decode it with the
+  returned state:
+
+      iex> {:error, exception, lua} = Lua.eval(Lua.new(), ~LUA[error({code = "forbidden"})])
+      iex> Lua.decode!(lua, exception.value)
+      [{"code", "forbidden"}]
+
+  `exception` is a `Lua.CompilerException` when the script cannot be parsed or
+  compiled, in which case nothing ran and the state is the one passed in. A
+  host function that evaluates source which does not compile also ends in a
+  `Lua.CompilerException`; the script had then already started, and what it did
+  before the error is kept.
+  Otherwise it is a `Lua.RuntimeException` with the same message, `:line` and
+  `:source` as the one `eval!/3` raises. That includes a host function which
+  raised, and a script stopped by `:max_instructions`, a deadline or a memory
+  limit. See `call_function/3` for the fields to read.
+
+      iex> {:error, %Lua.CompilerException{}, _lua} = Lua.eval(Lua.new(), "return (")
+
+  Instructions spent before an error stay spent in the evaluation they were
+  spent in, and the next call from the host starts with a full budget again. A
+  deadline that passed stays passed until `set_deadline/2` is called again.
+
+  An option that `eval!/3` does not accept raises an `ArgumentError`.
+  """
+  @spec eval(t(), String.t() | Lua.Chunk.t(), keyword()) ::
+          {:ok, [term()], t()} | {:error, Lua.RuntimeException.t() | Lua.CompilerException.t(), t()}
+  def eval(%__MODULE__{} = lua, script, opts \\ []) when is_binary(script) or is_struct(script, Lua.Chunk) do
+    # Outside the rescues below: a bad option is the caller's mistake, not the script's.
+    opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"))
+
+    try do
+      eval_prototype(lua.state, script, opts[:source])
+    rescue
+      e -> finish_call(lua, {:error, e, lua.state})
+    else
+      proto -> eval_protected(lua, proto, opts[:decode])
+    end
+  end
+
+  # The same protected-call boundary as `call_function/3`, around a whole chunk.
+  defp eval_protected(%__MODULE__{state: state} = lua, proto, decode?) do
+    Lua.VM.execute(proto, state)
+  rescue
+    e ->
+      # A top-level evaluation starts a fresh budget, as `Lua.VM.execute/2` does.
+      entry = if state.running, do: state, else: %{state | instruction_count: 0}
+
+      eval_error(lua, e, entry)
+  else
+    {:ok, results, new_state} ->
+      try do
+        present_results(results, new_state, decode?)
+      rescue
+        e -> eval_error(lua, e, new_state)
+      else
+        values -> {:ok, values, %{lua | state: collect_after_call(lua, new_state, results)}}
+      end
+  end
+
+  defp eval_error(lua, exception, state) do
+    {:error, exception, lua_after} = finish_call(lua, {:error, exception, state})
+
+    {:error, exception, %{lua_after | state: collect_after_call(lua, lua_after.state, exception)}}
+  end
+
+  defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
+  defp eval_prototype(_state, %Lua.Chunk{} = chunk, _source), do: current_prototype(chunk)
+
+  defp compile_source!(%State{} = state, script, source) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(script), state.cold.max_source_bytes) do
+      raise Lua.CompilerException, msg
+    end
+
+    case Lua.Parser.parse_structured(script, max_nesting_depth: state.cold.max_nesting_depth) do
+      {:ok, ast} ->
+        case Lua.Compiler.compile(ast, source: source) do
+          {:ok, proto} -> proto
+          {:error, msg} -> raise Lua.CompilerException, msg
+        end
+
+      {:error, parse_errors} ->
+        raise Lua.CompilerException, {:parse_errors, parse_errors, script}
+    end
+  end
+
+  defp present_results(results, state, decode?) do
+    decoded = if decode?, do: Value.decode_list(results, state), else: results
+
+    Display.wrap_results(decoded, state, decode?)
   end
 
   defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
