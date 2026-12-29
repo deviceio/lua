@@ -1,5 +1,6 @@
 defmodule Lua.FilesTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Lua.Files
   alias Lua.Files.BackendError
@@ -19,6 +20,84 @@ defmodule Lua.FilesTest do
   defp results(files \\ %{}, script), do: files |> new() |> run(script) |> elem(0)
 
   defp contents(lua), do: lua |> Lua.files() |> Files.contents()
+
+  defp operation do
+    handle = member_of(~w(a b))
+
+    one_of([
+      tuple({constant(:write), handle, string(?A..?Z, min_length: 1, max_length: 3)}),
+      tuple({constant(:seek), handle, member_of(~w(set cur end)), integer(-4..8)}),
+      tuple({constant(:read), handle, integer(1..4)}),
+      tuple({constant(:close), handle})
+    ])
+  end
+
+  # Unbuffered files, as C keeps them: one content, and a place for each handle.
+  # Returns the Lua lines to run, what they should find and the last content.
+  defp model(modes, operations) do
+    content = if Enum.any?(Map.values(modes), &(&1 in ~w(w w+))), do: "", else: "0123"
+
+    handles =
+      Map.new(modes, fn {name, mode} ->
+        place = if mode == "a", do: byte_size(content), else: 0
+        {name, %{mode: mode, place: place, open?: true}}
+      end)
+
+    {lines, found, _handles, content} =
+      Enum.reduce(operations, {[], [], handles, content}, fn operation, {lines, found, handles, content} ->
+        name = elem(operation, 1)
+
+        case step(operation, handles[name], content) do
+          :skip ->
+            {lines, found, handles, content}
+
+          {line, value, handle, content} ->
+            found = if value == :none, do: found, else: [value | found]
+            {[line | lines], found, %{handles | name => handle}, content}
+        end
+      end)
+
+    {Enum.reverse(lines), Enum.reverse(found), content}
+  end
+
+  defp step(_operation, %{open?: false}, _content), do: :skip
+
+  defp step({:close, name}, handle, content), do: {"#{name}:close()", :none, %{handle | open?: false}, content}
+
+  defp step({:write, name, data}, handle, content) do
+    at = if handle.mode in ~w(a a+), do: byte_size(content), else: handle.place
+    stop = at + byte_size(data)
+    padded = content <> :binary.copy(<<0>>, max(at - byte_size(content), 0))
+    rest = binary_part(padded, min(stop, byte_size(padded)), max(byte_size(padded) - stop, 0))
+
+    {~s|#{name}:write("#{data}")|, :none, %{handle | place: stop}, binary_part(padded, 0, at) <> data <> rest}
+  end
+
+  # Where an append handle is differs between C libraries, so it is not asked.
+  defp step({:seek, _name, "cur", _offset}, %{mode: mode}, _content) when mode in ~w(a a+), do: :skip
+
+  defp step({:seek, name, whence, offset}, handle, content) do
+    from = %{"set" => 0, "cur" => handle.place, "end" => byte_size(content)}[whence]
+    place = from + offset
+    line = ~s|out[#out + 1] = tostring((#{name}:seek("#{whence}", #{offset})))|
+
+    if place < 0,
+      do: {line, "nil", handle, content},
+      else: {line, "#{place}", %{handle | place: place}, content}
+  end
+
+  defp step({:read, _name, _count}, %{mode: mode}, _content) when mode in ~w(w a), do: :skip
+
+  defp step({:read, name, count}, handle, content) do
+    line = "out[#out + 1] = tostring(#{name}:read(#{count}))"
+
+    if handle.place >= byte_size(content) do
+      {line, "nil", handle, content}
+    else
+      taken = binary_part(content, handle.place, min(count, byte_size(content) - handle.place))
+      {line, taken, %{handle | place: handle.place + byte_size(taken)}, content}
+    end
+  end
 
   describe "what a sandbox gets" do
     test "without files, io stays blocked" do
@@ -761,7 +840,103 @@ defmodule Lua.FilesTest do
     end
   end
 
+  describe "two handles on one file" do
+    test "seeking a write handle to the end goes past what another wrote" do
+      script = ~S"""
+      local w = io.open("s", "w")
+      local o = io.open("s", "a") o:write("hello") o:close()
+      w:seek("end") w:write("X") w:close()
+      return io.open("s"):read("a")
+      """
+
+      assert results(script) == ["helloX"]
+    end
+
+    test "seek from the end counts what another wrote" do
+      script = ~S"""
+      local w = io.open("s", "w")
+      local o = io.open("s", "a") o:write("hello") o:close()
+      local at = w:seek("end", -2)
+      w:write("X") w:close()
+      return at, io.open("s"):read("a")
+      """
+
+      assert results(script) == [3, "helXo"]
+    end
+
+    property "what is read, written and found agrees with a plain model" do
+      check all(
+              first <- member_of(~w(w w+ a a+ r+)),
+              second <- member_of(~w(w w+ a a+ r+)),
+              operations <- list_of(operation(), max_length: 12),
+              max_runs: 500
+            ) do
+        {lines, expected, content} = model(%{"a" => first, "b" => second}, operations)
+
+        script = """
+        local out = {}
+        local a = io.open("/f", "#{first}")
+        local b = io.open("/f", "#{second}")
+        #{Enum.join(lines, "\n")}
+        pcall(a.close, a) pcall(b.close, b)
+        return table.concat(out, ",")
+        """
+
+        {[seen], lua} = %{"/f" => "0123"} |> new() |> run(script)
+
+        assert {seen, contents(lua)["/f"]} == {Enum.join(expected, ","), content}, script
+      end
+    end
+  end
+
+  describe "the last failure of the file system" do
+    test "is forgotten when the next evaluation starts" do
+      lua = failing(:raising, [:stream_read], %{"/x" => "data"})
+      {_, lua} = run(lua, ~S[function read() return io.open("x"):read("a") end read()])
+      assert %BackendError{} = Lua.file_error(lua)
+
+      assert {:ok, [], after_eval} = Lua.eval(lua, "")
+      assert Lua.file_error(after_eval) == nil
+
+      assert {:error, _error, after_error} = Lua.eval(lua, ~S[error("no")])
+      assert Lua.file_error(after_error) == nil
+
+      assert {[], after_bang} = Lua.eval!(lua, "")
+      assert Lua.file_error(after_bang) == nil
+
+      assert {:ok, ["a"], after_call} = Lua.call_function(lua, [:string, :lower], ["A"])
+      assert Lua.file_error(after_call) == nil
+
+      assert {["a"], after_call_bang} = Lua.call_function!(lua, [:string, :lower], ["A"])
+      assert Lua.file_error(after_call_bang) == nil
+
+      # The same call fails again, and is told again.
+      assert {:ok, _results, again} = Lua.call_function(after_eval, :read, [])
+      assert %BackendError{} = Lua.file_error(again)
+    end
+
+    test "is kept when a host function runs something inside the script" do
+      lua =
+        :raising
+        |> failing([:stream_read], %{"/x" => "data"})
+        |> Lua.set!([:nested], fn _args, state ->
+          {[], state} = Lua.eval!(state, "return")
+          {[], state}
+        end)
+
+      {_, lua} = run(lua, ~S[io.open("x"):read("a") nested()])
+      assert %BackendError{} = Lua.file_error(lua)
+    end
+  end
+
   describe "host mistakes are reported in our own words" do
+    test "a list is not a map of files, and the message says what is wanted" do
+      error = assert_raise ArgumentError, fn -> Files.memory([{"/n", "x"}]) end
+
+      assert Exception.message(error) =~ "Lua.Files.memory/1 expects a map"
+      refute Exception.message(error) =~ "VFS"
+    end
+
     test "without the name of the package behind them" do
       mistakes = [
         fn -> Files.memory(%{"notes.txt" => "x"}) end,

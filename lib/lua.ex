@@ -1142,7 +1142,7 @@ defmodule Lua do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
     proto = compile_source!(state, script, opts[:source])
-    {:ok, results, new_state} = Lua.VM.execute(proto, state)
+    {:ok, results, new_state} = Lua.VM.execute(proto, Files.begin(state))
     wrapped = present_results(results, new_state, opts[:decode])
 
     {wrapped, %{lua | state: collect_after_call(lua, save_files!(new_state), results)}}
@@ -1172,7 +1172,7 @@ defmodule Lua do
     opts = Keyword.validate!(opts, decode: true, source: nil)
     proto = current_prototype(chunk)
 
-    {:ok, results, new_state} = Lua.VM.execute(proto, state)
+    {:ok, results, new_state} = Lua.VM.execute(proto, Files.begin(state))
     wrapped = present_results(results, new_state, opts[:decode])
 
     {wrapped, %{lua | state: collect_after_call(lua, save_files!(new_state), results)}}
@@ -1240,6 +1240,7 @@ defmodule Lua do
   def eval(%__MODULE__{} = lua, script, opts \\ []) when is_binary(script) or is_struct(script, Lua.Chunk) do
     # Outside the rescues below: a bad option is the caller's mistake, not the script's.
     opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"))
+    lua = forget_file_error(lua)
 
     try do
       eval_prototype(lua.state, script, opts[:source])
@@ -1280,6 +1281,9 @@ defmodule Lua do
 
     {:error, exception, %{lua_after | state: collect_after_call(lua, keep_saved(lua_after.state), exception)}}
   end
+
+  # `file_error/1` speaks of what has run since the last evaluation started.
+  defp forget_file_error(%__MODULE__{state: state} = lua), do: %{lua | state: Files.begin(state)}
 
   # What a script left unsaved in an open file is saved when control comes back
   # to the host. Inside a host function the script is still running, and it is
@@ -1532,6 +1536,8 @@ defmodule Lua do
   @spec call_function(t(), term(), [term()]) ::
           {:ok, [term()], t()} | {:error, Exception.t(), t()}
   def call_function(%__MODULE__{} = lua, name, args) do
+    lua = forget_file_error(lua)
+
     case finish_call(lua, resolve_and_call(lua, name, args)) do
       {:ok, results, lua} ->
         case save_files(lua.state) do
@@ -1713,6 +1719,8 @@ defmodule Lua do
     # `ErrorFormatter` render: re-raising the original VM exception through
     # `Lua.RuntimeException` runs `Exception.message/1` (the terminal renderer)
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
+    lua = forget_file_error(lua)
+
     case resolve_and_call(lua, func, args) do
       {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(lua, save_files!(new_state), func, args, ret)}}
       {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
@@ -2447,13 +2455,17 @@ defmodule Lua do
   end
 
   @doc """
-  What last went wrong inside the file system of a state, or `nil`.
+  What went wrong inside the file system of a state in the last evaluation, or
+  `nil`.
 
   A file system of your own that raises, throws, exits or returns something
   that is not an answer gives the script an input or output error, which it may
   handle and carry on. The original is kept here, as a
-  `Lua.Files.BackendError`, for the host to log or raise. Raises
-  `ArgumentError` when the state has no file system.
+  `Lua.Files.BackendError`, for the host to log or raise. It is forgotten when
+  the next `eval/3`, `eval!/3`, `call_function/3` or `call_function!/3` starts,
+  so look at it on the state that call returned. One made by a host function
+  while a script runs forgets nothing. Raises `ArgumentError` when the state
+  has no file system.
   """
   @spec file_error(t()) :: Lua.Files.BackendError.t() | nil
   def file_error(%__MODULE__{state: state}) do

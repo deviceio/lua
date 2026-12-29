@@ -362,6 +362,15 @@ defmodule Lua.VM.Files do
 
   # ── open ───────────────────────────────────────────────────────────────────
 
+  @doc """
+  Forgets the last failure of the file system, as an evaluation from the host
+  starts. One started by a host function, inside a script, keeps it.
+  """
+  def begin(%{running: false, cold: %{files: %{failure: failure} = files}} = state) when failure != nil,
+    do: put_in_cold(state, %{files | failure: nil})
+
+  def begin(state), do: state
+
   @doc "Opens `path`. `mode` is one of `r w a r+ w+ a+`. A failure names the path as written."
   def open(state, path, mode) do
     case resolve(state, path) do
@@ -828,10 +837,14 @@ defmodule Lua.VM.Files do
   end
 
   defp move(state, id, handle, whence, offset) do
+    # The end of the file. A file that only writes counts its own place in
+    # `size`, and other files may have made the file longer or shorter.
+    length = if handle.type == :write and not handle.append?, do: handle.file_size, else: handle.size
+
     from =
       case whence do
         "set" -> 0
-        "end" -> handle.size
+        "end" -> length
         "cur" -> if handle.type == :write, do: handle.cursor || handle.size, else: handle.pos
       end
 
@@ -849,7 +862,8 @@ defmodule Lua.VM.Files do
 
       # A file open for writing that leaves its end is changed in place.
       handle.type == :write ->
-        {:ok, pos, put(state, id, %{handle | type: :update, pos: pos, at: 0, window: "", readable?: false})}
+        changed = %{handle | type: :update, pos: pos, at: 0, window: "", readable?: false, size: length, saved: length}
+        {:ok, pos, put(state, id, changed)}
 
       true ->
         {:ok, pos, put(state, id, %{handle | pos: pos})}

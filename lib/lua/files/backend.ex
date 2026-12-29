@@ -12,6 +12,10 @@ defmodule Lua.Files.Backend do
   alias Lua.Files.BackendError
   alias VFS.Mountable
 
+  def memory(files) when not is_map(files) or is_struct(files) do
+    raise ArgumentError, "Lua.Files.memory/1 expects a map of paths to contents, got: #{inspect(files)}"
+  end
+
   def memory(files) do
     for {path, _content} <- files, do: absolute!(path)
 
