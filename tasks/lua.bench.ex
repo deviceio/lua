@@ -54,8 +54,14 @@ defmodule Mix.Tasks.Lua.Bench do
   runs, 15% for `oop`, `pattern_edges` and the string scripts. The Luerl rows
   are controls and are not judged. A script with a row over is run once more,
   in full mode (`table_ops` in quick mode), and the row is printed only if it
-  is over again. It takes about 20 minutes. Each run's output is kept under
+  is over again. It takes about 20 minutes when no row is over, and up to 15
+  minutes more for each script run again. Each run's output is kept under
   `_build/lua_bench/`.
+
+  A printed row is a reason to look, not proof of a slowdown. Benchee's memory
+  figures, and sometimes its times, depend on when the garbage collector ran.
+  Check a memory row with `mix profile.tprof --type memory`, and a time row
+  with a plain timed loop, in both trees.
 
   ## Run modes
 

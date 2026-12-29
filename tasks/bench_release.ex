@@ -248,7 +248,13 @@ defmodule Lua.BenchRelease do
       end)
 
     names = Enum.map_join(results, ", ", &elem(&1, 0))
-    Enum.join(table ++ ["", "Scripts run: #{names}."] ++ notes, "\n")
+
+    advice =
+      if over == [],
+        do: [],
+        else: ["Check a row before calling it a regression: see `mix help lua.bench`."]
+
+    Enum.join(table ++ ["", "Scripts run: #{names}."] ++ advice ++ notes, "\n")
   end
 
   defp row_name({section, input, job}) do

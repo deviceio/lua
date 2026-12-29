@@ -145,7 +145,9 @@ mix lua.bench --release v1.2.0
 `--release REF` checks out `REF` in a temporary git worktree, gives it this
 tree's benchmark scripts, and runs a fixed list of them old, new, old. It
 prints only the rows that got worse than their limit (10%, or 15% for the
-scripts that vary more) on two tries, and takes about 20 minutes.
+scripts that vary more) on two tries. It takes about 20 minutes when no row is
+over, and up to 15 minutes more for each script it has to run again. A printed
+row is a reason to look, not proof of a slowdown.
 `--workload` narrows the list, and `--lock DIR` makes runs wait for each
 other on a shared machine. `mix help lua.bench` has the rules.
 

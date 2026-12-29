@@ -7,7 +7,7 @@
 #
 #   * `quick` (default) — short windows for iteration during development.
 #     Each Benchee.run takes ~4 seconds. Memory measurement is off.
-#     Five workloads × 4 implementations ≈ 80 seconds wall clock.
+#     A script takes 12 seconds to 2 minutes; see `mix help lua.bench`.
 #
 #   * `full` — longer windows + memory measurement, suitable for
 #     end-of-cycle definitive numbers and for the figures we paste into

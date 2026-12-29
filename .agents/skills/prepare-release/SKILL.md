@@ -632,7 +632,8 @@ mix lua.bench --release "$TAG" --lock <shared lock directory, if there is one>
 ```
 
 It runs a fixed list of 13 scripts old, new, old, serially, with the
-candidate's scripts in both trees, and takes about 20 minutes. Start it in the
+candidate's scripts in both trees. It takes about 20 minutes when no row is
+over, and up to 15 minutes more for each script it runs again. Start it in the
 background and wait on it. The list and limits are in `tasks/bench_release.ex`;
 `mix help lua.bench` explains them.
 
@@ -640,8 +641,11 @@ background and wait on it. The list and limits are in `tasks/bench_release.ex`;
 the slower of the two runs of the tag (**15%** for `oop`, `pattern_edges` and
 the string scripts, whose rows vary more). The command runs such a script once
 more, in full mode (`table_ops` in quick mode), and prints the row only if it
-is over again. A printed row is "investigate before release". Under the limit,
-note and chase nothing. If the command says the two old runs disagree on many
+is over again. A printed row is "investigate before release", not yet a
+regression: Benchee's memory figures, and sometimes its times, depend on when the
+garbage collector ran. Check a memory row with `mix profile.tprof --type memory`
+and a time row with a plain timed loop, in both trees. Under the limit, note and
+chase nothing. If the command says the two old runs disagree on many
 rows, the machine was busy: run that script again with `--workload`. A script
 reported as FAILED or skipped was not measured; say so.
 
