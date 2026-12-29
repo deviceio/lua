@@ -167,6 +167,31 @@ defmodule Lua.FilesExitTest do
     end
   end
 
+  test "what a script run by a host function flushed is not written again" do
+    for line <- ["stop_exit()", "stop_throw()", ~S[error("boom")], "stop_raise()"],
+        close <- ["held:flush()", "held:close()"],
+        run <- [
+          &Lua.eval(&1, &2),
+          &Lua.eval!(&1, &2),
+          &with_function(&1, &2, fn lua, name, args -> Lua.call_function(lua, name, args) end),
+          &with_function(&1, &2, fn lua, name, args -> Lua.call_function!(lua, name, args) end)
+        ] do
+      {lua, storage} = new()
+
+      lua =
+        Lua.set!(lua, [:inner], fn _args, state ->
+          case run.(state, "#{close} #{line}") do
+            {:error, error, _state} -> raise error
+            {_, state} -> {[], state}
+          end
+        end)
+
+      outcome(fn -> Lua.eval!(lua, ~S[held = io.open("/log", "a"); held:write("b"); inner()]) end)
+
+      assert TestStorage.writes(storage) == [{"/log", "ab"}], "#{line} after #{close}"
+    end
+  end
+
   test "a host function that catches the exit and goes on writes nothing twice" do
     {lua, storage} = new()
 

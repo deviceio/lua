@@ -962,12 +962,12 @@ defmodule Lua.VM.Files do
 
   # A `throw` or an `exit` holds no state, unlike an exception. The stack trace
   # takes it to the host call, behind a function so that printing a trace does
-  # not print the heap. Only where there is something to save.
+  # not print the heap. It goes also with nothing left to save: a state further
+  # out may still hold what this one has since written.
   @carried :"files a script has not saved"
 
   @doc false
-  def carry(kind, reason, stacktrace, %{running: true, cold: %{files: %{pending: pending}}} = state)
-      when map_size(pending) > 0 do
+  def carry(kind, reason, stacktrace, %{running: true, cold: %{files: %{}}} = state) do
     case carried(stacktrace) do
       {nil, _} -> :erlang.raise(kind, reason, [{__MODULE__, @carried, [fn -> state end], []} | stacktrace])
       # The one from further in is newer.
