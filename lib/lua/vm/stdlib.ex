@@ -223,6 +223,8 @@ defmodule Lua.VM.Stdlib do
     rescue
       exception ->
         reraise Map.put(ProtectedCall.disown(exception, @foreign_value_message), :__lua_state__, state), __STACKTRACE__
+    catch
+      kind, reason -> Lua.VM.Files.carry(kind, reason, __STACKTRACE__, state)
     end
   end
 

@@ -21,6 +21,7 @@ defmodule Lua.VM.Files do
   alias Lua.VM.State
 
   @chunk 64 * 1024
+  @max_position 0x7FFFFFFFFFFFFFFF
   # What asking the file system for anything costs, before the bytes.
   @call_units 1_000
   # And for each entry the file system may look through to answer: half an
@@ -959,6 +960,32 @@ defmodule Lua.VM.Files do
     end
   end
 
+  # A `throw` or an `exit` holds no state, unlike an exception. The stack trace
+  # takes it to the host call, behind a function so that printing a trace does
+  # not print the heap. Only where there is something to save.
+  @carried :"files a script has not saved"
+
+  @doc false
+  def carry(kind, reason, stacktrace, %{running: true, cold: %{files: %{pending: pending}}} = state)
+      when map_size(pending) > 0 do
+    case carried(stacktrace) do
+      {nil, _} -> :erlang.raise(kind, reason, [{__MODULE__, @carried, [fn -> state end], []} | stacktrace])
+      # The one from further in is newer.
+      _ -> :erlang.raise(kind, reason, stacktrace)
+    end
+  end
+
+  def carry(kind, reason, stacktrace, _state), do: :erlang.raise(kind, reason, stacktrace)
+
+  @doc false
+  # The state `carry/4` put in a stack trace, or `nil`, and the trace without it.
+  def carried(stacktrace) do
+    case Enum.split_with(stacktrace, &match?({__MODULE__, @carried, _, _}, &1)) do
+      {[{_, _, [state], _} | _], rest} -> {state.(), rest}
+      {[], rest} -> {nil, rest}
+    end
+  end
+
   # Runs `fun` with no budget and no deadline: a save is not cut in half.
   defp unlimited(state, fun) do
     %{max_instructions: max, deadline: deadline} = state
@@ -1185,7 +1212,8 @@ defmodule Lua.VM.Files do
     pos = from + offset
 
     cond do
-      pos < 0 ->
+      # A position is a Lua integer.
+      pos < 0 or pos > @max_position ->
         {:error, :einval, state}
 
       handle.type == :write and handle.append? ->

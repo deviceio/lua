@@ -90,6 +90,10 @@ defmodule Lua do
 
   @default_sandbox @default_sandbox ++ @sandboxed_debug
 
+  # For `Lua.Sandbox.of/1`.
+  @doc false
+  def default_sandbox_paths, do: @default_sandbox
+
   defimpl Inspect do
     def inspect(_lua, _opts) do
       "#Lua<>"
@@ -1208,10 +1212,13 @@ defmodule Lua do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
     proto = compile_source!(state, script, opts[:source])
-    {:ok, results, new_state} = Lua.VM.execute(proto, Files.begin(state))
-    wrapped = present_results(results, new_state, opts[:decode])
+    entry = Files.begin(state)
+    {:ok, results, new_state} = save_on_raise(entry, fn -> Lua.VM.execute(proto, entry) end)
+    # Saved first, as turning the values into Elixir terms can raise too.
+    saved = save_files!(new_state)
+    wrapped = present_results(results, saved, opts[:decode])
 
-    {wrapped, %{lua | state: collect_after_call(lua, save_files!(new_state), results)}}
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -1238,10 +1245,13 @@ defmodule Lua do
     opts = Keyword.validate!(opts, decode: true, source: nil)
     proto = current_prototype(chunk)
 
-    {:ok, results, new_state} = Lua.VM.execute(proto, Files.begin(state))
-    wrapped = present_results(results, new_state, opts[:decode])
+    entry = Files.begin(state)
+    {:ok, results, new_state} = save_on_raise(entry, fn -> Lua.VM.execute(proto, entry) end)
+    # Saved first, as turning the values into Elixir terms can raise too.
+    saved = save_files!(new_state)
+    wrapped = present_results(results, saved, opts[:decode])
 
-    {wrapped, %{lua | state: collect_after_call(lua, save_files!(new_state), results)}}
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -1319,7 +1329,7 @@ defmodule Lua do
 
   # The same protected-call boundary as `call_function/3`, around a whole chunk.
   defp eval_protected(%__MODULE__{state: state} = lua, proto, decode?) do
-    Lua.VM.execute(proto, state)
+    save_on_exit(state, fn -> Lua.VM.execute(proto, state) end)
   rescue
     e ->
       # A top-level evaluation starts a fresh budget, as `Lua.VM.execute/2` does.
@@ -1370,6 +1380,33 @@ defmodule Lua do
       {:ok, state} -> state
       {:error, _message, state} -> state
     end
+  end
+
+  # What a script wrote is saved however it ends, so that a file it emptied to
+  # write does not stay empty. An error carries the state it was raised in.
+  defp save_on_raise(entry, fun) do
+    save_on_exit(entry, fun)
+  rescue
+    e ->
+      keep_saved(ProtectedCall.unwind(entry, e))
+      reraise e, __STACKTRACE__
+  end
+
+  # A `throw` or an `exit` goes on as it was. The state comes with its stack
+  # trace, see `Lua.VM.Files.carry/4`. A call made from inside a script leaves
+  # it there for the one outside.
+  defp save_on_exit(entry, fun) do
+    fun.()
+  catch
+    kind, reason ->
+      case Files.carried(__STACKTRACE__) do
+        {%State{} = raised, stacktrace} when not entry.running ->
+          keep_saved(State.unwind_to(entry, raised))
+          :erlang.raise(kind, reason, stacktrace)
+
+        _ ->
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
   end
 
   defp lost({message, cause}) do
@@ -1611,7 +1648,7 @@ defmodule Lua do
   def call_function(%__MODULE__{} = lua, name, args) do
     lua = forget_file_error(lua)
 
-    case finish_call(lua, resolve_and_call(lua, name, args)) do
+    case finish_call(lua, save_on_exit(lua.state, fn -> resolve_and_call(lua, name, args) end)) do
       {:ok, results, lua} ->
         case save_files(lua.state) do
           {:ok, state} ->
@@ -1845,10 +1882,17 @@ defmodule Lua do
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
     lua = forget_file_error(lua)
 
-    case resolve_and_call(lua, func, args) do
-      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(lua, save_files!(new_state), func, args, ret)}}
-      {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
-      {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
+    case save_on_exit(lua.state, fn -> resolve_and_call(lua, func, args) end) do
+      {:ok, ret, new_state} ->
+        {ret, %{lua | state: collect_after_call(lua, save_files!(new_state), func, args, ret)}}
+
+      {:error, e, new_state} when is_exception(e) ->
+        keep_saved(ProtectedCall.unwind(new_state, e))
+        raise wrap_error(e, lua)
+
+      {:error, reason, new_state} ->
+        keep_saved(new_state)
+        raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
   end
 
@@ -2792,6 +2836,8 @@ defmodule Lua do
            e ->
              e = name_host_function(e, scope, function_name, named?)
              reraise ProtectedCall.disown(e), __STACKTRACE__
+         catch
+           kind, reason -> Files.carry(kind, reason, __STACKTRACE__, state)
          end
        end}
 
@@ -2843,6 +2889,8 @@ defmodule Lua do
            e ->
              e = name_host_function(e, scope, function_name, named?)
              reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
+         catch
+           kind, reason -> Files.carry(kind, reason, __STACKTRACE__, state)
          end
        end}
 

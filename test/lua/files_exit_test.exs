@@ -1,0 +1,223 @@
+defmodule Lua.FilesExitTest do
+  @moduledoc "What a script wrote reaches the file system however the evaluation ends."
+  use ExUnit.Case, async: true
+
+  alias Lua.Sandbox
+  alias Lua.TestStorage
+
+  @write ~S"""
+  local f = io.open("/f", "w")
+  f:write("new")
+  """
+
+  # Each way a script can be stopped, as the lines that follow the write.
+  @endings %{
+    finishes: "",
+    error: ~S[error("boom")],
+    error_with_a_table: ~S[error({code = 1})],
+    runtime_error: ~S[local x = nil; x.y = 1],
+    host_raise: "stop_raise()",
+    host_raise_with_state: "stop_raise_2()",
+    host_error_return: "stop_error()",
+    host_error_with_table: "stop_error_table()",
+    host_throw: "stop_throw()",
+    host_throw_with_state: "stop_throw_2()",
+    host_exit: "stop_exit()",
+    host_exit_with_state: "stop_exit_2()",
+    host_erlang_error: "stop_erlang()",
+    throw_through_pcall: "pcall(stop_throw)",
+    exit_in_a_nested_function: "local function a() stop_exit() end; a()",
+    exit_from_a_metamethod: "local t = setmetatable({}, {__index = stop_exit_2}); local x = t.k",
+    throw_from_a_gsub_callback: ~S[string.gsub("a", "a", stop_throw)],
+    throw_from_a_sort_comparator: "table.sort({2, 1}, stop_throw_2)",
+    throw_from_print: ~S[print("throw")],
+    exit_from_print: ~S[print("exit")],
+    raise_from_print: ~S[print("raise")],
+    exit_from_io_write: ~S[io.write("exit")],
+    instruction_budget: "while true do end",
+    budget_in_file_work: ~S[for i = 1, 1e9 do f:write("") end]
+  }
+
+  defp stop("throw"), do: throw(:thrown)
+  defp stop("exit"), do: exit(:gone)
+  defp stop("raise"), do: raise("boom")
+  defp stop(_other), do: :ok
+
+  defp new(opts \\ []) do
+    storage = TestStorage.new(%{"/f" => "old", "/log" => "a"})
+
+    lua =
+      [sandbox: Sandbox.files(storage), max_instructions: 100_000, stdout: &(&1 |> String.trim() |> stop())]
+      |> Keyword.merge(opts)
+      |> Lua.new()
+      |> Lua.set!([:stop_raise], fn _args -> raise "boom" end)
+      |> Lua.set!([:stop_raise_2], fn _args, _state -> raise "boom" end)
+      |> Lua.set!([:stop_error], fn _args -> {:error, "no"} end)
+      |> Lua.set!([:stop_error_table], fn _args, state -> {:error, %{code: 2}, state} end)
+      |> Lua.set!([:stop_throw], fn _args -> throw(:thrown) end)
+      |> Lua.set!([:stop_throw_2], fn _args, _state -> throw(:thrown) end)
+      |> Lua.set!([:stop_exit], fn _args -> exit(:gone) end)
+      |> Lua.set!([:stop_exit_2], fn _args, _state -> exit(:gone) end)
+      |> Lua.set!([:stop_erlang], fn _args -> :erlang.error(:badarg) end)
+
+    {lua, storage}
+  end
+
+  # How it ended: a value, or what came out of the call.
+  defp outcome(fun) do
+    fun.()
+    :returned
+  catch
+    kind, reason -> {kind, reason}
+  end
+
+  @entries %{
+    eval: &__MODULE__.run_eval/2,
+    eval!: &__MODULE__.run_eval!/2,
+    eval_a_chunk: &__MODULE__.run_chunk/2,
+    eval_a_chunk!: &__MODULE__.run_chunk!/2,
+    call_function: &__MODULE__.run_call/2,
+    call_function!: &__MODULE__.run_call!/2
+  }
+
+  def run_eval(lua, script), do: Lua.eval(lua, script)
+  def run_eval!(lua, script), do: Lua.eval!(lua, script)
+  def run_chunk(lua, script), do: Lua.eval(lua, lua |> Lua.load_chunk!(script) |> elem(0))
+  def run_chunk!(lua, script), do: Lua.eval!(lua, lua |> Lua.load_chunk!(script) |> elem(0))
+  def run_call(lua, script), do: with_function(lua, script, &Lua.call_function/3)
+  def run_call!(lua, script), do: with_function(lua, script, &Lua.call_function!/3)
+
+  defp with_function(lua, script, call) do
+    {_, lua} = Lua.eval!(lua, "function main() #{script} end")
+    call.(lua, [:main], [])
+  end
+
+  for {entry, _} <- @entries, {ending, lines} <- @endings do
+    test "#{entry}: #{ending}" do
+      {lua, storage} = new()
+      run = @entries[unquote(entry)]
+
+      outcome(fn -> run.(lua, @write <> unquote(lines)) end)
+
+      assert TestStorage.read(storage, "/f") == "new"
+    end
+  end
+
+  test "a deadline that passes in the script" do
+    for {entry, run} <- @entries do
+      {lua, storage} = new(max_instructions: :infinity)
+
+      {lua, script} =
+        {Lua.set_deadline(lua, 50), @write <> "while true do end"}
+
+      outcome(fn -> run.(lua, script) end)
+
+      assert TestStorage.read(storage, "/f") == "new", "#{entry}"
+    end
+  end
+
+  test "a throw and an exit reach the host as they were" do
+    for entry <- [:eval, :eval!, :call_function, :call_function!],
+        {line, expected} <- [{"stop_throw()", {:exit_or_throw, :throw}}, {"stop_exit()", {:exit_or_throw, :exit}}] do
+      {lua, _storage} = new()
+      {:exit_or_throw, kind} = expected
+      reason = if kind == :throw, do: :thrown, else: :gone
+
+      for script <- [@write <> line, line] do
+        assert outcome(fn -> @entries[entry].(lua, script) end) == {kind, reason}
+      end
+    end
+  end
+
+  test "the trace of an exit is that of the function, and holds no state" do
+    {lua, _storage} = new()
+
+    stacktrace =
+      try do
+        Lua.eval!(lua, @write <> "stop_exit()")
+      catch
+        :exit, :gone -> __STACKTRACE__
+      end
+
+    assert [{__MODULE__, _, _, _} | _] = stacktrace
+    refute inspect(stacktrace, limit: :infinity) =~ "not saved"
+    assert :erlang.external_size(stacktrace) < 10_000
+  end
+
+  test "a script a host function runs on the same state" do
+    for call <- [&Lua.call_function!/3, &Lua.call_function/3] do
+      for line <- ["stop_exit()", "stop_throw()", ~S[error("boom")]] do
+        {lua, storage} = new()
+
+        lua =
+          Lua.set!(lua, [:inner], fn _args, state ->
+            {_, state} = Lua.eval!(state, "function deep() held:write('er') #{line} end")
+
+            case call.(state, [:deep], []) do
+              {:ok, _, state} -> {[], state}
+              {:error, error, _state} -> raise error
+              {_, state} -> {[], state}
+            end
+          end)
+
+        outcome(fn -> Lua.eval!(lua, ~S[held = io.open("/f", "w"); held:write("new"); inner()]) end)
+
+        assert TestStorage.read(storage, "/f") == "newer", line
+      end
+    end
+  end
+
+  test "a host function that catches the exit and goes on writes nothing twice" do
+    {lua, storage} = new()
+
+    lua =
+      Lua.set!(lua, [:careful], fn _args, state ->
+        try do
+          Lua.call_function!(state, [:stop_exit_2], [])
+        catch
+          :exit, :gone -> {["caught"], state}
+        end
+      end)
+
+    Lua.eval!(lua, ~S"""
+    local log = io.open("/log", "a")
+    log:write("b")
+    assert(careful() == "caught")
+    log:write("c")
+    """)
+
+    assert TestStorage.read(storage, "/log") == "abc"
+    assert TestStorage.writes(storage) == [{"/log", "abc"}]
+  end
+
+  test "an appended line is saved once when the script stops" do
+    for line <- ["stop_exit()", "stop_throw()", ~S[error("boom")], ~S[print("exit")]] do
+      {lua, storage} = new()
+
+      outcome(fn -> Lua.eval!(lua, ~s|io.open("/log", "a"):write("b") #{line}|) end)
+
+      assert TestStorage.writes(storage) == [{"/log", "ab"}], line
+    end
+  end
+
+  test "a host call without a script has nothing to lose" do
+    {lua, storage} = new()
+
+    assert outcome(fn -> Lua.call_function!(lua, [:stop_exit], []) end) == {:exit, :gone}
+    assert TestStorage.writes(storage) == []
+  end
+
+  # Nothing runs in a process that is killed, so what was not saved yet is gone.
+  test "a killed process saves nothing more" do
+    {lua, storage} = new(max_instructions: :infinity)
+    parent = self()
+    lua = Lua.set!(lua, [:ready], fn _args -> send(parent, :ready) && [] end)
+
+    {pid, ref} = spawn_monitor(fn -> Lua.eval!(lua, @write <> "ready() while true do end") end)
+    assert_receive :ready
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+
+    assert TestStorage.read(storage, "/f") == ""
+  end
+end

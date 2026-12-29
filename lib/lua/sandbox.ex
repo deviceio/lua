@@ -27,7 +27,8 @@ defmodule Lua.Sandbox do
   | `require_from/2` | `require` works, and reads modules from these directories only |
 
   Each step changes the sandbox it is given, so when two name the same function
-  the last one wins. A step that is given no sandbox starts from `default/0`:
+  the last one wins, except that `files/3` does not open what an earlier step
+  blocked or removed. A step that is given no sandbox starts from `default/0`:
   `Sandbox.allow("os.getenv")` is `Sandbox.default() |> Sandbox.allow("os.getenv")`.
 
   ## Naming functions
@@ -187,19 +188,24 @@ defmodule Lua.Sandbox do
   @alias_names Map.new(for {name, others} <- @aliases, other <- others, do: {other, name})
 
   @enforce_keys [:functions]
-  defstruct [:functions, require_paths: [], files: nil]
+  # `closed` holds the functions over a file system that the host itself took
+  # away, which `files/3` leaves as they are. The default blocks them too, so
+  # their status does not say who did.
+  defstruct [:functions, require_paths: [], files: nil, closed: []]
 
   @typedoc "What scripts are given: a map of paths to contents, or a file system of `vfs`."
   @type file_system :: VFS.Mountable.t() | %{optional(String.t()) => binary()}
 
   @typedoc """
-  Holds a status for every function, where `require` looks, and the file system
-  scripts work on. Compare with `==`.
+  Holds a status for every function, where `require` looks, the file system
+  scripts work on, and which functions over it the host blocked or removed, so
+  that `files/1` leaves them that way. Compare with `==`.
   """
   @type t :: %__MODULE__{
           functions: %{String.t() => :allow | :block | :remove},
           require_paths: [String.t()],
-          files: nil | {term(), map()}
+          files: nil | {term(), map()},
+          closed: [String.t()]
         }
 
   @typedoc "A function (`\"os.time\"`), a set (`:string`), or a list of either."
@@ -243,7 +249,10 @@ defmodule Lua.Sandbox do
     # A set may hold functions there is nothing behind (`os.execute` in `:os`).
     # They keep their status; naming one, or a set of nothing else, is a mistake.
     unimplemented = unimplemented_for(sandbox!(sandbox))
-    put(sandbox, resolve!(names, &implemented!(&1, &2, unimplemented)), :allow)
+    sandbox = put(sandbox, resolve!(names, &implemented!(&1, &2, unimplemented)), :allow)
+    # Also those of a set that there is nothing behind without a file system:
+    # `allow(:os)` takes back `block(:os)` before `files/1` as after it.
+    %{sandbox | closed: sandbox.closed -- resolve!(names)}
   end
 
   @doc """
@@ -255,7 +264,7 @@ defmodule Lua.Sandbox do
       "Lua runtime error: string.rep(_, _) is sandboxed"
   """
   @spec block(t(), names()) :: t()
-  def block(sandbox \\ default(), names), do: put(sandbox, resolve!(names), :block)
+  def block(sandbox \\ default(), names), do: close(sandbox, resolve!(names), :block)
 
   @doc """
   Takes functions away: a script reads `nil`, as if Lua never had them. A
@@ -275,7 +284,7 @@ defmodule Lua.Sandbox do
       []
   """
   @spec remove(t(), names()) :: t()
-  def remove(sandbox \\ default(), names), do: put(sandbox, resolve!(names), :remove)
+  def remove(sandbox \\ default(), names), do: close(sandbox, resolve!(names), :remove)
 
   @doc """
   Allows `require`, reading modules from these directories and nowhere else.
@@ -354,8 +363,34 @@ defmodule Lua.Sandbox do
   and after a call to the file system, not during it, so one slow listing can run
   past it.
 
-  Call `block/2` or `remove/2` afterwards to take a function away. Five
-  functions open a file by its path:
+  ### Taking functions away
+
+  What the host blocks or removes stays that way, before this call or after it:
+
+      alias Lua.Sandbox
+
+      # io.open raises, in both orders
+      Sandbox.block("io.open") |> Sandbox.files(fs)
+      Sandbox.files(fs) |> Sandbox.block("io.open")
+
+  `files` does not allow again what `block/2` or `remove/2` named earlier, alone
+  or in a set such as `:io` or `:os`. `allow/2` takes that back: it has to come
+  after `files`, or name the set, as `allow(:os)` does, since an `io` function
+  cannot be allowed while there are no files. The last of `block`, `remove` and
+  `allow` to name a function wins. What the default sandbox closes is not named
+  by the host, and `none/0` and `only/1` name nothing to close, so `files` opens
+  its functions on those too.
+
+      iex> alias Lua.Sandbox
+      iex> fs = %{"/a.txt" => "a"}
+      iex> Sandbox.block("io.open") |> Sandbox.files(fs) |> Sandbox.allowed?("io.open")
+      false
+      iex> Sandbox.files(fs) |> Sandbox.block("io.open") |> Sandbox.allowed?("io.open")
+      false
+      iex> Sandbox.block("io.open") |> Sandbox.files(fs) |> Sandbox.allow("io.open") |> Sandbox.allowed?("io.open")
+      true
+
+  Five functions open a file by its path:
   `io.open`, `io.lines`, `io.input`, `io.output` and `io.tmpfile`. To stop
   scripts from opening files, block all of them, as blocking `io.open` alone
   leaves the others.
@@ -391,6 +426,13 @@ defmodule Lua.Sandbox do
 
   A directory on disk has to be asked for by name, with a file system that reads
   it, so a string is refused here.
+
+  ## When writes are saved
+
+  What a script wrote to a file is saved when it flushes or closes the file, and
+  when the evaluation ends, also by an error, a `throw`, an `exit`, the
+  instruction budget or the deadline. A process that is killed cannot save: what
+  was not saved yet is lost, and a file opened with `"w"` was already emptied.
 
   ## Open files
 
@@ -434,7 +476,7 @@ defmodule Lua.Sandbox do
     fs = Lua.Files.Backend.from_host!(fs)
     limits = Lua.VM.Files.limits!(opts)
     sandbox = sandbox!(sandbox)
-    functions = Enum.reduce(@file_functions, sandbox.functions, &Map.replace!(&2, &1, :allow))
+    functions = Enum.reduce(@file_functions -- sandbox.closed, sandbox.functions, &Map.replace!(&2, &1, :allow))
 
     %{sandbox | functions: functions, files: {fs, limits}}
   end
@@ -488,7 +530,14 @@ defmodule Lua.Sandbox do
   def of(%Lua{state: %State{cold: %{sandbox: {started_as, paths}, module_paths: module_paths, files: files}}}) do
     sandbox = if started_as == :trusted, do: trusted(), else: started_as
     sandbox = if files, do: %{sandbox | files: {files.fs, files.limits}}, else: sandbox
-    sandbox = if paths == [], do: sandbox, else: put(sandbox, closed_by(sandbox, paths), :block)
+
+    sandbox =
+      if paths == [] do
+        sandbox
+      else
+        closed = closed_by(sandbox, paths)
+        sandbox |> put(closed, :block) |> remember(named_by_host(started_as, paths, closed))
+      end
 
     require_paths = if allowed?(sandbox, "require"), do: String.split(module_paths, ";", trim: true), else: []
     %{sandbox | require_paths: require_paths}
@@ -589,6 +638,30 @@ defmodule Lua.Sandbox do
     functions = Enum.reduce(names, sandbox!(sandbox).functions, &Map.replace!(&2, &1, status))
     paths = if functions["require"] == :allow, do: sandbox.require_paths, else: []
     %{sandbox | functions: functions, require_paths: paths}
+  end
+
+  # Blocks or removes, and remembers it for `files/3`.
+  defp close(sandbox, names, status), do: sandbox |> put(names, status) |> remember(names)
+
+  defp remember(sandbox, names) do
+    closed = for name <- names, name in @file_functions, do: name
+    %{sandbox | closed: Enum.sort(Enum.uniq(sandbox.closed ++ closed))}
+  end
+
+  # The functions that the paths the host gave `Lua.sandbox/2` name, where a path
+  # closed something: `[:os]` also names `os.remove`, which was blocked already.
+  # A state made without `:sandbox` got its defaults by the same function, so
+  # those are taken off its list first, one each.
+  defp named_by_host(started_as, paths, closed) do
+    paths = if started_as == :trusted, do: paths -- Lua.default_sandbox_paths(), else: paths
+    closed = Enum.map(closed, &String.split(&1, "."))
+
+    paths =
+      paths
+      |> Enum.map(fn path -> path |> List.wrap() |> Enum.map(&to_string/1) end)
+      |> Enum.filter(fn path -> Enum.any?(closed, &List.starts_with?(&1, path)) end)
+
+    Enum.filter(@file_functions, fn name -> Enum.any?(paths, &List.starts_with?(String.split(name, "."), &1)) end)
   end
 
   defp with_status(sandbox, status) do
@@ -718,7 +791,9 @@ defmodule Lua.Sandbox do
     end
 
     defp differences(base, sandbox) do
-      for {name, status} <- sandbox.functions, base.functions[name] != status, do: {name, status}
+      for {name, status} <- sandbox.functions,
+          base.functions[name] != status or name in sandbox.closed,
+          do: {name, status}
     end
   end
 end
