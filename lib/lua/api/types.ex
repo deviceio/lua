@@ -159,7 +159,7 @@ defmodule Lua.API.Types do
   end
 
   def check_arguments!(args, declarations, arities, function) do
-    case select(declarations, args) do
+    case match(declarations, args, arities) do
       {declaration, args, count} ->
         walk(taken(declaration, count), args, 1, function)
 
@@ -178,6 +178,25 @@ defmodule Lua.API.Types do
     end
   end
 
+  # The signature of `Lua.docs/1` which a call with `args` is a call of, or `nil`
+  # when none takes so many.
+  def signature_for([signature], _args), do: signature
+
+  def signature_for(signatures, args) do
+    Enum.find(signatures, &Map.has_key?(&1, :varargs)) ||
+      case signatures |> Enum.map(&bounds/1) |> match(args, []) do
+        {%{signature: signature}, _args, _count} -> signature
+        nil -> nil
+      end
+  end
+
+  defp bounds(%{params: params} = signature),
+    do: %{min: Enum.count(params, &(not &1.optional?)), max: length(params), params: params, signature: signature}
+
+  # The declaration a call is for: one which takes so many arguments, or else one
+  # whose arguments left out at the end all take `nil`.
+  defp match(declarations, args, arities), do: select(declarations, args) || omitted(declarations, args, arities)
+
   defp select(declarations, args) do
     Enum.find_value(declarations, fn %{min: min, max: max} = declaration ->
       {args, count} = drop_nils(args, length(args), declaration)
@@ -185,10 +204,23 @@ defmodule Lua.API.Types do
     end)
   end
 
+  defp omitted(declarations, args, arities) do
+    count = length(args)
+
+    if count not in arities do
+      Enum.find_value(declarations, fn declaration ->
+        missing = declaration |> taken(count) |> Enum.drop(count)
+
+        if missing != [] and Enum.all?(missing, &match?(%{type: {:optional, _}}, &1)),
+          do: {declaration, args, count}
+      end)
+    end
+  end
+
   # A trailing `nil` for an argument with a default means the same as leaving it
   # out, as it does in Lua, unless the declared type takes `nil`.
-  defp drop_nils(args, count, %{min: min} = declaration) do
-    with true <- count > min and List.last(args) == nil,
+  defp drop_nils(args, count, %{min: min, max: max} = declaration) do
+    with true <- count > min and count <= max and List.last(args) == nil,
          %{optional?: true, type: type} when not (is_tuple(type) and elem(type, 0) == :optional) <-
            declaration |> taken(count) |> List.last() do
       drop_nils(Enum.drop(args, -1), count - 1, declaration)
@@ -295,7 +327,7 @@ defmodule Lua.API.Types do
   # --- Checking results ---
 
   # Whether decoded results are what was declared, all the way down.
-  def check_results(returns, results) do
+  def check_results(returns, results, lua) do
     declared = length(returns)
     got = length(results)
 
@@ -305,7 +337,7 @@ defmodule Lua.API.Types do
       returns
       |> Enum.with_index(1)
       |> Enum.reduce_while(:ok, fn {%{type: type}, position}, :ok ->
-        case conform(type, Enum.at(results, position - 1), "result ##{position}") do
+        case conform(type, Enum.at(results, position - 1), "result ##{position}", lua) do
           :ok -> {:cont, :ok}
           error -> {:halt, error}
         end
@@ -313,27 +345,32 @@ defmodule Lua.API.Types do
     end
   end
 
-  defp conform({:optional, _}, nil, _at), do: :ok
-  defp conform({:optional, type}, value, at), do: conform(type, value, at)
+  defp conform({:optional, _}, nil, _at, _lua), do: :ok
+  defp conform({:optional, type}, value, at, lua), do: conform(type, value, at, lua)
 
-  defp conform({:list, item}, value, at) when is_list(value) do
+  # Decoding leaves a reference where a table contains itself. A type is finitely
+  # deep, so following it ends.
+  defp conform({:list, _} = type, {:tref, _} = ref, at, lua), do: conform(type, Lua.decode!(lua, ref), at, lua)
+  defp conform(%{} = type, {:tref, _} = ref, at, lua), do: conform(type, Lua.decode!(lua, ref), at, lua)
+
+  defp conform({:list, item}, value, at, lua) when is_list(value) do
     value = Enum.sort(value)
 
     if Enum.map(value, &elem(&1, 0)) == Enum.to_list(1..length(value)//1) do
-      each(value, fn {index, element} -> conform(item, element, "#{at}[#{index}]") end)
+      each(value, fn {index, element} -> conform(item, element, "#{at}[#{index}]", lua) end)
     else
       {:error, "#{at}: #{format({:list, item})} expected, got a table which is not a list"}
     end
   end
 
-  defp conform(%{} = fields, value, at) when is_list(value) do
+  defp conform(%{} = fields, value, at, lua) when is_list(value) do
     values = Map.new(value)
-    each(fields, fn {key, type} -> conform(type, Map.get(values, to_string(key)), "#{at}.#{key}") end)
+    each(fields, fn {key, type} -> conform(type, Map.get(values, to_string(key)), "#{at}.#{key}", lua) end)
   end
 
-  defp conform(:table, value, _at) when is_list(value), do: :ok
+  defp conform(:table, value, _at, _lua) when is_list(value), do: :ok
 
-  defp conform(type, value, at) do
+  defp conform(type, value, at, _lua) do
     case cast(type, value) do
       {:ok, _} -> :ok
       :error -> {:error, "#{at}: #{expected(type)} expected, got #{got_decoded(value)}"}
@@ -381,7 +418,13 @@ defmodule Lua.API.Types do
   defp required?(%{optional?: false, type: type}), do: not match?({:optional, _}, type)
   defp required?(_param), do: false
 
+  # Whether no value of the type can be written as JSON.
   defp takes_function?({:optional, type}), do: takes_function?(type)
+  defp takes_function?({:list, item}), do: takes_function?(item)
+
+  defp takes_function?(%{} = fields),
+    do: Enum.any?(fields, fn {_key, type} -> not match?({:optional, _}, type) and takes_function?(type) end)
+
   defp takes_function?(type), do: type == :function
 
   defp property(param), do: Map.merge(json(param.type), note(param))
@@ -397,7 +440,10 @@ defmodule Lua.API.Types do
   defp json({:optional, type}), do: json(type)
   defp json({:enum, words}), do: %{type: "string", enum: words}
 
+  # A field which needs a function is optional here, and is left out.
   defp json(%{} = fields) do
+    fields = Map.reject(fields, fn {_key, type} -> takes_function?(type) end)
+
     %{
       type: "object",
       properties: Map.new(fields, fn {key, type} -> {to_string(key), json(type)} end),

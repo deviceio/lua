@@ -294,22 +294,31 @@ defmodule Lua.API do
   """
   @spec check_returns!(Lua.t(), String.t() | [String.t() | atom()], [term()]) :: {[term()], Lua.t()}
   def check_returns!(%Lua{} = lua, name, args) do
-    name = name |> List.wrap() |> Enum.map_join(".", &to_string/1)
+    # A string is a dotted name. A list is the keys themselves, one of which may
+    # hold a dot.
+    path = if is_binary(name), do: String.split(name, "."), else: Enum.map(name, &to_string/1)
+    name = Enum.join(path, ".")
 
-    returns =
+    signatures =
       case Enum.find(Lua.docs(lua), &(&1.name == name)) do
-        %{signatures: signatures} -> Enum.find_value(signatures, & &1[:returns])
-        nil -> nil
+        %{signatures: signatures} -> signatures
+        nil -> []
       end
 
-    if is_nil(returns) do
+    if not Enum.any?(signatures, &Map.has_key?(&1, :returns)) do
       raise ArgumentError, "#{name} declares no :returns, or is not a documented function of this state"
     end
 
-    {results, lua} = Lua.call_function!(lua, String.split(name, "."), args)
+    signature = Types.signature_for(signatures, args)
+    {results, lua} = Lua.call_function!(lua, path, args)
+
+    returns =
+      signature[:returns] ||
+        raise ArgumentError, "#{name} declares no :returns for a call with #{length(args)} arguments"
+
     results = Lua.decode_list!(lua, results)
 
-    case Types.check_results(returns, results) do
+    case Types.check_results(returns, results, lua) do
       :ok -> {results, lua}
       {:error, message} -> raise "#{name}: #{message}"
     end

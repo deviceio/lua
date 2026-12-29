@@ -3,6 +3,97 @@ defmodule Lua.APITypesTest do
 
   doctest Lua.API, only: [check_returns!: 3]
 
+  defmodule Overloads do
+    @moduledoc false
+    use Lua.API, scope: "over"
+
+    @lua args: [a: :integer], returns: [:integer]
+    deflua(f(a), do: a)
+
+    @lua args: [a: :integer, b: :integer, c: {:optional, :string}], returns: [:string]
+    deflua(f(a, b, c), do: "#{a} #{b} #{inspect(c)}")
+  end
+
+  defmodule Dotted do
+    @moduledoc false
+    use Lua.API
+
+    @lua args: [], returns: [:integer]
+    deflua(value(), do: 1)
+  end
+
+  defmodule Shapes do
+    @moduledoc false
+    use Lua.API, scope: "shapes"
+
+    @lua args: [a: :integer, b: :integer]
+    deflua(pair(a, b \\ 2), do: [a, b])
+
+    @lua args: [options: %{callback: :function}]
+    deflua(required_callback(options), do: options)
+
+    @lua args: [options: %{name: :string, callback: {:optional, :function}}]
+    deflua(optional_callback(options), do: options)
+
+    @lua args: [callbacks: {:list, :function}]
+    deflua(callbacks(callbacks), do: callbacks)
+
+    @lua args: [t: :table], returns: [%{self: %{missing: :integer}}]
+    deflua(same(t), do: [t])
+  end
+
+  describe "arguments of several arities" do
+    setup do
+      %{lua: Lua.load_api(Lua.new(), Overloads)}
+    end
+
+    test "results are checked against the arity called", %{lua: lua} do
+      assert {[1], _} = Lua.API.check_returns!(lua, "over.f", [1])
+      assert {["1 2 \"x\""], _} = Lua.API.check_returns!(lua, "over.f", [1, 2, "x"])
+    end
+
+    test "an optional argument at the end may be left out", %{lua: lua} do
+      assert {["1 2 nil"], _} = Lua.eval!(lua, "return over.f(1, 2)")
+      assert {["1 2 nil"], _} = Lua.API.check_returns!(lua, "over.f", [1, 2])
+    end
+  end
+
+  test "a nil too many is still too many" do
+    lua = Lua.load_api(Lua.new(), Shapes)
+
+    assert_raise Lua.RuntimeException, ~r/expected 1 or 2 arguments, got 3/, fn ->
+      Lua.eval!(lua, "return shapes.pair(1, 2, nil)")
+    end
+  end
+
+  test "a tool schema never asks for a function" do
+    docs = Map.new(Lua.API.docs(Shapes), &{&1.name, Lua.Doc.tool_schema(&1)})
+
+    assert docs["shapes.required_callback"] == nil
+    assert docs["shapes.callbacks"] == nil
+
+    assert docs["shapes.optional_callback"].input_schema.properties["options"] == %{
+             type: "object",
+             properties: %{"name" => %{type: "string"}},
+             required: ["name"]
+           }
+  end
+
+  test "a result which contains itself is checked all the way down" do
+    lua = Lua.load_api(Lua.new(), Shapes)
+    {[ref], lua} = Lua.eval!(lua, "local t = {} t.self = t return t", decode: false)
+
+    assert_raise RuntimeError, "shapes.same: result #1.self.missing: integer expected, got nil", fn ->
+      Lua.API.check_returns!(lua, "shapes.same", [ref])
+    end
+  end
+
+  test "a list of keys is not split at its dots" do
+    lua = Lua.load_api(Lua.new(), Dotted, scope: ["a.b"])
+
+    assert {[1], _} = Lua.API.check_returns!(lua, ["a.b", "value"], [])
+  end
+
   defmodule Pages do
     @moduledoc false
     use Lua.API, scope: "docs"
