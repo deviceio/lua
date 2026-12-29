@@ -289,16 +289,18 @@ defmodule Lua.Sandbox do
   @doc """
   Gives scripts a file system, and Lua's `io` to work on it.
 
-  The file system is a [`vfs`](https://hexdocs.pm/vfs) value that you build:
-  `VFS.Memory.new/1` for files that live in the Lua state, `VFS.mount/3` for
-  several file systems at different directories, or any struct of your own that
-  implements `VFS.Mountable`. Add `{:vfs, "~> 0.1.0"}` to your dependencies to
-  build one. The same value can be given to anything else built on `vfs`, such
-  as a shell. Nothing reaches the disk of the host unless the file system you
-  give does.
+  The file system is a map of absolute paths to contents, for files that live in
+  the Lua state, or a [`vfs`](https://hexdocs.pm/vfs) value that you build:
+  `VFS.Memory.new/1`, `VFS.mount/3` for several file systems at different
+  directories, or any struct of your own that implements `VFS.Mountable`. An
+  application that calls `VFS` itself has to list `{:vfs, "~> 0.1.0"}` in its own
+  dependencies: Mix does not warn when it is missing, and `vfs` is before 1.0, so
+  a new minor version may change it. The same value can be given to anything else built on `vfs`,
+  such as a shell. Nothing reaches the disk of the host unless the file system
+  you give does.
 
       iex> alias Lua.Sandbox
-      iex> lua = Lua.new(sandbox: Sandbox.files(VFS.Memory.new(%{"/in/name.txt" => "world"})))
+      iex> lua = Lua.new(sandbox: Sandbox.files(%{"/in/name.txt" => "world"}))
       iex> {[greeting], lua} = Lua.eval!(lua, \"""
       ...> local name = io.open("/in/name.txt"):read("a")
       ...> io.open("/out/greeting.txt", "w"):write("hello ", name):close()
@@ -369,7 +371,7 @@ defmodule Lua.Sandbox do
   The files the host supplies do not count toward the limits above, which hold
   what scripts add. They do make each call of a script cost more.
   """
-  @spec files(term()) :: t()
+  @spec files(VFS.Mountable.t() | %{optional(String.t()) => binary()}) :: t()
   def files(fs), do: files(default(), fs, [])
 
   @doc "`files/1` on a sandbox, or with limits."
@@ -381,7 +383,7 @@ defmodule Lua.Sandbox do
   @doc "`files/1` on a sandbox, with limits."
   @spec files(t(), term(), keyword()) :: t()
   def files(sandbox, fs, opts) do
-    fs = Lua.Files.Backend.fs!(fs)
+    fs = Lua.Files.Backend.from_host!(fs)
     limits = Lua.VM.Files.limits!(opts)
     sandbox = sandbox!(sandbox)
     functions = Enum.reduce(@file_functions, sandbox.functions, &Map.replace!(&2, &1, :allow))

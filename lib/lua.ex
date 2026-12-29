@@ -8,7 +8,6 @@ defmodule Lua do
 
   import Lua.VM.Special, only: [is_special: 1]
 
-  alias Lua.Files.Backend
   alias Lua.Sandbox
   alias Lua.Util
   alias Lua.VM.AssertionError
@@ -2504,16 +2503,21 @@ defmodule Lua do
   The file system of a state made with `Lua.Sandbox.files/3`, with everything
   scripts have written to it.
 
-      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(VFS.Memory.new()))
-      iex> {_, lua} = Lua.eval!(lua, ~S[io.open("/report.txt", "w"):write("done"):close()])
-      iex> {:ok, report, _fs} = VFS.read_file(Lua.files(lua), "/report.txt")
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(%{}))
+      iex> {_, lua} = Lua.eval!(lua, ~S[io.open("/out/report.txt", "w"):write("done"):close()])
+      iex> {:ok, names, fs} = VFS.readdir(Lua.files(lua), "/out")
+      iex> Enum.to_list(names)
+      ["report.txt"]
+      iex> {:ok, report, _fs} = VFS.read_file(fs, "/out/report.txt")
       iex> report
       "done"
 
-  It is the [`vfs`](https://hexdocs.pm/vfs) value you gave: read and write it
-  with `VFS.read_file/2`, `VFS.write_file/3` and the rest, compare it with
-  `diff_files/2`, or give it to the next state. Raises `ArgumentError` when the state has no file system, and
-  `Lua.RuntimeException` when something a script wrote cannot be saved.
+  It is the file system you gave, updated, and a map given comes back as a
+  [`VFS`](https://hexdocs.pm/vfs). Read and write it with `VFS.read_file/2`,
+  `VFS.write_file/3` and the rest, or give it to the next state. To see what a
+  script did, list the directories and read the files you care about. Raises
+  `ArgumentError` when the state has no file system, and `Lua.RuntimeException`
+  when something a script wrote cannot be saved.
   """
   @spec files(t()) :: VFS.Mountable.t()
   def files(%__MODULE__{state: state}) do
@@ -2523,30 +2527,6 @@ defmodule Lua do
       {:ok, saved} -> saved.cold.files.fs
       {:error, message, _state} -> raise lost(message)
     end
-  end
-
-  @doc """
-  What changed from one file system to another, by path. Handy to see what a
-  script did.
-
-      iex> before = VFS.Memory.new(%{"/in.txt" => "1"})
-      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(before))
-      iex> {_, lua} = Lua.eval!(lua, ~S[io.open("/out.txt", "w"):write("ok"):close()])
-      iex> Lua.diff_files(before, Lua.files(lua))
-      %{added: %{"/out.txt" => "ok"}, changed: %{}, removed: []}
-
-  Directories alone are not listed, and both file systems are read whole, so use
-  it on ones that are small enough to hold. Raises when a file cannot be read.
-  """
-  @spec diff_files(VFS.Mountable.t(), VFS.Mountable.t()) :: %{added: map(), changed: map(), removed: [String.t()]}
-  def diff_files(before, later) do
-    {old, new} = {Backend.contents(before), Backend.contents(later)}
-
-    %{
-      added: Map.drop(new, Map.keys(old)),
-      changed: for({path, data} <- new, is_map_key(old, path), old[path] != data, into: %{}, do: {path, data}),
-      removed: Enum.sort(Map.keys(old) -- Map.keys(new))
-    }
   end
 
   @doc """
@@ -2570,7 +2550,7 @@ defmodule Lua do
   end
 
   @doc """
-  Gives a state another file system.
+  Gives a state another file system, or the files of a map of paths to contents.
 
       iex> lua = Lua.new(sandbox: Lua.Sandbox.files(VFS.Memory.new()))
       iex> {:ok, fs} = VFS.write_file(Lua.files(lua), "/in.txt", "42")
@@ -2582,11 +2562,11 @@ defmodule Lua do
   Files a script had open are closed, what was not saved in them is dropped, and
   the limits on what scripts write count from zero again.
   """
-  @spec put_files(t(), VFS.Mountable.t()) :: t()
+  @spec put_files(t(), VFS.Mountable.t() | %{optional(String.t()) => binary()}) :: t()
   def put_files(%__MODULE__{state: state} = lua, fs) do
     has_files!(state)
 
-    %{lua | state: Files.replace(state, Backend.fs!(fs))}
+    %{lua | state: Files.replace(state, Lua.Files.Backend.from_host!(fs))}
   end
 
   defp has_files!(%State{cold: %{files: nil}}) do

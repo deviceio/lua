@@ -660,6 +660,10 @@ defmodule Lua.VM.Files do
   end
 
   # What is past the place written to stays, when another file put it there.
+  #
+  # VFS WORKAROUND: `vfs` 0.1.0 has no append and no write at an offset, so the
+  # file is read whole and written whole. See
+  # https://github.com/elixir-ai-tools/vfs/issues/4.
   defp save_handle(state, id, %{type: :write, path: path, out: out} = handle) do
     result =
       with {:ok, current, state} <- size_of(state, path),

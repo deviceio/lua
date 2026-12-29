@@ -22,12 +22,20 @@ defmodule Lua.Files.Backend do
 
   defp not_a_file_system(path) when is_binary(path) do
     "#{inspect(path)} is a string, not a file system. Scripts get no directory of the host by its name. " <>
-      "For files in memory, give VFS.Memory.new/1 with a map of paths to contents"
+      "For files in memory, give a map of paths to contents, or VFS.Memory.new/1"
   end
 
   defp not_a_file_system(other) do
-    "expected a file system, a value that implements VFS.Mountable such as VFS.Memory.new/1 returns, " <>
-      "got: #{inspect(other)}"
+    "expected a map of paths to contents, or a file system such as VFS.Memory.new/1 returns, got: #{inspect(other)}"
+  end
+
+  @doc """
+  What a host gives for a file system: one, or a map of paths to contents as
+  shorthand for files in memory. The shorthand is a mount table, so the host can
+  mount more onto what it gets back.
+  """
+  def from_host!(fs) do
+    if is_map(fs) and not is_struct(fs), do: VFS.mount(VFS.new(), "/", VFS.Memory.new(fs)), else: fs!(fs)
   end
 
   def fs?(%_{} = value), do: Mountable.impl_for(value) != nil
@@ -104,23 +112,6 @@ defmodule Lua.Files.Backend do
 
   def mkdir(fs, path), do: guard(:make_directory, path, fn -> fs |> VFS.mkdir(path, parents: true) |> done() end)
 
-  @doc "The names in a directory, or `:e2big` when there are more than `max`."
-  def readdir(fs, path, max) do
-    guard(:list, path, fn ->
-      case VFS.readdir(fs, path) do
-        {:ok, names, fs} ->
-          names = Enum.take(names, max + 1)
-
-          if length(names) > max,
-            do: {:error, :e2big},
-            else: {:ok, Enum.filter(names, &name?/1), fs!(fs)}
-
-        error ->
-          error(error)
-      end
-    end)
-  end
-
   defp guard(operation, path, fun) do
     fun.()
   rescue
@@ -140,9 +131,6 @@ defmodule Lua.Files.Backend do
     %BackendError{operation: operation, path: path, kind: kind, reason: reason, stacktrace: stacktrace}
   end
 
-  # A name that is not one step down would lead a walk in circles.
-  defp name?(name), do: is_binary(name) and name not in ["", ".", ".."] and not String.contains?(name, "/")
-
   @doc """
   How many entries a `:stat` or a `:write` at `path` may look through. The
   memory backend of `vfs` answers "is this a directory" by looking at every
@@ -159,7 +147,7 @@ defmodule Lua.Files.Backend do
   def scan_size(%VFS.Memory{} = memory, path, operation), do: memory_scan_size(memory, path, operation)
   def scan_size(_fs, _path, _operation), do: 0
 
-  # THE ONE PLACE THAT READS THE INSIDES OF A `vfs` STRUCT. `VFS.Memory` does
+  # VFS WORKAROUND, and the one place that reads the insides of a `vfs` struct. `VFS.Memory` does
   # not say how much it holds, so its fields are looked at until it keeps an
   # index of its directories (https://github.com/elixir-ai-tools/vfs/issues/4).
   # A version without these fields counts as nothing.
@@ -176,6 +164,9 @@ defmodule Lua.Files.Backend do
     end
   end
 
+  # VFS WORKAROUND: there is no way to ask about one path of a mount table, so
+  # the mount that holds it is found here (`owner/2`, which `scan_size/3` also
+  # uses). See https://github.com/elixir-ai-tools/vfs/issues/4.
   @doc """
   Whether files can be written at `path`. With several file systems mounted, a
   `VFS` says only what all of them can do, so the one that holds the path is
@@ -199,48 +190,6 @@ defmodule Lua.Files.Backend do
       rest -> rest
     end
   end
-
-  # ── everything ─────────────────────────────────────────────────────────────
-
-  @max_walk_depth 256
-
-  @doc """
-  Every regular file and what is in it. Raises when one cannot be read, or when
-  the listings do not end.
-  """
-  def contents(fs), do: fs |> fs!() |> walk("/", 0, {%{}, Lua.VM.Limits.max_element_count()}) |> elem(0)
-
-  defp walk(_fs, path, depth, _acc) when depth > @max_walk_depth do
-    raise ArgumentError, "directories nest too deep at #{inspect(path)}"
-  end
-
-  defp walk(fs, path, depth, {files, left}) do
-    {names, fs} =
-      case readdir(fs, path, left) do
-        {:ok, names, fs} -> {names, fs}
-        {:error, :e2big} -> raise ArgumentError, "too many entries to read, at #{inspect(path)}"
-        {:error, %BackendError{} = error} -> raise error
-        {:error, kind} -> raise ArgumentError, "cannot list #{inspect(path)}: #{kind}"
-      end
-
-    Enum.reduce(names, {files, left - length(names)}, fn name, {files, left} = acc ->
-      child = VFS.Path.join(path, name)
-
-      case bang(VFS.stat(fs, child), child) do
-        {:ok, %{type: :directory}, fs} -> walk(fs, child, depth + 1, acc)
-        {:ok, %{type: :regular}, fs} -> {Map.put(files, child, read_file!(fs, child)), left}
-        _link_or_device -> {files, left}
-      end
-    end)
-  end
-
-  defp read_file!(fs, path) do
-    {:ok, data, _fs} = bang(VFS.read_file(fs, path), path)
-    data
-  end
-
-  defp bang({:error, %{kind: kind}}, path), do: raise(ArgumentError, "cannot read #{inspect(path)}: #{kind}")
-  defp bang(ok, _path), do: ok
 
   defp done({:ok, fs}), do: {:ok, fs!(fs)}
   defp done(error), do: error(error)
