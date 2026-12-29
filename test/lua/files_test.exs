@@ -1,0 +1,543 @@
+defmodule Lua.FilesTest do
+  use ExUnit.Case, async: true
+
+  alias Lua.Files
+  alias Lua.Sandbox
+
+  doctest Files
+
+  defp new(files \\ %{}, opts \\ [], lua_opts \\ []) do
+    Lua.new([sandbox: Sandbox.files(files, opts)] ++ lua_opts)
+  end
+
+  defp run(lua, script) do
+    {results, lua} = Lua.eval!(lua, script)
+    {results, lua}
+  end
+
+  defp results(files \\ %{}, script), do: files |> new() |> run(script) |> elem(0)
+
+  defp contents(lua), do: lua |> Lua.files() |> Files.contents()
+
+  describe "what a sandbox gets" do
+    test "without files, io stays blocked" do
+      assert_raise Lua.RuntimeException, ~r/sandboxed/, fn -> Lua.eval!(Lua.new(), ~S[io.open("a")]) end
+      assert_raise ArgumentError, ~r/no file system/, fn -> Lua.files(Lua.new()) end
+      assert_raise ArgumentError, ~r/no file system/, fn -> Lua.put_files(Lua.new(), %{}) end
+    end
+
+    test "popen and os.execute stay blocked" do
+      for script <- [~S[io.popen("ls")], ~S[os.execute("ls")]] do
+        assert_raise Lua.RuntimeException, ~r/sandboxed/, fn -> Lua.eval!(new(), script) end
+      end
+    end
+
+    test "a single function can be blocked" do
+      sandbox = %{} |> Sandbox.files() |> Sandbox.block("io.open")
+
+      assert_raise Lua.RuntimeException, ~r/io.open.*sandboxed/, fn ->
+        Lua.eval!(Lua.new(sandbox: sandbox), ~S[io.open("a")])
+      end
+    end
+
+    test "the sandbox of a state rebuilds a state with the same files" do
+      {_, lua} = run(new(), ~S[io.open("kept", "w"):write("yes"):close()])
+      again = Lua.new(sandbox: Sandbox.of(lua))
+
+      assert contents(again) == %{"/kept" => "yes"}
+    end
+
+    test "a directory of the host cannot be named by a string" do
+      assert_raise ArgumentError, ~r/is a string, not a file system/, fn -> Sandbox.files("/etc") end
+      assert_raise ArgumentError, ~r/is a string/, fn -> Lua.put_files(new(), "/etc") end
+      assert_raise ArgumentError, ~r/expected a file system/, fn -> Sandbox.files(:disk) end
+    end
+
+    test "unknown and invalid options are refused" do
+      assert_raise ArgumentError, fn -> Sandbox.files(%{}, max_bytes: 1) end
+      assert_raise ArgumentError, ~r/non-negative integer/, fn -> Sandbox.files(%{}, max_files: -1) end
+    end
+
+    test "nothing is read from or written to the host" do
+      assert results(~S[return io.open("/etc/passwd")]) == [nil, "/etc/passwd: No such file or directory", 2]
+    end
+  end
+
+  describe "reading" do
+    setup do
+      %{lua: new(%{"/f" => "one\ntwo\n3.5 0x10\nrest\nof it"})}
+    end
+
+    test "formats", %{lua: lua} do
+      assert {["one", "two\n", 3.5, 16, "", "rest\nof it", "", nil], _lua} =
+               run(lua, ~S[
+                 local f = io.open("f")
+                 local a, b, c, d, e = f:read("l", "L", "n", "n", "l")
+                 return a, b, c, d, e, f:read("a"), f:read("a"), f:read()
+               ])
+    end
+
+    test "counts", %{lua: lua} do
+      assert {["on", "e", "", "\ntwo"], lua} =
+               run(lua, ~S[f = io.open("f") return f:read(2), f:read(1), f:read(0), f:read(4)])
+
+      assert {[nil], _lua} = run(lua, ~S[f:read("a") return f:read(0)])
+    end
+
+    test "lines", %{lua: lua} do
+      assert {["one|two|3.5 0x10|rest|of it|"], _lua} =
+               run(lua, ~S[local s = "" for line in io.lines("f") do s = s .. line .. "|" end return s])
+    end
+
+    test "lines longer than the reading window" do
+      long = String.duplicate("x", 200_000)
+      assert [^long, "y"] = results(%{"/f" => long <> "\ny"}, ~S[local f = io.open("f") return f:read("l", "l")])
+    end
+
+    test "seek" do
+      assert [0, 2, "cd", 6, 4, "ef", 8, nil] =
+               results(%{"/f" => "abcdef"}, ~S[
+                 local f = io.open("f")
+                 return f:seek(), f:seek("set", 2), f:read(2), f:seek("end"), f:seek("cur", -2), f:read("a"),
+                   f:seek("set", 8), f:read(1)
+               ])
+
+      assert [nil, "Invalid argument", 22] = results(%{"/f" => ""}, ~S[return io.open("f"):seek("set", -1)])
+    end
+
+    test "misuse" do
+      assert [false, message] = results(%{"/f" => ""}, ~S[return pcall(io.open("f").read, io.open("f"), "x")])
+      assert message =~ "invalid format"
+
+      assert [false, message] = results(~S[return pcall(io.open, "f", "rz")])
+      assert message =~ "invalid mode"
+
+      assert [nil, "Bad file descriptor", 9] = results(%{"/f" => ""}, ~S[return io.open("f"):write("x")])
+      assert [nil, "Bad file descriptor", 9] = results(~S[return io.open("f", "w"):read()])
+      assert [false, message] = results(~S[local f = io.open("f", "w") f:close() return pcall(f.write, f, "x")])
+      assert message =~ "closed file"
+    end
+
+    test "io.lines of a file that is not there" do
+      assert [false, message] = results(~S[return pcall(io.lines, "nope")])
+      assert message =~ "cannot open file 'nope' (No such file or directory)"
+    end
+  end
+
+  describe "writing" do
+    test "w, a, r+, w+ and a+" do
+      {["JEllo!", "xy", "seed+1"], lua} =
+        run(new(%{"/log" => "seed"}), ~S[
+          io.open("new", "w"):write("hel", "lo", "!"):close()
+          local f = io.open("new", "r+") f:write("JE") f:close()
+
+          local g = io.open("other", "w+") g:write("xy") g:seek("set")
+          local other = g:read("a") g:close()
+
+          local h = io.open("log", "a+") h:write("+1") h:seek("set")
+          local log = h:read("a") h:close()
+
+          return io.open("new"):read("a"), other, log
+        ])
+
+      assert contents(lua) == %{"/log" => "seed+1", "/new" => "JEllo!", "/other" => "xy"}
+    end
+
+    test "append goes to the end, also after a seek" do
+      {_, lua} = run(new(%{"/f" => "ab"}), ~S[local f = io.open("f", "a") f:seek("set", 0) f:write("c") f:close()])
+      assert contents(lua)["/f"] == "abc"
+    end
+
+    test "writing past the end fills with zero bytes" do
+      {_, lua} = run(new(), ~S[local f = io.open("f", "w") f:write("a") f:seek("set", 3) f:write("b") f:close()])
+      assert contents(lua)["/f"] == "a\0\0b"
+    end
+
+    test "directories are made" do
+      {_, lua} = run(new(), ~S[io.open("/a/b/c.txt", "w"):write("deep"):close()])
+      assert contents(lua) == %{"/a/b/c.txt" => "deep"}
+    end
+
+    test "what is not closed is saved when the evaluation ends" do
+      {_, lua} = run(new(), ~S[f = io.open("f", "w") f:write("one")])
+      assert contents(lua)["/f"] == "one"
+
+      {_, lua} = run(lua, ~S[f:write(" two")])
+      assert contents(lua)["/f"] == "one two"
+    end
+
+    test "a second handle sees what the first wrote" do
+      assert ["abc"] = results(~S[local f = io.open("f", "w") f:write("abc") return io.open("f"):read("a")])
+    end
+
+    test "many small writes to a few files" do
+      {_, lua} =
+        run(new(), ~S[
+          local a, b = io.open("a", "w"), io.open("b", "w+")
+          for i = 1, 5000 do a:write("x") b:write("y") end
+        ])
+
+      assert contents(lua) == %{"/a" => String.duplicate("x", 5000), "/b" => String.duplicate("y", 5000)}
+    end
+
+    test "the standard files and the current ones" do
+      {output, lua} =
+        with_output(new(%{"/in" => "7\n"}), ~S[
+          io.write("a", 1, "\n")
+          io.stdout:write("b\n")
+          io.stderr:write("c\n")
+          io.output("out")
+          io.write("to a file")
+          io.input("in")
+          local n = io.read("n")
+          io.output():close()
+          io.output(io.stdout)
+          io.write(n, "\n")
+          return io.type(io.stdout), io.type(io.open("in")), io.type(1), io.close(io.stdout)
+        ])
+
+      assert output == "a1\nb\nc\n7\n"
+      assert contents(lua)["/out"] == "to a file"
+    end
+
+    test "tmpfile" do
+      assert ["scratch"] = results(~S[local f = io.tmpfile() f:write("scratch") f:seek("set") return f:read("a")])
+    end
+
+    test "files print as files" do
+      assert ["userdata", open, "file (closed)", "FILE*"] =
+               results(~S[
+                 local f = io.open("f", "w")
+                 local t, open = type(f), tostring(f)
+                 f:close()
+                 return t, open, tostring(f), getmetatable(f).__name
+               ])
+
+      assert open =~ ~r/\Afile \(0x[0-9a-f]+\)\z/
+    end
+
+    test "other userdata has no methods" do
+      lua = Lua.set!(new(), [:thing], {:userdata, :host})
+
+      assert_raise Lua.RuntimeException, ~r/index a userdata/, fn -> Lua.eval!(lua, "thing:read()") end
+      assert_raise Lua.RuntimeException, ~r/FILE\*/, fn -> Lua.eval!(lua, "io.close(thing)") end
+    end
+  end
+
+  defp with_output(lua, script) do
+    {result, output} = ExUnit.CaptureIO.with_io(fn -> run(lua, script) end)
+    {output, elem(result, 1)}
+  end
+
+  describe "hostile paths" do
+    test ".. stays inside the root" do
+      {_, lua} = run(new(), ~S[io.open("../../../../etc/passwd", "w"):write("mine"):close()])
+      assert contents(lua) == %{"/etc/passwd" => "mine"}
+    end
+
+    test "empty, NUL, not UTF-8, too long and too deep are refused" do
+      for {path, number} <- [
+            {~S[""], 2},
+            {~S["a\0b"], 22},
+            {~S["a\255"], 22},
+            {~S[string.rep("a", 2000)], 36},
+            {~S[string.rep("a/", 40)], 36}
+          ],
+          mode <- ["r", "w"] do
+        assert [nil, message, ^number] = results("return io.open(#{path}, '#{mode}')")
+        assert byte_size(message) < 1_200
+      end
+    end
+
+    test "a directory is not a file" do
+      lua = new(%{"/d/f" => "x"})
+
+      for mode <- ["r", "w", "a", "r+"] do
+        assert {[nil, _message, 21], _lua} = run(lua, "return io.open('/d', '#{mode}')")
+        assert {[nil, _message, 21], _lua} = run(lua, "return io.open('/', '#{mode}')")
+      end
+    end
+
+    test "names that look like links or devices are only names" do
+      {_, lua} = run(new(), ~S[io.open("~/.ssh/id -> /etc", "w"):close() io.open("CON:", "w"):close()])
+      assert lua |> contents() |> Map.keys() |> Enum.sort() == ["/CON:", "/~/.ssh/id -> /etc"]
+    end
+  end
+
+  describe "limits" do
+    test "size of one file" do
+      lua = new(%{}, max_file_bytes: 10)
+
+      assert {[nil, "File too large", 27], lua} =
+               run(lua, ~S[local f = io.open("f", "w") f:write("12345") return f:write("678901")])
+
+      assert contents(lua)["/f"] == "12345"
+
+      for script <- [
+            ~S[local f = io.open("g", "w+") f:seek("set", 100) return f:write("x")],
+            ~S[local f = io.open("g", "w") for i = 1, 100 do assert(f:write("x")) end],
+            ~S[local f = io.open("g", "a") for i = 1, 100 do assert(f:write("x")) f:flush() end]
+          ] do
+        case Lua.eval(lua, script) do
+          {:ok, [nil, "File too large", 27], _lua} -> :ok
+          {:error, error, _lua} -> assert Exception.message(error) =~ "File too large"
+        end
+      end
+    end
+
+    test "bytes in all, across files and open handles" do
+      lua = new(%{}, max_total_bytes: 10)
+
+      assert {[true, nil, "No space left on device", 28], lua} =
+               run(lua, ~S[
+                 a, b = io.open("a", "w"), io.open("b", "w")
+                 return a:write("123456") ~= nil, b:write("123456")
+               ])
+
+      assert contents(lua) == %{"/a" => "123456", "/b" => ""}
+    end
+
+    test "what the host put there does not count, and shrinking gives room back" do
+      lua = new(%{"/big" => String.duplicate("x", 100)}, max_total_bytes: 10)
+
+      {[true], _lua} =
+        run(lua, ~S[
+          io.open("big", "w"):close()
+          io.open("a", "w"):write("1234567890"):close()
+          io.open("a", "w"):close()
+          return io.open("b", "w"):write("1234567890"):close()
+        ])
+    end
+
+    test "number of files" do
+      assert [nil, "c: No space left on device", 28] =
+               %{"/host" => ""}
+               |> new(max_files: 2)
+               |> run(~S[io.open("a", "w"):close() io.open("b", "w"):close() return io.open("c", "w")])
+               |> elem(0)
+               |> then(fn [nil, message, n] -> [nil, String.replace_prefix(message, "/", ""), n] end)
+    end
+
+    test "open files, and closed or forgotten ones give their place back" do
+      lua = new(%{"/f" => ""}, [max_open: 3], gc: :auto)
+
+      assert {[nil, "f: Too many open files", 24], _lua} =
+               run(lua, ~S[a, b, c = io.open("f"), io.open("f"), io.open("f") return io.open("f")])
+
+      assert {[], _lua} = run(lua, ~S[for i = 1, 20 do io.open("f"):close() end])
+      assert {[], _lua} = run(lua, ~S[for i = 1, 20 do local f = assert(io.open("f")) collectgarbage() end])
+    end
+
+    test "a string read from a file is held to max_string_bytes" do
+      lua = new(%{"/f" => String.duplicate("x", 100)}, [], max_string_bytes: 50)
+
+      for format <- [~S["a"], ~S["l"], "80"] do
+        assert_raise Lua.RuntimeException, ~r/string too large|length overflow/, fn ->
+          Lua.eval!(lua, "return io.open('f'):read(#{format})")
+        end
+      end
+    end
+  end
+
+  describe "budgets" do
+    test "file work is charged" do
+      lua = new(%{}, [], max_instructions: 100_000)
+
+      for script <- [
+            ~S[while true do io.open("f", "w"):close() end],
+            ~S[local f = io.open("f", "w") while true do f:write("x") end],
+            ~S[local f = io.open("f", "w") while true do f:write("x") f:flush() end]
+          ] do
+        assert {:error, error, _lua} = Lua.eval(lua, script)
+        assert Exception.message(error) =~ "instruction budget"
+      end
+    end
+
+    test "a deadline stops file work" do
+      lua = Lua.set_deadline(new(), 50)
+
+      assert {:error, error, _lua} = Lua.eval(lua, ~S[while true do io.open("f", "w"):close() end])
+      assert Exception.message(error) =~ "deadline"
+    end
+
+    # Finding out that a path is not there looks at every file, and the script
+    # pays for that, so a budget bounds the time on a full file system too.
+    test "a loop of file calls on a full file system ends about as soon as a plain loop" do
+      files = for i <- 1..20_000, into: %{}, do: {"/dir/file#{i}", ""}
+      fs = struct(Files.memory(), tree: files)
+
+      time = fn lua, script ->
+        {microseconds, {:error, error, _lua}} = :timer.tc(fn -> Lua.eval(lua, script) end)
+        assert Exception.message(error) =~ "instruction budget"
+        microseconds
+      end
+
+      plain = time.(new(%{}, [], max_instructions: 1_000_000), ~S[while true do end])
+
+      for script <- [~S[while true do io.open("missing") end], ~S[while true do io.open("new", "w"):close() end]] do
+        assert time.(new(fs, [], max_instructions: 1_000_000), script) < 10 * plain + 100_000
+      end
+    end
+
+    test "a deadline stops file work on a full file system" do
+      files = for i <- 1..20_000, into: %{}, do: {"/dir/file#{i}", ""}
+      lua = Lua.set_deadline(new(struct(Files.memory(), tree: files)), 100)
+
+      {microseconds, {:error, error, _lua}} =
+        :timer.tc(fn -> Lua.eval(lua, ~S[while true do io.open("missing") end]) end)
+
+      assert Exception.message(error) =~ "deadline"
+      assert microseconds < 1_000_000
+    end
+
+    test "writes made before the budget ran out are saved" do
+      lua = new(%{}, [], max_instructions: 100_000)
+      {:error, _error, lua} = Lua.eval(lua, ~S[io.open("f", "w"):write("before") while true do end])
+
+      assert contents(lua)["/f"] == "before"
+    end
+  end
+
+  describe "a file system that hands back more than it was asked for" do
+    test "a read takes only what was asked for" do
+      big = String.duplicate("x", 5_000_000)
+      lua = new(%Lua.TestFiles{kind: :ignores_range, files: Files.memory(%{"/big" => big})})
+
+      assert {["xxxxxxxxxx", 10], _lua} = run(lua, ~S[local s = io.open("big"):read(10) return s, #s])
+    end
+
+    test "a stream that never gives a byte ends" do
+      lua = new(%Lua.TestFiles{kind: :empty_chunks, files: Files.memory(%{"/f" => "abc"})})
+
+      assert {[nil], _lua} = run(lua, ~S[return io.open("f"):read(1)])
+    end
+
+    test "a listing that never ends is an error for the host" do
+      fs = %Lua.TestFiles{kind: :endless, files: Files.memory()}
+
+      assert_raise ArgumentError, ~r/too many entries/, fn -> Files.contents(fs) end
+    end
+  end
+
+  describe "the state is a value" do
+    test "two copies of a state go their own ways" do
+      {_, lua} = run(new(), ~S[f = io.open("f", "w") f:write("a")])
+      {_, left} = run(lua, ~S[f:write("left")])
+      {_, right} = run(lua, ~S[f:write("right")])
+
+      assert contents(left)["/f"] == "aleft"
+      assert contents(right)["/f"] == "aright"
+      assert contents(lua)["/f"] == "a"
+    end
+
+    test "what a failed pcall wrote stays written, like any change to a table" do
+      assert [false, "ab"] =
+               results(~S[
+                 local f = io.open("f", "w")
+                 local ok = pcall(function() f:write("a") io.open("g", "w"):write("b") error("no") end)
+                 f:close()
+                 return ok, io.open("f"):read("a") .. io.open("g"):read("a")
+               ])
+    end
+
+    test "after an error at top level the state keeps what was written" do
+      {:error, _error, lua} = Lua.eval(new(), ~S[io.open("f", "w"):write("x") error("boom")])
+      assert contents(lua)["/f"] == "x"
+    end
+
+    test "call_function saves" do
+      {_, lua} = run(new(), ~S[function save(text) io.open("f", "a"):write(text) end])
+
+      {:ok, _, lua} = Lua.call_function(lua, [:save], ["a"])
+      {_, lua} = Lua.call_function!(lua, [:save], ["b"])
+
+      assert contents(lua)["/f"] == "ab"
+    end
+
+    test "inside a host function the files can be read" do
+      test = self()
+
+      lua =
+        Lua.set!(new(), [:peek], fn _args, state ->
+          send(test, {:seen, Files.contents(Lua.files(state))})
+          {[], state}
+        end)
+
+      run(lua, ~S[local f = io.open("f", "w") f:write("so far") peek() f:write(", more")])
+
+      assert_received {:seen, %{"/f" => "so far"}}
+    end
+
+    test "Lua.gc/2 keeps the standard files and saves dropped ones" do
+      {_, lua} = run(new(), ~S[io.open("f", "w"):write("x") io.output("out")])
+      lua = Lua.gc(lua)
+
+      {_, lua} = run(lua, ~S[io.write("y") io.output():flush() return io.type(io.stdin)])
+      assert contents(lua) == %{"/f" => "x", "/out" => "y"}
+      assert map_size(lua.state.cold.files.handles) == 4
+    end
+
+    test "a file held only by an iterator survives collection" do
+      assert ["abc"] =
+               results(%{"/f" => "a\nb\nc\n"}, ~S[
+                 local s = ""
+                 for line in io.lines("f") do collectgarbage() s = s .. line end
+                 return s
+               ])
+    end
+
+    test "put_files starts over" do
+      {_, lua} = run(new(%{}, max_files: 1), ~S[f = io.open("a", "w") f:write("x")])
+      lua = Lua.put_files(lua, %{"/in" => "new"})
+
+      assert {["closed file", "new"], lua} = run(lua, ~S[return io.type(f), io.open("in"):read("a")])
+      {_, lua} = run(lua, ~S[io.open("b", "w"):close()])
+      assert contents(lua) == %{"/b" => "", "/in" => "new"}
+    end
+
+    test "Files.diff" do
+      lua = new(%{"/same" => "1", "/edit" => "1"})
+      before = Lua.files(lua)
+      {_, lua} = run(lua, ~S[io.open("edit", "a"):write("2"):close() io.open("add", "w"):write("3"):close()])
+
+      assert Files.diff(before, Lua.files(lua)) == %{added: %{"/add" => "3"}, changed: %{"/edit" => "12"}, removed: []}
+    end
+  end
+
+  describe "mounts and other file systems" do
+    test "each at its own path" do
+      fs = Files.mounts(%{"/" => Files.memory(), "/data" => Files.memory(%{"/p.csv" => "apple,1\n"})})
+      {[line], lua} = run(new(fs), ~S[io.open("/out", "w"):write("ok"):close() return io.open("/data/p.csv"):read()])
+
+      assert line == "apple,1"
+      assert contents(lua) == %{"/data/p.csv" => "apple,1\n", "/out" => "ok"}
+    end
+
+    test "a read-only one refuses at open" do
+      fs =
+        Files.mounts(%{
+          "/" => Files.memory(),
+          "/ro" => %Lua.TestFiles{kind: :read_only, files: Files.memory(%{"/f" => "x"})}
+        })
+
+      assert {["x"], lua} = run(new(fs), ~S[return io.open("/ro/f"):read("a")])
+
+      for mode <- ["w", "a", "r+"] do
+        assert {[nil, "/ro/f: Read-only file system", 30], _lua} = run(lua, "return io.open('/ro/f', '#{mode}')")
+      end
+    end
+
+    test "a write the file system refuses at the end of an evaluation is an error" do
+      lua = new(%Lua.TestFiles{kind: :refusing, files: Files.memory(%{"/f" => ""})})
+      script = ~S[f = io.open("f", "a") f:write("x") return 1]
+
+      assert {:error, error, lua} = Lua.eval(lua, script)
+      assert Exception.message(error) =~ "could not save /f (No space left on device)"
+
+      assert_raise Lua.RuntimeException, ~r/could not save/, fn -> Lua.eval!(lua, script) end
+
+      assert {[nil, "No space left on device", 28], _lua} =
+               run(lua, ~S[f = io.open("f", "a") f:write("x") return f:close()])
+    end
+  end
+end

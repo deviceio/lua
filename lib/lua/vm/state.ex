@@ -60,6 +60,9 @@ defmodule Lua.VM.State do
               # `Lua.sandbox/2` has blocked since. A record only; the functions in
               # `tables` are what a script gets.
               sandbox: {:trusted, []},
+              # The file system and the open files, a `Lua.VM.Files`, when the
+              # sandbox gives scripts one. See `Lua.Sandbox.files/3`.
+              files: nil,
               # Names of the modules `require` is loading. Control state: a
               # protected call that traps a failed load restores it.
               loading: %{}
@@ -168,6 +171,7 @@ defmodule Lua.VM.State do
           rand_state: :rand.state() | nil,
           module_paths: String.t(),
           sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
+          files: struct() | nil,
           loading: %{optional(binary()) => true}
         }
 
@@ -387,7 +391,7 @@ defmodule Lua.VM.State do
   | `upvalue_cells`                          | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           | `loading`                       |
-  | `gc`, `sandbox`                        | `callback_mark`                 |
+  | `gc`, `sandbox`, `files`               | `callback_mark`                 |
 
   The collector's bookkeeping in `gc` (`young_from` and `remembered`)
   describes the heap, so it travels with the heap fields.
@@ -429,10 +433,16 @@ defmodule Lua.VM.State do
     }
   end
 
-  # What a protected call keeps from the raise. Most errors change neither, and
+  # What a protected call keeps from the raise. Most errors change none of it, and
   # then the map already held serves.
-  defp carried_cold(%{rand_state: rand, sandbox: sandbox} = entry, %{rand_state: rand, sandbox: sandbox}), do: entry
-  defp carried_cold(entry, raised), do: %{entry | rand_state: raised.rand_state, sandbox: raised.sandbox}
+  defp carried_cold(%{rand_state: rand, sandbox: sandbox, files: files} = entry, %{
+         rand_state: rand,
+         sandbox: sandbox,
+         files: files
+       }), do: entry
+
+  defp carried_cold(entry, raised),
+    do: %{entry | rand_state: raised.rand_state, sandbox: raised.sandbox, files: raised.files}
 
   defp kept_deadline(_entry, :passed), do: :passed
   defp kept_deadline(entry, _raised), do: entry

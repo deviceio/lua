@@ -733,9 +733,16 @@ defmodule Lua.VM.GC do
       # entry for a tagged reference, by what its key happens to be.
       :maps.fold(fn key, value, acc -> [key, value | acc] end, [], private),
       for({_register, id} <- state.open_upvalues, do: {:upvalue_cell, id}),
+      file_roots(state),
       keep
     ]
   end
+
+  # The files a script reaches without holding them: the standard three, and the
+  # current input and output.
+  defp file_roots(%{cold: %{files: %{std: std, input: input, output: output}}}), do: [input, output | Tuple.to_list(std)]
+
+  defp file_roots(_state), do: []
 
   # How many roots `snapshot/2` traces one by one. Each is a walk of its own.
   @snapshot_roots 12

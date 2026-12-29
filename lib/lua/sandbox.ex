@@ -47,7 +47,7 @@ defmodule Lua.Sandbox do
 
   A name that does not exist raises `ArgumentError` and suggests the closest one
   that does. So does allowing a function this library does not implement, such as
-  `io.open`.
+  `io.popen`. `files/1` is how a script gets the rest of `io`.
 
   ## Common cases
 
@@ -150,6 +150,9 @@ defmodule Lua.Sandbox do
   # gives a script a clear error; there is nothing to allow.
   @unimplemented @libraries.io ++ ~w(file loadfile loadstring os.execute os.remove os.rename)
 
+  # What a sandbox with a file system implements on top of the rest.
+  @file_functions @libraries.io -- ["io.popen"]
+
   # Written out, not built from the sets above: a function added to a set stays
   # blocked here until someone adds it to this list too.
   @default_allowed ~w(
@@ -177,12 +180,16 @@ defmodule Lua.Sandbox do
   @alias_names Map.new(for {name, others} <- @aliases, other <- others, do: {other, name})
 
   @enforce_keys [:functions]
-  defstruct [:functions, require_paths: []]
+  defstruct [:functions, require_paths: [], files: nil]
 
-  @typedoc "Holds a status for every function, and where `require` looks. Compare with `==`."
+  @typedoc """
+  Holds a status for every function, where `require` looks, and the file system
+  scripts work on. Compare with `==`.
+  """
   @type t :: %__MODULE__{
           functions: %{String.t() => :allow | :block | :remove},
-          require_paths: [String.t()]
+          require_paths: [String.t()],
+          files: nil | {term(), map()}
         }
 
   @typedoc "A function (`\"os.time\"`), a set (`:string`), or a list of either."
@@ -225,7 +232,8 @@ defmodule Lua.Sandbox do
   def allow(sandbox \\ default(), names) do
     # A set may hold functions there is nothing behind (`os.execute` in `:os`).
     # They keep their status; naming one, or a set of nothing else, is a mistake.
-    put(sandbox, resolve!(names, &implemented!/2), :allow)
+    unimplemented = unimplemented_for(sandbox!(sandbox))
+    put(sandbox, resolve!(names, &implemented!(&1, &2, unimplemented)), :allow)
   end
 
   @doc """
@@ -279,6 +287,74 @@ defmodule Lua.Sandbox do
   end
 
   @doc """
+  Gives scripts a file system, and Lua's `io` to work on it.
+
+  The file system is one you build: `Lua.Files.memory/1` for files that live in
+  the Lua state, or `Lua.Files.mounts/1` for several file systems at different
+  directories. A plain map of paths to contents is shorthand for
+  `Lua.Files.memory/1`. Nothing reaches the disk of
+  the host unless the file system you give does.
+
+      iex> alias Lua.Sandbox
+      iex> lua = Lua.new(sandbox: Sandbox.files(%{"/in/name.txt" => "world"}))
+      iex> {[greeting], lua} = Lua.eval!(lua, \"""
+      ...> local name = io.open("/in/name.txt"):read("a")
+      ...> io.open("/out/greeting.txt", "w"):write("hello ", name):close()
+      ...> return io.open("/out/greeting.txt"):read("a")
+      ...> \""")
+      iex> greeting
+      "hello world"
+      iex> Lua.Files.contents(Lua.files(lua))["/out/greeting.txt"]
+      "hello world"
+
+  It allows every `io` function but `io.popen`. Call `block/2` or `remove/2`
+  afterwards to take one away. What scripts write is limited, and each limit is
+  an option:
+
+  | Option | Default | |
+  | --- | --- | --- |
+  | `:max_file_bytes` | 16 MB | the size of a file a script writes |
+  | `:max_total_bytes` | 64 MB | the bytes scripts add, over the life of the state |
+  | `:max_files` | 1,000 | the files scripts make |
+  | `:max_open` | 256 | the files open at once |
+  | `:max_path_bytes` | 1,024 | the length of a path |
+  | `:max_path_depth` | 32 | the names in a path |
+
+  What the host put in does not count, and removing a file gives its room back.
+
+      Lua.new(sandbox: Lua.Sandbox.files(fs, max_total_bytes: 5_000_000))
+
+      Lua.Sandbox.default()
+      |> Lua.Sandbox.files(fs)
+      |> Lua.Sandbox.block("io.tmpfile")
+
+  A directory on disk has to be asked for by name, with a file system that reads
+  it, so a string is refused here.
+  """
+  @spec files(term()) :: t()
+  def files(fs), do: files(default(), fs, [])
+
+  @doc "`files/1` on a sandbox, or with limits."
+  @spec files(t(), term()) :: t()
+  @spec files(term(), keyword()) :: t()
+  def files(%__MODULE__{} = sandbox, fs), do: files(sandbox, fs, [])
+  def files(fs, opts), do: files(default(), fs, opts)
+
+  @doc "`files/1` on a sandbox, with limits."
+  @spec files(t(), term(), keyword()) :: t()
+  def files(sandbox, fs, opts) do
+    fs = Lua.Files.file_system!(fs)
+    limits = Lua.VM.Files.limits!(opts)
+    sandbox = sandbox!(sandbox)
+    functions = Enum.reduce(@file_functions, sandbox.functions, &Map.replace!(&2, &1, :allow))
+
+    %{sandbox | functions: functions, files: {fs, limits}}
+  end
+
+  @doc false
+  def file_functions, do: @file_functions
+
+  @doc """
   Whether a sandbox allows a function, or every function of a set or list.
 
   Functions of a set that this library does not implement are left out, as in
@@ -286,10 +362,11 @@ defmodule Lua.Sandbox do
   """
   @spec allowed?(t(), names()) :: boolean()
   def allowed?(sandbox, names) do
-    functions = sandbox!(sandbox).functions
+    %{functions: functions} = sandbox = sandbox!(sandbox)
+    unimplemented = unimplemented_for(sandbox)
 
     names
-    |> resolve!(fn _name, named -> if(named -- @unimplemented == [], do: named, else: named -- @unimplemented) end)
+    |> resolve!(fn _name, named -> if(named -- unimplemented == [], do: named, else: named -- unimplemented) end)
     |> Enum.all?(&(Map.fetch!(functions, &1) == :allow))
   end
 
@@ -320,8 +397,9 @@ defmodule Lua.Sandbox do
   `Lua.set_lua_paths/2`.
   """
   @spec of(Lua.t()) :: t()
-  def of(%Lua{state: %State{cold: %{sandbox: {started_as, paths}, module_paths: module_paths}}}) do
+  def of(%Lua{state: %State{cold: %{sandbox: {started_as, paths}, module_paths: module_paths, files: files}}}) do
     sandbox = if started_as == :trusted, do: trusted(), else: started_as
+    sandbox = if files, do: %{sandbox | files: {files.fs, files.limits}}, else: sandbox
     sandbox = if paths == [], do: sandbox, else: put(sandbox, closed_by(sandbox, paths), :block)
 
     require_paths = if allowed?(sandbox, "require"), do: String.split(module_paths, ";", trim: true), else: []
@@ -446,8 +524,11 @@ defmodule Lua.Sandbox do
   defp resolve!(name, check) when is_map_key(@alias_names, name), do: resolve!(@alias_names[name], check)
   defp resolve!(name, _check), do: raise(ArgumentError, unknown(name))
 
-  defp implemented!(name, functions) do
-    case functions -- @unimplemented do
+  defp unimplemented_for(%{files: nil}), do: @unimplemented
+  defp unimplemented_for(_with_files), do: @unimplemented -- @file_functions
+
+  defp implemented!(name, functions, unimplemented) do
+    case functions -- unimplemented do
       [] ->
         raise ArgumentError,
               "cannot allow #{inspect(name)}: this library does not implement it, so there is nothing to allow. " <>
@@ -509,7 +590,10 @@ defmodule Lua.Sandbox do
     def inspect(sandbox, opts) do
       {label, base} =
         Enum.min_by(
-          [default: Sandbox.default(), none: Sandbox.none(), trusted: Sandbox.trusted()],
+          for(
+            {label, base} <- [default: Sandbox.default(), none: Sandbox.none(), trusted: Sandbox.trusted()],
+            do: {label, with_files(base, sandbox)}
+          ),
           fn {_label, base} -> length(differences(base, sandbox)) end
         )
 
@@ -525,7 +609,16 @@ defmodule Lua.Sandbox do
           do: [],
           else: [concat("require_from: ", to_doc(sandbox.require_paths, opts))]
 
-      container_doc("#Lua.Sandbox<", [to_string(label) | parts ++ paths], ">", opts, fn doc, _opts -> doc end)
+      files = if sandbox.files, do: ["files"], else: []
+
+      container_doc("#Lua.Sandbox<", [to_string(label) | files ++ parts ++ paths], ">", opts, fn doc, _opts -> doc end)
+    end
+
+    # A file system opens `io` by itself, so what differs is counted from there.
+    defp with_files(base, %{files: nil}), do: base
+
+    defp with_files(base, _sandbox) do
+      %{base | functions: Enum.reduce(Sandbox.file_functions(), base.functions, &Map.replace!(&2, &1, :allow))}
     end
 
     defp differences(base, sandbox) do

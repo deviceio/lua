@@ -12,6 +12,7 @@ defmodule Lua.VM.Stdlib do
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
   alias Lua.VM.Executor
+  alias Lua.VM.FileHandle
   alias Lua.VM.GC
   alias Lua.VM.Limits
   alias Lua.VM.ProtectedCall
@@ -186,11 +187,14 @@ defmodule Lua.VM.Stdlib do
     output = strings |> Enum.reverse() |> Enum.intersperse("\t")
     state = Limits.charge!(state, IO.iodata_length(output))
 
-    write_print_line(output)
+    write_stdout(IO.iodata_to_binary([output, "\n"]))
 
     {[], state}
   end
 
+  @doc false
+  # Where everything a script prints goes.
+  #
   # Lua strings are byte strings and a byte-oriented operation can leave
   # bytes that are not valid UTF-8, so what reaches the device depends on what
   # the device can take:
@@ -204,10 +208,8 @@ defmodule Lua.VM.Stdlib do
   #     is written as the Latin-1 characters with those byte values, so the
   #     result is deterministic and the valid text around it is untouched.
   #
-  # The line goes out in one request so concurrent writers cannot split it.
-  defp write_print_line(output) do
-    line = IO.iodata_to_binary([output, "\n"])
-
+  # The bytes go out in one request so concurrent writers cannot split them.
+  def write_stdout(line) do
     cond do
       ascii_only?(line) -> IO.write(line)
       byte_device?() -> IO.binwrite(line)
@@ -737,6 +739,13 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
+  defp lua_getmetatable([{:udref, id} | _], state) do
+    case state.userdata do
+      %{^id => %FileHandle{}} -> {[Map.get(state.metatables, "FILE*")], state}
+      _ -> {[nil], state}
+    end
+  end
+
   defp lua_getmetatable([_other | _], state) do
     {[nil], state}
   end
@@ -1037,6 +1046,12 @@ defmodule Lua.VM.Stdlib do
   # Convert a value to string, checking for __tostring metamethod
   defp value_to_string_with_mt(value, state) do
     case value do
+      {:udref, id} = udref ->
+        case state.userdata do
+          %{^id => %FileHandle{}} -> {Lua.VM.Stdlib.Io.describe(udref, state), state}
+          _ -> {Value.to_string(value), state}
+        end
+
       {:tref, id} ->
         table = State.fetch_table!(state, id)
 

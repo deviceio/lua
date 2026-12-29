@@ -3686,6 +3686,14 @@ defmodule Lua.VM.Executor do
     Map.get(state.metatables, "string")
   end
 
+  # A file handle is the one userdata with methods.
+  defp get_metatable({:udref, id}, %{userdata: userdata, metatables: metatables}) do
+    case userdata do
+      %{^id => %Lua.VM.FileHandle{}} -> Map.get(metatables, "FILE*")
+      _ -> nil
+    end
+  end
+
   defp get_metatable(_value, _state), do: nil
 
   defp index_value({:tref, _} = tref, key, state, _line, _source, _name_hint) do

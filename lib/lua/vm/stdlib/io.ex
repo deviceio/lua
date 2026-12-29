@@ -1,0 +1,327 @@
+defmodule Lua.VM.Stdlib.Io do
+  @moduledoc false
+
+  # `io` over the file system of a state, as in Lua 5.3 §6.8. It is installed
+  # only for a sandbox built with `Lua.Sandbox.files/3`.
+
+  alias Lua.Sandbox
+  alias Lua.VM.ArgumentError
+  alias Lua.VM.Files
+  alias Lua.VM.Limits
+  alias Lua.VM.RuntimeError
+  alias Lua.VM.State
+  alias Lua.VM.Table
+  alias Lua.VM.Value
+
+  @methods ~w(close flush lines read seek setvbuf write)
+
+  @doc "Puts the file system of a sandbox in a new state, and the functions that use it."
+  def attach(state, %Sandbox{files: nil}), do: state
+
+  def attach(state, %Sandbox{files: {fs, limits}} = sandbox) do
+    {{stdin, stdout, stderr}, state} = Files.attach(state, fs, limits)
+
+    {methods, state} = State.alloc_table(state, for(name <- @methods, into: %{}, do: {name, native("file:" <> name)}))
+    {mt, state} = State.alloc_table(state, %{"__index" => methods, "__name" => "FILE*"})
+    state = %{state | metatables: Map.put(state.metatables, "FILE*", mt)}
+
+    standard = %{"io.stdin" => stdin, "io.stdout" => stdout, "io.stderr" => stderr}
+
+    for name <- Sandbox.file_functions(), Map.get(sandbox.functions, name) == :allow, reduce: state do
+      state ->
+        [library, key] = String.split(name, ".")
+        put_function(state, library, key, Map.get(standard, name) || native(name))
+    end
+  end
+
+  defp put_function(state, library, key, value) do
+    case State.get_global(state, library) do
+      {:tref, _} = table ->
+        State.update_table(state, table, &Table.put(&1, key, value))
+
+      _removed ->
+        {table, state} = State.alloc_table(state, %{key => value})
+        State.set_global(state, library, table)
+    end
+  end
+
+  defp native(name), do: {:native_func, fn args, state -> run(name, args, state) end}
+
+  @doc "What `tostring` gives for a file."
+  def describe({:udref, id} = file, state) do
+    if Files.fetch(state, file),
+      do: "file (0x" <> String.pad_leading(Integer.to_string(id, 16), 14, "0") <> ")",
+      else: "file (closed)"
+  end
+
+  # ── io ─────────────────────────────────────────────────────────────────────
+
+  defp run("io.open", args, state) do
+    path = string!("open", args, 1)
+    mode = if Enum.at(args, 1), do: string!("open", args, 2), else: "r"
+
+    if !Regex.match?(~r/\A[rwa]\+?b?\z/, mode) do
+      raise ArgumentError, function_name: "open", arg_num: 2, details: "invalid mode"
+    end
+
+    case Files.open(state, path, String.trim_trailing(mode, "b")) do
+      {:ok, file, state} -> {[file], state}
+      {:error, kind, path, state} -> {Files.failure(kind, path), state}
+    end
+  end
+
+  defp run("io.close", args, state) when args in [[], [nil]], do: close(state, Files.current(state, :output))
+  defp run("io.close", [file | _], state), do: close(state, open!("close", file, state))
+  defp run("io.read", args, state), do: read(state, default!(state, :input), args)
+  defp run("io.write", args, state), do: write(state, default!(state, :output), args)
+  defp run("io.flush", _args, state), do: flush(state, default!(state, :output))
+  defp run("io.input", args, state), do: default(state, :input, "r", args)
+  defp run("io.output", args, state), do: default(state, :output, "w", args)
+
+  defp run("io.type", [], _state), do: raise(ArgumentError.value_expected("type", 1))
+
+  defp run("io.type", [value | _], state) do
+    cond do
+      not Files.file?(state, value) -> {[nil], state}
+      Files.fetch(state, value) -> {["file"], state}
+      true -> {["closed file"], state}
+    end
+  end
+
+  defp run("io.tmpfile", _args, state) do
+    case Files.temp_path(state) do
+      {:ok, path, state} -> run("io.open", [path, "w+"], state)
+      {:error, kind, path, state} -> {Files.failure(kind, path), state}
+    end
+  end
+
+  defp run("io.lines", args, state) when args in [[], [nil]] do
+    {[lines(default!(state, :input), [], false)], state}
+  end
+
+  defp run("io.lines", [nil | formats], state), do: {[lines(default!(state, :input), formats, false)], state}
+
+  defp run("io.lines", [_ | formats] = args, state) do
+    case Files.open(state, string!("lines", args, 1), "r") do
+      {:ok, file, state} -> {[lines(file, formats, true)], state}
+      {:error, kind, path, state} -> cannot_open!(state, kind, path)
+    end
+  end
+
+  # ── files ──────────────────────────────────────────────────────────────────
+
+  defp run("file:" <> name, args, state) do
+    file = open!(name, List.first(args), state)
+    method(name, file, Enum.drop(args, 1), state)
+  end
+
+  defp method("close", file, _args, state), do: close(state, file)
+  defp method("flush", file, _args, state), do: flush(state, file)
+  defp method("read", file, args, state), do: read(state, file, args)
+  defp method("write", file, args, state), do: write(state, file, args)
+  defp method("lines", file, args, state), do: {[lines(file, args, false)], state}
+  defp method("setvbuf", _file, _args, state), do: {[true], state}
+
+  defp method("seek", {:udref, id}, args, state) do
+    whence = Enum.at(args, 0) || "cur"
+    offset = Enum.at(args, 1) || 0
+
+    if whence not in ["set", "cur", "end"] do
+      raise ArgumentError, function_name: "seek", arg_num: 1, details: "invalid option"
+    end
+
+    case integer(offset) do
+      {:ok, offset} ->
+        case Files.seek(state, id, whence, offset) do
+          {:ok, position, state} -> {[position], state}
+          {:error, kind, state} -> {Files.failure(kind), state}
+        end
+
+      _not_an_integer ->
+        raise ArgumentError.type_error("seek", 2, "number", Value.type_name(offset))
+    end
+  end
+
+  defp close(state, {:udref, id} = file) do
+    case Files.fetch(state, file) do
+      nil ->
+        closed!(state)
+
+      %{type: type} when type in [:stdin, :stdout] ->
+        {[nil, "cannot close standard file", -1], state}
+
+      _file ->
+        case Files.close(state, id) do
+          {:ok, state} -> {[true], state}
+          {:error, kind, state} -> {Files.failure(kind), state}
+        end
+    end
+  end
+
+  defp flush(state, {:udref, id} = file) do
+    case Files.flush(state, id) do
+      {:ok, state} -> {[file], state}
+      {:error, kind, state} -> {Files.failure(kind), state}
+    end
+  end
+
+  defp write(state, {:udref, id} = file, args) do
+    args
+    |> Enum.with_index(1)
+    |> Enum.reduce_while({[file], state}, fn {value, n}, {_, state} ->
+      if !(is_binary(value) or is_number(value)) do
+        raise ArgumentError.type_error("write", n, "string", Value.type_name(value))
+      end
+
+      case Files.write(state, id, Value.to_string(value)) do
+        {:ok, state} -> {:cont, {[file], state}}
+        {:error, kind, state} -> {:halt, {Files.failure(kind), state}}
+      end
+    end)
+  end
+
+  defp read(state, file, []), do: read(state, file, ["l"])
+
+  defp read(state, {:udref, id} = file, formats) do
+    if Files.readable?(Files.fetch(state, file)) do
+      read_each(state, id, formats, 1, [])
+    else
+      {Files.failure(:ebadf), state}
+    end
+  end
+
+  # Stops at the first format that finds nothing.
+  defp read_each(state, _id, [], _n, acc), do: {Enum.reverse(acc), state}
+
+  defp read_each(state, id, [format | rest], n, acc) do
+    case read_one(state, id, format, n) do
+      {:ok, nil, state} -> {Enum.reverse([nil | acc]), state}
+      {:ok, value, state} -> read_each(state, id, rest, n + 1, [value | acc])
+      {:error, kind, state} -> {Files.failure(kind), state}
+    end
+  end
+
+  defp read_one(state, id, count, n) when is_float(count) and count == trunc(count),
+    do: read_one(state, id, trunc(count), n)
+
+  defp read_one(state, id, count, _n) when is_integer(count) and count >= 0 do
+    %{size: size, pos: pos} = state.cold.files.handles[id]
+    Limits.check_string_size!(min(count, max(size - pos, 0)), state.max_string_bytes, state)
+    Files.read_bytes(state, id, count)
+  end
+
+  defp read_one(state, id, format, n) when is_binary(format) do
+    case format do
+      "*" <> rest -> read_format(state, id, rest, n)
+      _ -> read_format(state, id, format, n)
+    end
+  end
+
+  defp read_one(_state, _id, _format, n), do: invalid_format!(n)
+
+  defp read_format(state, id, "l" <> _, _n), do: Files.read_line(state, id, false)
+  defp read_format(state, id, "L" <> _, _n), do: Files.read_line(state, id, true)
+  defp read_format(state, id, "a" <> _, _n), do: Files.read_all(state, id)
+  defp read_format(state, id, "n" <> _, _n), do: read_number(state, id)
+  defp read_format(_state, _id, _format, n), do: invalid_format!(n)
+
+  defp invalid_format!(n), do: raise(ArgumentError, function_name: "read", arg_num: n, details: "invalid format")
+
+  # Takes what could be the start of a numeral, then asks whether it is one.
+  # Real Lua reads at most 200 characters of a numeral, too.
+  defp read_number(state, id) do
+    %{pos: pos} = state.cold.files.handles[id]
+
+    with {:ok, data, state} <- Files.read_bytes(state, id, 200) do
+      numeral =
+        ~r/\A\s*([+-]?(?:0[xX](?:(?:[0-9a-fA-F]+\.?[0-9a-fA-F]*|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]*)?|\.?)|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]*)?|\.?))/
+
+      [taken, digits] = Regex.run(numeral, data || "") || ["", ""]
+      number = if byte_size(taken) < 200, do: Value.parse_number(digits)
+      handle = state.cold.files.handles[id]
+      {:ok, number, Files.put(state, id, %{handle | pos: pos + byte_size(taken)})}
+    end
+  end
+
+  defp lines({:udref, id} = file, formats, close?) do
+    {:native_func,
+     fn _args, state ->
+       if !Files.fetch(state, file), do: raise(RuntimeError, value: "file is already closed", state: state)
+
+       case read(state, file, formats) do
+         {[nil, message, _number], state} when is_binary(message) ->
+           raise RuntimeError, value: message, state: state
+
+         {[nil | _], state} when close? ->
+           case Files.close(state, id) do
+             {:ok, state} -> {[nil], state}
+             {:error, kind, state} -> raise RuntimeError, value: Files.message(kind), state: state
+           end
+
+         read ->
+           read
+       end
+     end}
+  end
+
+  # The integer a value stands for, as Lua converts an argument.
+  defp integer(value) when is_integer(value), do: {:ok, value}
+  defp integer(value) when is_float(value) and value == trunc(value), do: {:ok, trunc(value)}
+
+  defp integer(value) when is_binary(value) do
+    case Value.parse_number(value) do
+      nil -> :error
+      number -> integer(number)
+    end
+  end
+
+  defp integer(_value), do: :error
+
+  # ── arguments ──────────────────────────────────────────────────────────────
+
+  # `io.input` and `io.output`: with nothing, the current file; with a name, the
+  # file opened; with a file, that one.
+  defp default(state, which, _mode, args) when args in [[], [nil]], do: {[Files.current(state, which)], state}
+
+  defp default(state, which, mode, [path | _]) when is_binary(path) do
+    case Files.open(state, path, mode) do
+      {:ok, file, state} -> {[file], Files.make_current(state, which, file)}
+      {:error, kind, path, state} -> cannot_open!(state, kind, path)
+    end
+  end
+
+  defp default(state, which, _mode, [file | _]) do
+    file = open!(Atom.to_string(which), file, state)
+    {[file], Files.make_current(state, which, file)}
+  end
+
+  defp default!(state, which) do
+    file = Files.current(state, which)
+
+    if Files.fetch(state, file),
+      do: file,
+      else: raise(RuntimeError, value: "standard #{which} file is closed", state: state)
+  end
+
+  defp cannot_open!(state, kind, path) do
+    raise RuntimeError, value: "cannot open file '#{path}' (#{Files.message(kind)})", state: state
+  end
+
+  defp open!(name, value, state) do
+    cond do
+      not Files.file?(state, value) -> raise ArgumentError.type_error(name, 1, "FILE*", Value.type_name(value))
+      Files.fetch(state, value) -> value
+      true -> closed!(state)
+    end
+  end
+
+  defp closed!(state), do: raise(RuntimeError, value: "attempt to use a closed file", state: state)
+
+  defp string!(name, args, n) do
+    case Enum.at(args, n - 1) do
+      value when is_binary(value) -> value
+      value when is_number(value) -> Value.to_string(value)
+      value -> raise ArgumentError.type_error(name, n, "string", Value.type_name(value))
+    end
+  end
+end

@@ -16,6 +16,7 @@ defmodule Lua.MixProject do
     Lua.Decoder,
     Lua.Encoder,
     Lua.Sandbox,
+    Lua.Files,
     Lua.Table,
     Lua.Chunk,
     Lua.RuntimeException,
@@ -79,7 +80,7 @@ defmodule Lua.MixProject do
           "Lua.VM.State.tick!/2"
         ],
         groups_for_modules: [
-          Core: [Lua, Lua.API, Lua.Encoder, Lua.Decoder, Lua.Sandbox, Lua.Table, Lua.Chunk],
+          Core: [Lua, Lua.API, Lua.Encoder, Lua.Decoder, Lua.Sandbox, Lua.Files, Lua.Table, Lua.Chunk],
           Errors: [
             Lua.RuntimeException,
             Lua.CompilerException,
@@ -148,6 +149,7 @@ defmodule Lua.MixProject do
   defp deps do
     [
       {:telemetry, "~> 1.1"},
+      {:vfs, "~> 0.1.0"},
       {:tidewave, "~> 0.5", only: [:dev]},
       {:usage_rules, "~> 0.1", only: [:dev]},
       {:ex_doc, "~> 0.38", only: :dev, runtime: false},

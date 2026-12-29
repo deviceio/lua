@@ -14,6 +14,7 @@ defmodule Lua do
   alias Lua.VM.Bootstrap
   alias Lua.VM.Display
   alias Lua.VM.Executor
+  alias Lua.VM.Files
   alias Lua.VM.FunctionSize
   alias Lua.VM.GC
   alias Lua.VM.InternalError
@@ -659,10 +660,12 @@ defmodule Lua do
       cond do
         sandbox.functions == default.functions -> template(@default_sandbox, [])
         sandbox.functions == Sandbox.trusted().functions -> %__MODULE__{state: base_state()}
-        true -> apply_changes(template(@default_sandbox, []), Sandbox.changes(default, sandbox))
+        true -> apply_changes(template(@default_sandbox, []), own_changes(default, sandbox))
       end
 
-    lua = %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {sandbox, []}}}}
+    # The file system is kept apart, in `state.cold.files`: it changes as scripts run.
+    state = %{lua.state | cold: %{lua.state.cold | sandbox: {%{sandbox | files: nil}, []}}}
+    lua = %{lua | state: Lua.VM.Stdlib.Io.attach(state, sandbox)}
 
     case sandbox.require_paths do
       [] -> lua
@@ -672,6 +675,15 @@ defmodule Lua do
 
   defp sandbox_template(other, _given) do
     raise ArgumentError, ":sandbox must be a Lua.Sandbox, such as Lua.Sandbox.default(), got: #{inspect(other)}"
+  end
+
+  # What `apply_changes/2` has to do. The functions over a file system are not
+  # copied from the base state: `Lua.VM.Stdlib.Io.attach/2` puts them in.
+  defp own_changes(default, %Sandbox{files: files} = sandbox) do
+    for {path, status} = change <- Sandbox.changes(default, sandbox),
+        files == nil or status != :allow or Enum.join(path, ".") not in Sandbox.file_functions() do
+      change
+    end
   end
 
   # Starts from the default template, so a sandbox costs what it changes.
@@ -1133,7 +1145,7 @@ defmodule Lua do
     {:ok, results, new_state} = Lua.VM.execute(proto, state)
     wrapped = present_results(results, new_state, opts[:decode])
 
-    {wrapped, %{lua | state: collect_after_call(lua, new_state, results)}}
+    {wrapped, %{lua | state: collect_after_call(lua, save_files!(new_state), results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -1163,7 +1175,7 @@ defmodule Lua do
     {:ok, results, new_state} = Lua.VM.execute(proto, state)
     wrapped = present_results(results, new_state, opts[:decode])
 
-    {wrapped, %{lua | state: collect_after_call(lua, new_state, results)}}
+    {wrapped, %{lua | state: collect_after_call(lua, save_files!(new_state), results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -1254,15 +1266,43 @@ defmodule Lua do
       rescue
         e -> eval_error(lua, e, new_state)
       else
-        values -> {:ok, values, %{lua | state: collect_after_call(lua, new_state, results)}}
+        values ->
+          case save_files(new_state) do
+            {:ok, saved} -> {:ok, values, %{lua | state: collect_after_call(lua, saved, results)}}
+            {:error, message, saved} -> {:error, lost(message), %{lua | state: collect_after_call(lua, saved, results)}}
+          end
       end
   end
 
+  # The script's own error is the one to report, also when saving fails too.
   defp eval_error(lua, exception, state) do
     {:error, exception, lua_after} = finish_call(lua, {:error, exception, state})
 
-    {:error, exception, %{lua_after | state: collect_after_call(lua, lua_after.state, exception)}}
+    {:error, exception, %{lua_after | state: collect_after_call(lua, keep_saved(lua_after.state), exception)}}
   end
+
+  # What a script left unsaved in an open file is saved when control comes back
+  # to the host. Inside a host function the script is still running, and it is
+  # left alone.
+  defp save_files(%State{cold: %{files: nil}} = state), do: {:ok, state}
+  defp save_files(%State{running: true} = state), do: {:ok, state}
+  defp save_files(state), do: Files.save(state)
+
+  defp save_files!(state) do
+    case save_files(state) do
+      {:ok, state} -> state
+      {:error, message, _state} -> raise lost(message)
+    end
+  end
+
+  defp keep_saved(state) do
+    case save_files(state) do
+      {:ok, state} -> state
+      {:error, _message, state} -> state
+    end
+  end
+
+  defp lost(message), do: Lua.RuntimeException.exception(RuntimeError.exception(value: message))
 
   defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
   defp eval_prototype(_state, %Lua.Chunk{} = chunk, _source), do: current_prototype(chunk)
@@ -1492,10 +1532,16 @@ defmodule Lua do
   def call_function(%__MODULE__{} = lua, name, args) do
     case finish_call(lua, resolve_and_call(lua, name, args)) do
       {:ok, results, lua} ->
-        {:ok, results, %{lua | state: collect_after_call(lua, lua.state, name, args, results)}}
+        case save_files(lua.state) do
+          {:ok, state} ->
+            {:ok, results, %{lua | state: collect_after_call(lua, state, name, args, results)}}
+
+          {:error, message, state} ->
+            {:error, lost(message), %{lua | state: collect_after_call(lua, state, name, args, results)}}
+        end
 
       {:error, exception, lua} ->
-        {:error, exception, %{lua | state: collect_after_call(lua, lua.state, name, args, exception)}}
+        {:error, exception, %{lua | state: collect_after_call(lua, keep_saved(lua.state), name, args, exception)}}
     end
   end
 
@@ -1666,7 +1712,7 @@ defmodule Lua do
     # `Lua.RuntimeException` runs `Exception.message/1` (the terminal renderer)
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
     case resolve_and_call(lua, func, args) do
-      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(lua, new_state, func, args, ret)}}
+      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(lua, save_files!(new_state), func, args, ret)}}
       {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
       {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
@@ -1681,7 +1727,8 @@ defmodule Lua do
   @compile {:inline, collect_after_call: 3, collect_after_call: 5}
   defp collect_after_call(%{gc_auto?: false}, state, _keep), do: state
 
-  defp collect_after_call(_lua, %State{running: false} = state, keep), do: GC.collect(state, keep, :auto, :automatic)
+  defp collect_after_call(_lua, %State{running: false} = state, keep),
+    do: state |> GC.collect(keep, :auto, :automatic) |> Files.sweep()
 
   defp collect_after_call(_lua, state, _keep), do: state
 
@@ -2348,9 +2395,57 @@ defmodule Lua do
         %{lua | state: GC.collect_in_callback(state, floor, keep, mode)}
 
       _ ->
-        %{lua | state: GC.collect(state, keep, mode)}
+        %{lua | state: state |> GC.collect(keep, mode) |> Files.sweep()}
     end
   end
+
+  @doc """
+  The file system of a state made with `Lua.Sandbox.files/3`, with everything
+  scripts have written to it.
+
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(%{}))
+      iex> {_, lua} = Lua.eval!(lua, ~S[io.open("/report.txt", "w"):write("done"):close()])
+      iex> Lua.Files.contents(Lua.files(lua))
+      %{"/report.txt" => "done"}
+
+  It is a value: keep it, compare it with `Lua.Files.diff/2`, or give it to the
+  next state. Raises `ArgumentError` when the state has no file system, and
+  `Lua.RuntimeException` when something a script wrote cannot be saved.
+  """
+  @spec files(t()) :: Lua.Files.t()
+  def files(%__MODULE__{state: state}) do
+    has_files!(state)
+
+    case Files.save(state) do
+      {:ok, saved} -> saved.cold.files.fs
+      {:error, message, _state} -> raise lost(message)
+    end
+  end
+
+  @doc """
+  Gives a state another file system, or the files of a map of paths to contents.
+
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(%{}))
+      iex> lua = Lua.put_files(lua, %{"/in.txt" => "42"})
+      iex> {[answer], _lua} = Lua.eval!(lua, ~S[return io.open("/in.txt"):read("n")])
+      iex> answer
+      42
+
+  Files a script had open are closed, what was not saved in them is dropped, and
+  the limits on what scripts write count from zero again.
+  """
+  @spec put_files(t(), Lua.Files.t() | %{optional(String.t()) => binary()}) :: t()
+  def put_files(%__MODULE__{state: state} = lua, fs) do
+    has_files!(state)
+
+    %{lua | state: Files.replace(state, Lua.Files.file_system!(fs))}
+  end
+
+  defp has_files!(%State{cold: %{files: nil}}) do
+    raise ArgumentError, "this state has no file system. Make it with Lua.new(sandbox: Lua.Sandbox.files(fs))"
+  end
+
+  defp has_files!(_state), do: :ok
 
   # Note: These functions are called from load_api and always go through set!/3's
   # arity-2 clause, which wraps the state as %Lua{} before calling. So `lua` is
