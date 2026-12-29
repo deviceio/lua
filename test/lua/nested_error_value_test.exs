@@ -5,6 +5,8 @@ defmodule Lua.NestedErrorValueTest do
   """
   use ExUnit.Case, async: true
 
+  alias Lua.VM.RuntimeError
+
   @script """
   function g() n = {} error({code = {9}}) end
   function deep() outer_callback() end
@@ -34,6 +36,9 @@ defmodule Lua.NestedErrorValueTest do
     {_, lua} = Lua.eval!(lua, @script)
     lua
   end
+
+  @refused "error value was raised without the Lua state it belongs to; " <>
+             "to pass a value of this state to pcall, return {:error, value, lua}"
 
   defp call_g(_args, lua), do: Lua.call_function!(lua, [:g], [])
 
@@ -398,14 +403,14 @@ defmodule Lua.NestedErrorValueTest do
               ] do
             assert {[false, message], _} = Lua.eval!(lua, "return #{call}")
             # `e.value` is nil on an exception wrapped twice, so `safe` can pass that on.
-            assert message in ["error value is from another Lua state", nil], "#{call} with #{code}"
+            assert message in [@refused, nil], "#{call} with #{code}"
           end
         end
       end
 
       test "an exception holding another state does not replace the script's", %{opts: opts} do
         {_, other} = Lua.eval!(Lua.new(opts), "who = 'other'")
-        foreign = fn -> raise Lua.VM.RuntimeError, value: "x", state: other.state end
+        foreign = fn -> raise RuntimeError, value: "x", state: other.state end
 
         for callback <- [fn _ -> foreign.() end, fn _, _ -> foreign.() end] do
           lua = Lua.set!(Lua.new(opts), [:cb], callback)
@@ -432,7 +437,7 @@ defmodule Lua.NestedErrorValueTest do
             # The write made since that `lua` was handed out survives.
             script = "who = 'before' local ok, e = #{protected} return ok, e, who"
 
-            assert {[false, "error value is from another Lua state", "now"], _} = Lua.eval!(lua, script)
+            assert {[false, @refused, "now"], _} = Lua.eval!(lua, script)
           end
         end
       end
@@ -458,7 +463,64 @@ defmodule Lua.NestedErrorValueTest do
         for name <- [:g, :t] do
           lua = Lua.set!(Lua.new(opts), [:cb], fn _ -> Lua.call_function!(other, [name], []) end)
 
-          assert {[false, "error value is from another Lua state"], _} = Lua.eval!(lua, "return pcall(cb)")
+          assert {[false, @refused], _} = Lua.eval!(lua, "return pcall(cb)")
+        end
+      end
+
+      test "userdata raised without its state is not handed to pcall", %{opts: opts} do
+        {userdata, lua} = Lua.encode!(Lua.new(opts), {:userdata, :mine})
+        {:udref, _} = userdata
+        raising = fn -> raise RuntimeError, value: userdata end
+
+        for callback <- [fn _ -> raising.() end, fn _, _ -> raising.() end] do
+          lua = Lua.set!(lua, [:cb], callback)
+
+          assert {[false, @refused], _} = Lua.eval!(lua, "return pcall(cb)")
+        end
+      end
+
+      test "a table returned as {:error, reason} in another state is not handed to pcall", %{opts: opts} do
+        other = Lua.set!(Lua.new(opts), [:g], fn _, lua -> {:error, %{a: 1}, lua} end)
+
+        original = fn ->
+          try do
+            Lua.eval!(other, "g()")
+          rescue
+            e -> reraise e.original, __STACKTRACE__
+          end
+        end
+
+        for run <- [fn -> Lua.eval!(other, "g()") end, original],
+            callback <- [fn _ -> run.() end, fn _, _ -> run.() end] do
+          lua = Lua.set!(Lua.new(opts), [:cb], callback)
+
+          assert {[false, @refused], _} = Lua.eval!(lua, "local mine, too = {}, {} return pcall(cb)")
+        end
+      end
+
+      test "the instructions behind a refused error still count", %{opts: opts} do
+        holding = fn _, lua ->
+          Process.put(:earlier, lua)
+          {_, lua} = Lua.eval!(lua, "inner()")
+          {[], lua}
+        end
+
+        burn = fn -> Lua.eval!(Process.get(:earlier), "for i = 1, 600 do end error({})") end
+
+        # The count travels on the wrapper, or only in the state the exception holds.
+        holds_state = fn _ ->
+          {_, after_work} = Lua.eval!(Process.get(:earlier), "for i = 1, 600 do end")
+          raise RuntimeError, value: "x", state: after_work.state
+        end
+
+        for inner <- [fn _ -> burn.() end, holds_state] do
+          lua = lua([max_instructions: 1000] ++ opts, holding)
+          lua = Lua.set!(lua, [:inner], inner)
+
+          assert {[false, message], _} =
+                   Lua.eval!(lua, "return pcall(function() pcall(cb) for i = 1, 600 do end end)")
+
+          assert message =~ "instruction budget exceeded"
         end
       end
 
@@ -496,7 +558,7 @@ defmodule Lua.NestedErrorValueTest do
           expected =
             if callback == stale_state,
               do: "error value is a table that is not in this Lua state",
-              else: "error value is from another Lua state"
+              else: @refused
 
           assert message == expected
           assert {:error, exception, _} = Lua.call_function(lua, [:inner], [])
@@ -563,7 +625,7 @@ defmodule Lua.NestedErrorValueTest do
 
         # Its table ids name other tables here, so the reference is not handed on.
         assert {:error, exception, _} = Lua.call_function(lua, [:inner], [])
-        assert exception.value == "error value is from another Lua state"
+        assert exception.value == @refused
       end
 
       test "an exception that crossed many host functions holds one heap", %{opts: opts} do

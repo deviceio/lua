@@ -28,7 +28,8 @@ defmodule Lua.VM.ProtectedCall do
   @vm_errors [RuntimeError, AssertionError, TypeError, ArgumentError]
 
   @host_error_message "error in host function"
-  @foreign_value_message "error value is from another Lua state"
+  @unplaced_value_message "error value was raised without the Lua state it belongs to; " <>
+                            "to pass a value of this state to pcall, return {:error, value, lua}"
 
   # How many `:original` links `tally/2`, `raised_after/3` and
   # `forget_inner_states/2` follow. The library records the count and the state
@@ -158,7 +159,7 @@ defmodule Lua.VM.ProtectedCall do
 
   defp replace_references(exception), do: exception
 
-  defp own_value(value), do: if(reference?(value), do: @foreign_value_message, else: value)
+  defp own_value(value), do: if(reference?(value), do: @unplaced_value_message, else: value)
 
   # The instruction count stays: the work was done, whosever state it was.
   defp forget_state(exception) do
@@ -232,7 +233,9 @@ defmodule Lua.VM.ProtectedCall do
 
   defp strip(term, _depth), do: term
 
-  # Only unwinding reads the mark `disown/1` leaves, so the host never sees it.
+  # Only unwinding reads the mark `disown/1` leaves. The outermost call takes it
+  # off; before that, a host function which rescues an error can find the key on
+  # `:original`, as it can the other keys used for unwinding.
   defp forget_disowned(exception, :all), do: Map.delete(exception, :__lua_disowned__)
   defp forget_disowned(exception, :outer), do: exception
 
