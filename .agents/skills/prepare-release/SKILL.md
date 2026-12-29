@@ -689,8 +689,8 @@ Write the report for the user. Short, in this order:
    rewrite (phase 2) give the section's length before and after, what you cut
    or moved to the upgrade guide, who read old against new and what they found,
    and where the rendered pages are.
-5. **Benchmarks**: the table, with spreads, and any workload you could not
-   measure.
+5. **Benchmarks**: the rows over their limit (or that there were none), the
+   scripts run, and any script that failed or was skipped.
 6. **What I did not verify**, by name: skipped checks, tools not installed,
    reference-interpreter version mismatch, workloads not benchmarked, areas of
    the diff you did not read and why.
