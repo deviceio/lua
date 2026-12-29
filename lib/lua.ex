@@ -240,11 +240,17 @@ defmodule Lua do
     made travel on the error. They are kept when the host function lets the error through,
     or raises an exception that keeps the rescued one: `reraise/2`,
     `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
-    field. The script's `pcall` then gets the error value as the failed code raised it,
-    whatever its type, and not the message the host reads from the exception. A table in it
-    is there for the script or for the host to decode. An exception built from nothing but
-    a message carries neither, and the instructions and changes of the failed call are
-    dropped. So are they when the host function rescues the error and returns.
+    field. An exception built from nothing but a message does not keep it, and the
+    instructions and changes of the failed call are dropped. So are they when the host
+    function rescues the error and returns.
+
+    What the script's `pcall` gets depends on which exception leaves the host function.
+    With `reraise/2` or `raise Lua.RuntimeException, e` it is the error value as the failed
+    code raised it, whatever its type, and not the message the host reads from the
+    exception. A table in it is there for the script or for the host to decode. With an
+    exception of your own it is the string `"error in host function"`, even when the
+    rescued one is in its `:original` field. This holds for a limit error, such as
+    `instruction budget exceeded`, as for any other.
 
     To rescue the error and hand its value on yourself, use `call_function/3`, which
     returns the state the value belongs to. A table, function or userdata in an error value
