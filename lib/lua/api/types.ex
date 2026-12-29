@@ -135,6 +135,7 @@ defmodule Lua.API.Types do
 
   defp type!(env, name, other), do: unknown!(env, name, other)
 
+  @spec unknown!(Macro.Env.t(), atom(), term()) :: no_return()
   defp unknown!(env, name, type) do
     fail!(
       env,
@@ -144,6 +145,7 @@ defmodule Lua.API.Types do
     )
   end
 
+  @spec fail!(Macro.Env.t(), String.t()) :: no_return()
   defp fail!(env, description), do: raise(CompileError, file: env.file, line: env.line, description: description)
 
   # --- Call time ---
