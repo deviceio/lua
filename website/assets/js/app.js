@@ -751,3 +751,111 @@ if (process.env.NODE_ENV === "development") {
     window.liveReloader = reloader
   })
 }
+
+// The examples of the standard library page. Each is text until Edit swaps it
+// for a textarea, and nothing is sent until Run. One result is shown at a time,
+// so the page holds no more than that however many examples have been run.
+let exampleRunning = false
+
+function exampleSource(box) {
+  const editor = box.querySelector("textarea")
+  return editor ? editor.value : box.querySelector("[data-example-view]").textContent
+}
+
+function editExample(box) {
+  if (box.querySelector("textarea")) return
+  const view = box.querySelector("[data-example-view]")
+  const editor = document.createElement("textarea")
+  editor.value = view.textContent
+  editor.rows = editor.value.split("\n").length + 1
+  editor.spellcheck = false
+  editor.setAttribute("autocapitalize", "off")
+  editor.setAttribute("autocomplete", "off")
+  editor.setAttribute("aria-label", "Example of " + box.dataset.example)
+  editor.className =
+    "textarea textarea-bordered w-full font-mono text-base sm:text-xs leading-5 whitespace-pre"
+  view.before(editor)
+  view.hidden = true
+  box.querySelector("[data-example-edit]").hidden = true
+  box.querySelector("[data-example-reset]").hidden = false
+  editor.focus()
+}
+
+function resetExample(box) {
+  box.querySelector("textarea")?.remove()
+  box.querySelector("[data-example-view]").hidden = false
+  box.querySelector("[data-example-edit]").hidden = false
+  box.querySelector("[data-example-reset]").hidden = true
+  clearResult(box.querySelector("[data-example-result]"))
+}
+
+function clearResult(result) {
+  result.replaceChildren()
+  result.hidden = true
+}
+
+function showResult(result, parts) {
+  result.replaceChildren(
+    ...parts.map(([text, kind]) => {
+      const line = document.createElement("pre")
+      line.dataset.kind = kind
+      line.textContent = text
+      line.className =
+        "rounded-field bg-base-300/40 p-3 mt-1 font-mono text-xs leading-5 whitespace-pre-wrap break-words max-h-64 overflow-auto " +
+        (kind === "error" ? "text-error" : kind === "note" ? "text-base-content/60" : "")
+      return line
+    })
+  )
+  result.hidden = false
+}
+
+async function runExample(box) {
+  if (exampleRunning) return
+  exampleRunning = true
+  const buttons = document.querySelectorAll("[data-example-run]")
+  buttons.forEach((button) => (button.disabled = true))
+  document.querySelectorAll("[data-example-result]").forEach(clearResult)
+  const result = box.querySelector("[data-example-result]")
+  showResult(result, [["Running...", "note"]])
+  try {
+    const response = await fetch("/reference/stdlib/run", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-csrf-token": document.querySelector("meta[name='csrf-token']").content,
+      },
+      // The server takes 20,000 bytes. One character past that is enough for
+      // it to say a script is too long, whatever its length.
+      body: JSON.stringify({name: box.dataset.example, source: exampleSource(box).slice(0, 20001)}),
+    })
+    if (!response.ok) throw new Error(response.status)
+    const ran = await response.json()
+    const parts = []
+    if (ran.output) parts.push([ran.output, "output"])
+    if (ran.returns.length) parts.push(["Returned: " + ran.returns.join(", "), "returns"])
+    if (ran.error) parts.push([ran.error, "error"])
+    showResult(result, parts.length ? parts : [["No output.", "note"]])
+  } catch (_error) {
+    showResult(result, [["The script could not be sent. Reload the page and try again.", "error"]])
+  } finally {
+    exampleRunning = false
+    buttons.forEach((button) => (button.disabled = false))
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button")
+  const box = button?.closest("[data-example]")
+  if (!box) return
+  if (button.hasAttribute("data-example-run")) runExample(box)
+  if (button.hasAttribute("data-example-edit")) editExample(box)
+  if (button.hasAttribute("data-example-reset")) resetExample(box)
+})
+
+document.addEventListener("keydown", (event) => {
+  const box = event.target.closest?.("[data-example]")
+  if (!box || event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return
+  event.preventDefault()
+  runExample(box)
+})

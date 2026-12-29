@@ -53,6 +53,7 @@ defmodule Website.Stdlib do
 
   defp entry(doc, status_with_files) do
     marks = marks(doc, status_with_files)
+    example = List.first(doc.examples) || Examples.fetch(doc.name)
     notes = notes(doc.compatibility, marks)
 
     %{
@@ -70,9 +71,21 @@ defmodule Website.Stdlib do
             " "
           )
         ),
-      playground: playground(doc)
+      example: example,
+      run: example && profile(doc),
+      playground: playground(doc, example)
     }
   end
+
+  # Which of `Website.LuaSandbox`'s states an entry's example runs in, or nil
+  # where running it, or an edit of it, would read something of this server.
+  defp profile(%{name: "os.getenv"}), do: nil
+  defp profile(%{compatibility: %{filesystem: _}}), do: :files
+  defp profile(%{name: name}) when name in ["load", "dofile", "loadfile"], do: :load
+  defp profile(%{name: "debug." <> _}), do: :debug
+  defp profile(%{name: name}) when name in ["require", "package"], do: :require
+  defp profile(%{name: "package." <> _}), do: :require
+  defp profile(_doc), do: :default
 
   # The library's own sentences about an entry, which its description leaves
   # out. What neither state has needs none.
@@ -114,12 +127,8 @@ defmodule Website.Stdlib do
   end
 
   # The Playground runs a default state, so only what that state can call gets a link.
-  defp playground(%{status: :available} = doc) do
-    case List.first(doc.examples) || Examples.fetch(doc.name) do
-      nil -> nil
-      source -> "/playground?source=" <> SharedSource.encode(source)
-    end
-  end
+  defp playground(%{status: :available}, example) when is_binary(example),
+    do: "/playground?source=" <> SharedSource.encode(example)
 
-  defp playground(_doc), do: nil
+  defp playground(_doc, _example), do: nil
 end

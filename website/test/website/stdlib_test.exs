@@ -61,6 +61,36 @@ defmodule Website.StdlibTest do
     assert entry("coroutine.create").playground == nil
   end
 
+  test "gives Run to every example but what would read the server's environment" do
+    without = for %{example: example, run: nil} = entry <- entries(), example, do: entry.name
+
+    assert Enum.all?(without, &(&1 == "os.getenv"))
+    assert entry("string.rep").run == :default
+    assert Enum.all?(entries(), &(&1.example || !&1.run))
+  end
+
+  test "every example runs green in the state the page runs it in" do
+    for %{run: profile, example: source, name: name} <- entries(), profile do
+      result = LuaSandbox.run(source, nil, profile: profile, bytecode: false)
+
+      assert result.status == :ok, "the example of #{name} fails: #{result.error}"
+      assert printed(result.output) == expected(source, result.output), name
+    end
+  end
+
+  defp words(line), do: line |> String.split() |> Enum.join(" ")
+
+  defp printed(output), do: output |> String.split("\n", trim: true) |> Enum.map(&words/1)
+
+  # A `-->` comment is a line the example prints. An example without any says
+  # nothing of its output, which then only has to be there.
+  defp expected(source, output) do
+    case for([_, line] <- Regex.scan(~r/-->(.*)$/m, source), do: words(line)) do
+      [] -> if output == "", do: ["something"], else: printed(output)
+      lines -> lines
+    end
+  end
+
   test "every example runs in the Playground's state and uses what it shows" do
     documented = Map.new(Lua.docs(Lua.new()), &{&1.name, &1.status})
 

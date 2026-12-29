@@ -11,6 +11,16 @@ defmodule DemoWeb.Router do
     plug DemoWeb.Plugs.Visitor
   end
 
+  # The reference page's Run button. It is called by the page's own script, with
+  # the page's session and token.
+  pipeline :example_run do
+    plug :accepts, ["json"]
+    plug :fetch_session
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+    plug DemoWeb.Plugs.Visitor
+  end
+
   pipeline :api do
     plug :accepts, ["json"]
   end
@@ -33,6 +43,12 @@ defmodule DemoWeb.Router do
     live "/tour/:slug", TourLive, :lesson
     live "/reference/opcodes", OpcodesLive, :index
     get "/reference/stdlib", PageController, :stdlib
+  end
+
+  scope "/", DemoWeb do
+    pipe_through :example_run
+
+    post "/reference/stdlib/run", PageController, :run_example
   end
 
   # Other scopes may use custom stacks.
