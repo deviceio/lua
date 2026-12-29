@@ -32,7 +32,7 @@ defmodule SandboxingGuideTest do
   end
 
   test "the deadline example stops an endless loop" do
-    {{:error, message}, _bindings} = Code.eval_string(code("lua = Lua.new(max_instructions: 10_000_000) |>"))
+    {{:error, message}, _bindings} = Code.eval_string(code("lua =\n  Lua.new(\n    max_instructions: 10_000_000,"))
     assert message =~ "deadline exceeded" or message =~ "instruction budget exceeded"
   end
 
@@ -64,6 +64,47 @@ defmodule SandboxingGuideTest do
       assert_receive {:DOWN, ^ref, :process, ^caller, reason}, 30_000
       assert {:survived, result, [messages: [], trap_exit: false]} = reason
       result
+    end
+
+    # The "Putting it together" block, with the recipe given more time.
+    defp configured(source) do
+      block = code("lua =\n  Lua.new(\n    max_source_bytes")
+      block = String.replace(block, "SafeLua.run(", "PatientSafeLua.run(")
+      {result, _bindings} = Code.eval_string(block, untrusted_source: source)
+      result
+    end
+
+    test "the combined configuration returns results and drops what a script prints" do
+      output = ExUnit.CaptureIO.capture_io(fn -> send(self(), configured("print('x') return 1, 1")) end)
+
+      assert output == ""
+      assert_received {:ok, [1, 1]}
+    end
+
+    @tag :capture_log
+    test "the combined configuration refuses large strings and large replies" do
+      for {source, limit} <- [
+            {"return #string.rep('x', 150000000)", "resulting string too large"},
+            {"return #string.reverse(string.rep('x', 60000000))", "resulting string too large"},
+            {"local t = {} for i = 1, 20 do t = {t, t} end return t", ":max_decode_nodes (100000)"}
+          ] do
+        assert {:error, {%Lua.RuntimeException{} = error, _stacktrace}} = configured(source)
+        assert Exception.message(error) =~ limit
+      end
+    end
+
+    test "a result which would be huge in the caller is not sent" do
+      body = String.duplicate("x = x + 1\n", 1_000)
+
+      source = """
+      local function f() local x = 0
+      #{body} return x end
+      local kept = {}
+      for i = 1, 1000 do kept[i] = f end
+      return kept
+      """
+
+      assert configured(source) == {:error, :result_too_large}
     end
 
     test "returns what a script returns" do

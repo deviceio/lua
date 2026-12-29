@@ -76,7 +76,7 @@ luerl_state = :luerl.init()
 
 Bench.banner("String Concatenation via table.concat (n=100)")
 
-Benchee.run(
+Bench.run(
   Map.merge(
     %{
       "lua (eval)" => fn -> Lua.eval!(lua, call_concat) end,
@@ -90,7 +90,7 @@ Benchee.run(
 
 Bench.banner("String Formatting via string.format (n=100)")
 
-Benchee.run(
+Bench.run(
   Map.merge(
     %{
       "lua (eval)" => fn -> Lua.eval!(lua, call_format) end,

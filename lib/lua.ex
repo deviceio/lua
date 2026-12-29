@@ -954,6 +954,12 @@ defmodule Lua do
       ...>   end)
       iex> {[3], _} = Lua.eval!(lua, "set_count(1, 2, 3); return count")
 
+  A value which is a reference must come from `lua`, or from a state it came
+  from. Never set one made by another state, another fork included: a script
+  could read and change a table it was never given. Decode it there and pass the
+  data instead. The same holds for what the function returns, as values or as an
+  error. See
+  [References belong to one state](#module-references-belong-to-one-state).
   """
   @spec set!(t(), atom() | String.t() | [atom() | String.t()], term()) :: t()
   def set!(%__MODULE__{}, [], _) do
@@ -1527,6 +1533,10 @@ defmodule Lua do
       iex> name
       "Ada"
 
+  The function and every reference among the arguments must come from `lua`, or
+  from a state it came from, never from another state or another fork. See
+  [References belong to one state](#module-references-belong-to-one-state).
+
   ## Errors
 
   When the function raises, `call_function/3` returns `{:error, exception,
@@ -1551,6 +1561,9 @@ defmodule Lua do
       iex> {:error, exception, _lua} = Lua.call_function(lua, ref, [])
       iex> exception.value
       42
+
+  A table, userdata or function in `:value` is a reference into the returned
+  state. Decode it with that state before you hand it to any other.
 
   """
   @spec call_function(t(), term(), [term()]) ::
@@ -1887,6 +1900,12 @@ defmodule Lua do
       iex> {encoded, _} = Lua.encode!(Lua.new(), %{a: 1})
       iex> match?({:tref, _}, encoded)
       true
+
+  A value which is already a reference stays that same reference: nothing is
+  copied into `lua`. It must therefore come from `lua`, or from a state it came from: one
+  made by another state, another fork included, can name a different table
+  there. Encode decoded data instead. See
+  [References belong to one state](#module-references-belong-to-one-state).
   """
   @spec encode!(t(), term()) :: {term(), t()}
   # Elixir `nil` maps to Lua `nil`, mirroring `decode!/2` so the round trip is
@@ -2184,11 +2203,10 @@ defmodule Lua do
 
   The limit is soft. Lua checks the clock at loop iterations, at calls between
   Lua functions, and before every call to an Elixir or standard library
-  function, so it can run a little past the time. No such function starts once
+  function, so a single long step can pass the time by seconds. No such function starts once
   the time is up. Nothing interrupts work between two checks: an Elixir function
   that is already running, or a long `string.rep`, pattern match or table
-  operation. To stop untrusted code for certain, run it in a process you can
-  kill.
+  operation. Only killing the process from outside is a hard limit.
 
   Once the time is up, it stays up on the state returned from the run. Every
   later evaluation on that state raises again at its first check, until you call
@@ -2344,8 +2362,9 @@ defmodule Lua do
        to find a lost reference.
     5. Older copies of a state keep working: a collection leaves the state it
        was given as it was. A reference, though, means something only with the
-       state it came from, or one derived from that state. Used with an older
-       state it can silently read as another value.
+       state it came from, or one derived from that state. Never use it with
+       any other, an older state or another fork included: there it can
+       silently name another value, which a script can then read and change.
     6. A callback must return the state it was given, or one derived from it.
        Returning one kept from an earlier callback or call is not supported
        and is not checked: it may raise, or silently give the script a

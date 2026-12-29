@@ -36,16 +36,33 @@ This skill is a placeholder. It will be fleshed out when Direction B starts.
 
 ## Until then
 
-Run benchmarks manually:
+For a change, run only the scripts for the code it touches, in quick mode,
+once on the merge base with main and once on the branch:
+
+| The change touches | Scripts |
+|---|---|
+| the core: compiler output, the run loop | fibonacci, closures, oop, table_ops |
+| function calls, `...`, `pcall` | fibonacci, closures, pcall_varargs |
+| tables | table_ops, table_length |
+| strings | string_ops, string_format, string_append |
+| patterns | patterns (and pattern_edges if it has a row for the case) |
+| metatables | metamethods, oop |
+| creating a state, sandbox, library setup | vm_new |
+| encode, decode, the Elixir side of the API | encode_decode_benchee |
 
 ```bash
-mix run benchmarks/fibonacci.exs
-mix run benchmarks/closures.exs
-mix run benchmarks/oop.exs
-mix run benchmarks/string_ops.exs
-mix run benchmarks/table_ops.exs
+mix lua.bench --workload fibonacci --workload closures
 ```
 
-Capture stdout and paste into the PR description. Until a baseline file
-exists, "no regression" is judged by re-running before and after on the
-same machine.
+A change that fits two rows runs both; a wider one runs the core row. Run
+nothing for documentation, the website, tests, CI, typespecs, development
+tools, paths that run only when something fails, or the parser and lexer (no
+script measures them).
+
+A row counts if the median is more than 10% worse (15% for `oop`,
+`pattern_edges` and the string scripts). Run old and new once more; report it
+only if it is over both times. The PR body gets the rows over the limit, or one
+line naming the scripts and saying none was.
+
+For a release, `mix lua.bench --release <tag>` (see the `prepare-release`
+skill).
