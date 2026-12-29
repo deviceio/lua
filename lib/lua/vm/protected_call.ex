@@ -139,12 +139,13 @@ defmodule Lua.VM.ProtectedCall do
   # A host function can turn a `throw` or an `exit` that stopped Lua further in
   # into an exception. The stack trace then still holds the state of that Lua,
   # see `Lua.VM.Files.carry/4`. It is newer than any the exception has, so the
-  # exception takes it and the trace gives it up: what is left to save is in one
-  # place, and is saved once.
-  def adopt_carried(exception, stacktrace, mark, %State{cold: %{callback_mark: outer}}) do
+  # exception takes its files and the trace gives them up: what is left to save is
+  # in one place, and is saved once. Only the files: the rest of what that Lua
+  # did is dropped, as it is when the state has no file system.
+  def adopt_carried(exception, stacktrace, mark, %State{} = state) do
     case Files.carried(stacktrace) do
-      {%State{cold: %{callback_mark: ^mark}} = newer, rest} ->
-        {put_raised(exception, %{newer | cold: %{newer.cold | callback_mark: outer}}), rest}
+      {%{mark: ^mark} = newer, rest} ->
+        {put_raised(exception, Files.adopt(raised_state(exception) || state, newer)), rest}
 
       {_, rest} ->
         {exception, rest}

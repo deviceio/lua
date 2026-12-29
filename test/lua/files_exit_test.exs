@@ -199,6 +199,87 @@ defmodule Lua.FilesExitTest do
     assert :erlang.external_size(stacktrace) < 10_000
   end
 
+  test "a host function that catches a nested exit sees no state in the trace" do
+    {lua, storage} = new()
+    test = self()
+
+    lua =
+      lua
+      |> Lua.put_private(:secret, "s3cret-value")
+      |> Lua.set!([:careful], fn _args, state ->
+        try do
+          Lua.eval!(state, ~S[kept = "kept-global"; io.open("/log", "a"):write("b"); stop_exit()])
+        catch
+          :exit, :gone ->
+            send(test, {:trace, __STACKTRACE__})
+            {[], state}
+        end
+      end)
+
+    Lua.eval!(lua, "careful()")
+
+    assert_received {:trace, stacktrace}
+
+    held =
+      for {_, _, args, _} <- stacktrace, is_list(args), fun <- args, is_function(fun, 0) do
+        fun.()
+      end
+
+    refute Enum.any?(held, &match?(%Lua.VM.State{}, &1))
+    refute inspect(held, limit: :infinity, printable_limit: :infinity) =~ "s3cret-value"
+    refute inspect(held, limit: :infinity, printable_limit: :infinity) =~ "kept-global"
+    assert TestStorage.writes(storage) == []
+  end
+
+  # A `throw` or an `exit` turned into an error takes the files along, and
+  # nothing else of what the inner script did, as without a file system.
+  test "globals after a caught error are the same with and without files" do
+    for sandbox <- [Sandbox.files(%{}), Sandbox.default()],
+        stop <- [fn -> throw(:thrown) end, fn -> exit(:gone) end, fn -> raise "boom" end],
+        raised <- [:reraise, :raise] do
+      lua =
+        [sandbox: sandbox]
+        |> Lua.new()
+        |> Lua.set!([:stop], fn _args, _state -> stop.() end)
+        |> Lua.set!([:safely], fn _args, state ->
+          try do
+            Lua.eval!(state, ~S[inner = true; stop()])
+          catch
+            _, _ when raised == :reraise -> reraise RuntimeError, [message: "stopped"], __STACKTRACE__
+            _, _ -> raise "stopped"
+          end
+        end)
+
+      assert {[false, nil], _} = Lua.eval!(lua, "local ok = pcall(safely); return ok, inner")
+    end
+  end
+
+  test "a file opened further in is still open after the error is caught" do
+    {lua, storage} = new()
+
+    lua =
+      Lua.set!(lua, [:safely], fn [f], state ->
+        try do
+          Lua.call_function!(state, f, [])
+        catch
+          :exit, :gone -> reraise RuntimeError, [message: "stopped"], __STACKTRACE__
+        end
+      end)
+
+    script = ~S"""
+    pcall(safely, function() io.output("/out"); io.write("a"); stop_exit() end)
+    io.write("b")
+    local other = io.open("/other", "w")
+    other:write("c")
+    io.output():close()
+    """
+
+    Lua.eval!(lua, script)
+
+    assert TestStorage.read(storage, "/out") == "ab"
+    assert TestStorage.read(storage, "/other") == "c"
+  end
+
   test "a script a host function runs on the same state" do
     for call <- [&Lua.call_function!/3, &Lua.call_function/3] do
       for line <- ["stop_exit()", "stop_throw()", ~S[error("boom")]] do

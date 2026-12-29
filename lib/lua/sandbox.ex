@@ -379,7 +379,9 @@ defmodule Lua.Sandbox do
   cannot be allowed while there are no files. The last of `block`, `remove` and
   `allow` to name a function wins. What the default sandbox closes is not named
   by the host, and `none/0` and `only/1` name nothing to close, so `files` opens
-  its functions on those too.
+  its functions on those too. A path given to `Lua.sandbox/2` or `:sandboxed` is
+  named by the host, also where the function was closed already, and `of/1` keeps
+  it.
 
       iex> alias Lua.Sandbox
       iex> fs = %{"/a.txt" => "a"}
@@ -528,15 +530,14 @@ defmodule Lua.Sandbox do
   """
   @spec of(Lua.t()) :: t()
   def of(%Lua{state: %State{cold: %{sandbox: {started_as, paths}, module_paths: module_paths, files: files}}}) do
-    sandbox = if started_as == :trusted, do: trusted(), else: started_as
+    sandbox = if match?(%__MODULE__{}, started_as), do: started_as, else: trusted()
     sandbox = if files, do: %{sandbox | files: {files.fs, files.limits}}, else: sandbox
 
     sandbox =
       if paths == [] do
         sandbox
       else
-        closed = closed_by(sandbox, paths)
-        sandbox |> put(closed, :block) |> remember(named_by_host(started_as, paths, closed))
+        sandbox |> put(closed_by(sandbox, paths), :block) |> remember(named_by_host(started_as, paths))
       end
 
     require_paths = if allowed?(sandbox, "require"), do: String.split(module_paths, ";", trim: true), else: []
@@ -648,21 +649,26 @@ defmodule Lua.Sandbox do
     %{sandbox | closed: Enum.sort(Enum.uniq(sandbox.closed ++ closed))}
   end
 
-  # The functions that the paths the host gave `Lua.sandbox/2` name, where a path
-  # closed something: `[:os]` also names `os.remove`, which was blocked already.
-  # A state made without `:sandbox` got its defaults by the same function, so
-  # those are taken off its list first, one each.
-  defp named_by_host(started_as, paths, closed) do
-    paths = if started_as == :trusted, do: paths -- Lua.default_sandbox_paths(), else: paths
-    closed = Enum.map(closed, &String.split(&1, "."))
-
+  # The file functions that the paths the host gave `Lua.sandbox/2` or
+  # `:sandboxed` name, whether or not there was anything left to close: `files/3`
+  # must not open them. `[:os]` names `os.remove`.
+  defp named_by_host(started_as, paths) do
+    # The newest come first, so what was closed by default is at the end.
     paths =
-      paths
-      |> Enum.map(fn path -> path |> List.wrap() |> Enum.map(&to_string/1) end)
-      |> Enum.filter(fn path -> Enum.any?(closed, &List.starts_with?(&1, path)) end)
+      case started_as do
+        {:defaults, count} -> Enum.drop(paths, -count)
+        _ -> paths
+      end
+
+    paths = Enum.map(paths, fn path -> path |> List.wrap() |> Enum.map(&to_string/1) |> from_globals() end)
 
     Enum.filter(@file_functions, fn name -> Enum.any?(paths, &List.starts_with?(String.split(name, "."), &1)) end)
   end
+
+  # `_G.io.open` and `package.loaded.io.open` are other names for `io.open`.
+  defp from_globals(["_G" | [_ | _] = path]), do: from_globals(path)
+  defp from_globals(["package", "loaded" | [_ | _] = path]), do: from_globals(path)
+  defp from_globals(path), do: path
 
   defp with_status(sandbox, status) do
     Enum.sort(for {name, ^status} <- sandbox!(sandbox).functions, do: name)

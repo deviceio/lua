@@ -123,6 +123,9 @@ budget or deadline. A script should close what it opens: a file it no longer
 refers to counts as open until the state is garbage collected (see `Lua.gc/2`,
 or make the state with `gc: :auto`).
 
+A function of yours that runs Lua must return the state it got back, or raise
+the error unchanged, or what that Lua wrote can be lost.
+
 A process that is killed runs nothing more, so it cannot save: what was not
 saved yet is lost, and a file the script opened with `"w"` was already emptied.
 This is so for `Process.exit(pid, :kill)`, an exit signal from a linked process,

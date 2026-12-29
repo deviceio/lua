@@ -961,43 +961,66 @@ defmodule Lua.VM.Files do
   end
 
   # A `throw` or an `exit` holds no state, unlike an exception. The stack trace
-  # takes it to the host call, behind a function so that printing a trace does
-  # not print the heap. It goes also with nothing left to save: a state further
-  # out may still hold what this one has since written.
+  # takes what is needed to save to the host call: the files, and nothing else of
+  # the state, as a host function that catches one sees the trace. It is behind a
+  # function so that printing a trace does not print what is in the files. It goes
+  # also with nothing left to save: a state further out may still hold what this
+  # one has since written.
   @carried :"files a script has not saved"
 
   @doc false
-  def carry(kind, reason, stacktrace, %{running: true, cold: %{files: %{}}} = state) do
+  def carry(kind, reason, stacktrace, %{running: true, cold: %{files: %{} = files}} = state) do
     case carried(stacktrace) do
-      {nil, _} -> :erlang.raise(kind, reason, put_carried(stacktrace, state))
+      {nil, _} ->
+        newer = %{
+          files: files,
+          userdata: Map.take(state.userdata, Map.keys(files.handles)),
+          next_id: state.next_id,
+          mark: state.cold.callback_mark
+        }
+
+        :erlang.raise(kind, reason, put_carried(stacktrace, newer))
+
       # The one from further in is newer.
-      _ -> :erlang.raise(kind, reason, stacktrace)
+      _ ->
+        :erlang.raise(kind, reason, stacktrace)
     end
   end
 
   def carry(kind, reason, stacktrace, _state), do: :erlang.raise(kind, reason, stacktrace)
 
   @doc false
+  # `state` with what `carry/4` put in a stack trace. The ids go along, so that
+  # no new value takes the id of an open file.
+  def adopt(%{cold: cold} = state, %{files: files, userdata: userdata, next_id: next_id}) do
+    %{
+      state
+      | userdata: Map.merge(state.userdata, userdata),
+        next_id: max(state.next_id, next_id),
+        cold: %{cold | files: files}
+    }
+  end
+
+  @doc false
   # For leaving a function that was handed a state marked `mark`: what it ran
   # further in is from here on what `state` ran, see
   # `Lua.VM.ProtectedCall.adopt_carried/4`.
+  def hand_out(stacktrace, %{cold: %{files: nil}}, _mark), do: stacktrace
+
   def hand_out(stacktrace, %{cold: %{callback_mark: outer}}, mark) do
     case carried(stacktrace) do
-      {%{cold: %{callback_mark: ^mark} = cold} = newer, rest} ->
-        put_carried(rest, %{newer | cold: %{cold | callback_mark: outer}})
-
-      _ ->
-        stacktrace
+      {%{mark: ^mark} = newer, rest} -> put_carried(rest, %{newer | mark: outer})
+      _ -> stacktrace
     end
   end
 
-  defp put_carried(stacktrace, state), do: [{__MODULE__, @carried, [fn -> state end], []} | stacktrace]
+  defp put_carried(stacktrace, newer), do: [{__MODULE__, @carried, [fn -> newer end], []} | stacktrace]
 
   @doc false
-  # The state `carry/4` put in a stack trace, or `nil`, and the trace without it.
+  # What `carry/4` put in a stack trace, or `nil`, and the trace without it.
   def carried(stacktrace) do
     case Enum.split_with(stacktrace, &match?({__MODULE__, @carried, _, _}, &1)) do
-      {[{_, _, [state], _} | _], rest} -> {state.(), rest}
+      {[{_, _, [newer], _} | _], rest} -> {newer.(), rest}
       {[], rest} -> {nil, rest}
     end
   end

@@ -105,6 +105,13 @@ defmodule Lua.FilesTest do
     end
   end
 
+  # A path can only be blocked where each step to it is a table.
+  defp has_loaded_io?(lua) do
+    match?({[true], _}, Lua.eval!(lua, "return package.loaded.io ~= nil"))
+  rescue
+    Lua.RuntimeException -> false
+  end
+
   describe "what a sandbox gets" do
     test "without files, io stays blocked" do
       assert_raise Lua.RuntimeException, ~r/sandboxed/, fn -> Lua.eval!(Lua.new(), ~S[io.open("a")]) end
@@ -146,6 +153,37 @@ defmodule Lua.FilesTest do
 
           assert [sandbox: sandbox] |> Lua.new() |> Sandbox.of() |> Sandbox.files(fs) |> Sandbox.allowed?("io.open") ==
                    false
+        end
+      end
+    end
+
+    test "a function the host takes away with Lua.sandbox/2 stays away when the files are given after" do
+      starts = [
+        fn -> Lua.new() end,
+        fn -> Lua.new(exclude: [[:io, :open]]) end,
+        fn -> Lua.new(sandboxed: []) end,
+        fn -> Lua.new(sandbox: Sandbox.default()) end,
+        fn -> Lua.new(sandbox: Sandbox.none()) end,
+        fn -> Lua.new(sandbox: Sandbox.only(:base)) end,
+        fn -> Lua.new(sandbox: Sandbox.trusted()) end
+      ]
+
+      paths = [[:io, :open], ["io", "open"], [:io], [:_G, :io, :open], [:package, :loaded, :io, :open]]
+
+      states =
+        for start <- starts, path <- paths, path != [:package, :loaded, :io, :open] or has_loaded_io?(start.()) do
+          {path, Lua.sandbox(start.(), path)}
+        end
+
+      given = [{:sandboxed, Lua.new(sandboxed: [[:io, :open]])}, {:with_defaults, Lua.new(sandboxed: [[:io], [:os]])}]
+
+      for {label, lua} <- states ++ given do
+        sandbox = lua |> Sandbox.of() |> Sandbox.files(%{})
+
+        refute Sandbox.allowed?(sandbox, "io.open"), inspect(label)
+
+        assert_raise Lua.RuntimeException, ~r/sandboxed|nil/, fn ->
+          Lua.eval!(Lua.new(sandbox: sandbox), ~S[io.open("a", "w")])
         end
       end
     end
