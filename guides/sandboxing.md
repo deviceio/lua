@@ -641,6 +641,11 @@ defmodule SafeLua do
 end
 ```
 
+This copies `lua` into the worker. A `%Lua{}` is [meant to stay in one
+process](`m:Lua#module-keep-a-state-in-one-process`), so keep the state you pass
+here freshly built, or build it inside the worker: a state that has run scripts
+can grow many times larger in the copy.
+
 Three details make this robust:
 
 * **A timeout and a memory kill stay apart.** A timeout runs the `after`

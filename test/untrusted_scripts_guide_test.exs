@@ -51,6 +51,7 @@ defmodule UntrustedScriptsGuideTest do
              "# server",
              "# many events",
              "# keep",
+             "# between states",
              "# telemetry",
              "# count collections",
              "# event struct",
@@ -95,6 +96,10 @@ defmodule UntrustedScriptsGuideTest do
 
   test "a kept reference survives a collection" do
     assert_shown("keep")
+  end
+
+  test "data moves to another state" do
+    assert_shown("between states")
   end
 
   test "counts collections for a tenant" do

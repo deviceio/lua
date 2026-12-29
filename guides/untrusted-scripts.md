@@ -474,10 +474,8 @@ rules that `Lua.gc/2` states. A *call* is anything that runs Lua.
    `:manual` state it reports no more matches. Not every use is checked, so do
    not count on an error.
 4. Older copies of a state keep working. A reference means something only with
-   the state it came from, or one derived from it. In a state that did not make
-   it, a function that captured variables, or a `gmatch` iterator, raises when
-   that state has nothing under the same id (the iterator only under
-   `gc: :auto`). Otherwise it can silently read as another value.
+   the state it came from, or one derived from it (see
+   [References stay with their state](#references-stay-with-their-state)).
 5. A callback must return the state it was given, or one derived from it.
 
 ```elixir
@@ -495,6 +493,40 @@ a cache that must not keep its entries alive. Under `gc: :auto` full collections
 remove the entries, as does `Lua.gc/2` with `mode: :major`; with collection off
 `__mode` has no effect. `Lua.gc/2` lists the rules. Finalizers are not
 supported: a `__gc` metamethod is never called.
+
+## References stay with their state
+
+**Never pass a table, userdata or function reference from one state into
+another.** With one state per tenant this is what keeps tenants apart, and it
+also holds between two forks: two calls made from the same base `%Lua{}`, as when
+every request starts from one prepared state.
+
+A reference is little more than a number. A function that captured variables,
+or a `gmatch` iterator, raises in a state which has nothing under the same id
+(the iterator only under `gc: :auto`). Otherwise the reference is not rejected:
+it can name a table or userdata the script was never given, which the script can
+read and change, and a function can read another function's local variables.
+This applies to arguments, `Lua.set!/3`, `Lua.encode!/2`, and to what your
+functions return, errors included.
+
+Cache data, not references. Decode a result in the state that made it, and let
+each state encode its own copy:
+
+```elixir
+# between states
+{[ref], source} = Lua.eval!(Lua.new(), "return {name = 'Ada'}", decode: false)
+data = source |> Lua.decode!(ref) |> Lua.Table.deep_cast()
+
+target = Lua.set!(Lua.new(), [:user], data)
+{result, _target} = Lua.eval!(target, "return user.name")
+
+result
+#=> ["Ada"]
+```
+
+Decoding does not turn a function into data, nor a table's reference to itself.
+Take those out before you pass the result on. See
+[References belong to one state](`m:Lua#module-references-belong-to-one-state`).
 
 ## Watching it
 
@@ -682,8 +714,13 @@ The limits above are checked by the VM, inside your process. They do not bound:
 * work a host function drops (see below)
 
 For those, run the code in a process that you can kill. Loading a script runs
-its top level, so it needs the same treatment as an event. This runner keeps
-the state in the server and copies it to a task each time:
+its top level, so it needs the same treatment as an event.
+
+A `%Lua{}` is [meant to stay in one
+process](`m:Lua#module-keep-a-state-in-one-process`), so where you can, build the
+state inside the process you may kill and send it only scripts and plain data.
+The runner below is for a state which must outlive a kill. It keeps the state in
+the server and copies it to a task each time, and pays for that:
 
 ```elixir
 # isolated
@@ -773,9 +810,9 @@ A collection that was running emits `:start` and no `:stop`.
 
 The price is that the whole state is copied to the task and back on every event.
 The cost grows with the state. Copying also loses sharing: a state that holds
-one large function in many places can become far larger in the other process
-([issue 522](https://github.com/deviceio/lua/issues/522)). Measure with your own
-scripts, and leave room in the heap limit for the state, the call and a
+one large function in many places can become far larger in the other process.
+No limit of `Lua.new/1` counts this, and the heap limit of the task does not
+cover the copy the server gets back. Measure with your own scripts, and leave room in the heap limit for the state, the call and a
 collection. Keep the timeout of `GenServer.call/3` above the task's.
 
 ### Host functions that run Lua

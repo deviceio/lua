@@ -134,6 +134,13 @@ defmodule Lua.API do
   A table or function which is already a Lua value, such as an argument, can be
   returned on its own, as in `[table, "ok"]`. Inside a map or list it raises.
 
+  Return only references which belong to the state your function was called
+  with: its arguments, or what that state (or one made from it in this call)
+  holds. A reference from another state, another fork included, can name a
+  different table here, which the script can then read and change. Decode it in
+  its own state and return the data. See
+  [References belong to one state](`m:Lua#module-references-belong-to-one-state`).
+
   Arguments are not converted. A table passed to your function arrives as a
   reference, which `Lua.decode!/2` turns into Elixir data:
 
@@ -151,6 +158,9 @@ defmodule Lua.API do
   A reason which cannot be encoded reaches `pcall` as
   `"error in host function"`. The host finds the reason as you returned it on
   `exception.original.value`.
+
+  The rule for returned references holds for a `reason` too, and for the
+  `:value` of an error you rescued from another state: decode it there first.
 
   > #### Warning {: .warning}
   >
