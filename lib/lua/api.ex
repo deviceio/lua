@@ -177,7 +177,7 @@ defmodule Lua.API do
   @type scope_def :: list(String.t())
 
   @callback scope :: scope_def()
-  @callback install(Lua.t(), scope_def(), any()) :: Lua.t() | Lua.Chunk.t() | String.t()
+  @callback install(Lua.t(), scope_def(), any()) :: Lua.t() | Lua.script()
   @optional_callbacks [install: 3]
 
   @doc """
@@ -353,7 +353,9 @@ defmodule Lua.API do
         %Lua{} = lua ->
           lua
 
-        code when is_binary(code) or is_struct(code, Lua.Chunk) ->
+        code
+        when is_binary(code) or is_struct(code, Lua.Chunk) or is_struct(code, Lua.Fragment) or
+               is_struct(code, Lua.Program) ->
           {_, lua} = Lua.eval!(lua, code)
           lua
 

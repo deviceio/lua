@@ -36,6 +36,9 @@ defmodule Lua do
   @external_resource external_resource
   @type t :: %__MODULE__{}
 
+  @typedoc "What `eval!/2` and `load_chunk!/2` run."
+  @type script :: String.t() | Lua.Chunk.t() | Lua.Fragment.t() | Lua.Program.t()
+
   # Compiler.compile/1 currently always succeeds but the spec allows {:error, _}
   # for future-proofing. Suppress dialyzer warnings on those defensive branches.
   @dialyzer {:no_match, eval!: 2, eval!: 3, parse_chunk: 1}
@@ -771,40 +774,85 @@ defmodule Lua do
     do: raise(ArgumentError, ":gc_major_pause must be an integer of at least 100, got: #{inspect(other)}")
 
   @doc """
-  Write Lua code that is parsed at compile-time.
+  Lua written in Elixir source, parsed while the module compiles.
 
-      iex> ~LUA"return 2 + 2"
-      "return 2 + 2"
+  Without holes it is a compiled `t:Lua.Chunk.t/0`:
 
-  If the code cannot be lexed and parsed, it raises a `Lua.CompilerException`
+      iex> {values, _lua} = Lua.eval!(~LUA"return 2 + 2")
+      iex> values
+      [4]
+
+  `\#{}` is a hole. It holds an Elixir expression whose result is put into the
+  program as a value, a name or a piece of Lua, never as source text, and the
+  sigil is then a `t:Lua.Fragment.t/0`:
+
+      iex> name = "Ada"
+      iex> {values, _lua} = Lua.eval!(~LUA[return "hi " .. \#{name}])
+      iex> values
+      ["hi Ada"]
+
+  Text that is one expression rather than statements, such as
+  `~LUA[{retries = 3}]`, is a fragment too. See `Lua.Fragment` for the builders
+  and the guide "Composing Lua programs" for every position a hole can be in.
+
+  A hole cannot sit inside a Lua string, comment or name. For the text `\#{`
+  itself write `\\\#{`, and write the length of a table constructor as `# {...}`.
+
+  If the code cannot be lexed and parsed, a `Lua.CompilerException` is raised
+  while the module compiles:
 
       #iex> ~LUA":not_lua"
       ** (Lua.CompilerException) Failed to compile Lua!
 
-  As an optimization, the `c` modifier can be used to return a pre-compiled Lua chunk
-
-      iex> ~LUA"return 2 + 2"c
+  The `c` modifier is accepted and does nothing: the code is always compiled.
   """
-  defmacro sigil_LUA(code, opts) do
-    code =
-      case code do
-        {:<<>>, _, [literal]} -> literal
-        _ -> raise "~Lua only accepts string literals, received:\n\n#{Macro.to_string(code)}"
+  defmacro sigil_LUA({:<<>>, meta, [text]}, modifiers) when is_binary(text) and modifiers in [[], ~c"c"] do
+    # A heredoc's text starts on the line after the sigil.
+    first_line = if meta[:indentation], do: __CALLER__.line + 1, else: __CALLER__.line
+    file = Path.relative_to_cwd(__CALLER__.file)
+    {text, holes} = Lua.Fragment.Template.scan(text)
+
+    if holes == [] do
+      Macro.escape(constant_template(text, file, first_line))
+    else
+      {kind, ast} = Lua.Fragment.Template.parse!(text, holes)
+      template = %{kind: kind, ast: Lua.Fragment.Template.locate(ast, file, first_line), file: file}
+
+      values =
+        Enum.map(holes, fn hole ->
+          line = first_line + hole.line - 1
+          quoted = Code.string_to_quoted!(hole.code, line: line, file: file)
+          {:{}, [], [quoted, String.trim(hole.code), line]}
+        end)
+
+      quote do
+        Lua.Fragment.Fill.fill(unquote(Macro.escape(template)), unquote(values))
       end
+    end
+  end
 
-    chunk =
-      case Lua.Parser.parse(code) do
-        {:ok, ast} ->
-          proto = Lua.Compiler.compile!(ast)
-          %Lua.Chunk{prototype: proto}
+  defmacro sigil_LUA(code, modifiers) do
+    raise ArgumentError,
+          "~LUA takes a string literal and no modifier other than c, received: " <>
+            "#{Macro.to_string(code)} with #{inspect(modifiers)}"
+  end
 
-        {:error, msg} ->
-          raise Lua.CompilerException, msg
-      end
+  # A template without holes: a chunk, or a fragment when it is one expression.
+  defp constant_template(text, file, first_line) do
+    case Lua.Parser.parse(text) do
+      {:ok, ast} ->
+        %Lua.Chunk{
+          prototype: Lua.Compiler.compile!(ast),
+          ast: Lua.Fragment.Template.locate(ast.block, file, first_line)
+        }
 
-    case opts do
-      [?c] -> Macro.escape(chunk)
-      _ -> code
+      {:error, message} ->
+        with {:ok, tokens} <- Lua.Lexer.tokenize(text),
+             {:ok, :expr, ast} <- Lua.Parser.parse_template(tokens) do
+          %Lua.Fragment{kind: :expr, ast: Lua.Fragment.Template.locate(ast, file, first_line)}
+        else
+          _ -> raise Lua.CompilerException, message
+        end
     end
   end
 
@@ -1102,15 +1150,16 @@ defmodule Lua do
                 is a pre-compiled `t:Lua.Chunk.t/0`, `:source` is accepted but ignored — the
                 chunk already carries the source name it was compiled with.
   """
-  @spec eval!(String.t() | Lua.Chunk.t()) :: {[term()], t()}
-  @spec eval!(t() | String.t() | Lua.Chunk.t(), String.t() | Lua.Chunk.t() | keyword()) ::
-          {[term()], t()}
-  @spec eval!(t(), String.t() | Lua.Chunk.t(), keyword()) :: {[term()], t()}
+  @spec eval!(script()) :: {[term()], t()}
+  @spec eval!(t() | script(), script() | keyword()) :: {[term()], t()}
+  @spec eval!(t(), script(), keyword()) :: {[term()], t()}
   def eval!(script) do
     eval!(new(), script, [])
   end
 
-  def eval!(script, opts) when is_binary(script) or is_struct(script, Lua.Chunk) do
+  def eval!(script, opts)
+      when is_binary(script) or is_struct(script, Lua.Chunk) or is_struct(script, Lua.Fragment) or
+             is_struct(script, Lua.Program) do
     eval!(new(), script, opts)
   end
 
@@ -1166,6 +1215,14 @@ defmodule Lua do
 
     e ->
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  def eval!(%__MODULE__{} = lua, %Lua.Program{chunk: chunk}, opts), do: eval!(lua, chunk, opts)
+
+  # A fragment is compiled from its tree, so error lines are its templates' own.
+  def eval!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment, opts) do
+    {source, opts} = Keyword.pop(opts, :source)
+    eval!(lua, Lua.Fragment.to_chunk(fragment, source), opts)
   end
 
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
@@ -1327,7 +1384,7 @@ defmodule Lua do
 
       iex> {%Lua.Chunk{}, %Lua{}} = Lua.load_chunk!(Lua.new(), ~LUA[return 2 + 2]c)
   """
-  @spec load_chunk!(t(), String.t() | Lua.Chunk.t()) :: {Lua.Chunk.t(), t()}
+  @spec load_chunk!(t(), script()) :: {Lua.Chunk.t(), t()}
   def load_chunk!(%__MODULE__{} = lua, code) when is_binary(code) do
     with {:error, msg} <- Limits.check_source_size(byte_size(code), lua.state.cold.max_source_bytes) do
       raise Lua.CompilerException, msg
@@ -1341,6 +1398,12 @@ defmodule Lua do
 
   def load_chunk!(%__MODULE__{} = lua, %Lua.Chunk{} = chunk) do
     {chunk, lua}
+  end
+
+  def load_chunk!(%__MODULE__{} = lua, %Lua.Program{chunk: chunk}), do: {chunk, lua}
+
+  def load_chunk!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment) do
+    {Lua.Fragment.to_chunk(fragment), lua}
   end
 
   @doc """

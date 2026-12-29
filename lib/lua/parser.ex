@@ -146,6 +146,33 @@ defmodule Lua.Parser do
     end
   end
 
+  # Parses the tokens of a template: a block of statements, or a single
+  # expression. A template is part of a program, so what only holds for a whole
+  # one (`break` inside a loop, `...` inside a vararg function) is not checked
+  # here.
+  @doc false
+  @spec parse_template([token() | tuple()]) ::
+          {:ok, :block, Lua.AST.Block.t()} | {:ok, :expr, Lua.AST.Expr.t()} | {:error, Error.t()}
+  def parse_template(tokens) do
+    case parse_block(tokens, -1) do
+      {:ok, block, [{:eof, _}]} ->
+        {:ok, :block, block}
+
+      block_result ->
+        with {:ok, expr, rest} <- parse_sub(tokens, 0, -1),
+             [{:eof, _}] <- Enum.drop_while(rest, &match?({:comment, _, _, _}, &1)) do
+          {:ok, :expr, expr}
+        else
+          _ -> {:error, convert_error(template_reason(block_result), nil)}
+        end
+    end
+  end
+
+  defp template_reason({:ok, _block, [{_, _, pos} = token | _]}),
+    do: {:unexpected_token, elem(token, 0), pos, "Expected end of input"}
+
+  defp template_reason({:error, reason}), do: reason
+
   # Takes one of the nesting levels still available, counted as PUC-Lua counts
   # them against `LUAI_MAXCCALLS`: each statement, each subexpression and each
   # further assignment target open at once. Stopping here, on the way down,
@@ -316,7 +343,7 @@ defmodule Lua.Parser do
         # local function name() ... end
         {_, rest2} = consume(rest)
 
-        case expect(rest2, :identifier) do
+        case expect_name(rest2) do
           {:ok, {_, name, _}, rest3} ->
             with {:ok, _, rest4} <- expect(rest3, :delimiter, :lparen),
                  {:ok, params, rest5} <- parse_param_list(rest4),
@@ -330,7 +357,7 @@ defmodule Lua.Parser do
             {:error, reason}
         end
 
-      {:identifier, _, _} ->
+      {type, _, _} when type in [:identifier, :hole] ->
         # local name1, name2 = expr1, expr2
         case parse_name_list(rest) do
           {:ok, names, rest2} ->
@@ -428,7 +455,7 @@ defmodule Lua.Parser do
   end
 
   defp parse_for([{:keyword, :for, pos} | rest], levels) do
-    case expect(rest, :identifier) do
+    case expect_name(rest) do
       {:ok, {_, var, _}, rest2} ->
         case peek(rest2) do
           {:operator, :assign, _} ->
@@ -486,7 +513,7 @@ defmodule Lua.Parser do
       {:delimiter, :comma, _} ->
         {_, rest} = consume(tokens)
 
-        case expect(rest, :identifier) do
+        case expect_name(rest) do
           {:ok, {_, var, _}, rest2} ->
             parse_generic_for([var | vars], rest2, start_pos, levels)
 
@@ -539,7 +566,7 @@ defmodule Lua.Parser do
   end
 
   defp parse_function_name(tokens) do
-    case expect(tokens, :identifier) do
+    case expect_name(tokens) do
       {:ok, {_, name, _}, rest} ->
         parse_function_name_rest([name], rest)
 
@@ -553,7 +580,7 @@ defmodule Lua.Parser do
       {:delimiter, :dot, _} ->
         {_, rest} = consume(tokens)
 
-        case expect(rest, :identifier) do
+        case expect_name(rest) do
           {:ok, {_, name, _}, rest2} ->
             parse_function_name_rest([name | names], rest2)
 
@@ -564,7 +591,7 @@ defmodule Lua.Parser do
       {:delimiter, :colon, _} ->
         {_, rest} = consume(tokens)
 
-        case expect(rest, :identifier) do
+        case expect_name(rest) do
           {:ok, {_, name, _}, rest2} ->
             {:ok, Enum.reverse([name | names]), true, rest2}
 
@@ -589,7 +616,7 @@ defmodule Lua.Parser do
   end
 
   defp parse_goto([{:keyword, :goto, pos} | rest]) do
-    case expect(rest, :identifier) do
+    case expect_name(rest) do
       {:ok, {_, label, _}, rest2} ->
         {:ok, %Statement.Goto{label: label, meta: Meta.new(pos)}, rest2}
 
@@ -599,7 +626,7 @@ defmodule Lua.Parser do
   end
 
   defp parse_label([{:delimiter, :double_colon, pos} | rest]) do
-    case expect(rest, :identifier) do
+    case expect_name(rest) do
       {:ok, {_, name, _}, rest2} ->
         case expect(rest2, :delimiter, :double_colon) do
           {:ok, _, rest3} ->
@@ -638,6 +665,10 @@ defmodule Lua.Parser do
 
               %Expr.MethodCall{} = call ->
                 {:ok, %Statement.CallStmt{call: call, meta: Meta.new(starting_pos)}, rest}
+
+              # A hole alone on a statement position stands for statements.
+              %Expr.Var{name: {:hole, _}} = hole ->
+                {:ok, %Statement.CallStmt{call: hole, meta: Meta.new(starting_pos)}, rest}
 
               other ->
                 # Prefer the AST node's meta when populated; some postfix
@@ -732,7 +763,7 @@ defmodule Lua.Parser do
 
   # Helper: parse list of names (for local declarations, for loops)
   defp parse_name_list(tokens) do
-    case expect(tokens, :identifier) do
+    case expect_name(tokens) do
       {:ok, {_, name, _}, rest} ->
         parse_name_list_rest([name], rest)
 
@@ -746,7 +777,7 @@ defmodule Lua.Parser do
       {:delimiter, :comma, _} ->
         {_, rest} = consume(tokens)
 
-        case expect(rest, :identifier) do
+        case expect_name(rest) do
           {:ok, {_, name, _}, rest2} ->
             parse_name_list_rest([name | names], rest2)
 
@@ -823,6 +854,10 @@ defmodule Lua.Parser do
         {_, rest} = consume(tokens)
         {:ok, %Expr.Var{name: name, meta: Meta.new(pos)}, rest}
 
+      {:hole, index, pos} ->
+        {_, rest} = consume(tokens)
+        {:ok, %Expr.Var{name: {:hole, index}, meta: Meta.new(pos)}, rest}
+
       # Parenthesized expression
       {:delimiter, :lparen, _} ->
         parse_paren_expr(tokens, levels)
@@ -887,6 +922,7 @@ defmodule Lua.Parser do
     case peek(tokens) do
       {:comment, _, _, _} -> suffixable_start?(tl(tokens))
       {:identifier, _, _} -> true
+      {:hole, _, _} -> true
       {:delimiter, :lparen, _} -> true
       _ -> false
     end
@@ -1009,7 +1045,7 @@ defmodule Lua.Parser do
       {:delimiter, :dot, _} ->
         {_, rest} = consume(tokens)
 
-        case expect(rest, :identifier) do
+        case expect_name(rest) do
           {:ok, {_, field, _}, rest2} ->
             new_left = %Expr.Property{table: left, field: field, meta: nil}
             parse_infix(new_left, rest2, min_prec, true, levels)
@@ -1021,7 +1057,7 @@ defmodule Lua.Parser do
       {:delimiter, :colon, _} ->
         {_, rest} = consume(tokens)
 
-        case expect(rest, :identifier) do
+        case expect_name(rest) do
           {:ok, {_, method, _}, rest2} ->
             # Method calls support syntactic sugar: obj:method"str" or obj:method{...}
             case rest2 do
@@ -1176,6 +1212,24 @@ defmodule Lua.Parser do
           {:ok, {:record, key, value}, rest5}
         end
 
+      # hole = expr (the hole is the key)
+      {:hole, index, pos} ->
+        {_, after_hole} = consume(tokens)
+
+        case peek(after_hole) do
+          {:operator, :assign, _} ->
+            {_, rest} = consume(after_hole)
+
+            with {:ok, value, rest2} <- parse_sub(rest, 0, levels) do
+              {:ok, {:record, %Expr.String{value: {:hole, index}, meta: Meta.new(pos)}, value}, rest2}
+            end
+
+          _ ->
+            with {:ok, expr, rest} <- parse_sub(tokens, 0, levels) do
+              {:ok, {:list, expr}, rest}
+            end
+        end
+
       # name = expr (named field)
       {:identifier, name, pos} ->
         rest = tl(tokens)
@@ -1240,8 +1294,9 @@ defmodule Lua.Parser do
         {_, rest} = consume(tokens)
         {:ok, Enum.reverse([:vararg | acc]), rest}
 
-      {:identifier, name, _} ->
+      {type, value, _} when type in [:identifier, :hole] ->
         {_, rest} = consume(tokens)
+        name = if type == :hole, do: {:hole, value}, else: value
 
         case peek(rest) do
           {:delimiter, :comma, _} ->
@@ -1497,6 +1552,23 @@ defmodule Lua.Parser do
 
       nil ->
         {:error, {:unexpected_end, "Expected #{inspect(expected_type)}", nil}}
+    end
+  end
+
+  # Template holes
+  #
+  # A `{:hole, index, position}` token stands for a `\#{}` hole of a `~LUA`
+  # template. The lexer never produces one: only `Lua.Fragment.Template` does,
+  # from the text of a sigil. A hole reads as a name or as a variable named
+  # `{:hole, index}`, which `Lua.Fragment` replaces before anything is compiled.
+  defp expect_name(tokens) do
+    case peek(tokens) do
+      {:hole, index, pos} ->
+        {_, rest} = consume(tokens)
+        {:ok, {:identifier, {:hole, index}, pos}, rest}
+
+      _ ->
+        expect(tokens, :identifier)
     end
   end
 

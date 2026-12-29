@@ -1,0 +1,56 @@
+defmodule Lua.Fragment.Error do
+  @moduledoc """
+  A `~LUA` template or a `Lua.Fragment` could not be made into a program.
+
+  Two things raise it: a value that has no Lua form, put in a `\#{}` hole, and
+  pieces that are each legal Lua but not together, such as a `break` that ended
+  up outside a loop.
+
+    * `:reason` - what is wrong, in words
+    * `:value` - the value that could not be used, if one was
+    * `:hole` - the text of the hole, such as `"options"`
+    * `:path` - the way from the hole to the value, such as `["options", :pid]`
+    * `:file` and `:line` - where the template is written, when known
+    * `:label` - the name given with `Lua.Fragment.label/2`, if any
+  """
+
+  defexception [:reason, :value, :hole, :path, :file, :line, :label]
+
+  @type t :: %__MODULE__{
+          reason: String.t(),
+          value: term(),
+          hole: String.t() | nil,
+          path: [term()] | nil,
+          file: String.t() | nil,
+          line: pos_integer() | nil,
+          label: term()
+        }
+
+  @impl Exception
+  def message(%__MODULE__{} = error) do
+    headline =
+      if error.path,
+        do: "cannot put #{inspect(error.value, limit: 5, printable_limit: 60)} in a Lua template: #{error.reason}",
+        else: error.reason
+
+    details =
+      [
+        error.hole && "    hole:  \#{#{error.hole}}#{path(error.path)}",
+        error.label && "    step:  #{if is_binary(error.label), do: error.label, else: inspect(error.label)}",
+        location(error)
+      ]
+
+    Enum.join([headline | Enum.filter(details, & &1)], "\n")
+  end
+
+  defp path([root, _ | _] = path), do: "   at " <> Enum.reduce(tl(path), to_string(root), &segment/2)
+  defp path(_), do: ""
+
+  defp segment(key, acc) when is_integer(key), do: "#{acc}[#{key}]"
+  defp segment(key, acc) when is_atom(key) or is_binary(key), do: "#{acc}.#{key}"
+  defp segment(key, acc), do: "#{acc}[#{inspect(key)}]"
+
+  defp location(%{line: nil}), do: nil
+  defp location(%{file: nil, line: line}), do: "    in:    line #{line}"
+  defp location(%{file: file, line: line}), do: "    in:    #{file}:#{line}"
+end

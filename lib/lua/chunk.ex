@@ -8,5 +8,7 @@ defmodule Lua.Chunk do
 
   # `format` says which form the prototype's bytecode is in. A chunk that an
   # earlier release compiled has no such key.
-  defstruct [:prototype, format: 2]
+  # `:ast` is the syntax tree of a chunk written with `~LUA`, so that
+  # `Lua.Fragment` can put it into a larger program.
+  defstruct [:prototype, :ast, format: 2]
 end
