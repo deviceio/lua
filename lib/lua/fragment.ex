@@ -473,11 +473,15 @@ defmodule Lua.Fragment do
   end
 
   # Printing and parsing keep the statements, so the two lists pair up.
+  # Sorted by line, because a `repeat` loop's condition is visited before its body.
   defp origins(original, printed) do
-    for {%{meta: %Meta{start: %{line: line} = from}}, %{meta: %Meta{start: %{line: at}}}} <-
-          Enum.zip(all_statements(original), all_statements(printed)) do
-      {at, %{label: from[:label], file: from[:file], line: line}}
-    end
+    origins =
+      for {%{meta: %Meta{start: %{line: line} = from}}, %{meta: %Meta{start: %{line: at}}}} <-
+            Enum.zip(all_statements(original), all_statements(printed)) do
+        {at, %{label: from[:label], file: from[:file], line: line}}
+      end
+
+    Enum.sort_by(origins, &elem(&1, 0))
   end
 
   # The one file the program's templates are in, or "template".

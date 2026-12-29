@@ -175,4 +175,28 @@ defmodule Lua.FragmentPropertyTest do
 
     assert {:error, %Lua.CompilerException{}, _} = Lua.eval(Lua.new(), Fragment.var("x"))
   end
+
+  test "a hole may span several lines" do
+    script = ~LUA"""
+    local a = #{Enum.join(
+      ["x", "y"],
+      "-"
+    )}
+    local t = {#{String.to_atom("k")} =
+      #{
+        1
+      }}
+    return a, t.k
+    """
+
+    assert {["x-y", 1], _} = Lua.eval!(script)
+  end
+
+  test "origins follow the program's lines around a function in an until condition" do
+    text = "repeat\n  local x = 1\nuntil (function()\n  return true\nend)()"
+    program = text |> Fragment.parse!(file: "loop.lua") |> Fragment.compile!()
+    body = Enum.find_index(String.split(program.source, "\n"), &(&1 =~ "local x")) + 1
+
+    assert %{file: "loop.lua", line: 2} = Lua.Program.origin(program, body)
+  end
 end

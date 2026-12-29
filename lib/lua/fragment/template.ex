@@ -24,13 +24,15 @@ defmodule Lua.Fragment.Template do
       {:ok, code, quoted, rest} ->
         placeholder = placeholder("\#{" <> code <> "}")
         newlines = length(:binary.matches(code, "\n"))
+        # A hole over several lines is a name on its first line, then blanks.
+        [name | _] = String.split(placeholder, "\n", parts: 2)
 
         hole = %{
           quoted: quoted,
           code: code,
           line: line,
           offset: byte_size(out),
-          length: byte_size(placeholder)
+          length: byte_size(name)
         }
 
         scan(rest, out <> placeholder, [hole | holes], line + newlines, 0)
