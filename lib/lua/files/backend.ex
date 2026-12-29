@@ -125,16 +125,21 @@ defmodule Lua.Files.Backend do
 
   def mkdir(fs, path), do: guard(:make_directory, path, fn -> fs |> VFS.mkdir(path, parents: true) |> done() end)
 
-  @doc "The names in a directory, or `:e2big` when there are more than `max`."
+  @doc """
+  The names in a directory with how many entries were taken to find them, or
+  `:e2big` when there are more than `max`.
+  """
   def readdir(fs, path, max) do
     guard(:list, path, fn ->
       case VFS.readdir(fs, path) do
         {:ok, names, fs} ->
           names = Enum.take(names, max + 1)
 
-          if length(names) > max,
+          taken = length(names)
+
+          if taken > max,
             do: {:error, :e2big},
-            else: {:ok, Enum.filter(names, &name?/1), fs!(fs)}
+            else: {:ok, {Enum.filter(names, &name?/1), taken}, fs!(fs)}
 
         error ->
           error(error)
@@ -190,6 +195,17 @@ defmodule Lua.Files.Backend do
     end
   end
 
+  @doc "Whether a file system is mounted at `path`."
+  def mounted?(%VFS{} = vfs, path) do
+    case owner(vfs, path) do
+      {_fs, "/"} -> true
+      {fs, inner} -> mounted?(fs, inner)
+      nil -> false
+    end
+  end
+
+  def mounted?(_fs, _path), do: false
+
   @doc """
   Whether files can be written at `path`. With several file systems mounted, a
   `VFS` says only what all of them can do, so the one that holds the path is
@@ -231,7 +247,7 @@ defmodule Lua.Files.Backend do
   defp walk(fs, path, depth, {files, left}) do
     {names, fs} =
       case readdir(fs, path, left) do
-        {:ok, names, fs} -> {names, fs}
+        {:ok, {names, _taken}, fs} -> {names, fs}
         {:error, :e2big} -> raise ArgumentError, "too many entries to read, at #{inspect(path)}"
         {:error, %BackendError{} = error} -> raise error
         {:error, kind} -> raise ArgumentError, "cannot list #{inspect(path)}: #{kind}"

@@ -13,13 +13,16 @@ defmodule Lua.VM.Stdlib.FileNames do
   alias Lua.VM.Value
 
   def run("os.remove", args, state) do
-    path = string!("remove", args, 1)
+    path = string!("remove", args, 1, state)
     done(Files.remove(state, path), path)
   end
 
   # As in Lua 5.3, the message of `os.rename` names no file.
   def run("os.rename", args, state) do
-    done(Files.rename(state, string!("rename", args, 1), string!("rename", args, 2)), nil)
+    from = string!("rename", args, 1, state)
+    to = string!("rename", args, 2, state)
+
+    done(Files.rename(state, from, to), nil)
   end
 
   def run("os.tmpname", _args, state) do
@@ -36,26 +39,28 @@ defmodule Lua.VM.Stdlib.FileNames do
   def run("lfs.currentdir", _args, state), do: {["/"], state}
 
   def run("lfs.mkdir", args, state) do
-    path = string!("mkdir", args, 1)
+    path = string!("mkdir", args, 1, state)
     done(Files.make_directory(state, path), path)
   end
 
   def run("lfs.rmdir", args, state) do
-    path = string!("rmdir", args, 1)
+    path = string!("rmdir", args, 1, state)
     done(Files.remove_directory(state, path), path)
   end
 
   def run("lfs.attributes", args, state) do
-    path = string!("attributes", args, 1)
+    path = string!("attributes", args, 1, state)
+    # Looked at before the file is, so that a mistake costs nothing to make.
+    wanted = wanted!(Enum.at(args, 1), state)
 
     case Files.attributes(state, path) do
-      {:ok, stat, state} -> attributes(state, describe(stat), Enum.at(args, 1))
-      {:error, kind, state} -> {Files.failure(kind, path), state}
+      {:ok, stat, state} -> attributes(state, describe(stat), wanted)
+      error -> done(error, path)
     end
   end
 
   def run("lfs.dir", args, state) do
-    path = if Enum.at(args, 0), do: string!("dir", args, 1), else: "/"
+    path = if Enum.at(args, 0), do: string!("dir", args, 1, state), else: "/"
 
     case Files.list(state, path) do
       {:ok, names, state} ->
@@ -66,9 +71,15 @@ defmodule Lua.VM.Stdlib.FileNames do
         {[{:native_func, fn _args, state -> next_name(cell, Files.charge_use(state)) end}], state}
 
       {:error, kind, state} ->
-        raise RuntimeError, value: "cannot open #{path}: #{Files.message(kind)}", state: state
+        cannot_open!(path, kind, state)
+
+      {:error, kind, shown, state} ->
+        cannot_open!(shown, kind, state)
     end
   end
+
+  defp cannot_open!(path, kind, state),
+    do: raise(RuntimeError, value: "cannot open #{path}: #{Files.message(kind)}", state: state)
 
   # As `string.gmatch` does: a missing cell is a finished listing, or, under
   # `gc: :auto`, one that only the host still held.
@@ -86,6 +97,8 @@ defmodule Lua.VM.Stdlib.FileNames do
 
   defp done({:ok, state}, _path), do: {[true], state}
   defp done({:error, kind, state}, path), do: {Files.failure(kind, path), state}
+  # A path that was refused is shown as `Files.resolve/2` shortened it.
+  defp done({:error, kind, shown, state}, path), do: done({:error, kind, state}, path && shown)
 
   defp describe(%{type: type, size: size, mtime: mtime}) do
     %{
@@ -115,21 +128,25 @@ defmodule Lua.VM.Stdlib.FileNames do
     {[table], state}
   end
 
-  defp attributes(state, described, name) when is_binary(name) do
-    case described do
-      %{^name => value} -> {[value], state}
-      _unknown -> raise ArgumentError, function_name: "attributes", arg_num: 2, details: "invalid attribute name"
-    end
-  end
+  defp attributes(state, described, name), do: {[Map.fetch!(described, name)], state}
 
-  defp attributes(_state, _described, value),
-    do: raise(ArgumentError.type_error("attributes", 2, "string", Value.type_name(value)))
+  @attributes ~w(mode size modification)
 
-  defp string!(name, args, n) do
+  defp wanted!(nil, _state), do: nil
+  defp wanted!({:tref, _} = table, _state), do: table
+  defp wanted!(name, _state) when name in @attributes, do: name
+
+  defp wanted!(name, state) when is_binary(name),
+    do: raise(ArgumentError, function_name: "attributes", arg_num: 2, details: "invalid attribute name", state: state)
+
+  defp wanted!(value, state),
+    do: raise(%{ArgumentError.type_error("attributes", 2, "string", Value.type_name(value)) | state: state})
+
+  defp string!(name, args, n, state) do
     case Enum.at(args, n - 1) do
       value when is_binary(value) -> value
       value when is_number(value) -> Value.to_string(value)
-      value -> raise ArgumentError.type_error(name, n, "string", Value.type_name(value))
+      value -> raise %{ArgumentError.type_error(name, n, "string", Value.type_name(value)) | state: state}
     end
   end
 end

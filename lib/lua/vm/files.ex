@@ -59,7 +59,8 @@ defmodule Lua.VM.Files do
     files: 0,
     temps: 0,
     directories: MapSet.new(),
-    unsaved: []
+    unsaved: [],
+    copies_stay?: false
   ]
 
   defmodule Handle do
@@ -143,6 +144,7 @@ defmodule Lua.VM.Files do
           files: 0,
           directories: MapSet.new(),
           unsaved: [],
+          copies_stay?: false,
           failure: nil,
           input: stdin,
           output: stdout
@@ -320,6 +322,8 @@ defmodule Lua.VM.Files do
 
   defp within(state, :ok), do: {:ok, state}
   defp within(state, {:error, kind}), do: {:error, kind, state}
+  # An answer that already has the state to go on with.
+  defp within(_before, {:error, _kind, _after} = error), do: error
 
   # A file system says `:enoent` when a directory above the file is missing.
   defp write_making_parents(state, path, content) do
@@ -509,11 +513,17 @@ defmodule Lua.VM.Files do
     n = state.cold.files.temps + 1
     state = update(state, &%{&1 | temps: n})
     path = "/tmp/lua_#{n}"
+    %{max_path_bytes: max_bytes, max_path_depth: max_depth} = state.cold.files.limits
 
-    case stat(state, path) do
-      {:error, :enoent, state} -> {:ok, path, state}
-      {:ok, _taken, state} -> temp_path(state)
-      {:error, kind, state} -> {:error, kind, path, state}
+    # A name no script could open or remove again is not handed out.
+    if byte_size(path) > max_bytes or length(Backend.split(path)) > max_depth do
+      {:error, :enametoolong, path, state}
+    else
+      case stat(state, path) do
+        {:error, :enoent, state} -> {:ok, path, state}
+        {:ok, _taken, state} -> temp_path(state)
+        {:error, kind, state} -> {:error, kind, path, state}
+      end
     end
   end
 
@@ -595,8 +605,10 @@ defmodule Lua.VM.Files do
   defp remove_empty(state, "/"), do: {:error, :eacces, state}
 
   defp remove_empty(state, path) do
-    with {:ok, state} <- within(state, changeable(state, path, "w")),
-         {:ok, [], state} <- call(state, 0, {:write, path}, &Backend.readdir(&1, path, 0)),
+    # Removing where a file system is mounted would only empty it.
+    with {:ok, state} <- within(state, if(Backend.mounted?(state.cold.files.fs, path), do: {:error, :eacces}, else: :ok)),
+         {:ok, state} <- within(state, changeable(state, path, "w")),
+         {:ok, {[], 0}, state} <- call(state, 0, {:write, path}, &Backend.readdir(&1, path, 0)),
          {:ok, state} <- call(state, 0, {:write, path}, &Backend.rmdir(&1, path)) do
       {:ok, update(state, &%{&1 | directories: MapSet.delete(&1.directories, path)})}
     else
@@ -640,15 +652,21 @@ defmodule Lua.VM.Files do
         {:ok, state} ->
           {:ok, retarget(state, from, to)}
 
-        # Both are there now, and the new one counts.
+        # Both are there now, and the new one counts. From here on a rename needs
+        # room for a second copy, so this cannot go past the limits again.
         {:error, kind, state} ->
-          {:error, kind, update(state, &%{&1 | bytes: &1.bytes + size, files: &1.files + 1})}
+          {:error, kind, update(state, &%{&1 | bytes: &1.bytes + size, files: &1.files + 1, copies_stay?: true})}
       end
     end
   end
 
-  defp fits(%{cold: %{files: %{limits: limits}}}, size) do
-    if size > limits.max_file_bytes, do: {:error, :efbig}, else: :ok
+  # A rename takes no more room, unless the old file may stay where it is.
+  defp fits(%{cold: %{files: files}}, size) do
+    cond do
+      size > files.limits.max_file_bytes -> {:error, :efbig}
+      files.copies_stay? -> allowed(files, size, size, 1)
+      true -> :ok
+    end
   end
 
   @doc "What there is at a path: its type, size and time of change."
@@ -659,20 +677,32 @@ defmodule Lua.VM.Files do
   @doc "The names in a directory, in order."
   def list(state, path) do
     at_path(state, path, fn state, path ->
-      max = Limits.max_element_count()
+      # No more are taken from the file system than the budget can pay for.
+      max = affordable_names(state)
 
-      with {:ok, names, state} <- call(state, 0, {:write, path}, &Backend.readdir(&1, path, max)) do
-        state = state |> Limits.charge!(@name_units * length(names)) |> State.check_deadline!()
-        {:ok, Enum.sort(names), state}
+      case call(state, 0, {:write, path}, &Backend.readdir(&1, path, max)) do
+        {:ok, {names, taken}, state} -> {:ok, Enum.sort(names), charge_names(state, taken)}
+        {:error, :e2big, state} -> {:error, :e2big, charge_names(state, max + 1)}
+        error -> error
       end
     end)
   end
+
+  defp affordable_names(%{max_instructions: :infinity}), do: Limits.max_element_count()
+
+  defp affordable_names(%{max_instructions: max, instruction_count: tally}) do
+    left = div(max(max - tally, 0) * Limits.work_per_instruction(), @name_units)
+    min(left, Limits.max_element_count())
+  end
+
+  defp charge_names(state, count), do: state |> Limits.charge!(@name_units * count) |> State.check_deadline!()
 
   # Resolves the path and saves what is waiting to be written to it.
   defp at_path(state, path, fun) do
     case resolve(state, path) do
       {:ok, path, state} -> fun.(flush_path(state, path, nil), path)
-      {:error, kind, _shown, state} -> {:error, kind, state}
+      # The path as it may be shown, which for one that is too long is its start.
+      {:error, kind, shown, state} -> {:error, kind, shown, state}
     end
   end
 

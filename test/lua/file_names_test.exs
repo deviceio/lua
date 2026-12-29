@@ -348,4 +348,94 @@ defmodule Lua.FileNamesTest do
       end
     end
   end
+
+  describe "when a file system does less than it should" do
+    test "a rename that leaves both files cannot go on past the limits" do
+      files = %TestFiles{kind: :raising, files: Files.memory(%{"/a" => "four"}), on: [:rm]}
+      lua = new(files, max_files: 1, max_total_bytes: 4)
+
+      {[count], lua} =
+        run(lua, ~S"""
+        local from = "a"
+        for i = 1, 5 do
+          os.rename(from, "b" .. i)
+          if io.open("b" .. i) then from = "b" .. i end
+        end
+        local count = 0
+        for i = 1, 5 do if io.open("b" .. i) then count = count + 1 end end
+        return count
+        """)
+
+      assert count == 1
+      assert map_size(contents(lua)) == 2
+    end
+
+    test "a check of what can be written that fails is a failure like any other" do
+      files = %TestFiles{kind: :raising, files: Files.memory(%{"/a" => "1", "/d/x" => ""}), on: [:capabilities]}
+
+      for script <- [
+            ~S[return os.remove("a")],
+            ~S[return os.rename("a", "b")],
+            ~S[return lfs.mkdir("e")],
+            ~S[return lfs.rmdir("d")],
+            ~S[return pcall(os.tmpname)]
+          ] do
+        {[first | _] = results, lua} = run(new(files), script)
+
+        assert first in [nil, false]
+        refute inspect(results) =~ TestFiles.secret()
+        assert %Lua.Files.BackendError{} = Lua.file_error(lua)
+      end
+    end
+
+    test "a listing takes no more names than the budget pays for" do
+      files = %TestFiles{kind: :endless, files: Files.memory()}
+
+      {[false, message], _lua} = run(new(files, [], max_instructions: 1_000), ~S[return pcall(lfs.dir, "/")])
+      assert message =~ "instruction budget"
+
+      assert {[false, "cannot open /: " <> _], _lua} = run(new(files), ~S[return pcall(lfs.dir, "/")])
+    end
+  end
+
+  describe "what is charged and shown" do
+    test "a wrong name of an attribute is refused before the file is looked at" do
+      files = Map.new(1..5_000, &{"/d/f#{&1}", ""})
+      script = ~S|for i = 1, 20 do assert(not pcall(lfs.attributes, "/d", "invalid")) end|
+
+      {[], lua} = run(new(files, [], max_instructions: 10_000), script)
+
+      assert lua.state.instruction_count < 1_000
+    end
+
+    test "a path that is too long is not repeated in the message" do
+      for call <- ["os.remove(p)", "lfs.mkdir(p)", "lfs.rmdir(p)", "lfs.attributes(p)", "pcall(lfs.dir, p)"] do
+        script = ~s|local p = string.rep("a", 100000) local _, message = #{call} return message|
+        {[message], _lua} = run(new(), script)
+
+        assert message =~ "File name too long"
+        assert byte_size(message) < 100
+      end
+    end
+
+    test "a temporary name the limits would refuse is not given out" do
+      for opts <- [[max_path_depth: 1], [max_path_bytes: 5]] do
+        {[false, message], lua} = run(new(%{}, opts), ~S[return pcall(os.tmpname)])
+
+        assert message =~ "File name too long"
+        assert contents(lua) == %{}
+      end
+    end
+
+    test "where a file system is mounted cannot be removed" do
+      mounts = Files.mounts(%{"/" => Files.memory(), "/data" => Files.memory()})
+
+      for script <- [~S[return os.remove("/data")], ~S[return lfs.rmdir("/data")]] do
+        {[nil, message, 13], lua} = run(new(mounts), script)
+
+        assert message =~ "Permission denied"
+        assert {["directory"], _lua} = run(lua, ~S[return lfs.attributes("/data", "mode")])
+      end
+    end
+  end
 end
