@@ -148,6 +148,12 @@ What scripts add is limited. Each limit is an option of `Lua.Sandbox.files/3`:
 | `:max_path_bytes` | 1,024 | the length of a path |
 | `:max_path_depth` | 32 | the names in a path |
 
+The directories a script makes are limited to `:max_files` too, apart from its
+files, whether it makes them with `lfs.mkdir` or by writing or moving a file
+into a directory that is not there. With no room for one, what would make it
+fails with `No space left on device`, and nothing is made or moved. Removing a
+directory gives its room back.
+
 ```elixir
 lua = Lua.new(sandbox: Lua.Sandbox.files(%{}, max_file_bytes: 4))
 
