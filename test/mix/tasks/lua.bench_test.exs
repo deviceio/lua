@@ -21,7 +21,9 @@ defmodule Mix.Tasks.Lua.BenchTest do
         |> Enum.map(&Path.rootname(&1, ".exs"))
         |> Enum.sort()
 
-      for name <- expected do
+      refute output =~ "helpers"
+
+      for name <- expected -- ["helpers"] do
         assert output =~ name, "expected `mix lua.bench --list` to print #{name}"
       end
     end
@@ -31,6 +33,18 @@ defmodule Mix.Tasks.Lua.BenchTest do
     test "raises Mix error when --workload names something that does not exist" do
       assert_raise Mix.Error, ~r/unknown workload/, fn ->
         Bench.run(["--workload", "definitely_not_a_workload_4912"])
+      end
+    end
+
+    test "raises Mix error when --release names no commit" do
+      assert_raise Mix.Error, ~r/unknown git ref/, fn ->
+        Bench.run(["--release", "definitely_not_a_ref_4912"])
+      end
+    end
+
+    test "every script on the release list exists" do
+      for name <- Lua.BenchRelease.workloads() do
+        assert File.exists?("benchmarks/#{name}.exs")
       end
     end
   end

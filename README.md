@@ -252,6 +252,72 @@ Lua object patterns work as written:
     iex> result
     3
 
+## Where a state and its values may go
+
+### References belong to one state
+
+A reference to a table, userdata or function (what `decode: false`,
+`Lua.encode!/2` and `deflua` arguments give you) belongs to the state that made
+it and the states that come from that one. **Never pass a reference into another
+state**, and that includes another fork: two calls made from the same `%Lua{}`
+give two states which do not share what each makes afterwards.
+
+A reference is little more than a number, and the other state does not reliably
+reject it. There it can name a different table or userdata, one the script was
+never given, which the script can then read and change. A function can read
+another function's local variables. This holds however the reference gets
+there: as an argument, with `Lua.set!/3`, or as a return value or error value
+of one of your functions.
+
+To move data, decode it in the state it came from and encode it again in the
+target state:
+
+    iex> {[ref], source} = Lua.eval!(Lua.new(), "return {name = 'Ada'}", decode: false)
+    iex> data = source |> Lua.decode!(ref) |> Lua.Table.deep_cast()
+    %{"name" => "Ada"}
+    iex> {copy, target} = Lua.encode!(Lua.new(), data)
+    iex> {_, target} = Lua.eval!(target, "function greet(user) return 'hello ' .. user.name end")
+    iex> {:ok, [greeting], _target} = Lua.call_function(target, [:greet], [copy])
+    iex> greeting
+    "hello Ada"
+
+Only data can move this way. Decoding leaves a function as a reference, and
+leaves a `{:tref, id}` where a table refers back to itself, so take both out
+before you encode the result elsewhere.
+
+### Keep a state in one process
+
+A `%Lua{}` is meant to stay in the process that owns it. Sending it in a
+message, storing it in ETS or passing it to `Task.async/1` (in a variable the
+function captures) copies all of it. Such a copy loses the sharing inside the
+term, so it can be many times larger than the state: in one measurement, a state
+of 2.9 MB holding one large function in many places became 1,076 MB. None of the
+limits of `new/1` bounds this. Do not keep a state in `:persistent_term` either:
+replacing or erasing an entry there makes the runtime scan every process.
+
+Instead, keep the state in one process, such as a `GenServer`, and send that
+process scripts and plain data:
+
+    iex> setup = fn -> Lua.set!(Lua.new(), [:greeting], "hello") end
+    iex> {:ok, server} = Agent.start_link(setup)
+    iex> run = fn script -> Agent.get_and_update(server, &Lua.eval!(&1, script)) end
+    iex> run.("count = (count or 0) + 1")
+    []
+    iex> run.("return greeting, count")
+    ["hello", 1]
+
+Or build a fresh state in each process from the same setup function:
+
+    iex> setup = fn -> Lua.set!(Lua.new(), [:greeting], "hello") end
+    iex> ["Ada", "Grace"]
+    ...> |> Task.async_stream(fn name ->
+    ...>   lua = Lua.set!(setup.(), [:name], name)
+    ...>   {[reply], _lua} = Lua.eval!(lua, "return greeting .. ' ' .. name")
+    ...>   reply
+    ...> end)
+    ...> |> Enum.map(fn {:ok, reply} -> reply end)
+    ["hello Ada", "hello Grace"]
+
 ## Coverage and status
 
 `Lua` targets Lua 5.3. The lexer, parser, register-based VM, value

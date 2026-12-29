@@ -40,7 +40,7 @@ end
 base = Lua.new()
 
 shapes =
-  for n <- [8, 512], {name, term} <- EncodeDecodeShapes.sized(n) do
+  for n <- Bench.encode_sizes(), {name, term} <- EncodeDecodeShapes.sized(n) do
     {"#{name} #{n}", term}
   end
 
