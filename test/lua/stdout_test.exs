@@ -56,10 +56,10 @@ defmodule Lua.StdoutTest do
   end
 
   test "what the function raises brings no reference from another state" do
-    lua = Lua.new(stdout: fn _data -> Lua.eval!(Lua.new(), "error({})") end, sandbox: Sandbox.files(%{}))
+    lua = Lua.new(stdout: fn _data -> raise Lua.VM.RuntimeError, value: {:tref, 0} end, sandbox: Sandbox.files(%{}))
 
     for write <- [~S[print, "a"], ~S[io.write, "a"]] do
-      assert {[false, message], _lua} = Lua.eval!(lua, "local t = {} return pcall(#{write})")
+      assert {[false, message], _lua} = Lua.eval!(lua, "return pcall(#{write})")
       assert is_binary(message)
     end
   end
