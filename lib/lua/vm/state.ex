@@ -63,6 +63,9 @@ defmodule Lua.VM.State do
               # The file system and the open files, a `Lua.VM.Files`, when the
               # sandbox gives scripts one. See `Lua.Sandbox.files/3`.
               files: nil,
+              # The API modules loaded, newest first, for `Lua.docs/1`:
+              # `{{module, scope}, how_many_paths_were_blocked_then}`.
+              apis: [],
               # Names of the modules `require` is loading. Control state: a
               # protected call that traps a failed load restores it.
               loading: %{}
@@ -172,6 +175,7 @@ defmodule Lua.VM.State do
           module_paths: String.t(),
           sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
           files: struct() | nil,
+          apis: [{{module(), [String.t()]}, non_neg_integer()}],
           loading: %{optional(binary()) => true}
         }
 

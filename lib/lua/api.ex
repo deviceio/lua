@@ -86,6 +86,19 @@ defmodule Lua.API do
   Keep in mind that if you want to work with values passed to `deflua` functions,
   they still need to be decoded first.
 
+  ## Documentation
+
+  The `@doc` of a `deflua` function and the names of its arguments are kept, so
+  that the host can read them with `docs/2` and `Lua.docs/1`, and scripts with
+  `Lua.API.Help` when the host loads it. Write `@doc` for whoever writes the
+  Lua:
+
+      @doc "Finds pages whose title contains `query`."
+      deflua search(query, limit \\\\ 10), do: ...
+
+  A function without `@doc` is listed with its signature. `@doc false` leaves
+  one out, and `use Lua.API, docs: false` a whole module.
+
   ## Return values
 
   A function may return any value `Lua.encode!/2` accepts, and it is encoded
@@ -148,6 +161,7 @@ defmodule Lua.API do
 
   defmacro __using__(opts) do
     scope = opts |> Keyword.get(:scope, "") |> String.split(".", trim: true)
+    docs = Keyword.get(opts, :docs, true)
 
     quote do
       @behaviour Lua.API
@@ -165,6 +179,8 @@ defmodule Lua.API do
         ]
 
       Module.register_attribute(__MODULE__, :lua_function, accumulate: true)
+      Module.register_attribute(__MODULE__, :lua_api_head, accumulate: true)
+      @lua_api_docs unquote(docs)
       @before_compile Lua.API
 
       @impl Lua.API
@@ -179,6 +195,32 @@ defmodule Lua.API do
   @callback scope :: scope_def()
   @callback install(Lua.t(), scope_def(), any()) :: Lua.t() | Lua.Chunk.t() | String.t()
   @optional_callbacks [install: 3]
+
+  @doc """
+  Reads the documentation of a `Lua.API` module, sorted by name.
+
+  `:scope` names the functions as `Lua.load_api/3` with the same option would.
+  A module with `docs: false`, and a module which is not a `Lua.API`, has none.
+
+      iex> [get, search] = Lua.API.docs(Lua.API.Help)
+      iex> {get.signature, search.signature}
+      {"help.get(name)", "help.search([query])"}
+      iex> [get, _search] = Lua.API.docs(Lua.API.Help, scope: ["manual"])
+      iex> get.name
+      "manual.get"
+
+  Use `Lua.docs/1` for what is loaded in a Lua state.
+  """
+  @spec docs(module(), keyword()) :: [Lua.Doc.t()]
+  def docs(module, opts \\ []) do
+    opts = Keyword.validate!(opts, [:scope])
+    module = Code.ensure_loaded!(module)
+
+    case opts[:scope] || (function_exported?(module, :scope, 0) && module.scope()) do
+      false -> []
+      scope -> Lua.Doc.of_module(module, scope |> List.wrap() |> Enum.map(&to_string/1))
+    end
+  end
 
   @doc """
   Is the value a reference to a Lua table?
@@ -307,6 +349,9 @@ defmodule Lua.API do
         {name, _, _} -> name
       end
 
+    # Read before the state is added to the arguments: a script never passes it.
+    params = params(fa)
+
     {fa, _acc} =
       Macro.prewalk(fa, :ok, fn
         {^name, context, args}, acc ->
@@ -317,6 +362,8 @@ defmodule Lua.API do
       end)
 
     quote do
+      Lua.Doc.capture(__MODULE__, unquote(name), unquote(Macro.escape(params)))
+
       @lua_function validate_func!(
                       {unquote(name), true, Module.delete_attribute(__MODULE__, :variadic) || false},
                       __MODULE__,
@@ -337,6 +384,8 @@ defmodule Lua.API do
       end
 
     quote do
+      Lua.Doc.capture(__MODULE__, unquote(name), unquote(Macro.escape(params(fa))))
+
       @lua_function validate_func!(
                       {unquote(name), false, Module.delete_attribute(__MODULE__, :variadic) || false},
                       __MODULE__,
@@ -345,6 +394,30 @@ defmodule Lua.API do
       def unquote(fa), unquote(rest)
     end
   end
+
+  # The arguments of a function head, each with the name it is written with, or
+  # `nil` for a pattern which names none.
+  defp params({:when, _, [head | _]}), do: params(head)
+
+  defp params({_, _, args}) when is_list(args) do
+    Enum.map(args, fn
+      {:\\, _, [pattern, _default]} -> %{name: param_name(pattern), optional?: true}
+      pattern -> %{name: param_name(pattern), optional?: false}
+    end)
+  end
+
+  defp params(_no_parens), do: []
+
+  defp param_name({:=, _, [left, right]}), do: param_name(left) || param_name(right)
+
+  defp param_name({name, _, context}) when is_atom(name) and is_atom(context) do
+    case name |> Atom.to_string() |> String.trim_leading("_") do
+      "" -> nil
+      name -> name
+    end
+  end
+
+  defp param_name(_pattern), do: nil
 
   @doc false
   def install(lua, module, scope, data) do
@@ -373,9 +446,21 @@ defmodule Lua.API do
       |> Enum.uniq()
       |> Enum.reverse()
 
+    docs =
+      if Module.get_attribute(env.module, :lua_api_docs) do
+        env.module |> Module.get_attribute(:lua_api_head) |> Enum.reverse() |> Lua.Doc.entries()
+      else
+        []
+      end
+
     quote do
       def __lua_functions__ do
         unquote(Macro.escape(attributes))
+      end
+
+      @doc false
+      def __lua_api_docs__ do
+        unquote(Macro.escape(docs))
       end
     end
   end
