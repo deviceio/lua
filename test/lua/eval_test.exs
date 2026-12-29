@@ -72,6 +72,14 @@ defmodule Lua.EvalTest do
       assert Lua.decode!(lua, e.value) == [{"code", 1}]
     end
 
+    test "what the failed script left unreferenced is collected under gc: :auto" do
+      lua = Lua.new(gc: :auto)
+      script = "local t = {} for i = 1, 1000 do t[i] = {i} end error('x')"
+
+      assert {:error, %RuntimeException{}, after_error} = Lua.eval(lua, script)
+      assert map_size(after_error.state.tables) <= map_size(lua.state.tables)
+    end
+
     test "reports the location eval!/3 reports" do
       scripts = [
         "local x = 1\nerror({})",
@@ -122,9 +130,27 @@ defmodule Lua.EvalTest do
 
       assert {:error, %CompilerException{}, ^lua} = Lua.eval(lua, "return 1")
     end
+
+    test "keeps the script's writes when source a host function evaluates does not compile" do
+      lua = Lua.set!(Lua.new(), [:sub], fn [source], state -> Lua.eval!(state, source) end)
+
+      assert {:error, %CompilerException{}, lua} = Lua.eval(lua, "x = 1 sub('return (')")
+      assert Lua.get!(lua, [:x]) == 1
+    end
   end
 
   describe "limits" do
+    test "the returned state counts only what that evaluation spent" do
+      lua = Lua.new(max_instructions: 10_000)
+
+      assert {:error, %RuntimeException{}, lua} = Lua.eval(lua, "for i = 1, 500 do end error('x')")
+      spent = lua.state.instruction_count
+      assert spent > 400
+
+      assert {:error, %RuntimeException{}, lua} = Lua.eval(lua, "error('x')")
+      assert lua.state.instruction_count < spent
+    end
+
     test "a spent instruction budget is returned, and the next call has a full one" do
       lua = Lua.new(max_instructions: 100)
 
