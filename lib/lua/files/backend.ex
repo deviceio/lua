@@ -1,7 +1,7 @@
 defmodule Lua.Files.Backend do
   @moduledoc false
 
-  # The only module that calls the `vfs` package. A file system is a plain
+  # Where the library calls the `vfs` package, and guards what comes back. A file system is a plain
   # value: every call that succeeds hands back the one to use next, and a call
   # that fails gives a POSIX-like atom such as `:enoent`.
   #
@@ -12,41 +12,22 @@ defmodule Lua.Files.Backend do
   alias Lua.Files.BackendError
   alias VFS.Mountable
 
-  def memory(files) when not is_map(files) or is_struct(files) do
-    raise ArgumentError, "Lua.Files.memory/1 expects a map of paths to contents, got: #{inspect(files)}"
-  end
-
-  def memory(files) do
-    for {path, _content} <- files, do: absolute!(path)
-
-    reworded("Lua.Files.memory/1", fn -> VFS.Memory.new(files) end)
-  end
-
-  def mounts(table) do
-    Enum.reduce(table, VFS.new(), fn {at, fs}, vfs ->
-      absolute!(at)
-      fs!(fs)
-      reworded("Lua.Files.mounts/1", fn -> VFS.mount(vfs, at, fs) end)
-    end)
-  end
-
-  @doc "The value, when it is a file system. Raises `ArgumentError` when it is not."
+  @doc """
+  The value, when it is a file system. Raises `ArgumentError` when it is not.
+  A string is refused: no directory of the host is opened by its name.
+  """
   def fs!(fs) do
-    if fs?(fs),
-      do: fs,
-      else: raise(ArgumentError, "expected a file system, such as Lua.Files.memory/1 returns, got: #{inspect(fs)}")
+    if fs?(fs), do: fs, else: raise(ArgumentError, not_a_file_system(fs))
   end
 
-  defp absolute!("/" <> _), do: :ok
-  defp absolute!(path), do: raise(ArgumentError, "paths must be absolute (start with \"/\"), got: #{inspect(path)}")
+  defp not_a_file_system(path) when is_binary(path) do
+    "#{inspect(path)} is a string, not a file system. Scripts get no directory of the host by its name. " <>
+      "For files in memory, give VFS.Memory.new/1 with a map of paths to contents"
+  end
 
-  # What `vfs` says about a mistake of the host, under our own name.
-  defp reworded(name, fun) do
-    fun.()
-  rescue
-    e in ArgumentError ->
-      message = e.message |> String.replace("VFS.Memory seed", name) |> String.replace("VFS", name)
-      reraise ArgumentError, message, __STACKTRACE__
+  defp not_a_file_system(other) do
+    "expected a file system, a value that implements VFS.Mountable such as VFS.Memory.new/1 returns, " <>
+      "got: #{inspect(other)}"
   end
 
   def fs?(%_{} = value), do: Mountable.impl_for(value) != nil
@@ -78,19 +59,6 @@ defmodule Lua.Files.Backend do
   # What a backend hands back is not trusted to be the size that was asked for:
   # one that ignores the range, or lists without end, must not fill the heap.
   @max_empty_chunks 1_000
-
-  @doc "A whole file, for the host."
-  def read_file(fs, "/" <> _ = path) do
-    case VFS.read_file(fs!(fs), path) do
-      {:ok, data, _fs} -> {:ok, data}
-      {:error, %{kind: kind}} -> {:error, kind}
-    end
-  end
-
-  def read_file(fs, path) when is_binary(path) do
-    fs!(fs)
-    {:error, :einval}
-  end
 
   @doc "At most `length` bytes from `start`."
   def read(fs, path, start, length) do
@@ -188,9 +156,16 @@ defmodule Lua.Files.Backend do
     end
   end
 
-  def scan_size(%VFS.Memory{tree: tree}, path, :stat) when is_map_key(tree, path), do: 0
-  def scan_size(%VFS.Memory{tree: tree, dirs: dirs}, _path, _operation), do: map_size(tree) + MapSet.size(dirs)
+  def scan_size(%VFS.Memory{} = memory, path, operation), do: memory_scan_size(memory, path, operation)
   def scan_size(_fs, _path, _operation), do: 0
+
+  # THE ONE PLACE THAT READS THE INSIDES OF A `vfs` STRUCT. `VFS.Memory` does
+  # not say how much it holds, so its fields are looked at until it keeps an
+  # index of its directories (https://github.com/elixir-ai-tools/vfs/issues/4).
+  # A version without these fields counts as nothing.
+  defp memory_scan_size(%{tree: tree}, path, :stat) when is_map_key(tree, path), do: 0
+  defp memory_scan_size(%{tree: tree, dirs: %MapSet{} = dirs}, _path, _operation), do: map_size(tree) + MapSet.size(dirs)
+  defp memory_scan_size(_memory, _path, _operation), do: 0
 
   # The mounted file system that holds `path`, and the path inside it.
   defp owner(vfs, path) do

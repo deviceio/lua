@@ -2,15 +2,20 @@ defmodule Lua.FilesTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Lua.Files
+  alias Lua.Files.Backend
   alias Lua.Files.BackendError
   alias Lua.Sandbox
 
-  doctest Files
-
   defp new(files \\ %{}, opts \\ [], lua_opts \\ []) do
-    Lua.new([sandbox: Sandbox.files(files, opts)] ++ lua_opts)
+    Lua.new([sandbox: Sandbox.files(fs(files), opts)] ++ lua_opts)
   end
+
+  # A map is the files of a file system in memory.
+  defp fs(%_{} = fs), do: fs
+  defp fs(files) when is_map(files), do: VFS.Memory.new(files)
+  defp fs(other), do: other
+
+  defp mounts(table), do: Enum.reduce(table, VFS.new(), fn {at, fs}, vfs -> VFS.mount(vfs, at, fs) end)
 
   defp run(lua, script) do
     {results, lua} = Lua.eval!(lua, script)
@@ -19,7 +24,7 @@ defmodule Lua.FilesTest do
 
   defp results(files \\ %{}, script), do: files |> new() |> run(script) |> elem(0)
 
-  defp contents(lua), do: lua |> Lua.files() |> Files.contents()
+  defp contents(lua), do: lua |> Lua.files() |> Backend.contents()
 
   defp operation do
     handle = member_of(~w(a b))
@@ -103,7 +108,7 @@ defmodule Lua.FilesTest do
     test "without files, io stays blocked" do
       assert_raise Lua.RuntimeException, ~r/sandboxed/, fn -> Lua.eval!(Lua.new(), ~S[io.open("a")]) end
       assert_raise ArgumentError, ~r/no file system/, fn -> Lua.files(Lua.new()) end
-      assert_raise ArgumentError, ~r/no file system/, fn -> Lua.put_files(Lua.new(), %{}) end
+      assert_raise ArgumentError, ~r/no file system/, fn -> Lua.put_files(Lua.new(), VFS.Memory.new()) end
     end
 
     test "popen and os.execute stay blocked" do
@@ -113,7 +118,7 @@ defmodule Lua.FilesTest do
     end
 
     test "a single function can be blocked" do
-      sandbox = %{} |> Sandbox.files() |> Sandbox.block("io.open")
+      sandbox = VFS.Memory.new() |> Sandbox.files() |> Sandbox.block("io.open")
 
       assert_raise Lua.RuntimeException, ~r/io.open.*sandboxed/, fn ->
         Lua.eval!(Lua.new(sandbox: sandbox), ~S[io.open("a")])
@@ -134,8 +139,8 @@ defmodule Lua.FilesTest do
     end
 
     test "unknown and invalid options are refused" do
-      assert_raise ArgumentError, fn -> Sandbox.files(%{}, max_bytes: 1) end
-      assert_raise ArgumentError, ~r/non-negative integer/, fn -> Sandbox.files(%{}, max_files: -1) end
+      assert_raise ArgumentError, fn -> Sandbox.files(VFS.Memory.new(), max_bytes: 1) end
+      assert_raise ArgumentError, ~r/non-negative integer/, fn -> Sandbox.files(VFS.Memory.new(), max_files: -1) end
     end
 
     test "nothing is read from or written to the host" do
@@ -463,7 +468,7 @@ defmodule Lua.FilesTest do
     # pays for that, so a budget bounds the time on a full file system too.
     test "a loop of file calls on a full file system ends about as soon as a plain loop" do
       files = for i <- 1..20_000, into: %{}, do: {"/dir/file#{i}", ""}
-      fs = struct(Files.memory(), tree: files)
+      fs = struct(VFS.Memory.new(), tree: files)
 
       time = fn lua, script ->
         {microseconds, {:error, error, _lua}} = :timer.tc(fn -> Lua.eval(lua, script) end)
@@ -480,7 +485,7 @@ defmodule Lua.FilesTest do
 
     test "a deadline stops file work on a full file system" do
       files = for i <- 1..20_000, into: %{}, do: {"/dir/file#{i}", ""}
-      lua = Lua.set_deadline(new(struct(Files.memory(), tree: files)), 100)
+      lua = Lua.set_deadline(new(struct(VFS.Memory.new(), tree: files)), 100)
 
       {microseconds, {:error, error, _lua}} =
         :timer.tc(fn -> Lua.eval(lua, ~S[while true do io.open("missing") end]) end)
@@ -521,7 +526,7 @@ defmodule Lua.FilesTest do
 
     test "opening a file that is there does not pay for the other files" do
       files = for i <- 1..20_000, into: %{}, do: {"/dir/file#{i}", ""}
-      lua = new(struct(Files.memory(), tree: files), [], max_instructions: 1_000_000)
+      lua = new(struct(VFS.Memory.new(), tree: files), [], max_instructions: 1_000_000)
 
       {:error, _error, lua} =
         Lua.eval(lua, ~S[n = 0 while true do io.open("dir/file1"):close() n = n + 1 end])
@@ -622,21 +627,21 @@ defmodule Lua.FilesTest do
   describe "a file system that hands back more than it was asked for" do
     test "a read takes only what was asked for" do
       big = String.duplicate("x", 5_000_000)
-      lua = new(%Lua.TestFiles{kind: :ignores_range, files: Files.memory(%{"/big" => big})})
+      lua = new(%Lua.TestFiles{kind: :ignores_range, files: VFS.Memory.new(%{"/big" => big})})
 
       assert {["xxxxxxxxxx", 10], _lua} = run(lua, ~S[local s = io.open("big"):read(10) return s, #s])
     end
 
     test "a stream that never gives a byte ends" do
-      lua = new(%Lua.TestFiles{kind: :empty_chunks, files: Files.memory(%{"/f" => "abc"})})
+      lua = new(%Lua.TestFiles{kind: :empty_chunks, files: VFS.Memory.new(%{"/f" => "abc"})})
 
       assert {[nil], _lua} = run(lua, ~S[return io.open("f"):read(1)])
     end
 
     test "a listing that never ends is an error for the host" do
-      fs = %Lua.TestFiles{kind: :endless, files: Files.memory()}
+      fs = %Lua.TestFiles{kind: :endless, files: VFS.Memory.new()}
 
-      assert_raise ArgumentError, ~r/too many entries/, fn -> Files.contents(fs) end
+      assert_raise ArgumentError, ~r/too many entries/, fn -> Backend.contents(fs) end
     end
   end
 
@@ -680,7 +685,7 @@ defmodule Lua.FilesTest do
 
       lua =
         Lua.set!(new(), [:peek], fn _args, state ->
-          send(test, {:seen, Files.contents(Lua.files(state))})
+          send(test, {:seen, Backend.contents(Lua.files(state))})
           {[], state}
         end)
 
@@ -709,19 +714,23 @@ defmodule Lua.FilesTest do
 
     test "put_files starts over" do
       {_, lua} = run(new(%{}, max_files: 1), ~S[f = io.open("a", "w") f:write("x")])
-      lua = Lua.put_files(lua, %{"/in" => "new"})
+      lua = Lua.put_files(lua, VFS.Memory.new(%{"/in" => "new"}))
 
       assert {["closed file", "new"], lua} = run(lua, ~S[return io.type(f), io.open("in"):read("a")])
       {_, lua} = run(lua, ~S[io.open("b", "w"):close()])
       assert contents(lua) == %{"/b" => "", "/in" => "new"}
     end
 
-    test "Files.diff" do
+    test "Lua.diff_files/2" do
       lua = new(%{"/same" => "1", "/edit" => "1"})
       before = Lua.files(lua)
       {_, lua} = run(lua, ~S[io.open("edit", "a"):write("2"):close() io.open("add", "w"):write("3"):close()])
 
-      assert Files.diff(before, Lua.files(lua)) == %{added: %{"/add" => "3"}, changed: %{"/edit" => "12"}, removed: []}
+      assert Lua.diff_files(before, Lua.files(lua)) == %{
+               added: %{"/add" => "3"},
+               changed: %{"/edit" => "12"},
+               removed: []
+             }
     end
   end
 
@@ -729,7 +738,7 @@ defmodule Lua.FilesTest do
     @kinds [:raising, :throwing, :exiting, :malformed]
 
     defp failing(kind, on \\ [:write_file], files \\ %{}),
-      do: new(%Lua.TestFiles{kind: kind, on: on, files: Files.memory(files)})
+      do: new(%Lua.TestFiles{kind: kind, on: on, files: VFS.Memory.new(files)})
 
     defp assert_hidden(text) do
       refute text =~ "db.internal"
@@ -848,7 +857,7 @@ defmodule Lua.FilesTest do
 
     test "while making the directories of a new file" do
       for kind <- @kinds do
-        fs = %Lua.TestFiles{kind: kind, on: [:mkdir], files: %Lua.TestFiles{kind: :read_only, files: Files.memory()}}
+        fs = %Lua.TestFiles{kind: kind, on: [:mkdir], files: %Lua.TestFiles{kind: :read_only, files: VFS.Memory.new()}}
         assert {:ok, [_value], _lua} = Lua.eval(new(fs), ~S[return (io.open("a/b", "w"))])
       end
     end
@@ -958,30 +967,30 @@ defmodule Lua.FilesTest do
     end
   end
 
-  describe "host mistakes are reported in our own words" do
-    test "a list is not a map of files, and the message says what is wanted" do
-      error = assert_raise ArgumentError, fn -> Files.memory([{"/n", "x"}]) end
-
-      assert Exception.message(error) =~ "Lua.Files.memory/1 expects a map"
-      refute Exception.message(error) =~ "VFS"
+  describe "what the host gives has to be a file system" do
+    test "a string is refused, and the message says what to give" do
+      assert_raise ArgumentError, ~r"VFS.Memory.new/1", fn -> Sandbox.files("/etc") end
     end
 
-    test "without the name of the package behind them" do
-      mistakes = [
-        fn -> Files.memory(%{"notes.txt" => "x"}) end,
-        fn -> Files.memory(%{"/n" => :x}) end,
-        fn -> Files.memory(%{"/a" => "f", "/a/b" => "c"}) end,
-        fn -> Files.mounts(%{"/" => %{}}) end,
-        fn -> Files.mounts(%{"data" => Files.memory()}) end,
-        fn -> Files.diff(%{}, %{}) end
-      ]
+    test "a plain map is not one" do
+      assert_raise ArgumentError, ~r/expected a file system/, fn -> Sandbox.files(%{"/a" => "1"}) end
+      assert_raise ArgumentError, ~r/expected a file system/, fn -> Lua.put_files(new(), %{}) end
+    end
 
-      for mistake <- mistakes do
-        error = assert_raise ArgumentError, mistake
-        refute error.message =~ "VFS"
-      end
+    test "the value given back is the one to use with vfs" do
+      lua = new(mounts(%{"/data" => VFS.Memory.new()}))
+      {_, lua} = run(lua, ~S[io.open("/data/a", "w"):write("x"):close()])
 
-      assert Files.read(Files.memory(), "a") == {:error, :einval}
+      assert {:ok, "x", %VFS{}} = VFS.read_file(Lua.files(lua), "/data/a")
+    end
+
+    # `VFS.Memory` does not say how much it holds, so its fields are read. This
+    # fails if a release of `vfs` renames them, and file work would be free.
+    test "the files held in memory are still counted" do
+      memory = VFS.Memory.new(%{"/a/b" => "", "/c" => ""})
+
+      assert Backend.scan_size(memory, "/new", :write) >= 2
+      assert Backend.scan_size(mounts(%{"/m" => memory}), "/m/new", :write) >= 2
     end
   end
 
@@ -1007,7 +1016,7 @@ defmodule Lua.FilesTest do
 
   describe "modes that read and write, on a file system that cannot be written" do
     test "w+ and a+ are refused at open" do
-      fs = %Lua.TestFiles{kind: :read_only, files: Files.memory(%{"/f" => "x"})}
+      fs = %Lua.TestFiles{kind: :read_only, files: VFS.Memory.new(%{"/f" => "x"})}
 
       for mode <- ["w+", "a+"], path <- ["f", "new"] do
         assert {[nil, message, 30], _lua} = run(new(fs), "return io.open('#{path}', '#{mode}')")
@@ -1018,7 +1027,7 @@ defmodule Lua.FilesTest do
 
   describe "mounts and other file systems" do
     test "each at its own path" do
-      fs = Files.mounts(%{"/" => Files.memory(), "/data" => Files.memory(%{"/p.csv" => "apple,1\n"})})
+      fs = mounts(%{"/" => VFS.Memory.new(), "/data" => VFS.Memory.new(%{"/p.csv" => "apple,1\n"})})
       {[line], lua} = run(new(fs), ~S[io.open("/out", "w"):write("ok"):close() return io.open("/data/p.csv"):read()])
 
       assert line == "apple,1"
@@ -1027,9 +1036,9 @@ defmodule Lua.FilesTest do
 
     test "a read-only one refuses at open" do
       fs =
-        Files.mounts(%{
-          "/" => Files.memory(),
-          "/ro" => %Lua.TestFiles{kind: :read_only, files: Files.memory(%{"/f" => "x"})}
+        mounts(%{
+          "/" => VFS.Memory.new(),
+          "/ro" => %Lua.TestFiles{kind: :read_only, files: VFS.Memory.new(%{"/f" => "x"})}
         })
 
       assert {["x"], lua} = run(new(fs), ~S[return io.open("/ro/f"):read("a")])
@@ -1040,7 +1049,7 @@ defmodule Lua.FilesTest do
     end
 
     test "a write the file system refuses at the end of an evaluation is an error" do
-      lua = new(%Lua.TestFiles{kind: :refusing, files: Files.memory(%{"/f" => ""})})
+      lua = new(%Lua.TestFiles{kind: :refusing, files: VFS.Memory.new(%{"/f" => ""})})
       script = ~S[f = io.open("f", "a") f:write("x") return 1]
 
       assert {:error, error, lua} = Lua.eval(lua, script)
