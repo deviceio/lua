@@ -214,6 +214,37 @@ defmodule Lua.NestedErrorValueTest do
         end
       end
 
+      test "the value is the same through host functions nested in each other", %{opts: opts} do
+        relay = fn
+          [0], lua -> Lua.call_function!(lua, [:g], [])
+          [n], lua -> Lua.call_function!(lua, [:down], [n - 1])
+        end
+
+        for raised <- ["error({code = 7})", "assert(false, {code = 7})"] do
+          lua = lua(opts, &call_g/2)
+          lua = Lua.set!(lua, [:host], relay)
+          {_, lua} = Lua.eval!(lua, "function g() #{raised} end function down(n) host(n) end")
+
+          assert {["table", 7], _} =
+                   Lua.eval!(lua, "local ok, e = pcall(host, 3) local t = {} return type(e), e.code")
+        end
+      end
+
+      test "a failed call keeps its writes and its instructions", %{opts: opts} do
+        lua = lua([max_instructions: 1000] ++ opts, &call_g/2)
+
+        {_, lua} =
+          Lua.eval!(lua, "function g() for i = 1, 600 do end made = {code = 7} error(made) end")
+
+        assert {[true, 7], _} =
+                 Lua.eval!(lua, "local ok, e = pcall(cb) local t = {} return e == made, made.code")
+
+        assert {[false, message], _} =
+                 Lua.eval!(lua, "return pcall(function() pcall(cb) for i = 1, 600 do end end)")
+
+        assert message =~ "instruction budget exceeded"
+      end
+
       test "a one-argument host function cannot hand a script another state's value", %{opts: opts} do
         {_, other} = Lua.eval!(Lua.new(opts), "function g() error(print) end function t() error({}) end")
 

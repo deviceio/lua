@@ -240,10 +240,11 @@ defmodule Lua do
     made travel on the error. They are kept when the host function lets the error through,
     or raises an exception that keeps the rescued one: `reraise/2`,
     `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
-    field. A table the failed code raised as its error value is then there for the script's
-    `pcall` or for the host to decode. An exception built from nothing but a message carries
-    neither, and the instructions and changes of the failed call are dropped. So are they
-    when the host function rescues the error and returns.
+    field. The script's `pcall` then gets the error value as the failed code raised it,
+    whatever its type, and not the message the host reads from the exception. A table in it
+    is there for the script or for the host to decode. An exception built from nothing but
+    a message carries neither, and the instructions and changes of the failed call are
+    dropped. So are they when the host function rescues the error and returns.
 
     To rescue the error and hand its value on yourself, use `call_function/3`, which
     returns the state the value belongs to. A table, function or userdata in an error value
