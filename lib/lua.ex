@@ -2704,7 +2704,11 @@ defmodule Lua do
               )
 
       {:error, reason} ->
-        raise_reason!(reason, lua, nil, function_name, scope)
+        # No state came back with the reason, so a reference in it is read
+        # against the one the function was handed, and trusted like a returned
+        # value. One that names nothing there is refused here, before a table
+        # made later can take its id.
+        raise_reason!(ProtectedCall.resolvable(reason, lua.state), lua, lua.state, function_name, scope)
 
       {:error, reason, %Lua{} = returned_lua} ->
         raise_reason!(reason, returned_lua, returned_lua.state, function_name, scope)
