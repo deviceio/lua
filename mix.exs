@@ -1,6 +1,7 @@
 defmodule Lua.MixProject do
   use Mix.Project
 
+  alias Lua.API.Help
   alias Lua.Parser.Error
   alias Mix.Tasks.Lua.Eval
 
@@ -13,6 +14,8 @@ defmodule Lua.MixProject do
   @public_modules [
     Lua,
     Lua.API,
+    Help,
+    Lua.Doc,
     Lua.Decoder,
     Lua.Encoder,
     Lua.Sandbox,
@@ -79,7 +82,7 @@ defmodule Lua.MixProject do
           "Lua.VM.State.tick!/2"
         ],
         groups_for_modules: [
-          Core: [Lua, Lua.API, Lua.Encoder, Lua.Decoder, Lua.Sandbox, Lua.Table, Lua.Chunk],
+          Core: [Lua, Lua.API, Help, Lua.Doc, Lua.Encoder, Lua.Decoder, Lua.Sandbox, Lua.Table, Lua.Chunk],
           Errors: [
             Lua.RuntimeException,
             Lua.CompilerException,
@@ -94,6 +97,7 @@ defmodule Lua.MixProject do
           "guides/sandboxing.md": [title: "Security & Sandboxing"],
           "guides/untrusted-scripts.md": [title: "Running Untrusted Scripts"],
           "guides/require-and-libraries.md": [title: "require & Libraries"],
+          "guides/function-docs.md": [title: "Documenting your functions"],
           "guides/mix_tasks.md": [title: "Mix Tasks & the ~LUA sigil"],
           "guides/examples/quickstart.livemd": [title: "Quickstart"],
           "guides/examples/userdata.livemd": [title: "Userdata"],
@@ -113,6 +117,7 @@ defmodule Lua.MixProject do
             "guides/sandboxing.md",
             "guides/untrusted-scripts.md",
             "guides/require-and-libraries.md",
+            "guides/function-docs.md",
             "guides/mix_tasks.md"
           ],
           Examples: ~r{guides/examples/}

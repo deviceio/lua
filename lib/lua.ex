@@ -1928,7 +1928,29 @@ defmodule Lua do
         set!(lua, List.wrap(scope) ++ [to_string(name)], func)
       end)
 
+    lua = record_api(lua, module, Enum.map(path, &to_string/1))
+
     Lua.API.install(lua, module, scope, opts[:data])
+  end
+
+  @doc """
+  The documentation of the Elixir functions loaded into `lua` with `load_api/3`,
+  sorted by name. See `Lua.Doc`.
+
+      iex> lua = Lua.load_api(Lua.new(), Lua.API.Help)
+      iex> Enum.map(Lua.docs(lua), & &1.signature)
+      ["help.get(name)", "help.search([query])"]
+      iex> lua = Lua.sandbox(lua, [:help, :get])
+      iex> Enum.map(Lua.docs(lua), & &1.status)
+      [:sandboxed, :available]
+
+  Functions set with `set!/3`, also those an `c:Lua.API.install/3` callback
+  sets, are not listed, and a script which replaces a function does not change
+  what is listed.
+  """
+  @spec docs(t()) :: [Lua.Doc.t()]
+  def docs(%__MODULE__{state: %{cold: %{apis: apis, sandbox: {_, blocked}}}}) do
+    Lua.Doc.of_state(apis, blocked)
   end
 
   @doc """
@@ -2362,6 +2384,14 @@ defmodule Lua do
   end
 
   defp relabel(exception, _stacktrace, _module, _name, _scope), do: exception
+
+  defp record_api(%{state: %{cold: cold} = state} = lua, module, scope) do
+    key = {module, scope}
+    {_, blocked} = cold.sandbox
+    apis = [{key, length(blocked)} | List.keydelete(cold.apis, key, 0)]
+
+    %{lua | state: %{state | cold: %{cold | apis: apis}}}
+  end
 
   defp ensure_scope!(lua, []) do
     lua
