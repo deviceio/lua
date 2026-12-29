@@ -1,5 +1,6 @@
 defmodule Lua.FileNamesTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Lua.Sandbox
   alias Lua.TestFiles
@@ -13,6 +14,20 @@ defmodule Lua.FileNamesTest do
   defp run(lua, script), do: Lua.eval!(lua, script)
   defp results(files, script), do: files |> new() |> run(script) |> elem(0)
   defp contents(lua), do: lua |> Lua.files() |> TestFiles.contents()
+  defp directories(lua), do: lua |> Lua.files() |> directories("/")
+
+  defp directories(fs, path) do
+    {:ok, names, fs} = VFS.readdir(fs, path)
+
+    Enum.flat_map(names, fn name ->
+      child = VFS.Path.join(path, name)
+
+      case VFS.stat(fs, child) do
+        {:ok, %{type: :directory}, fs} -> [child | directories(fs, child)]
+        {:ok, _file, _fs} -> []
+      end
+    end)
+  end
 
   describe "os.remove" do
     test "removes a file, and an empty directory" do
@@ -328,6 +343,94 @@ defmodule Lua.FileNamesTest do
                while lfs.mkdir("d" .. n) do n = n + 1 end
                return n, select(2, lfs.mkdir("more")):match(": (.*)")
                """)
+    end
+
+    test "a directory that stays after its file is removed still counts" do
+      {[made, message], lua} =
+        run(new(%{}, max_files: 10), ~S"""
+        local made, message = 0
+        for i = 1, 5000 do
+          local f, m = io.open("d" .. i .. "/x", "w")
+          if f then
+            made = made + 1
+            f:close()
+            os.remove("d" .. i .. "/x")
+          else
+            message = m
+          end
+        end
+        return made, message
+        """)
+
+      assert {made, message} == {10, "d5000/x: No space left on device"}
+      assert length(directories(lua)) == 10
+    end
+
+    test "a directory that stays after its file is moved away still counts" do
+      {[moved], lua} =
+        run(new(%{}, max_files: 10), ~S"""
+        io.open("d0/x", "w"):close()
+        local at, moved = "d0/x", 0
+        for i = 1, 3000 do
+          local to = "d" .. i .. "/x"
+          if os.rename(at, to) then
+            at, moved = to, moved + 1
+          end
+        end
+        return moved
+        """)
+
+      assert moved == 9
+      assert length(directories(lua)) == 10
+      assert map_size(contents(lua)) == 1
+    end
+
+    test "deep new paths count every name in them" do
+      {[made], lua} =
+        run(new(%{}, max_files: 60), ~S"""
+        local made = 0
+        for i = 1, 300 do
+          local path = "d" .. i .. string.rep("/a", 25) .. "/x"
+          local f = io.open(path, "w")
+          if f then
+            made = made + 1
+            f:close()
+            os.remove(path)
+          end
+        end
+        return made
+        """)
+
+      assert made == 2
+      assert length(directories(lua)) == 52
+    end
+
+    property "a script never makes more files or directories than the limit" do
+      name = member_of(~w(a b a/a a/b b/a a/a/a b/b/b c/d/e/f f))
+
+      operation =
+        one_of([
+          map(name, &"local f = io.open('#{&1}', 'w') if f then f:close() end"),
+          map(name, &"local f = io.open('#{&1}', 'a') if f then f:write('x') f:close() end"),
+          map(name, &"os.remove('#{&1}')"),
+          map({name, name}, fn {from, to} -> "os.rename('#{from}', '#{to}')" end),
+          map(name, &"lfs.mkdir('#{&1}')"),
+          map(name, &"lfs.rmdir('#{&1}')"),
+          constant("pcall(os.tmpname)"),
+          constant("local f = io.tmpfile() if f then f:close() end")
+        ])
+
+      check all(
+              limit <- integer(0..6),
+              operations <- list_of(operation, max_length: 40),
+              max_runs: 300
+            ) do
+        {_, lua} = run(new(%{}, max_files: limit), Enum.join(operations, "\n"))
+        script = inspect({limit, operations})
+
+        assert length(directories(lua)) <= limit, script
+        assert map_size(contents(lua)) <= limit, script
+      end
     end
 
     test "a file system that wants its directories made gets them, within the limit" do

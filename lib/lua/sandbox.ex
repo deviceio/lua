@@ -334,7 +334,10 @@ defmodule Lua.Sandbox do
   `require("lfs")` gives the same table, if `require` is allowed. Without a
   file system there is no `lfs` at all. Writing a file makes the directories
   above it. The directories a script makes are limited to `:max_files`, apart
-  from its files. `os.rename` moves files, over one
+  from its files, whether it makes them with `lfs.mkdir` or by writing or moving
+  a file into a directory that is not there. When there is no room for one, what
+  would make it fails with `No space left on device`, and nothing is made or
+  moved. Removing a directory gives its room back. `os.rename` moves files, over one
   that is there, and not directories; it copies the file and removes the old
   one, so it takes time in proportion to the size. A directory stays when the
   last file in it is removed or moved away.
