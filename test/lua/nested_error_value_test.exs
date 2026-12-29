@@ -230,6 +230,21 @@ defmodule Lua.NestedErrorValueTest do
         end
       end
 
+      test "a script's pcall gets the value a nested eval!/2 raised", %{opts: opts} do
+        lua = lua(opts, fn _, lua -> Lua.eval!(lua, "raiser()") end)
+
+        for body <- ["error({code = 7})", "assert(false, {code = 7})", "error('boom', 0)", "error(false)", "error()"] do
+          {_, lua} = Lua.eval!(lua, "function raiser() #{body} end")
+
+          probe = fn call ->
+            "local ok, e = pcall(#{call}) local t = {} if type(e) == 'table' then return e.code end return e"
+          end
+
+          {plain, _} = Lua.eval!(lua, probe.("raiser"))
+          assert {^plain, _} = Lua.eval!(lua, probe.("cb"))
+        end
+      end
+
       test "a failed call keeps its writes and its instructions", %{opts: opts} do
         lua = lua([max_instructions: 1000] ++ opts, &call_g/2)
 
