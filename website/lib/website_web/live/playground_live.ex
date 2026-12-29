@@ -8,7 +8,7 @@ defmodule DemoWeb.PlaygroundLive do
   alias Website.LuaSandbox
   alias Website.SharedSource
 
-  @lua_timeout_ms 1_500
+  @lua_timeout_ms LuaSandbox.page_timeout_ms()
   # A run may first wait this long for its turn.
   @queue_ms Website.RunGate.limits().wait_ms
 

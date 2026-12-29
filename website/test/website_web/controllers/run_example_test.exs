@@ -3,6 +3,7 @@ defmodule DemoWeb.RunExampleTest do
   use DemoWeb.ConnCase, async: false
 
   alias Website.ClientInput
+  alias Website.RunGate
 
   @parse {Lua.Parser, :parse_structured, :_}
 
@@ -48,14 +49,102 @@ defmodule DemoWeb.RunExampleTest do
   end
 
   test "keeps the Playground's limits", %{conn: conn} do
-    assert %{"status" => "timeout"} =
+    assert %{"status" => "timeout", "error" => error} =
              conn |> run("print", "while true do end") |> json_response(200)
+
+    assert error == "Execution timed out after #{Website.LuaSandbox.page_timeout_ms()}ms"
 
     assert %{"output" => output} =
              conn |> run("print", "for i = 1, 100000 do print(i) end") |> json_response(200)
 
     assert String.ends_with?(output, "\n… output truncated")
     assert byte_size(output) < 110_000
+  end
+
+  # The page's visitor holds a slot and has as many runs waiting as one visitor
+  # may, so the gate turns their next one away at once. Anyone else still runs.
+  test "counts a run against its visitor", %{conn: conn} do
+    from = &Plug.Conn.put_req_header(conn, "fly-client-ip", &1)
+    visitor = "192.0.2.1" |> from.() |> get(~p"/reference/stdlib") |> get_session("visitor")
+    test = self()
+
+    busy =
+      for _ <- 0..RunGate.limits().max_waiting_per_key do
+        spawn(fn ->
+          :ok = RunGate.acquire(visitor)
+          send(test, :held)
+          receive do: (:done -> :ok)
+        end)
+      end
+
+    on_exit(fn -> Enum.each(busy, &Process.exit(&1, :kill)) end)
+    assert_receive :held
+    wait_until(fn -> length(:sys.get_state(RunGate).waiting) == length(busy) - 1 end)
+
+    assert %{"status" => "error", "error" => error} =
+             "192.0.2.1" |> from.() |> run("print", "return 1") |> json_response(200)
+
+    assert error =~ "busy"
+
+    assert %{"status" => "ok", "returns" => ["1"]} =
+             "192.0.2.2" |> from.() |> run("print", "return 1") |> json_response(200)
+  end
+
+  test "counts the output of io.write in bytes, not in calls", %{conn: conn} do
+    drawn = "for i = 1, 20000 do io.write('#') end"
+
+    assert %{"status" => "ok", "output" => output} =
+             conn |> run("io.write", drawn) |> json_response(200)
+
+    assert output == String.duplicate("#", 20_000)
+
+    lines = "for i = 1, 6000 do io.write('\\n') end"
+
+    assert %{"output" => output} = conn |> run("io.write", lines) |> json_response(200)
+    assert String.ends_with?(output, "\n… output truncated")
+    assert byte_size(output) < 5_100
+  end
+
+  test "reports huge writes as truncated output, as print does", %{conn: conn} do
+    for write <- ["io.write", "print"] do
+      source = "local s = ('x'):rep(16 * 1024 * 1024) for i = 1, 10 do #{write}(s) end"
+
+      assert %{"status" => "ok", "output" => "… output truncated"} =
+               conn |> run("io.write", source) |> json_response(200),
+             write
+    end
+  end
+
+  test "takes no body larger than a run can need", %{conn: conn} do
+    limit = DemoWeb.Plugs.BodyLimit.run_max_bytes()
+
+    # The longest a source within the limit can be written, and one character more.
+    longest = String.duplicate(<<1>>, ClientInput.max_source_bytes() + 1)
+
+    assert %{"error" => error} =
+             conn |> run("string.rep", longest) |> json_response(200)
+
+    assert error =~ "over"
+    assert byte_size(Jason.encode!(%{name: "string.rep", source: longest})) <= limit
+
+    for path <- ["/reference/stdlib/run", "/reference/stdlib/run/", "/reference/stdlib/%72un"] do
+      refused =
+        conn
+        |> put_req_header("content-type", "application/json")
+        |> put_req_header("content-length", Integer.to_string(limit + 1))
+        |> post(path, String.duplicate(" ", limit + 1))
+
+      assert refused.status == 413, path
+    end
+  end
+
+  test "renders nothing of the page's body for a request", %{conn: conn} do
+    :erlang.trace_pattern({DemoWeb.StdlibBody, :_, :_}, true, [])
+    :erlang.trace(self(), true, [:call])
+    on_exit(fn -> :erlang.trace_pattern({DemoWeb.StdlibBody, :_, :_}, false, []) end)
+
+    assert conn |> get(~p"/reference/stdlib") |> html_response(200) =~ "data-stdlib-fn"
+    refute_received {:trace, _, :call, _}
   end
 
   test "refuses a source over the limit without running it", %{conn: conn} do
@@ -119,6 +208,14 @@ defmodule DemoWeb.RunExampleTest do
 
     assert_raise Plug.CSRFProtection.InvalidCSRFTokenError, fn ->
       run(conn, "print", "print(1)")
+    end
+  end
+
+  defp wait_until(done?, tries \\ 200) do
+    cond do
+      done?.() -> :ok
+      tries == 0 -> flunk("timed out")
+      true -> Process.sleep(10) && wait_until(done?, tries - 1)
     end
   end
 

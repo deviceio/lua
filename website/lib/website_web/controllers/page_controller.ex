@@ -34,6 +34,14 @@ defmodule DemoWeb.PageController do
              %{module | entries: entries}
            end)
 
+  # The page's own part of the document, rendered once: it is large, and the
+  # same for everyone. What differs per request, the token Run sends among it,
+  # is in the layout.
+  @stdlib_body %{modules: @stdlib, __changed__: nil}
+               |> DemoWeb.StdlibBody.body()
+               |> Phoenix.HTML.Safe.to_iodata()
+               |> IO.iodata_to_binary()
+
   # The examples that can be run, and the state each one runs in.
   @example_profiles for module <- @stdlib,
                         %{run: profile} = entry <- module.entries,
@@ -42,7 +50,7 @@ defmodule DemoWeb.PageController do
                         do: {entry.name, profile}
 
   def stdlib(conn, _params) do
-    render(conn, :stdlib, page_title: "Standard library", modules: @stdlib)
+    render(conn, :stdlib, page_title: "Standard library", body: @stdlib_body)
   end
 
   @doc """
@@ -57,6 +65,7 @@ defmodule DemoWeb.PageController do
       result =
         LuaSandbox.run(source, get_session(conn, "visitor"),
           profile: @example_profiles[name],
+          timeout_ms: LuaSandbox.page_timeout_ms(),
           bytecode: false
         )
 

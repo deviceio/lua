@@ -91,7 +91,9 @@ defmodule Website.LuaSandbox do
 
   `profile:` says which standard library the script gets, for the examples of
   the reference page. See `t:profile/0`; the default is what `Lua.new/0` gives.
-  With `bytecode: false` the result carries no listing.
+  With `bytecode: false` the result carries no listing. `timeout_ms:` is how
+  long the script may run once it has its slot, when that is less than the
+  backstop `run/1` has of its own.
   """
   @typedoc """
   `:default` is a `Lua.new/0` state. `:files` adds to it an empty file system
@@ -111,6 +113,13 @@ defmodule Website.LuaSandbox do
   @spec run(String.t(), term(), keyword()) :: result()
   def run(source, visitor \\ nil, opts \\ []) when is_binary(source),
     do: do_run(source, visitor, Map.new(opts))
+
+  @doc """
+  How long a page lets a script run: the Playground and the reference page's
+  Run both stop it then.
+  """
+  @spec page_timeout_ms() :: pos_integer()
+  def page_timeout_ms, do: 1_500
 
   # What a script of an example may keep in its file system.
   @file_limits [
@@ -133,8 +142,8 @@ defmodule Website.LuaSandbox do
 
   # Standalone safety timeout, counted from when the run gets its slot, so
   # `run/1` always returns even for a non-terminating snippet
-  # (`while true do end`). The LiveView sets a shorter UI timeout (1.5s) and
-  # cancels first; this is the backstop for any other caller.
+  # (`while true do end`). The pages stop a run sooner, at `page_timeout_ms/0`;
+  # this is the backstop for any other caller.
   @run_timeout_ms 2_000
 
   # Past the gate's own wait, so that the gate is the one to give up.
@@ -186,16 +195,17 @@ defmodule Website.LuaSandbox do
       end)
 
     try do
-      await(worker, started, RunGate.limits().wait_ms + @gate_margin_ms)
+      run_ms = Map.get(opts, :timeout_ms, @run_timeout_ms)
+      await(worker, started, RunGate.limits().wait_ms + @gate_margin_ms, run_ms)
     after
       Process.flag(:trap_exit, prev_trap)
     end
   end
 
-  defp await(worker, started, timeout_ms) do
+  defp await(worker, started, timeout_ms, run_ms) do
     receive do
       {:eval_started, ^worker} ->
-        await(worker, started, @run_timeout_ms)
+        await(worker, started, run_ms, run_ms)
 
       {:eval_result, result} ->
         # The worker has delivered its result but its exit-time GC can
@@ -235,7 +245,7 @@ defmodule Website.LuaSandbox do
         # so cut the link before returning rather than racing it.
         Process.exit(worker, :kill)
         unlink_worker(worker)
-        timeout_result(started)
+        timeout_result(started, run_ms)
     end
   end
 
@@ -253,12 +263,12 @@ defmodule Website.LuaSandbox do
     end
   end
 
-  defp timeout_result(started) do
+  defp timeout_result(started, run_ms) do
     %{
       status: :timeout,
       output: "",
       returns: [],
-      error: "Execution timed out after #{@run_timeout_ms}ms",
+      error: "Execution timed out after #{run_ms}ms",
       duration_us: System.monotonic_time(:microsecond) - started,
       bytecode: []
     }
@@ -401,30 +411,40 @@ defmodule Website.LuaSandbox do
         include_shared_binaries: true
       })
 
-      collect_loop([], 0, 0, false)
+      collect_loop({[], 0, 0, false})
     end)
   end
 
-  defp collect_loop(acc, lines, bytes, truncated) do
+  # What is kept, as `{chunks, lines, bytes, truncated}`.
+  defp collect_loop({acc, _lines, _bytes, truncated} = kept) do
     receive do
       {:line, line} ->
-        collect(acc, lines, bytes, truncated, line, "\n")
+        kept |> collect(line, "\n") |> collect_loop()
 
       # What `io.write` sends, when the collector stands in for standard output.
       {:io_request, from, reply_as, request} ->
         case request do
           {:put_chars, _encoding, chars} ->
+            chars = IO.iodata_to_binary(chars)
+            large? = byte_size(chars) > @max_output_bytes
+            kept = collect(kept, chars, "")
+
+            # `io.write` sends a string whole, however long. One that is not
+            # kept is let go before the script can send the next, or a few of
+            # them would fill this process's heap.
+            if large?, do: :erlang.garbage_collect()
+
             send(from, {:io_reply, reply_as, :ok})
-            collect(acc, lines, bytes, truncated, IO.iodata_to_binary(chars), "")
+            collect_loop(kept)
 
           :getopts ->
             # Bytes are taken as they are, so a string that is not UTF-8 arrives.
             send(from, {:io_reply, reply_as, [encoding: :latin1]})
-            collect_loop(acc, lines, bytes, truncated)
+            collect_loop(kept)
 
           _ ->
             send(from, {:io_reply, reply_as, {:error, :request}})
-            collect_loop(acc, lines, bytes, truncated)
+            collect_loop(kept)
         end
 
       {:dump, from} ->
@@ -434,16 +454,24 @@ defmodule Website.LuaSandbox do
 
   # Already over the cap: drain and discard so the producer's sends don't pile
   # up, but keep the buffer fixed.
-  defp collect(acc, lines, bytes, true, _text, _ending), do: collect_loop(acc, lines, bytes, true)
+  defp collect({_, _, _, true} = kept, _text, _ending), do: kept
 
-  defp collect(acc, lines, bytes, false, text, ending) do
-    lines = lines + 1
+  # A printed line counts as one. What `io.write` sends counts the lines it
+  # ends, so that writing a character at a time is held to the byte cap and not
+  # cut at #{@max_output_lines} calls.
+  defp collect({acc, lines, bytes, false}, text, ending) do
     bytes = bytes + byte_size(text)
 
-    if lines > @max_output_lines or bytes > @max_output_bytes do
-      collect_loop(acc, lines, bytes, true)
+    # The size is looked at first: finding every newline of a huge string
+    # would itself take more memory than this process has.
+    if bytes > @max_output_bytes do
+      {acc, lines, bytes, true}
     else
-      collect_loop([[text, ending] | acc], lines, bytes, false)
+      lines = lines + if(ending == "\n", do: 1, else: length(:binary.matches(text, "\n")))
+
+      if lines > @max_output_lines,
+        do: {acc, lines, bytes, true},
+        else: {[[text, ending] | acc], lines, bytes, false}
     end
   end
 
