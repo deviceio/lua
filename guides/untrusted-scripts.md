@@ -35,7 +35,8 @@ end
 A script sees the Lua standard library, minus what the sandbox closes, plus
 what you add. `Lua.new/0` closes the `io` library, the `os` functions that
 touch the machine, `require`, `package`, `load`, `dofile`, and most of
-`debug`. A closed function raises when it is called:
+`debug`. A closed function raises when it is called. To let a script work with
+files without giving it your disk, see [Giving scripts files](files.md).
 
 ```elixir
 # default sandbox

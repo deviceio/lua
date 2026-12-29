@@ -314,6 +314,10 @@ defmodule Lua.Sandbox do
       iex> Lua.Files.contents(Lua.files(lua))["/out/greeting.txt"]
       "hello world"
 
+  `io.write` and `io.stderr` go where `print` goes: the host's stdout, or the
+  function given as the `:stdout` of `Lua.new/1`. `io.stdin` is always at its
+  end.
+
   It allows every `io` function but `io.popen`, and `os.remove`, `os.rename`
   and `os.tmpname`, which work on the same files. It also adds `lfs`, which is
   part of [LuaFileSystem](https://lunarmodules.github.io/luafilesystem/):

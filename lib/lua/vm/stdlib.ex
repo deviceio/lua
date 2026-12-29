@@ -187,13 +187,18 @@ defmodule Lua.VM.Stdlib do
     output = strings |> Enum.reverse() |> Enum.intersperse("\t")
     state = Limits.charge!(state, IO.iodata_length(output))
 
-    write_stdout(IO.iodata_to_binary([output, "\n"]))
+    write_output(state, IO.iodata_to_binary([output, "\n"]))
 
     {[], state}
   end
 
   @doc false
-  # Where everything a script prints goes.
+  # Where everything a script prints goes: to the host's `:stdout` function
+  # when it gave one, and else to its stdout.
+  def write_output(%{cold: %{stdout: nil}}, data), do: write_stdout(data)
+  def write_output(%{cold: %{stdout: fun}}, data), do: fun.(data)
+
+  # What reaches the host's stdout.
   #
   # Lua strings are byte strings and a byte-oriented operation can leave
   # bytes that are not valid UTF-8, so what reaches the device depends on what
@@ -209,7 +214,7 @@ defmodule Lua.VM.Stdlib do
   #     result is deterministic and the valid text around it is untouched.
   #
   # The bytes go out in one request so concurrent writers cannot split them.
-  def write_stdout(line) do
+  defp write_stdout(line) do
     cond do
       ascii_only?(line) -> IO.write(line)
       byte_device?() -> IO.binwrite(line)

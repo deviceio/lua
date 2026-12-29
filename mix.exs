@@ -111,6 +111,7 @@ defmodule Lua.MixProject do
           "guides/upgrading-to-1.2.md": [title: "Upgrading to 1.2"],
           "guides/sandboxing.md": [title: "Security & Sandboxing"],
           "guides/untrusted-scripts.md": [title: "Running Untrusted Scripts"],
+          "guides/files.md": [title: "Giving Scripts Files"],
           "guides/require-and-libraries.md": [title: "require & Libraries"],
           "guides/function-docs.md": [title: "Documenting your functions"],
           "guides/mix_tasks.md": [title: "Mix Tasks & the ~LUA sigil"],
@@ -131,6 +132,7 @@ defmodule Lua.MixProject do
             "guides/upgrading-to-1.2.md",
             "guides/sandboxing.md",
             "guides/untrusted-scripts.md",
+            "guides/files.md",
             "guides/require-and-libraries.md",
             "guides/function-docs.md",
             "guides/mix_tasks.md"

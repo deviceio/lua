@@ -23,7 +23,8 @@ This guide covers all three.
 sandboxed function raises when called, so the script can still *refer* to it
 but cannot *use* it:
 
-* **Filesystem / IO** — the whole `io` library
+* **Filesystem / IO** — the whole `io` library, until you [give scripts a file
+  system](files.md)
 * **Operating system** — `os.execute`, `os.exit`, `os.getenv`,
   `os.remove`, `os.rename`, `os.tmpname`
 * **Code loading** — `require` and `package`, `load`, `dofile`

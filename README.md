@@ -266,7 +266,8 @@ deliberate non-goal rather than a missing feature:
 - **Host filesystem access is deny-by-default** — `Lua` does not read your
   host filesystem unless you opt in. The `io.*` library and `require`/`dofile`
   are sandboxed by default and raise rather than touching disk, so out of the
-  box there is no host-OS file or module resolution. When you *want* it, you
+  box there is no host-OS file or module resolution. Scripts can be given
+  [files of their own](guides/files.md), held in memory. When you *want* more, you
   enable it explicitly: `Lua.set_lua_paths/2` names the only places `require`
   may read modules from (a script cannot widen them by assigning
   `package.path`), and `Lua.load_file!/2` loads a Lua file from the host.

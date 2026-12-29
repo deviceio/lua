@@ -63,6 +63,9 @@ defmodule Lua.VM.State do
               # The file system and the open files, a `Lua.VM.Files`, when the
               # sandbox gives scripts one. See `Lua.Sandbox.files/3`.
               files: nil,
+              # Where `print` and `io.write` send what a script writes, when the
+              # host gave `Lua.new/1` a `:stdout`. `nil` is the host's stdout.
+              stdout: nil,
               # The API modules loaded, newest first, for `Lua.docs/1`:
               # `{{module, scope}, how_many_paths_were_blocked_then}`.
               apis: [],
@@ -175,6 +178,7 @@ defmodule Lua.VM.State do
           module_paths: String.t(),
           sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
           files: struct() | nil,
+          stdout: (binary() -> term()) | nil,
           apis: [{{module(), [String.t()]}, non_neg_integer()}],
           loading: %{optional(binary()) => true}
         }
