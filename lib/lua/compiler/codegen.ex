@@ -1656,8 +1656,6 @@ defmodule Lua.Compiler.Codegen do
     end
   end
 
-  # Evaluates each list field of a table constructor into the register
-  # `set_list` will read it from.
   # The positional fields of a constructor, stored `Limits.constructor_batch/0`
   # at a time, as PUC-Lua does. Holding every value in its own register until one
   # final `set_list` made the register tuple as long as the constructor, and
@@ -1721,6 +1719,8 @@ defmodule Lua.Compiler.Codegen do
     {[value_instructions, tail_instructions, set_list], ctx}
   end
 
+  # Evaluates each list field of a table constructor into the register
+  # `set_list` will read it from.
   defp gen_list_fields(fields, start_reg, ctx) do
     first_temp = start_reg + length(fields)
 
