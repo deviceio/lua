@@ -38,7 +38,7 @@ defmodule Mix.Tasks.Lua.Bench do
     * `--list` — Print the available workloads and exit.
     * `--release REF` — The release check, described below.
     * `--lock DIR` — With `--release`, create this directory before each
-      script run and remove it afterwards, waiting while it already exists.
+      compile and script run and remove it after, waiting while it already exists.
       For machines where several people or agents benchmark.
 
   ## The release check
@@ -161,8 +161,9 @@ defmodule Mix.Tasks.Lua.Bench do
   defp release_check(ref, workloads, lock) do
     sha = git!(["rev-parse", "--verify", "--quiet", "#{ref}^{commit}"], "unknown git ref: #{ref}")
     short = String.slice(sha, 0, 9)
-    old_tree = Path.join(System.tmp_dir!(), "lua-bench-#{short}-#{System.os_time(:second)}")
-    out_dir = Path.expand("_build/lua_bench/#{short}")
+    stamp = System.os_time(:second)
+    old_tree = Path.join(System.tmp_dir!(), "lua-bench-#{short}-#{stamp}")
+    out_dir = Path.expand("_build/lua_bench/#{short}-#{stamp}")
     File.mkdir_p!(out_dir)
 
     git!(["worktree", "add", "--detach", old_tree, sha], "could not check out #{ref}")
@@ -172,8 +173,11 @@ defmodule Mix.Tasks.Lua.Bench do
       File.cp_r!(@bench_dir, Path.join(old_tree, @bench_dir))
 
       # Both trees are compiled before the first run, so no compile is timed.
-      prepare!(old_tree, ["deps.get"])
-      Enum.each([old_tree, File.cwd!()], &prepare!(&1, ["compile"]))
+      # A compile is load too, so it waits for the lock like a run does.
+      with_lock(lock, fn ->
+        prepare!(old_tree, ["deps.get"])
+        Enum.each([old_tree, File.cwd!()], &prepare!(&1, ["compile"]))
+      end)
 
       results =
         Enum.map(workloads, fn name ->
@@ -197,16 +201,21 @@ defmodule Mix.Tasks.Lua.Bench do
 
     {output, status} =
       with_lock(lock, fn ->
-        System.cmd("mix", ["run", Path.join(@bench_dir, "#{name}.exs")],
-          cd: tree,
-          env: [{"MIX_ENV", "benchmark"}, {"LUA_BENCH_MODE", mode}, {"LUA_BENCH_SET", "short"}],
-          stderr_to_stdout: true
-        )
+        mix(tree, ["run", Path.join(@bench_dir, "#{name}.exs")], [
+          {"LUA_BENCH_MODE", mode},
+          {"LUA_BENCH_SET", "short"}
+        ])
       end)
 
-    File.write!(Path.join(out_dir, "#{name}.#{mode}.#{side}.txt"), output)
+    File.write!(output_file(out_dir, "#{name}.#{mode}.#{side}"), output)
 
     if status == 0, do: {:ok, output}, else: {:error, output}
+  end
+
+  # A second look can use the same mode as the first: keep both.
+  defp output_file(dir, name) do
+    first = Path.join(dir, "#{name}.txt")
+    if File.exists?(first), do: Path.join(dir, "#{name}.again.txt"), else: first
   end
 
   defp with_lock(nil, fun), do: fun.()
@@ -231,12 +240,24 @@ defmodule Mix.Tasks.Lua.Bench do
   end
 
   defp prepare!(tree, args) do
-    env = [{"MIX_ENV", "benchmark"}, {"MIX_OS_DEPS_COMPILE_PARTITION_COUNT", "1"}]
-
-    case System.cmd("mix", args, cd: tree, env: env, stderr_to_stdout: true) do
+    case mix(tree, args, [{"MIX_OS_DEPS_COMPILE_PARTITION_COUNT", "1"}]) do
       {_output, 0} -> :ok
       {output, _status} -> Mix.raise("mix #{Enum.join(args, " ")} failed in #{tree}:\n#{output}")
     end
+  end
+
+  # Both trees must run on the Elixir and Erlang running this task. A version
+  # manager would otherwise pick them from each tree's own config.
+  defp mix(tree, args, env) do
+    elixir_bin = Path.expand("../../bin", to_string(:code.lib_dir(:elixir)))
+    erlang_bin = Path.join(to_string(:code.root_dir()), "bin")
+    path = Enum.join([elixir_bin, erlang_bin, System.get_env("PATH")], ":")
+
+    System.cmd(Path.join(elixir_bin, "mix"), args,
+      cd: tree,
+      env: [{"PATH", path}, {"MIX_ENV", "benchmark"} | env],
+      stderr_to_stdout: true
+    )
   end
 
   defp git!(args, message) do
