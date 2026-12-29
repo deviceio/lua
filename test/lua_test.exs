@@ -82,11 +82,11 @@ defmodule LuaTest do
       end
     end
 
-    test "it returns the Lua string by default" do
-      assert ~LUA[print("hello")] == ~S[print("hello")]
+    test "it returns a compiled chunk" do
+      assert %Lua.Chunk{} = ~LUA[print("hello")]
     end
 
-    test "it returns chunks with the ~LUA c option" do
+    test "it accepts the c modifier, which changes nothing" do
       assert %Lua.Chunk{} = ~LUA[print("hello")]c
     end
 

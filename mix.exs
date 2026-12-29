@@ -18,6 +18,9 @@ defmodule Lua.MixProject do
     Lua.Sandbox,
     Lua.Table,
     Lua.Chunk,
+    Lua.Fragment,
+    Lua.Program,
+    Lua.Fragment.Error,
     Lua.RuntimeException,
     Lua.CompilerException,
     Error,
@@ -80,9 +83,11 @@ defmodule Lua.MixProject do
         ],
         groups_for_modules: [
           Core: [Lua, Lua.API, Lua.Encoder, Lua.Decoder, Lua.Sandbox, Lua.Table, Lua.Chunk],
+          "Composing Lua": [Lua.Fragment, Lua.Program],
           Errors: [
             Lua.RuntimeException,
             Lua.CompilerException,
+            Lua.Fragment.Error,
             Error
           ],
           "Mix Tasks": [Eval]
@@ -94,6 +99,7 @@ defmodule Lua.MixProject do
           "guides/sandboxing.md": [title: "Security & Sandboxing"],
           "guides/untrusted-scripts.md": [title: "Running Untrusted Scripts"],
           "guides/require-and-libraries.md": [title: "require & Libraries"],
+          "guides/composing-lua-programs.md": [title: "Composing Lua programs"],
           "guides/mix_tasks.md": [title: "Mix Tasks & the ~LUA sigil"],
           "guides/examples/quickstart.livemd": [title: "Quickstart"],
           "guides/examples/userdata.livemd": [title: "Userdata"],
@@ -113,6 +119,7 @@ defmodule Lua.MixProject do
             "guides/sandboxing.md",
             "guides/untrusted-scripts.md",
             "guides/require-and-libraries.md",
+            "guides/composing-lua-programs.md",
             "guides/mix_tasks.md"
           ],
           Examples: ~r{guides/examples/}

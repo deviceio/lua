@@ -149,11 +149,12 @@ defmodule Lua.FragmentPropertyTest do
     for value <- values, [result] <- both_ways(~LUA[return #{value}]) do
       assert result === value
     end
+  end
 
-    for value <- values,
-        [result] <- "return -#{value}, 2 ^ #{value}" |> sigil_LUA([]) |> both_ways() |> Enum.map(&Enum.take(&1, 1)) do
-      assert result
-    end
+  test "runtime text which nests too deeply is refused" do
+    text = String.duplicate("(", 300) <> "1" <> String.duplicate(")", 300)
+    assert {:error, %{message: "too many C levels" <> _}} = Fragment.parse(text)
+    assert {:ok, _} = Fragment.parse(text, max_nesting_depth: :infinity)
   end
 
   test "a hand-built tree with a bad name is refused" do

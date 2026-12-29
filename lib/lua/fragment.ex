@@ -62,6 +62,8 @@ defmodule Lua.Fragment do
 
     * `:file` - a name for the text, used in errors and `Lua.Program.origin/2`
     * `:line` - the line of `:file` the text starts on. Defaults to 1
+    * `:max_nesting_depth` - how deeply the text may nest, or `:infinity`.
+      Defaults to 200, as in `Lua.new/1`
 
       iex> {:ok, fragment} = Lua.Fragment.parse("price * 1.2")
       iex> fragment.kind
@@ -72,11 +74,12 @@ defmodule Lua.Fragment do
   """
   @spec parse(String.t(), keyword()) :: {:ok, t()} | {:error, Parser.Error.t()}
   def parse(source, opts \\ []) when is_binary(source) do
-    opts = Keyword.validate!(opts, file: nil, line: 1)
+    opts = Keyword.validate!(opts, file: nil, line: 1, max_nesting_depth: 200)
+    depth = opts[:max_nesting_depth]
 
     result =
       case Lexer.tokenize(source) do
-        {:ok, tokens} -> Parser.parse_template(tokens)
+        {:ok, tokens} -> Parser.parse_template(tokens, depth)
         {:error, _} -> nil
       end
 
@@ -85,7 +88,7 @@ defmodule Lua.Fragment do
         {:ok, %__MODULE__{kind: kind, ast: Template.locate(ast, opts[:file], opts[:line])}}
 
       _ ->
-        case Parser.parse_structured(source) do
+        case Parser.parse_structured(source, max_nesting_depth: depth) do
           {:error, [error | _]} -> {:error, error}
           {:ok, _} -> result
         end
@@ -297,7 +300,7 @@ defmodule Lua.Fragment do
   defp check_tree(block) do
     Fill.deep(block, fn node ->
       Enum.each(names(node), fn name ->
-        unless name == :vararg or (is_binary(name) and Lexer.name?(name)) do
+        if !(name == :vararg or (is_binary(name) and Lexer.name?(name))) do
           throw({:invalid, %{at(node) | reason: "#{inspect(name)} is not a Lua name"}})
         end
       end)

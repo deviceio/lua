@@ -8,6 +8,7 @@ defmodule Lua do
 
   import Lua.VM.Special, only: [is_special: 1]
 
+  alias Lua.Fragment.Template
   alias Lua.Sandbox
   alias Lua.Util
   alias Lua.VM.AssertionError
@@ -810,13 +811,13 @@ defmodule Lua do
     # A heredoc's text starts on the line after the sigil.
     first_line = if meta[:indentation], do: __CALLER__.line + 1, else: __CALLER__.line
     file = Path.relative_to_cwd(__CALLER__.file)
-    {text, holes} = Lua.Fragment.Template.scan(text)
+    {text, holes} = Template.scan(text)
 
     if holes == [] do
       Macro.escape(constant_template(text, file, first_line))
     else
-      {kind, ast} = Lua.Fragment.Template.parse!(text, holes)
-      template = %{kind: kind, ast: Lua.Fragment.Template.locate(ast, file, first_line), file: file}
+      {kind, ast} = Template.parse!(text, holes)
+      template = %{kind: kind, ast: Template.locate(ast, file, first_line), file: file}
 
       values =
         Enum.map(holes, fn hole ->
@@ -842,14 +843,14 @@ defmodule Lua do
     case Lua.Parser.parse(text) do
       {:ok, ast} ->
         %Lua.Chunk{
-          prototype: Lua.Compiler.compile!(ast),
-          ast: Lua.Fragment.Template.locate(ast.block, file, first_line)
+          prototype: Lua.Compiler.compile!(ast, source: "<eval>"),
+          ast: Template.locate(ast.block, file, first_line)
         }
 
       {:error, message} ->
         with {:ok, tokens} <- Lua.Lexer.tokenize(text),
              {:ok, :expr, ast} <- Lua.Parser.parse_template(tokens) do
-          %Lua.Fragment{kind: :expr, ast: Lua.Fragment.Template.locate(ast, file, first_line)}
+          %Lua.Fragment{kind: :expr, ast: Template.locate(ast, file, first_line)}
         else
           _ -> raise Lua.CompilerException, message
         end

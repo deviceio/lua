@@ -152,14 +152,16 @@ defmodule Lua.Parser do
   # here.
   @doc false
   @spec parse_template([token() | tuple()]) ::
-          {:ok, :block, Lua.AST.Block.t()} | {:ok, :expr, Lua.AST.Expr.t()} | {:error, Error.t()}
-  def parse_template(tokens) do
-    case parse_block(tokens, -1) do
+          {:ok, :block, Block.t()} | {:ok, :expr, Expr.t()} | {:error, Error.t()}
+  def parse_template(tokens, limit \\ :infinity) do
+    levels = if limit == :infinity, do: -1, else: limit
+
+    case parse_block(tokens, levels) do
       {:ok, block, [{:eof, _}]} ->
         {:ok, :block, block}
 
       block_result ->
-        with {:ok, expr, rest} <- parse_sub(tokens, 0, -1),
+        with {:ok, expr, rest} <- parse_sub(tokens, 0, levels),
              [{:eof, _}] <- Enum.drop_while(rest, &match?({:comment, _, _, _}, &1)) do
           {:ok, :expr, expr}
         else

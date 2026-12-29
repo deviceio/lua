@@ -299,6 +299,8 @@ Open any of them in Livebook, or read them rendered under **Examples** on
 - Full API reference on [HexDocs](https://hexdocs.pm/lua).
 - The [Working with Lua](guides/working-with-lua.livemd) guide is a Livebook
   walkthrough of the embedding patterns.
+- [Composing Lua programs](guides/composing-lua-programs.md) covers `#{}` holes in
+  `~LUA` templates, which put Elixir values into Lua as data, never as code.
 - The [`~LUA` sigil and Mix tasks](https://github.com/deviceio/lua/blob/main/guides/mix_tasks.md)
   guide covers compile-time validation and tooling.
 - The [Security and sandboxing](guides/sandboxing.md) guide covers the sandbox,
