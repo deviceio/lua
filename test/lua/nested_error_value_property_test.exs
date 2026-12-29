@@ -17,7 +17,7 @@ defmodule Lua.NestedErrorValuePropertyTest do
     check all(
             layers <- list_of(member_of(@layers), max_length: 5),
             leaf <- member_of(@leaves),
-            raised <- member_of(["mine", "{}", "function() end", "print", "coroutine.create(print)"]),
+            raised <- member_of(["mine", "{}", "function() end", "print", "setmetatable({}, {})"]),
             pad <- integer(0..30)
           ) do
       raise_it = "for i = 1, #{pad} do local t = {} end error(#{raised})"
