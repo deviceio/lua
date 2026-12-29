@@ -277,6 +277,10 @@ defmodule Lua do
     a table, charged in whole instructions. Once the budget is spent, no such work gets
     through, however small.
 
+    A table constructor with 50 or more positional values (`{1, 2, 3, ...}`) stores them in
+    batches of 50. Each batch is charged at the same rate, one instruction per 16 values,
+    and checks the deadline. Shorter constructors are not charged.
+
     Strings are charged at that rate for the bytes built, by `..` as well as by the
     library, and so is a type or argument error message over 256 bytes that `pcall` or
     `xpcall` catches. A call with a budget of `B` instructions therefore builds less than

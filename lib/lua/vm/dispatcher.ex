@@ -1716,6 +1716,11 @@ defmodule Lua.VM.Dispatcher do
       {@op_set_list, table_reg, start, count, offset} ->
         {:tref, id} = :erlang.element(table_reg + 1, regs)
 
+        instruction_count =
+          if count + offset >= Limits.constructor_batch(),
+            do: Limits.charge_constructor!(sync(state, cs, cd), instruction_count, count),
+            else: instruction_count
+
         state =
           State.update_table(state, {:tref, id}, fn table ->
             set_list_into_table(table, regs, start, count, offset, 0)
@@ -1730,6 +1735,11 @@ defmodule Lua.VM.Dispatcher do
       {@op_set_list_multi, table_reg, start, init_count, offset} ->
         {:tref, id} = :erlang.element(table_reg + 1, regs)
         total = init_count + state.multi_return_count
+
+        instruction_count =
+          if total + offset >= Limits.constructor_batch(),
+            do: Limits.charge_constructor!(sync(state, cs, cd), instruction_count, total),
+            else: instruction_count
 
         state =
           State.update_table(state, {:tref, id}, fn table ->

@@ -8,6 +8,7 @@ defmodule Lua.Compiler.Codegen do
   alias Lua.Compiler.Instruction
   alias Lua.Compiler.Prototype
   alias Lua.Compiler.Scope
+  alias Lua.VM.Limits
 
   @doc """
   Generates instructions from a scope-resolved AST.
@@ -1389,89 +1390,28 @@ defmodule Lua.Compiler.Codegen do
 
     new_table_instruction = Instruction.new_table(dest, array_hint, hash_hint)
 
-    # Compile list fields into consecutive temp registers, then emit set_list
-    {list_instructions, ctx} =
-      if list_fields == [] do
-        {[], ctx}
-      else
-        # Check if last field is vararg
-        {init_fields, last_field} =
-          if length(list_fields) > 0 do
-            Enum.split(list_fields, -1)
-          else
-            {[], []}
-          end
-
-        [last | _] = last_field
-
-        case last do
-          %Expr.Vararg{} when init_fields != [] ->
-            # Table with {a, b, ...}
-            # Reserve contiguous slots for the init values
-            start_reg = ctx.next_reg
-            init_count = length(init_fields)
-            ctx = %{ctx | next_reg: start_reg + init_count}
-
-            {init_instructions, ctx} = gen_list_fields(init_fields, start_reg, ctx)
-
-            # Load all varargs starting after init values
-            vararg_base = start_reg + init_count
-            vararg_instruction = Instruction.vararg(vararg_base, 0)
-
-            # {:multi, init_count} means init_count fixed + state.multi_return_count variable
-            set_list_instruction = Instruction.set_list(dest, start_reg, {:multi, init_count}, 0)
-            {[init_instructions, vararg_instruction, set_list_instruction], ctx}
-
-          %Expr.Vararg{} ->
-            # Table with just {...}
-            start_reg = ctx.next_reg
-            vararg_instruction = Instruction.vararg(start_reg, 0)
-            set_list_instruction = Instruction.set_list(dest, start_reg, {:multi, 0}, 0)
-            {[vararg_instruction, set_list_instruction], ctx}
-
-          call_expr when is_struct(call_expr, Expr.Call) or is_struct(call_expr, Expr.MethodCall) ->
-            # Table with {a, b, f()} - init values then multi-return expansion
-            start_reg = ctx.next_reg
-            init_count = length(init_fields)
-            ctx = %{ctx | next_reg: start_reg + init_count}
-
-            {init_instructions, ctx} = gen_list_fields(init_fields, start_reg, ctx)
-
-            # Compile the tail call — its results go after init values
-            ctx = %{ctx | next_reg: start_reg + init_count}
-            {call_instructions, _call_reg, ctx} = gen_expr(call_expr, ctx)
-            call_instructions = patch_call_result_count(call_instructions, -2)
-
-            # set_list with {:multi, init_count} to use multi_return_count from state
-            set_list_instruction = Instruction.set_list(dest, start_reg, {:multi, init_count}, 0)
-            {[init_instructions, call_instructions, set_list_instruction], ctx}
-
-          _ ->
-            # Normal list fields (no vararg)
-            start_reg = ctx.next_reg
-            ctx = %{ctx | next_reg: start_reg + array_hint}
-
-            {value_instructions, ctx} = gen_list_fields(list_fields, start_reg, ctx)
-
-            set_list_instruction = Instruction.set_list(dest, start_reg, array_hint, 0)
-            {[value_instructions, set_list_instruction], ctx}
-        end
-      end
+    {list_instructions, ctx} = gen_constructor_list(list_fields, dest, ctx)
 
     # Compile record fields
     {record_chunks, ctx} =
       Enum.reduce(record_fields, {[], ctx}, fn {key_expr, val_expr}, {chunks, ctx} ->
+        first_temp = ctx.next_reg
         {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
 
-        case key_expr do
-          %Expr.String{value: name} ->
-            {[[Instruction.set_field(dest, name, val_reg)], value_instructions | chunks], ctx}
+        {chunk, ctx} =
+          case key_expr do
+            %Expr.String{value: name} ->
+              {[[Instruction.set_field(dest, name, val_reg)], value_instructions], ctx}
 
-          _ ->
-            {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
+            _ ->
+              {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
 
-            {[[Instruction.set_table(dest, key_reg, val_reg)], key_instructions, value_instructions | chunks], ctx}
-        end
+              {[[Instruction.set_table(dest, key_reg, val_reg)], key_instructions, value_instructions], ctx}
+          end
+
+        # The field is stored, so the next one reuses its temporaries.
+        ctx = record_peak(ctx)
+        {chunk ++ chunks, %{ctx | next_reg: first_temp}}
       end)
 
     {[new_table_instruction, list_instructions, Enum.reverse(record_chunks)], dest, ctx}
@@ -1718,13 +1658,80 @@ defmodule Lua.Compiler.Codegen do
 
   # Evaluates each list field of a table constructor into the register
   # `set_list` will read it from.
+  # The positional fields of a constructor, stored `Limits.constructor_batch/0`
+  # at a time, as PUC-Lua does. Holding every value in its own register until one
+  # final `set_list` made the register tuple as long as the constructor, and
+  # each register write copies that tuple.
+  defp gen_constructor_list([], _dest, ctx), do: {[], ctx}
+
+  defp gen_constructor_list(fields, dest, ctx) do
+    {fixed, tail} =
+      case Enum.split(fields, -1) do
+        {init, [%struct{} = last]} when struct in [Expr.Vararg, Expr.Call, Expr.MethodCall] -> {init, last}
+        _ -> {fields, nil}
+      end
+
+    batches = Enum.chunk_every(fixed, Limits.constructor_batch())
+
+    # A trailing `...` or call is stored together with the last batch.
+    {batches, last_batch} =
+      case {tail, Enum.split(batches, -1)} do
+        {nil, _} -> {batches, []}
+        {_, {full, [last]}} -> {full, last}
+        {_, {[], []}} -> {[], []}
+      end
+
+    start_reg = ctx.next_reg
+
+    {chunks, {offset, ctx}} =
+      Enum.map_reduce(batches, {0, ctx}, fn batch, {offset, ctx} ->
+        count = length(batch)
+        ctx = %{ctx | next_reg: start_reg + count}
+        {value_instructions, ctx} = gen_list_fields(batch, start_reg, ctx)
+        set_list = Instruction.set_list(dest, start_reg, count, offset)
+        {[value_instructions, set_list], {offset + count, ctx}}
+      end)
+
+    {tail_chunk, ctx} = gen_constructor_tail(tail, last_batch, dest, start_reg, offset, ctx)
+
+    {[chunks, tail_chunk], %{record_peak(ctx) | next_reg: start_reg}}
+  end
+
+  defp gen_constructor_tail(nil, _batch, _dest, _start_reg, _offset, ctx), do: {[], ctx}
+
+  defp gen_constructor_tail(tail, batch, dest, start_reg, offset, ctx) do
+    count = length(batch)
+    tail_reg = start_reg + count
+    ctx = %{ctx | next_reg: tail_reg}
+    {value_instructions, ctx} = gen_list_fields(batch, start_reg, ctx)
+    ctx = %{ctx | next_reg: tail_reg}
+
+    {tail_instructions, ctx} =
+      case tail do
+        %Expr.Vararg{} ->
+          {[Instruction.vararg(tail_reg, 0)], ctx}
+
+        call ->
+          {call_instructions, _call_reg, ctx} = gen_expr(call, ctx)
+          {patch_call_result_count(call_instructions, -2), ctx}
+      end
+
+    # `{:multi, count}`: the fixed values plus `state.multi_return_count` more.
+    set_list = Instruction.set_list(dest, start_reg, {:multi, count}, offset)
+    {[value_instructions, tail_instructions, set_list], ctx}
+  end
+
   defp gen_list_fields(fields, start_reg, ctx) do
+    first_temp = start_reg + length(fields)
+
     {chunks, ctx} =
       fields
       |> Enum.with_index()
       |> Enum.reduce({[], ctx}, fn {val_expr, i}, {chunks, ctx} ->
         target_reg = start_reg + i
+        ctx = %{ctx | next_reg: first_temp}
         {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
+        ctx = record_peak(ctx)
 
         move =
           if val_reg == target_reg do
