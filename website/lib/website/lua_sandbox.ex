@@ -94,12 +94,10 @@ defmodule Website.LuaSandbox do
   With `bytecode: false` the result carries no listing.
   """
   @typedoc """
-  `:default` is a `Lua.new/0` state. Each of the others opens one thing that
-  state closes, and nothing that reaches this server: `:files` adds an empty
-  file system held in memory, `:load` and `:debug` allow those functions, and
-  `:require` allows `require` with no directory to read from.
+  `:default` is a `Lua.new/0` state. `:files` adds to it an empty file system
+  held in memory, and opens nothing that reaches this server.
   """
-  @type profile :: :default | :files | :load | :debug | :require
+  @type profile :: :default | :files
 
   @type result :: %{
           status: :ok | :error | :timeout,
@@ -127,10 +125,6 @@ defmodule Website.LuaSandbox do
 
   defp sandbox_options(:files),
     do: [sandbox: Lua.Sandbox.files(Lua.Sandbox.default(), %{}, @file_limits)]
-
-  defp sandbox_options(:load), do: [sandbox: Lua.Sandbox.allow("load")]
-  defp sandbox_options(:debug), do: [sandbox: Lua.Sandbox.allow(:debug)]
-  defp sandbox_options(:require), do: [sandbox: Lua.Sandbox.allow("require")]
 
   # ~64 MB per-run memory ceiling, in heap words (8 bytes/word on 64-bit).
   # include_shared_binaries makes off-heap binaries count — without it a

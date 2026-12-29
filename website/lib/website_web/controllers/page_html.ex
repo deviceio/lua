@@ -49,9 +49,6 @@ defmodule DemoWeb.PageHTML do
 
   @doc "What an example's state has that `Lua.new/0` does not."
   def run_note(:files), do: "Runs here with an empty file system held in memory."
-  def run_note(:load), do: "Runs here with load allowed, which Lua.new() blocks."
-  def run_note(:debug), do: "Runs here with the debug library allowed, which Lua.new() blocks."
-  def run_note(:require), do: "Runs here with require allowed, with no directory to read from."
 
   attr :value, :float, default: nil
 

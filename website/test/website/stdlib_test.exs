@@ -60,11 +60,21 @@ defmodule Website.StdlibTest do
     assert entry("coroutine.create").playground == nil
   end
 
-  test "gives Run to every example but what would read the server's environment" do
-    without = for %{example: example, run: nil} = entry <- entries(), example, do: entry.name
+  test "gives Run to every example but what the default sandbox blocks" do
+    without = for %{example: example, run: nil} = entry <- entries(), example, do: entry
 
-    assert Enum.all?(without, &(&1 == "os.getenv"))
+    for entry <- without do
+      assert :sandboxed in entry.marks or entry.name in ["dofile", "loadfile"], entry.name
+    end
+
+    names = Enum.map(without, & &1.name)
+
+    for name <- ~w(load require os.getenv package.path debug.sethook) do
+      assert name in names
+    end
+
     assert entry("string.rep").run == :default
+    assert entry("io.open").run == :files
     assert Enum.all?(entries(), &(&1.example || !&1.run))
   end
 

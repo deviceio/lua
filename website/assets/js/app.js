@@ -802,11 +802,19 @@ function showResult(result, parts) {
       line.textContent = text
       line.className =
         "rounded-field bg-base-300/40 p-3 mt-1 font-mono text-xs leading-5 whitespace-pre-wrap break-words max-h-64 overflow-auto " +
-        (kind === "error" ? "text-error" : kind === "note" ? "text-base-content/60" : "")
+        (kind === "error" ? "text-error" : kind === "pass" ? "text-success" : kind === "note" ? "text-base-content/60" : "")
       return line
     })
   )
   result.hidden = false
+}
+
+// A `-->` comment in an example is a line it prints. Spacing is not compared.
+function printsWhatItSays(source, output) {
+  const words = (line) => line.split(/\s+/).filter(Boolean).join(" ")
+  const said = [...source.matchAll(/-->(.*)$/gm)].map((match) => words(match[1]))
+  const printed = output.split("\n").filter(Boolean).map(words)
+  return said.length > 0 && said.join("\n") === printed.join("\n")
 }
 
 async function runExample(box) {
@@ -816,6 +824,7 @@ async function runExample(box) {
   buttons.forEach((button) => (button.disabled = true))
   document.querySelectorAll("[data-example-result]").forEach(clearResult)
   const result = box.querySelector("[data-example-result]")
+  const source = exampleSource(box)
   showResult(result, [["Running...", "note"]])
   try {
     const response = await fetch("/reference/stdlib/run", {
@@ -827,7 +836,7 @@ async function runExample(box) {
       },
       // The server takes 20,000 bytes. One character past that is enough for
       // it to say a script is too long, whatever its length.
-      body: JSON.stringify({name: box.dataset.example, source: exampleSource(box).slice(0, 20001)}),
+      body: JSON.stringify({name: box.dataset.example, source: source.slice(0, 20001)}),
     })
     if (!response.ok) throw new Error(response.status)
     const ran = await response.json()
@@ -835,6 +844,9 @@ async function runExample(box) {
     if (ran.output) parts.push([ran.output, "output"])
     if (ran.returns.length) parts.push(["Returned: " + ran.returns.join(", "), "returns"])
     if (ran.error) parts.push([ran.error, "error"])
+    if (ran.status === "ok" && printsWhatItSays(source, ran.output)) {
+      parts.push(["Output matches the --> comments.", "pass"])
+    }
     showResult(result, parts.length ? parts : [["No output.", "note"]])
   } catch (_error) {
     showResult(result, [["The script could not be sent. Reload the page and try again.", "error"]])

@@ -77,15 +77,14 @@ defmodule Website.Stdlib do
   end
 
   # Which of `Website.LuaSandbox`'s states an entry's example runs in, or nil
-  # where running it, or an edit of it, would read something of this server.
-  defp profile(%{name: "os.getenv"}), do: nil
+  # where it needs something the default sandbox blocks: a visitor may edit what
+  # runs, so the only thing the site opens for one is a file system in memory.
   defp profile(%{compatibility: %{filesystem: _}}), do: :files
   # Writes to the file system without being marked as needing one.
   defp profile(%{name: "os.tmpname"}), do: :files
-  defp profile(%{name: name}) when name in ["load", "dofile", "loadfile"], do: :load
-  defp profile(%{name: "debug." <> _}), do: :debug
-  defp profile(%{name: name}) when name in ["require", "package"], do: :require
-  defp profile(%{name: "package." <> _}), do: :require
+  defp profile(%{status: :sandboxed}), do: nil
+  # Not there to block, but their examples call `load`.
+  defp profile(%{name: name}) when name in ["dofile", "loadfile"], do: nil
   defp profile(_doc), do: :default
 
   # The library's own sentences about an entry, which its description leaves

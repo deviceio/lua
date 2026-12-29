@@ -72,7 +72,7 @@ defmodule DemoWeb.RunExampleTest do
           {"string.rep", "return os.getenv('HOME')"},
           {"string.rep", "return load('return 1')"},
           {"io.write", "return os.getenv('HOME')"},
-          {"load", "return os.getenv('HOME')"},
+          {"debug.traceback", "return load('return 1')"},
           {"debug.traceback", "return os.getenv('HOME')"}
         ] do
       assert %{"status" => "error", "error" => error} =
@@ -101,13 +101,10 @@ defmodule DemoWeb.RunExampleTest do
     assert refused =~ "nil"
   end
 
-  test "gives require no directory to read a module from", %{conn: conn} do
-    for source <- ["require('mix')", "package.path = './?.exs' require('mix')"] do
-      assert %{"status" => "error", "error" => error} =
-               conn |> run("require", source) |> json_response(200)
-
-      assert error =~ "module 'mix' not found", error
-      refute error =~ "no file", error
+  test "shows an example the default sandbox blocks, with no Run", %{conn: conn} do
+    for name <- ["load", "require", "debug.sethook"] do
+      assert example(conn, name) != ""
+      assert conn |> run(name, "print(1)") |> response(400)
     end
   end
 
