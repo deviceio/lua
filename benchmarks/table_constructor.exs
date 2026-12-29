@@ -30,18 +30,17 @@ sources = %{
 inputs =
   Map.new(sources, fn {name, source} ->
     {chunk, _lua} = Lua.load_chunk!(Lua.new(), source)
-    {:ok, luerl_chunk, luerl_loaded} = :luerl.load(source, luerl_state)
-    {name, {chunk, luerl_chunk, luerl_loaded}}
+    {name, {chunk, source}}
   end)
 
 plain = %{
-  "plain" => fn {chunk, _, _} -> Lua.eval!(Lua.new(), chunk) end,
-  "luerl" => fn {_, chunk, state} -> {:ok, _, _} = :luerl.do(chunk, state) end
+  "plain" => fn {chunk, _} -> Lua.eval!(Lua.new(), chunk) end,
+  "luerl" => fn {_, source} -> {:ok, _, _} = :luerl.do(source, luerl_state) end
 }
 
 jobs =
   if function_exported?(Lua, :set_deadline, 2) do
-    Map.put(plain, "limits", fn {chunk, _, _} ->
+    Map.put(plain, "limits", fn {chunk, _} ->
       [max_instructions: 100_000_000] |> Lua.new() |> Lua.set_deadline(60_000) |> Lua.eval!(chunk)
     end)
   else
