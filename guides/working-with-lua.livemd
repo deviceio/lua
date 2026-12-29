@@ -36,6 +36,24 @@ return 2 + 2
 {[4], #Lua<>}
 ```
 
+### Errors
+
+`Lua.eval!/1` raises when a script fails. `Lua.eval/3` returns the error
+instead, with the state the script left behind. A table raised with `error` is a
+reference into that state, so decode it with that state:
+
+```elixir
+{:error, exception, lua} = Lua.eval(Lua.new(), ~LUA[error({code = "forbidden"})])
+
+Lua.decode!(lua, exception.value)
+```
+
+<!-- livebook:{"output":true} -->
+
+```
+[{"code", "forbidden"}]
+```
+
 ## Getting and Setting values
 
 ```elixir
