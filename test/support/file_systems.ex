@@ -7,6 +7,7 @@ defmodule Lua.TestFiles do
   #   * `:refusing` says it can write, and takes empty files only
   #   * `:read_only` cannot be written at all
   #   * `:ignores_range` hands back the whole file whatever range is asked for
+  #   * `:strict_range` refuses a range that starts at or past the end of a file
   #   * `:endless` lists a directory without end
   #   * `:strict` writes a file only into a directory that was made
   #   * `:empty_chunks` streams nothing, forever
@@ -82,6 +83,15 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
   def readdir(fs, path), do: failing(fs, :readdir, do: wrap(fs, Mountable.readdir(fs.files, path)))
 
   def stream_read(%{kind: :ignores_range} = fs, path, _opts), do: wrap(fs, Mountable.stream_read(fs.files, path, []))
+
+  def stream_read(%{kind: :strict_range} = fs, path, opts) do
+    {:ok, %{size: size}, _files} = Mountable.stat(fs.files, path)
+
+    case opts[:byte_range] do
+      {start, _length} when start >= size -> {:error, VFS.Error.new(:einval, path: path)}
+      _within -> wrap(fs, Mountable.stream_read(fs.files, path, opts))
+    end
+  end
 
   def stream_read(%{kind: :short_read} = fs, path, opts) do
     with {:ok, stream, files} <- Mountable.stream_read(fs.files, path, opts) do

@@ -28,7 +28,7 @@ defmodule Lua.RuntimeException do
     * `:line`        — line number where the error was raised
     * `:source`      — source name (filename or the default `<eval>`)
     * `:call_stack`  — list of Lua frames at failure
-    * `:cause`       — the `Lua.Files.BackendError` behind a file that could not
+    * `:cause`       — the `Lua.FileError` behind a file that could not
       be saved, or `nil`
 
   An exception that leaves the outermost call holds no VM state. Inside a host

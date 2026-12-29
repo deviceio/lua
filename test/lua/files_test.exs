@@ -2,8 +2,8 @@ defmodule Lua.FilesTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Lua.FileError
   alias Lua.Files.Backend
-  alias Lua.Files.BackendError
   alias Lua.Sandbox
   alias Lua.TestFiles
 
@@ -635,6 +635,25 @@ defmodule Lua.FilesTest do
     end
   end
 
+  describe "a file system that refuses a range past the end of a file" do
+    for mode <- ["a", "a+", "r+"] do
+      test "an empty file is written to in mode #{mode}" do
+        lua = new(%TestFiles{kind: :strict_range, files: VFS.Memory.new(%{"/empty" => ""})})
+
+        {[true], lua} =
+          run(lua, "local f = assert(io.open('/empty', '#{unquote(mode)}')) f:write('x') return f:close()")
+
+        assert Lua.files(lua).files |> VFS.read_file("/empty") |> elem(1) == "x"
+      end
+    end
+
+    test "an empty file is read" do
+      lua = new(%TestFiles{kind: :strict_range, files: VFS.Memory.new(%{"/empty" => ""})})
+
+      assert {["", nil], _lua} = run(lua, ~S[return io.open("empty"):read("a"), io.open("empty"):read("l")])
+    end
+  end
+
   describe "the state is a value" do
     test "two copies of a state go their own ways" do
       {_, lua} = run(new(), ~S[f = io.open("f", "w") f:write("a")])
@@ -724,7 +743,7 @@ defmodule Lua.FilesTest do
     end
 
     defp assert_cause(cause, kind) do
-      assert %BackendError{operation: :write, path: "/x"} = cause
+      assert %FileError{operation: :write, path: "/x"} = cause
       assert Exception.message(cause) =~ TestFiles.secret()
 
       assert cause.kind ==
@@ -829,7 +848,7 @@ defmodule Lua.FilesTest do
         assert {:ok, results, lua} = Lua.eval(lua, script)
         assert_hidden(inspect(results))
         assert Enum.any?(results, &(&1 == 5 or (is_binary(&1) and &1 =~ "Input/output error")))
-        assert %BackendError{} = Lua.file_error(lua)
+        assert %FileError{} = Lua.file_error(lua)
       end
     end
 
@@ -899,7 +918,7 @@ defmodule Lua.FilesTest do
     test "is forgotten when the next evaluation starts" do
       lua = failing(:raising, [:stream_read], %{"/x" => "data"})
       {_, lua} = run(lua, ~S[function read() return io.open("x"):read("a") end read()])
-      assert %BackendError{} = Lua.file_error(lua)
+      assert %FileError{} = Lua.file_error(lua)
 
       assert {:ok, [], after_eval} = Lua.eval(lua, "")
       assert Lua.file_error(after_eval) == nil
@@ -918,7 +937,7 @@ defmodule Lua.FilesTest do
 
       # The same call fails again, and is told again.
       assert {:ok, _results, again} = Lua.call_function(after_eval, :read, [])
-      assert %BackendError{} = Lua.file_error(again)
+      assert %FileError{} = Lua.file_error(again)
     end
 
     test "is not given as the cause of a later write that failed on its own" do
@@ -928,7 +947,7 @@ defmodule Lua.FilesTest do
       assert {:error, error, lua} = Lua.eval(lua, script)
       assert Exception.message(error) =~ "could not save /x"
       assert error.cause == nil
-      assert %BackendError{path: "/bad"} = Lua.file_error(lua)
+      assert %FileError{path: "/bad"} = Lua.file_error(lua)
     end
 
     test "is kept when a host function runs something inside the script" do
@@ -941,7 +960,7 @@ defmodule Lua.FilesTest do
         end)
 
       {_, lua} = run(lua, ~S[io.open("x"):read("a") nested()])
-      assert %BackendError{} = Lua.file_error(lua)
+      assert %FileError{} = Lua.file_error(lua)
     end
   end
 

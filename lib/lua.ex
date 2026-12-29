@@ -2577,13 +2577,13 @@ defmodule Lua do
   A file system of your own that raises, throws, exits or returns something
   that is not an answer gives the script an input or output error, which it may
   handle and carry on. The original is kept here, as a
-  `Lua.Files.BackendError`, for the host to log or raise. It is forgotten when
+  `Lua.FileError`, for the host to log or raise. It is forgotten when
   the next `eval/3`, `eval!/3`, `call_function/3` or `call_function!/3` starts,
   so look at it on the state that call returned. One made by a host function
   while a script runs forgets nothing. Raises `ArgumentError` when the state
   has no file system.
   """
-  @spec file_error(t()) :: Lua.Files.BackendError.t() | nil
+  @spec file_error(t()) :: Lua.FileError.t() | nil
   def file_error(%__MODULE__{state: state}) do
     has_files!(state)
 

@@ -2,7 +2,7 @@ defmodule Lua.MixProject do
   use Mix.Project
 
   alias Lua.API.Help
-  alias Lua.Files.BackendError
+  alias Lua.FileError
   alias Lua.Parser.Error
   alias Mix.Tasks.Lua.Eval
 
@@ -20,7 +20,7 @@ defmodule Lua.MixProject do
     Lua.Decoder,
     Lua.Encoder,
     Lua.Sandbox,
-    BackendError,
+    FileError,
     Lua.Table,
     Lua.Chunk,
     Lua.RuntimeException,
@@ -92,7 +92,7 @@ defmodule Lua.MixProject do
             Lua.Encoder,
             Lua.Decoder,
             Lua.Sandbox,
-            BackendError,
+            FileError,
             Lua.Table,
             Lua.Chunk
           ],
