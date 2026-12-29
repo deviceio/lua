@@ -157,7 +157,7 @@ defmodule Lua.FileNamesTest do
       assert results(%{}, "return type(lfs)") == ["table"]
       assert {[nil], _} = Lua.eval!(Lua.new(), "return lfs")
       assert {[nil], _} = Lua.eval!(Lua.new(sandbox: Sandbox.trusted()), "return lfs")
-      assert_raise ArgumentError, ~r/no file system|does not implement/, fn -> Sandbox.allow(:lfs) end
+      assert_raise ArgumentError, ~r/Lua.Sandbox.files/, fn -> Sandbox.allow(:lfs) end
     end
 
     test "require gives it when require is allowed" do
@@ -193,6 +193,54 @@ defmodule Lua.FileNamesTest do
 
       assert results(files, ~S|local t = {} for n in lfs.dir("a") do t[#t+1] = n end return table.concat(t, " ")|) ==
                [". .. x y"]
+    end
+
+    test "dir hands out a directory object that can be closed" do
+      script = ~S"""
+      local next, listing = lfs.dir("/")
+      local first = listing:next()
+      listing:close()
+      listing:close()
+      return first, next()
+      """
+
+      for lua_opts <- [[], [gc: :auto]] do
+        assert {[".", nil], _} = %{"/a" => ""} |> new([], lua_opts) |> run(script)
+      end
+    end
+
+    test "a directory stays when its last file goes" do
+      script = ~S"""
+      assert(os.rename("inbox/a", "done/a"))
+      local t = {} for name in lfs.dir("inbox") do t[#t + 1] = name end
+      assert(os.remove("done/a"))
+      assert(lfs.attributes("done", "mode") == "directory")
+      assert(lfs.rmdir("done"))
+      assert(lfs.rmdir("inbox"))
+      return table.concat(t, " "), lfs.attributes("/inbox")
+      """
+
+      assert [". ..", nil, _message, 2] = results(%{"/inbox/a" => "1"}, script)
+    end
+
+    test "a path below a file is not a directory" do
+      for call <- [~S|os.remove("a/z")|, ~S|os.rename("a/z", "b")|, ~S|lfs.rmdir("a/z")|] do
+        assert [nil, message, 20] = results(%{"/a" => ""}, "return " <> call)
+        assert message =~ "Not a directory"
+      end
+    end
+
+    test "rename keeps the source when not all of it can be read" do
+      for kind <- [:short_read, :zero_size, :nil_size] do
+        lua = new(%TestFiles{kind: kind, files: Files.memory(%{"/a" => "important data"})})
+
+        assert {[nil, message, 5], lua} = Lua.eval!(lua, ~S|return os.rename("a", "b")|)
+        assert message =~ "Input/output error"
+
+        fs = Lua.files(lua).files
+        assert {:ok, "important data", _} = VFS.read_file(fs, "/a")
+        assert {:error, _} = VFS.read_file(fs, "/b")
+      end
     end
 
     test "dir raises for what it cannot list" do

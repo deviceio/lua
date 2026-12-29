@@ -320,7 +320,7 @@ defmodule Lua.Sandbox do
 
   | Function | |
   | --- | --- |
-  | `lfs.dir(path)` | the names in a directory, `.` and `..` among them, from the top with no path |
+  | `lfs.dir(path)` | the names in a directory, `.` and `..` among them, from the top with no path. Returns the iterator and a directory object with `next` and `close` |
   | `lfs.attributes(path)` | a table with `mode` (`"file"` or `"directory"`), `size` and `modification` |
   | `lfs.mkdir(path)` | makes a directory in one that is there |
   | `lfs.rmdir(path)` | removes a directory with nothing in it |
@@ -331,13 +331,25 @@ defmodule Lua.Sandbox do
   above it. The directories a script makes are limited to `:max_files`, apart
   from its files. `os.rename` moves files, over one
   that is there, and not directories; it copies the file and removes the old
-  one, so it takes time in proportion to the size.
+  one, so it takes time in proportion to the size. A directory stays when the
+  last file in it is removed or moved away.
+
+  Two forks of a state give the same names from `os.tmpname`, which matters when
+  both write to one file system outside the state. A deadline is looked at before
+  and after a call to the file system, not during it, so one slow listing can run
+  past it.
 
   Call `block/2` or `remove/2` afterwards to take a function away. Five
   functions open a file by its path:
   `io.open`, `io.lines`, `io.input`, `io.output` and `io.tmpfile`. To stop
   scripts from opening files, block all of them, as blocking `io.open` alone
   leaves the others.
+
+  The same goes for changing files: with `os.remove` blocked, `os.rename` and
+  `io.open(path, "w")` can still empty or replace one. To stop scripts changing
+  files, block all of `os.remove`, `os.rename`, `os.tmpname`, `lfs.mkdir`,
+  `lfs.rmdir`, `io.open`, `io.output` and `io.tmpfile`, which leaves reading
+  through `io.lines` and `io.input`. A read-only file system needs no blocking.
 
   A script should close the files it opens. One it no longer refers to stays
   open until the Lua state is garbage collected (see `Lua.gc/2`), so a loop of
@@ -564,12 +576,20 @@ defmodule Lua.Sandbox do
   defp implemented!(name, functions, unimplemented) do
     case functions -- unimplemented do
       [] ->
-        raise ArgumentError,
-              "cannot allow #{inspect(name)}: this library does not implement it, so there is nothing to allow. " <>
-                "Lua.set!/3 can give scripts a function of your own under that name"
+        raise ArgumentError, "cannot allow #{inspect(name)}: " <> why_unimplemented(functions)
 
       functions ->
         functions
+    end
+  end
+
+  defp why_unimplemented(functions) do
+    if Enum.any?(functions, &(&1 in @file_functions)) do
+      "it works on the files of a script, and there are none. Give the sandbox a file system " <>
+        "first, with Lua.Sandbox.files/3"
+    else
+      "this library does not implement it, so there is nothing to allow. " <>
+        "Lua.set!/3 can give scripts a function of your own under that name"
     end
   end
 

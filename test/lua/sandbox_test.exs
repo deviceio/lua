@@ -438,8 +438,9 @@ defmodule Lua.SandboxTest do
           {"debug", ~s|no function named "debug" in the Lua standard library. Did you mean :debug?|},
           {:strings, ~s|no set named :strings in the Lua standard library. Did you mean :string?|},
           {[[:package], [:require]], ~s|no set named :package in the Lua standard library. Did you mean "require"?|},
-          {"io.open", ~r/cannot allow "io.open": this library does not implement it/},
-          {:io, ~r/cannot allow :io: this library does not implement it/},
+          {"io.open", ~r/cannot allow "io.open": it works on the files of a script.*Lua.Sandbox.files/},
+          {:io, ~r/cannot allow :io: it works on the files of a script.*Lua.Sandbox.files/},
+          {"io.popen", ~r/cannot allow "io.popen": this library does not implement it/},
           {42, ~r/expected a function such as/}
         ] do
       test "allow(#{inspect(names)})" do

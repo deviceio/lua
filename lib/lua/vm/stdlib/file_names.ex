@@ -68,7 +68,12 @@ defmodule Lua.VM.Stdlib.FileNames do
         {id, state} = State.alloc_cell(state, [".", ".." | names])
         cell = {:upvalue_cell, id}
 
-        {[{:native_func, fn _args, state -> next_name(cell, Files.charge_use(state)) end}], state}
+        next = {:native_func, fn _args, state -> next_name(cell, Files.charge_use(state)) end}
+        close = {:native_func, fn _args, state -> close_listing(cell, Files.charge_use(state)) end}
+        # The directory object of LuaFileSystem, which a loop is handed too.
+        {listing, state} = State.alloc_table(state, %{"next" => next, "close" => close})
+
+        {[next, listing], state}
 
       {:error, kind, state} ->
         cannot_open!(path, kind, state)
@@ -89,6 +94,13 @@ defmodule Lua.VM.Stdlib.FileNames do
       %{^id => []} -> {[nil], finish(state, id)}
       _missing when state.gc.auto? -> State.dangling_cell!(state)
       _finished -> {[nil], state}
+    end
+  end
+
+  defp close_listing({:upvalue_cell, id}, %State{upvalue_cells: cells} = state) do
+    case cells do
+      %{^id => _names} -> {[], %{state | upvalue_cells: Map.put(cells, id, [])}}
+      _finished -> {[], state}
     end
   end
 

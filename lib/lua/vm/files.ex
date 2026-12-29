@@ -562,6 +562,7 @@ defmodule Lua.VM.Files do
         case stat(state, path) do
           {:ok, %{type: :directory}, state} -> remove_empty(state, path)
           {:ok, %{type: type, size: size}, state} -> unlink(state, path, if(type == :regular, do: size, else: 0))
+          {:error, :enoent, state} -> why_missing(state, path)
           error -> error
         end
       end)
@@ -575,6 +576,7 @@ defmodule Lua.VM.Files do
         case stat(state, path) do
           {:ok, %{type: :directory}, state} -> remove_empty(state, path)
           {:ok, _file, state} -> {:error, :enotdir, state}
+          {:error, :enoent, state} -> why_missing(state, path)
           error -> error
         end
       end)
@@ -609,7 +611,29 @@ defmodule Lua.VM.Files do
   defp unlink(state, path, size) do
     with {:ok, state} <- within(state, changeable(state, path, "w")),
          {:ok, state} <- call(state, 0, {:write, path}, &Backend.rm(&1, path)) do
-      {:ok, state |> release(size) |> detach(path)}
+      {:ok, state |> release(size) |> detach(path) |> keep_directory(Backend.dirname(path))}
+    end
+  end
+
+  # In C a directory stays when the last thing in it goes. A file system may know
+  # one only by its files, as `VFS.Memory` does, so it is made if it went too.
+  defp keep_directory(state, "/"), do: state
+
+  defp keep_directory(state, path) do
+    with {:error, :enoent, state} <- stat(state, path),
+         {:ok, state} <- call(state, 0, {:write, path}, &Backend.mkdir(&1, path)) do
+      state
+    else
+      {:ok, _there, state} -> state
+      {:error, _kind, state} -> state
+    end
+  end
+
+  # In C a path below a file is not a directory, rather than not there.
+  defp why_missing(state, path) do
+    case missing(state, Backend.dirname(path), []) do
+      {:error, :enotdir, state} -> {:error, :enotdir, state}
+      {_outcome, _detail, state} -> {:error, :enoent, state}
     end
   end
 
@@ -621,7 +645,8 @@ defmodule Lua.VM.Files do
          {:ok, state} <- within(state, changeable(state, path, "w")),
          {:ok, {[], 0}, state} <- call(state, 0, {:write, path}, &Backend.readdir(&1, path, 0)),
          {:ok, state} <- call(state, 0, {:write, path}, &Backend.rmdir(&1, path)) do
-      {:ok, update(state, &%{&1 | directories: MapSet.delete(&1.directories, path)})}
+      state = update(state, &%{&1 | directories: MapSet.delete(&1.directories, path)})
+      {:ok, keep_directory(state, Backend.dirname(path))}
     else
       {:error, :e2big, state} -> {:error, :enotempty, state}
       error -> error
@@ -638,7 +663,7 @@ defmodule Lua.VM.Files do
       state = state |> flush_path(from, nil) |> flush_path(to, nil)
 
       case size_of(state, from) do
-        {:ok, nil, state} -> {:error, :enoent, state}
+        {:ok, nil, state} -> why_missing(state, from)
         {:ok, _size, state} when from == to -> {:ok, state}
         {:ok, size, state} -> in_one_step(state, to, size, &move_file(&1, from, to, size))
         {:error, :eisdir, state} -> {:error, :enotsup, state}
@@ -654,14 +679,14 @@ defmodule Lua.VM.Files do
          {:ok, state} <- within(state, changeable(state, to, "w")),
          {:ok, state} <- within(state, fits(state, size)),
          {:ok, old, state} <- size_of(state, to),
-         {:ok, content, state} <- read_range(state, from, 0, size),
+         {:ok, content, state} <- read_whole(state, from, size),
          # The copy takes no room, as the file it is made from goes next.
          {:ok, state} <- write_making_parents(state, to, own(content)) do
       state = if old, do: state |> release(old) |> detach(to), else: state
 
       case call(state, 0, {:write, from}, &Backend.rm(&1, from)) do
         {:ok, state} ->
-          {:ok, retarget(state, from, to)}
+          {:ok, state |> retarget(from, to) |> keep_directory(Backend.dirname(from))}
 
         # Both are there now, and the new one counts. From here on a rename needs
         # room for a second copy, so this cannot go past the limits again.
@@ -720,7 +745,7 @@ defmodule Lua.VM.Files do
   # Charges for a step on a name: a few calls, each of which may look through
   # everything, one for each directory on the way, and the bytes it moves.
   defp in_one_step(state, path, bytes, fun) do
-    calls = 4 + length(Backend.split(path))
+    calls = 6 + length(Backend.split(path))
     units = calls * (@call_units + scan_units(state, {:write, path})) + 2 * bytes + walk_units(state)
 
     state = state |> Limits.charge!(units) |> State.check_deadline!()
