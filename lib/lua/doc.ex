@@ -21,12 +21,15 @@ defmodule Lua.Doc do
     * `:status` - what the state does with the name: `:available`, `:sandboxed`
       when the sandbox has closed it, `:removed` when the host or a script took
       it away, or `:unavailable` when the library does not have it or it needs a
-      filesystem and the state has none
-    * `:source` - `:host` for a function the host or a script provides,
-      `:stdlib` for the standard library's
+      file system and the state has none
+    * `:source` - whose it is. `:host` is an Elixir function the host provides,
+      `:stdlib` the standard library's, and `:script` a Lua function, or another
+      of the library's functions, put under a standard library name. A plain
+      value put under such a name says nothing of who put it, and stays
+      `:stdlib`, with a `:doc` which says it was changed
     * `:compatibility` - for the standard library only, with the keys that apply:
       `:differs`, how it differs from PUC Lua 5.3; `:partial`, what part of it is
-      missing; `:limits`; `:filesystem`, `true` when it needs one; and
+      missing; `:limits`; `:filesystem`, `true` when it needs a file system; and
       `:default_sandbox`, `:blocked` when `Lua.new/1` closes it unless told
       otherwise
   """
@@ -60,7 +63,7 @@ defmodule Lua.Doc do
           summary: String.t() | nil,
           examples: [String.t()],
           status: status(),
-          source: :stdlib | :host,
+          source: :stdlib | :host | :script,
           compatibility: compatibility()
         }
 
@@ -227,22 +230,43 @@ defmodule Lua.Doc do
   # The names which hold a function its API module keeps out of the docs. One
   # put over a standard library function is not listed under that name either.
   defp hidden(%{cold: %{apis: apis}} = state) do
-    MapSet.new(Enum.flat_map(apis, &hidden(state, &1)))
+    MapSet.new(
+      for {{module, scope}, records} <- apis,
+          {function, _} <- hidden_functions(module),
+          holds?(state, scope, records, function) do
+        Enum.join(scope ++ [function], ".")
+      end
+    )
   end
 
-  defp hidden(state, {{module, scope}, records}) do
-    entries = module_entries(module)
+  # The same for one name, without walking any module's functions.
+  defp hidden?(%{cold: %{apis: apis}} = state, name) do
+    Enum.any?(apis, fn {{module, scope}, records} ->
+      prefix = Enum.map_join(scope, &(&1 <> "."))
+      size = byte_size(prefix)
 
-    # A module of an earlier version keeps no docs, and hides nothing.
-    functions = if function_exported?(module, :__lua_api_docs__, 0), do: functions(module), else: []
+      case name do
+        <<^prefix::binary-size(^size), function::binary>> ->
+          is_map_key(hidden_functions(module), function) and holds?(state, scope, records, function)
 
-    for function <- functions,
-        not Map.has_key?(entries, function),
-        %{^function => record} <- [records],
-        path = scope ++ [function],
-        status(state, path, record) != nil do
-      Enum.join(path, ".")
+        _ ->
+          false
+      end
+    end)
+  end
+
+  defp holds?(state, scope, records, function) do
+    case records do
+      %{^function => record} -> status(state, scope ++ [function], record) != nil
+      _ -> false
     end
+  end
+
+  # A module of an earlier version keeps no docs, and hides nothing.
+  defp hidden_functions(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :__lua_api_hidden__, 0),
+      do: module.__lua_api_hidden__(),
+      else: %{}
   end
 
   @doc false
@@ -266,7 +290,7 @@ defmodule Lua.Doc do
   defp lookup_builtin(state, name) do
     case Docs.entries() do
       %{^name => entry} ->
-        if not MapSet.member?(hidden(state), name), do: builtin(state, Lua.base_state(), name, entry)
+        if not hidden?(state, name), do: builtin(state, Lua.base_state(), name, entry)
 
       _ ->
         nil
@@ -275,13 +299,13 @@ defmodule Lua.Doc do
 
   # A method of files has no global name to look at.
   defp builtin(state, _base, "file:" <> method = name, entry) do
-    if state.cold.files do
-      case file_method(state, method) do
-        nil -> {name, entry, :removed}
-        value -> file_method(name, entry, value)
-      end
-    else
-      {name, entry, :unavailable}
+    cond do
+      # The methods are the `io` library's: a script without it has no file.
+      stubbed?(state, ["io"]) -> {name, entry, :sandboxed}
+      state.cold.files == nil -> {name, entry, :unavailable}
+      value_at(state, ["io"]) == nil -> {name, entry, :removed}
+      value = file_method(state, method) -> file_method(name, entry, value)
+      true -> {name, entry, :removed}
     end
   end
 
@@ -344,21 +368,37 @@ defmodule Lua.Doc do
     end)
   end
 
-  @replaced "Not the standard library's: the host or a script put its own value under this name."
+  # What a name of the standard library is when it holds something else. Only a
+  # function tells who put it there: a plain value leaves the entry the
+  # library's, and says that it was changed.
+  defp replacement({:native_func, fun}) do
+    case Atom.to_string(Function.info(fun)[:module]) do
+      "Elixir.Lua.VM." <> _ -> {:script, "Another function of the library was put under this name."}
+      _ -> {:host, "Not the standard library's: the host put its own function under this name."}
+    end
+  end
+
+  defp replacement({kind, _, _}) when kind in [:lua_closure, :compiled_closure],
+    do: {:script, "Not the standard library's: Lua code put its own function under this name."}
+
+  defp replacement(_value),
+    do: {:stdlib, "Not the standard library's value: the host or a script put its own under this name."}
 
   defp replaced(name, entry, value) do
     function? =
       match?({:native_func, _}, value) or match?({kind, _, _} when kind in [:lua_closure, :compiled_closure], value)
 
+    {source, doc} = replacement(value)
+
     %{
       entry
       | arities: if(function?, do: [%{arguments: "...", params: []}], else: []),
         variadic?: function?,
-        doc: @replaced,
-        summary: @replaced,
-        search: String.downcase(name <> "\n" <> @replaced, :ascii),
+        doc: doc,
+        summary: doc,
+        search: String.downcase(name <> "\n" <> doc, :ascii),
         constant?: not function?,
-        source: :host,
+        source: source,
         compatibility: %{}
     }
   end
@@ -386,7 +426,7 @@ defmodule Lua.Doc do
   def compatibility(_name, _entry), do: %{}
 
   @doc false
-  @spec source(entry()) :: :stdlib | :host
+  @spec source(entry()) :: :stdlib | :host | :script
   def source(entry), do: Map.get(entry, :source, :host)
 
   @doc false

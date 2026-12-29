@@ -19,6 +19,138 @@ defmodule Lua.StdlibDocsTest do
     deflua(type(_v), do: "x")
   end
 
+  # A module with many functions, none of them documented.
+  Module.create(
+    Module.concat(__MODULE__, "LargeHidden"),
+    quote do
+      @moduledoc false
+      use Lua.API, scope: "big"
+
+      unquote_splicing(
+        for i <- 1..2_000 do
+          quote do
+            @doc false
+            deflua(unquote(:"f#{i}")(), do: 1)
+          end
+        end
+      )
+    end,
+    __ENV__
+  )
+
+  # For every entry which says it differs or is partial, a script which is true
+  # when it does.
+  @claims %{
+    "assert" => "return select(2, pcall(function() assert(false, 'm') end)) == 'm'",
+    "collectgarbage" => """
+    local before = collectgarbage('count') collectgarbage('stop')
+    return before == 0 and collectgarbage('step') == 0 and collectgarbage('setpause', 1) == 0
+      and collectgarbage('isrunning')
+    """,
+    "debug.gethook" => "local a, b, c = debug.gethook() return a == nil and b == '' and c == 0",
+    "debug.getinfo" => """
+    local function f() return debug.getinfo(1, 'n') end
+    local i, main, of_f = f(), debug.getinfo(1), debug.getinfo(f)
+    return i.func == nil and i.short_src == nil and i.nups == nil and i.istailcall == nil
+      and i.linedefined == nil and of_f.linedefined == 0 and of_f.lastlinedefined == 0
+      and main.what == 'Lua'
+    """,
+    "debug.getlocal" => "local x = 1 return debug.getlocal(1, 1) == nil",
+    "debug.getmetatable" => "return debug.getmetatable('a') ~= nil and debug.getmetatable(io.stdin) == nil",
+    "debug.getupvalue" => """
+    local u = 7
+    local name, value = debug.getupvalue(function() return u end, 1)
+    return name == 'u' and value == 7 and debug.getupvalue(print, 1) == nil
+    """,
+    "debug.sethook" => "local n = 0 debug.sethook(function() n = n + 1 end, 'l') local x = 1 return n == 0",
+    "debug.setlocal" => "local x = 1 debug.setlocal(1, 1, 2) return x == 1",
+    "debug.setmetatable" => "debug.setmetatable(1, {__index = {a = 1}}) return debug.getmetatable(1) == nil",
+    "debug.setupvalue" => """
+    local u = 1
+    local function f() return u end
+    return debug.setupvalue(f, 1, 2) == 'u' and f() == 2 and debug.setupvalue(print, 1, 2) == nil
+    """,
+    "debug.traceback" => """
+    local function running() return debug.traceback('m') end
+    local trace = running()
+    local a, b = debug.traceback('m'), debug.traceback('m', 5)
+    return trace:find(':1:', 1, true) == nil and a == b
+    """,
+    "debug.upvalueid" => "local u = 1 return debug.upvalueid(function() return u end, 1) == nil",
+    "error" => """
+    local function f() error('m', 2) end
+    local _, e = pcall(function()
+      f()
+    end)
+    return e:find(':1:', 1, true) ~= nil
+    """,
+    "file:setvbuf" => "return io.tmpfile():setvbuf('anything') == true",
+    "ipairs" => "return not pcall(ipairs, 'abc')",
+    "lfs.attributes" => "local t = lfs.attributes('a') return t.mode == 'file' and t.size == 2 and t.ino == nil",
+    "lfs.currentdir" => "return lfs.currentdir() == '/'",
+    "lfs.dir" => "return lfs.dir('/') ~= nil",
+    "lfs.mkdir" => "return lfs.mkdir('n') == true",
+    "lfs.rmdir" => "return lfs.mkdir('n') and lfs.rmdir('n')",
+    "load" => """
+    X = 1
+    local _, message = load('return +', 'name')
+    return load('return X', 'c', 'b', nil)() == 1 and not message:find('name', 1, true)
+      and message:find('\\n') ~= nil
+    """,
+    "math.random" => "math.randomseed(1) return math.random(1, 1000000) ~= nil",
+    "math.randomseed" => "math.randomseed(1) local a = math.random() math.randomseed(1) return a == math.random()",
+    "os.clock" => "return os.clock() >= 0",
+    "os.date" => """
+    return os.date('%e %z %Q', 0) == '%e %z %Q' and os.date('!%F', 0) == '%F'
+      and os.date('%c', 0):find('Jan 01', 1, true) ~= nil and os.date('%H', 0) == '00'
+    """,
+    "os.difftime" => "return os.difftime(2) == 2",
+    "os.exit" => "return not pcall(os.exit)",
+    "os.setlocale" => "return os.setlocale('en_US.UTF-8') == nil and os.setlocale('C') == 'C'",
+    "os.time" => """
+    local t = {year = 2020, month = 14, day = 1, isdst = true}
+    local n = os.time(t)
+    return t.month == 14 and n == os.time({year = 2021, month = 2, day = 1})
+    """,
+    "os.time_ms" => "return math.type(os.time_ms()) == 'integer'",
+    "os.time_us" => "return math.type(os.time_us()) == 'integer'",
+    "os.tmpname" => "return io.open(os.tmpname()) ~= nil",
+    "package.loaded" => "return package.loaded._G == nil and package.loaded.string == string",
+    "package.path" => "package.preload = {} package.path = '/?' return not pcall(require, 'a')",
+    "package.searchers" => "return #package.searchers == 2",
+    "pairs" => """
+    local t = setmetatable({a = 1}, {__pairs = function() error('called') end})
+    return (pcall(pairs, t))
+    """,
+    "require" => "package.path = '/?' return not pcall(require, 'a')",
+    "setmetatable" => """
+    local called = false
+    setmetatable({}, {__gc = function() called = true end})
+    collectgarbage()
+    return not called
+    """,
+    "string.format" => """
+    return string.format('%.3d', 5) == '5' and string.format('%05.3d', 5) == '00005'
+      and string.format('%#x %#o', 255, 8) == 'ff 10' and not pcall(string.format, '%.2a', 1.5)
+      and string.format('%s', setmetatable({}, {__tostring = function() return 'T' end})) == 'table'
+      and not pcall(string.format, '%c', 256) and not pcall(string.format, '%p', {})
+      and pcall(string.format, '%+s', 'a')
+    """,
+    "string.lower" => "return string.lower('\\u{C9}') == '\\u{E9}'",
+    "string.upper" => "return string.upper('\\u{E9}') == '\\u{C9}'",
+    "table.sort" => "return pcall(table.sort, {3, 1, 2, 5, 4}, function() return true end)",
+    "tostring" => """
+    local named = tostring(setmetatable({}, {__name = 'N'}))
+    local odd = tostring(setmetatable({}, {__tostring = function() return {} end}))
+    return named:find('^table:') ~= nil and odd ~= nil
+    """,
+    "unpack" => "return unpack({1}) == 1",
+    "xpcall" => """
+    local ok, e = xpcall(function() error('first') end, function() error('second') end)
+    return not ok and e:find('first', 1, true) ~= nil
+    """
+  }
+
   # A call for each signature, by the name and the arguments it is written with.
   @calls %{
     "assert" => ["assert(true, 'm')"],
@@ -179,7 +311,8 @@ defmodule Lua.StdlibDocsTest do
       test "has an entry in the #{label} state" do
         lua = unquote(lua)
 
-        assert reachable(lua) -- Map.keys(docs(lua)) == []
+        # `_ENV`, `file` and `loadstring` are there by accident, and have no entry.
+        assert reachable(lua) -- ["_ENV", "file", "loadstring" | Map.keys(docs(lua))] == []
       end
     end
 
@@ -201,6 +334,20 @@ defmodule Lua.StdlibDocsTest do
           assert {:ok, _, _} = Lua.eval(lua, call), "#{name}: #{call}"
         end
       end
+    end
+
+    test "do what an entry claims" do
+      claimed =
+        for {name, %{missing?: false, compatibility: compatibility}} <- Docs.entries(),
+            compatibility[:differs] || compatibility[:partial],
+            do: name
+
+      assert Enum.sort(claimed) == Enum.sort(Map.keys(@claims))
+
+      false_claims =
+        for {name, claim} <- @claims, with_files() |> Lua.eval!(claim) |> elem(0) != [true], do: name
+
+      assert false_claims == []
     end
 
     test "are written as the manual writes them" do
@@ -234,6 +381,22 @@ defmodule Lua.StdlibDocsTest do
       assert %{status: :available} = files["os.tmpname"]
     end
 
+    test "marks exactly what needs a filesystem" do
+      without = docs(Lua.new(sandbox: Lua.Sandbox.trusted()))
+
+      for {name, %{status: status, compatibility: compatibility}} <- docs(with_files()) do
+        assert {name, without[name].status != status} == {name, compatibility[:filesystem] == true}
+      end
+    end
+
+    test "closes the methods of files with their library" do
+      docs = docs(Lua.sandbox(with_files(), [:io]))
+      assert %{status: :sandboxed} = docs["file:read"]
+
+      {_, lua} = Lua.eval!(with_files(), "io = nil")
+      assert %{status: :removed} = docs(lua)["file:read"]
+    end
+
     test "follows Lua.sandbox/2, for a function and for a library" do
       assert %{status: :sandboxed} = docs(Lua.sandbox(Lua.new(), [:string, :len]))["string.len"]
       assert %{status: :sandboxed} = docs(Lua.sandbox(Lua.new(), [:math]))["math.floor"]
@@ -245,12 +408,19 @@ defmodule Lua.StdlibDocsTest do
       assert %{status: :removed} = docs(lua)["string.len"]
     end
 
-    test "shows a function the host or a script put there as the host's" do
+    test "tells the host's function from a script's" do
       lua = Lua.set!(Lua.new(), [:os, :exit], fn _ -> [] end)
       assert %{source: :host, status: :available, compatibility: %{}} = docs(lua)["os.exit"]
 
-      {_, lua} = Lua.eval!(Lua.new(), "string.len = string.upper")
-      assert %{source: :host} = docs(lua)["string.len"]
+      for code <- [
+            "string.len = function() end",
+            "string.len = string.upper",
+            "string.len = string.gmatch('a', 'a')"
+          ] do
+        {_, lua} = Lua.eval!(Lua.new(), code)
+        assert %{source: :script, status: :available} = docs(lua)["string.len"]
+        assert Enum.filter(Lua.docs(lua), &(&1.source == :host)) == []
+      end
     end
 
     test "leaves out a name an API overrides and hides" do
@@ -273,19 +443,20 @@ defmodule Lua.StdlibDocsTest do
       docs = docs(lua)
 
       assert %{status: :removed} = docs["file:read"]
-      assert %{status: :available, source: :host} = docs["file:write"]
+      assert %{status: :available, source: :script} = docs["file:write"]
       assert %{status: :available, source: :stdlib} = docs["file:seek"]
     end
 
-    test "shows another value under a constant's name as the host's" do
+    test "says a constant was changed when its value does not say who did" do
       lua = Lua.set!(Lua.new(), [:math, :pi], fn _ -> [7] end)
       assert %{source: :host, signatures: [%{signature: "math.pi(...)"}]} = docs(lua)["math.pi"]
 
       lua = Lua.set!(Lua.new(), [:math, :pi], 3)
-      assert %{source: :host, signatures: [%{signature: "math.pi"}]} = docs(lua)["math.pi"]
+      assert %{source: :stdlib, signatures: [%{signature: "math.pi"}], doc: doc} = docs(lua)["math.pi"]
+      assert doc =~ "put its own"
 
       {_, lua} = Lua.eval!(Lua.new(), "math.floor = 3")
-      assert %{source: :host, signatures: [%{signature: "math.floor"}]} = docs(lua)["math.floor"]
+      assert %{source: :stdlib, signatures: [%{signature: "math.floor"}]} = docs(lua)["math.floor"]
 
       {_, lua} = Lua.eval!(with_files(), "io.stdin = io.stdout")
       assert %{source: :stdlib} = docs(lua)["io.stdin"]
@@ -318,11 +489,23 @@ defmodule Lua.StdlibDocsTest do
       assert {["unavailable", doc], _} =
                Lua.eval!(lua, "local f = help.get('coroutine.create') return f.status, f.doc")
 
-      assert doc =~ "Not available"
+      assert doc =~ "Creates a coroutine"
     end
 
     test "gives only the name and status of a closed one", %{lua: lua} do
       assert {["sandboxed", nil], _} = Lua.eval!(lua, "local f = help.get('io.open') return f.status, f.doc")
+    end
+
+    test "reads one name without walking what a module hides" do
+      reductions = fn api ->
+        lua = Lua.new() |> Lua.load_api(api) |> Lua.load_api(Help)
+        {:reductions, before} = Process.info(self(), :reductions)
+        Lua.eval!(lua, "return help.get('string.len'), help.get('big.f1')")
+        {:reductions, now} = Process.info(self(), :reductions)
+        now - before
+      end
+
+      assert reductions.(Module.concat(__MODULE__, "LargeHidden")) < 2 * reductions.(Hidden) + 2_000
     end
 
     test "charges a search for all it looks at and returns" do

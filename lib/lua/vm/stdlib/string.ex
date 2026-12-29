@@ -48,13 +48,18 @@ defmodule Lua.VM.Stdlib.String do
   @doc false
   def docs do
     [
-      {"string.byte", "s [, i [, j]]", "Returns the byte values of s from position i to j.", []},
+      {"string.byte", "s [, i [, j]]", "Returns the byte values of s from position i to j.",
+       limits: "max_table_elements"},
       {"string.char", "...", "Returns a string made of the given byte values.", limits: "max_string_bytes"},
       {"string.find", "s, pattern [, init [, plain]]",
        "Finds the first match of a Lua pattern in s and returns its start, end and captures, or nil.",
        limits: "the instruction budget"},
       {"string.format", "formatstring, ...", "Formats values into a string, as C printf does.",
-       differs: "%s and %10s do not call __tostring or read __name: a table formats as \"table\".",
+       differs:
+         ~s{%d, %i, %u, %o, %x and %X ignore a precision ("%.3d" of 5 gives "5", "%05.3d" gives "00005"),} <>
+           ~s{ and # is ignored for %o, %x and %X ("%#x" of 255 gives "ff"). %a and %A raise with a precision.} <>
+           " %s does not call __tostring or read __name: a table formats as \"table\". %c raises outside 0 to 255." <>
+           " Flags and precisions that PUC Lua rejects are accepted.", partial: "%p is not supported.",
        limits: "max_string_bytes and the instruction budget"},
       {"string.gmatch", "s, pattern", "Returns an iterator over the matches of pattern in s.",
        limits: "the instruction budget"},

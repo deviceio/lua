@@ -45,23 +45,27 @@ defmodule Lua.VM.Stdlib.Os do
       {"os.clock", "", "Returns a time in seconds, for measuring how long code takes.",
        differs: "It is elapsed time since the Lua library started, not processor time of the script."},
       {"os.date", "[format [, time]]", "Formats a time as a string, or as a table with the format \"*t\".",
-       differs: utc <> " %Z and %z are not expanded, and unknown conversions are kept instead of raising.",
+       differs:
+         utc <>
+           " Only %a %A %b %B %c %d %H %j %m %M %p %S %x %X %y %Y and %% are expanded, also after \"!\"." <>
+           " Every other conversion is left as text, where PUC Lua expands it or raises. %c pads the day with a zero.",
        limits: "max_string_bytes"},
-      {"os.difftime", "t2 [, t1]", "Returns the seconds from t1 to t2.", []},
+      {"os.difftime", "t2 [, t1]", "Returns the seconds from t1 to t2.",
+       differs: "t1 may be left out, where PUC Lua requires it."},
       {"os.execute", "[command]", "Runs a shell command.", missing: true},
-      {"os.exit", "[code [, close]]", "Ends the host program in PUC Lua. Here it raises an error.",
-       partial: "It never exits: calling it raises an error."},
+      {"os.exit", "[code [, close]]", "Ends the program.",
+       partial: "It never ends the host: calling it raises an error."},
       {"os.getenv", "varname", "Returns the value of an environment variable of the host, or nil.", []},
-      {"os.remove", "filename", "Removes a file of the state's filesystem.", fs: true},
-      {"os.rename", "oldname, newname", "Renames a file of the state's filesystem.", fs: true},
+      {"os.remove", "filename", "Removes a file of the state's file system.", fs: true},
+      {"os.rename", "oldname, newname", "Renames a file of the state's file system.", fs: true},
       {"os.setlocale", "[locale [, category]]", "Sets or reads the locale.",
        partial: "Only the \"C\" locale exists; asking for another returns nil."},
       {"os.time", "[table]", "Returns the current time, or the time the table describes, in seconds since 1970.",
-       differs: utc},
+       differs: utc <> " The fields of a table are not normalised: month 14 stays 14. isdst is ignored."},
       {"os.time_ms", "", "Returns the current time in milliseconds since 1970.", differs: "Not part of PUC Lua."},
       {"os.time_us", "", "Returns the current time in microseconds since 1970.", differs: "Not part of PUC Lua."},
       {"os.tmpname", "", "Returns a name for a temporary file.",
-       differs: "With a filesystem the file is created in it; without one, only a name is returned."}
+       differs: "Without a file system it only returns a name and creates no file."}
     ]
   end
 

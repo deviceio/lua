@@ -50,6 +50,8 @@ defmodule Lua.API.Help do
   # What looking at one function, or returning one, costs before any of its text:
   # 16 instructions.
   @function_units 256
+  # What asking one loaded API for a name costs.
+  @api_units 32
 
   # A function a script cannot call because the host closed it.
   @closed [:sandboxed, :removed]
@@ -61,7 +63,7 @@ defmodule Lua.API.Help do
 
   Each result has a `name`, a `source`, a `summary`, a `status` and
   `signatures`, one for each arity, each with a `signature` and `params`. The
-  `source` is `"host"` or `"stdlib"`. The `status` is `"available"`,
+  `source` is `"host"`, `"stdlib"` or `"script"`. The `status` is `"available"`,
   `"unavailable"`, `"sandboxed"` or `"removed"`, as in `Lua.Doc`. A result of
   one of the last two is found by its name alone and has only `name`, `source`
   and `status`.
@@ -103,7 +105,7 @@ defmodule Lua.API.Help do
   """
   deflua get(name), state do
     if is_binary(name) do
-      state = charge(state, @function_units + byte_size(name))
+      state = charge(state, @function_units + byte_size(name) + @api_units * length(state.state.cold.apis))
 
       case Lua.Doc.lookup(state.state, name) do
         nil ->
