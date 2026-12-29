@@ -204,7 +204,7 @@ defmodule Lua.VM.Limits do
     case IO.binread(file, min(left, @read_chunk_bytes)) do
       :eof -> {:ok, IO.iodata_to_binary(acc)}
       {:error, reason} -> {:error, reason}
-      data -> read_up_to(file, left - byte_size(data), [acc | data])
+      data -> read_up_to(file, left - byte_size(data), [acc, data])
     end
   end
 
