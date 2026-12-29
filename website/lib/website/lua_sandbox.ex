@@ -130,7 +130,7 @@ defmodule Website.LuaSandbox do
 
   defp sandbox_options(:load), do: [sandbox: Lua.Sandbox.allow("load")]
   defp sandbox_options(:debug), do: [sandbox: Lua.Sandbox.allow(:debug)]
-  defp sandbox_options(:require), do: [sandbox: Lua.Sandbox.require_from([])]
+  defp sandbox_options(:require), do: [sandbox: Lua.Sandbox.allow("require")]
 
   # ~64 MB per-run memory ceiling, in heap words (8 bytes/word on 64-bit).
   # include_shared_binaries makes off-heap binaries count — without it a
@@ -479,16 +479,9 @@ defmodule Website.LuaSandbox do
   defp to_lua_string(false), do: "false"
   defp to_lua_string(s) when is_binary(s), do: s
   defp to_lua_string(n) when is_integer(n), do: Integer.to_string(n)
-  # Infinity and NaN, which Elixir floats cannot hold.
-  defp to_lua_string(n) when n in [:inf, :neg_inf, :nan], do: Lua.VM.Value.to_string(n)
-
-  defp to_lua_string(n) when is_float(n) do
-    if n == trunc(n) and abs(n) < 1.0e15 do
-      "#{trunc(n)}.0"
-    else
-      Float.to_string(n)
-    end
-  end
+  # Floats as Lua prints them, infinity and NaN among them.
+  defp to_lua_string(n) when is_float(n) or n in [:inf, :neg_inf, :nan],
+    do: Lua.VM.Value.to_string(n)
 
   defp to_lua_string({:tref, id}), do: "table: 0x#{Integer.to_string(id, 16)}"
   defp to_lua_string(other), do: inspect(other)

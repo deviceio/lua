@@ -3,7 +3,6 @@ defmodule Website.StdlibTest do
 
   alias Website.LuaSandbox
   alias Website.Stdlib
-  alias Website.Stdlib.Examples
 
   defp entries, do: Enum.flat_map(Stdlib.build(), & &1.entries)
 
@@ -88,20 +87,6 @@ defmodule Website.StdlibTest do
     case for([_, line] <- Regex.scan(~r/-->(.*)$/m, source), do: words(line)) do
       [] -> if output == "", do: ["something"], else: printed(output)
       lines -> lines
-    end
-  end
-
-  test "every example runs in the Playground's state and uses what it shows" do
-    documented = Map.new(Lua.docs(Lua.new()), &{&1.name, &1.status})
-
-    for {name, source} <- Examples.all() do
-      assert documented[name] == :available, "#{name} is not something a default state can call"
-      assert source =~ name, "the example of #{name} does not use it"
-
-      assert %{status: :ok, output: output} = LuaSandbox.run(source),
-             "the example of #{name} fails"
-
-      assert output != "", "the example of #{name} shows nothing"
     end
   end
 end

@@ -93,13 +93,22 @@ defmodule DemoWeb.RunExampleTest do
     assert %{"status" => "ok", "output" => "nil\nab\n\uFFFD"} =
              conn |> run("io.write", source) |> json_response(200)
 
-    assert %{"status" => "error"} =
-             conn
-             |> run(
-               "io.write",
-               "local f = io.open('big', 'w') f:write(('x'):rep(2000000)) f:close()"
-             )
-             |> json_response(200)
+    over = "local f = io.open('big', 'w') print(f:write(('x'):rep(2000000)))"
+
+    assert %{"status" => "ok", "output" => refused} =
+             conn |> run("io.write", over) |> json_response(200)
+
+    assert refused =~ "nil"
+  end
+
+  test "gives require no directory to read a module from", %{conn: conn} do
+    for source <- ["require('mix')", "package.path = './?.exs' require('mix')"] do
+      assert %{"status" => "error", "error" => error} =
+               conn |> run("require", source) |> json_response(200)
+
+      assert error =~ "module 'mix' not found", error
+      refute error =~ "no file", error
+    end
   end
 
   test "has no run for what the page gives no Run button", %{conn: conn} do

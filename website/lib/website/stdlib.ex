@@ -10,7 +10,6 @@ defmodule Website.Stdlib do
   """
 
   alias Website.SharedSource
-  alias Website.Stdlib.Examples
 
   # The order modules are shown in. One that is not named here comes last.
   @order ~w(base string table math utf8 os io file lfs package debug coroutine)
@@ -53,7 +52,7 @@ defmodule Website.Stdlib do
 
   defp entry(doc, status_with_files) do
     marks = marks(doc, status_with_files)
-    example = List.first(doc.examples) || Examples.fetch(doc.name)
+    example = List.first(doc.examples)
     notes = notes(doc.compatibility, marks)
 
     %{
@@ -81,6 +80,8 @@ defmodule Website.Stdlib do
   # where running it, or an edit of it, would read something of this server.
   defp profile(%{name: "os.getenv"}), do: nil
   defp profile(%{compatibility: %{filesystem: _}}), do: :files
+  # Writes to the file system without being marked as needing one.
+  defp profile(%{name: "os.tmpname"}), do: :files
   defp profile(%{name: name}) when name in ["load", "dofile", "loadfile"], do: :load
   defp profile(%{name: "debug." <> _}), do: :debug
   defp profile(%{name: name}) when name in ["require", "package"], do: :require
