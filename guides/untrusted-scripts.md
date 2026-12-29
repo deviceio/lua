@@ -208,8 +208,8 @@ deadline close to the real cost then reports `:out_of_time` for a script that
 should have had another answer.
 
 `Lua.call_function/3` does not raise when the script fails. It returns the
-error and the state, with the writes the script made before it failed. Keep
-that state:
+error and the state, with the writes the script made before it failed.
+`Lua.eval/3` does the same for a whole script. Keep that state:
 
 ```elixir
 # wrong or out of budget
