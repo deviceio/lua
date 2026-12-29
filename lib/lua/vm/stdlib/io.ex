@@ -89,8 +89,10 @@ defmodule Lua.VM.Stdlib.Io do
   end
 
   defp run("io.tmpfile", _args, state) do
-    case Files.temp_path(state) do
-      {:ok, path, state} -> run("io.open", [path, "w+"], state)
+    with {:ok, path, state} <- Files.temp_path(state),
+         {:ok, file, state} <- Files.open(state, path, "w+") do
+      {[file], Files.mark_temporary(state, file)}
+    else
       {:error, kind, path, state} -> {Files.failure(kind, path), state}
     end
   end
@@ -158,19 +160,21 @@ defmodule Lua.VM.Stdlib.Io do
     end
   end
 
-  defp flush(state, {:udref, id} = file) do
+  defp flush(state, {:udref, id}) do
     case Files.flush(state, id) do
-      {:ok, state} -> {[file], state}
+      {:ok, state} -> {[true], state}
       {:error, kind, state} -> {Files.failure(kind), state}
     end
   end
 
+  # A bad argument is raised with the state as it is, so what the ones before it
+  # did is kept by a `pcall`.
   defp write(state, {:udref, id} = file, args) do
     args
     |> Enum.with_index(1)
     |> Enum.reduce_while({[file], state}, fn {value, n}, {_, state} ->
       if !(is_binary(value) or is_number(value)) do
-        raise ArgumentError.type_error("write", n, "string", Value.type_name(value))
+        raise %{ArgumentError.type_error("write", n, "string", Value.type_name(value)) | state: state}
       end
 
       case Files.write(state, id, Value.to_string(value)) do
@@ -205,6 +209,7 @@ defmodule Lua.VM.Stdlib.Io do
     do: read_one(state, id, trunc(count), n)
 
   defp read_one(state, id, count, _n) when is_integer(count) and count >= 0 do
+    state = Files.settle(state, id)
     %{size: size, pos: pos} = state.cold.files.handles[id]
     Limits.check_string_size!(min(count, max(size - pos, 0)), state.max_string_bytes, state)
     Files.read_bytes(state, id, count)
@@ -217,31 +222,46 @@ defmodule Lua.VM.Stdlib.Io do
     end
   end
 
-  defp read_one(_state, _id, _format, n), do: invalid_format!(n)
+  defp read_one(state, _id, _format, n), do: invalid_format!(state, n)
 
   defp read_format(state, id, "l" <> _, _n), do: Files.read_line(state, id, false)
   defp read_format(state, id, "L" <> _, _n), do: Files.read_line(state, id, true)
   defp read_format(state, id, "a" <> _, _n), do: Files.read_all(state, id)
   defp read_format(state, id, "n" <> _, _n), do: read_number(state, id)
-  defp read_format(_state, _id, _format, n), do: invalid_format!(n)
+  defp read_format(state, _id, _format, n), do: invalid_format!(state, n)
 
-  defp invalid_format!(n), do: raise(ArgumentError, function_name: "read", arg_num: n, details: "invalid format")
+  defp invalid_format!(state, n) do
+    raise ArgumentError, function_name: "read", arg_num: n, details: "invalid format", state: state
+  end
 
   # Takes what could be the start of a numeral, then asks whether it is one.
-  # Real Lua reads at most 200 characters of a numeral, too.
+  # Real Lua reads at most 200 characters of a numeral, too, after any spaces.
   defp read_number(state, id) do
+    with {:ok, state} <- skip_spaces(state, id),
+         %{pos: pos} = state.cold.files.handles[id],
+         {:ok, data, state} <- Files.read_bytes(state, id, 200) do
+      numeral =
+        ~r/\A[+-]?(?:0[xX](?:(?:[0-9a-fA-F]+\.?[0-9a-fA-F]*|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]*)?|\.?)|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]*)?|\.?)/
+
+      [taken] = Regex.run(numeral, data || "") || [""]
+      number = if byte_size(taken) < 200, do: Value.parse_number(taken)
+      {:ok, number, move_to(state, id, pos + byte_size(taken))}
+    end
+  end
+
+  defp skip_spaces(state, id) do
     %{pos: pos} = state.cold.files.handles[id]
 
     with {:ok, data, state} <- Files.read_bytes(state, id, 200) do
-      numeral =
-        ~r/\A\s*([+-]?(?:0[xX](?:(?:[0-9a-fA-F]+\.?[0-9a-fA-F]*|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]*)?|\.?)|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]*)?|\.?))/
+      data = data || ""
+      spaces = byte_size(data) - byte_size(String.replace(data, ~r/\A[ \t\n\v\f\r]+/, ""))
+      state = move_to(state, id, pos + spaces)
 
-      [taken, digits] = Regex.run(numeral, data || "") || ["", ""]
-      number = if byte_size(taken) < 200, do: Value.parse_number(digits)
-      handle = state.cold.files.handles[id]
-      {:ok, number, Files.put(state, id, %{handle | pos: pos + byte_size(taken)})}
+      if spaces > 0 and spaces == byte_size(data), do: skip_spaces(state, id), else: {:ok, state}
     end
   end
+
+  defp move_to(state, id, pos), do: Files.put(state, id, %{state.cold.files.handles[id] | pos: pos})
 
   defp lines({:udref, id} = file, formats, close?) do
     {:native_func,

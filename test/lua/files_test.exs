@@ -398,6 +398,88 @@ defmodule Lua.FilesTest do
     end
   end
 
+  describe "several files open on one path" do
+    test "the string limit holds for what another file has just written" do
+      lua = new(%{}, [], max_string_bytes: 50)
+
+      assert {:error, error, _lua} =
+               Lua.eval(lua, ~S[
+                 local w = io.open("f", "w")
+                 local r = io.open("f")
+                 w:write(string.rep("a", 40)) w:write(string.rep("b", 40))
+                 return r:read(80)
+               ])
+
+      assert Exception.message(error) =~ "string"
+    end
+
+    test "writing in the middle keeps what another file added" do
+      assert ["abcXefgh"] =
+               results(~S[
+                 local w = io.open("f", "w")
+                 w:write("abc") w:flush()
+                 io.open("f", "a"):write("defgh"):close()
+                 w:write("X") w:close()
+                 return io.open("f"):read("a")
+               ])
+    end
+
+    test "seek moves an append-only file, and writes still go to the end" do
+      assert [2, 2, "abcdefg"] =
+               results(%{"/f" => "abcdef"}, ~S[
+                 local f = io.open("f", "a")
+                 local a = f:seek("set", 2)
+                 local b = f:seek()
+                 f:write("g") f:close()
+                 return a, b, io.open("f"):read("a")
+               ])
+    end
+  end
+
+  describe "as Lua does" do
+    test "flush gives true" do
+      assert [true, true] = results(~S[local f = io.open("f", "w") f:write("a") return f:flush(), io.flush()])
+    end
+
+    test "a number after many spaces is read" do
+      assert [42] = results(%{"/f" => String.duplicate(" ", 500) <> "42"}, ~S[return io.open("f"):read("n")])
+    end
+
+    test "a bad argument keeps what the ones before it did" do
+      assert [false, false, "abc", "two"] =
+               results(%{"/in" => "one\ntwo\n"}, ~S[
+                 local f = io.open("f", "w")
+                 local wrote = pcall(f.write, f, "abc", {})
+                 f:close()
+                 local r = io.open("in")
+                 local read = pcall(r.read, r, "l", "x")
+                 return wrote, read, io.open("f"):read("a"), r:read("l")
+               ])
+    end
+
+    test "a temporary file is gone once closed, and gives its place back" do
+      lua = new(%{}, max_files: 1)
+
+      {_, lua} =
+        run(
+          lua,
+          ~S[for i = 1, 5 do local f = io.tmpfile() f:write("data") f:seek("set") assert(f:read("a") == "data") f:close() end]
+        )
+
+      assert contents(lua) == %{}
+      {_, lua} = run(lua, ~S[io.open("kept", "w"):close()])
+      assert contents(lua) == %{"/kept" => ""}
+    end
+
+    test "a forgotten temporary file is removed when its handle is collected" do
+      lua = new(%{}, [max_open: 1], gc: :auto)
+      {_, lua} = run(lua, ~S[io.tmpfile():write("x")])
+      lua = Lua.gc(lua, mode: :major)
+
+      assert contents(lua) == %{}
+    end
+  end
+
   describe "a file system that hands back more than it was asked for" do
     test "a read takes only what was asked for" do
       big = String.duplicate("x", 5_000_000)

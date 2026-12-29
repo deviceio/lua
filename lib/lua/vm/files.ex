@@ -37,6 +37,9 @@ defmodule Lua.VM.Files do
 
     # type:  :read, :write (at the end only), :update, :stdin, :stdout
     # pos:   the place to read or, for :update, to write
+    # cursor: where an append-only file was moved to, until its next write
+    # file_size: what a :write file found the file to be, when others change it
+    # temp?: removed when closed
     # window, at: the part of the file at `at` on, for reading
     # out:   for :write, what the file system does not have yet, to go at `at`
     # buffer: for :update, the whole file while it has unsaved changes
@@ -45,6 +48,9 @@ defmodule Lua.VM.Files do
       :type,
       :path,
       :buffer,
+      :cursor,
+      file_size: 0,
+      temp?: false,
       window: "",
       at: 0,
       pos: 0,
@@ -156,9 +162,14 @@ defmodule Lua.VM.Files do
         state
 
       dead ->
-        dead
-        |> Enum.reduce(state, &flush_quietly(&2, &1))
-        |> then(fn state -> Enum.reduce(dead, state, &drop(&2, &1)) end)
+        {temporary, kept} = Enum.split_with(dead, &handles[&1].temp?)
+        state = Enum.reduce(kept, state, &flush_quietly(&2, &1))
+        state = Enum.reduce(dead, state, &drop(&2, &1))
+
+        Enum.reduce(temporary, state, fn id, state ->
+          {:ok, state} = unlimited(state, &{:ok, remove_temporary(&1, handles[id].path)})
+          state
+        end)
     end
   end
 
@@ -250,6 +261,9 @@ defmodule Lua.VM.Files do
 
       {id, %{path: ^path, type: :write, append?: true, out: out} = handle}, state when id != writer ->
         put(state, id, %{handle | at: size, saved: size, size: size + byte_size(out)})
+
+      {id, %{path: ^path, type: :write} = handle}, state when id != writer ->
+        put(state, id, %{handle | file_size: size})
 
       _other, state ->
         state
@@ -358,6 +372,19 @@ defmodule Lua.VM.Files do
     end
   end
 
+  @doc "Marks a file to be removed when it is closed."
+  def mark_temporary(state, {:udref, id}), do: put(state, id, %{state.cold.files.handles[id] | temp?: true})
+
+  defp remove_temporary(state, path) do
+    with {:ok, size, state} when is_integer(size) <- size_of(state, path),
+         {:ok, state} <- call(state, 0, path, &Backend.rm(&1, path)) do
+      update(state, &%{&1 | bytes: max(&1.bytes - size, 0), files: max(&1.files - 1, 0)})
+    else
+      {:ok, nil, state} -> state
+      {:error, _kind, state} -> state
+    end
+  end
+
   @doc "A path under `/tmp` that nothing is at."
   def temp_path(state) do
     n = state.cold.files.temps + 1
@@ -403,7 +430,7 @@ defmodule Lua.VM.Files do
       :ok ->
         state = Limits.charge!(state, byte_size(data))
         out = if handle.out == "", do: own(data), else: handle.out <> data
-        {:ok, put(state, id, %{handle | out: out, size: size})}
+        {:ok, put(state, id, %{handle | out: out, size: size, cursor: nil})}
 
       {:error, kind} ->
         {:error, kind, state}
@@ -462,7 +489,7 @@ defmodule Lua.VM.Files do
 
     if pending?(handle) do
       # A save looks the file up and writes it.
-      units = 3 * @call_units + handle.size + 2 * scan_units(state, handle.path)
+      units = 4 * @call_units + max(handle.size, handle.file_size) + 3 * scan_units(state, handle.path)
       state = state |> Limits.charge!(units) |> State.check_deadline!()
       unlimited(state, &save_handle(&1, id, handle))
     else
@@ -477,6 +504,14 @@ defmodule Lua.VM.Files do
     case flush(state, id) do
       {:ok, state} -> state
       {:error, kind, state} -> update(state, &%{&1 | unsaved: [{path, kind} | &1.unsaved]})
+    end
+  end
+
+  @doc "Saves what other files open on the same path hold, so this one sees it."
+  def settle(state, id) do
+    case state.cold.files.handles[id] do
+      %{path: nil} -> state
+      %{path: path} -> flush_path(state, path, id)
     end
   end
 
@@ -530,22 +565,21 @@ defmodule Lua.VM.Files do
     end
   end
 
-  defp save_handle(state, id, %{type: :write, path: path, at: at, out: out, size: size} = handle) do
-    handle = %{handle | out: "", at: size, saved: size}
-
+  # What is past the place written to stays, when another file put it there.
+  defp save_handle(state, id, %{type: :write, path: path, out: out} = handle) do
     result =
-      with {:ok, old, state} <- read_range(state, path, 0, at) do
-        content =
-          case old do
-            "" when at == 0 -> out
-            old -> IO.iodata_to_binary([old, :binary.copy(<<0>>, max(at - byte_size(old), 0)), out])
-          end
+      with {:ok, current, state} <- size_of(state, path),
+           current = current || 0,
+           {:ok, old, state} <- read_range(state, path, 0, current) do
+        at = if handle.append?, do: byte_size(old), else: handle.at
+        stop = at + byte_size(out)
 
-        store(state, path, content, id)
+        with {:ok, state} <- store(state, path, splice(old, at, out), id),
+             do: {:ok, stop, max(stop, byte_size(old)), state}
       end
 
     case result do
-      {:ok, state} -> {:ok, put(state, id, handle)}
+      {:ok, stop, size, state} -> {:ok, put(state, id, saved_to(%{handle | out: ""}, stop, size))}
       {:error, kind, state} -> {:error, kind, discard(state, id)}
     end
   end
@@ -559,6 +593,26 @@ defmodule Lua.VM.Files do
         {:error, kind, discard(state, id)}
     end
   end
+
+  defp splice("", 0, data), do: data
+
+  defp splice(old, at, data) do
+    length = byte_size(old)
+    stop = at + byte_size(data)
+
+    IO.iodata_to_binary([
+      binary_part(old, 0, min(at, length)),
+      :binary.copy(<<0>>, max(at - length, 0)),
+      data,
+      binary_part(old, min(stop, length), max(length - stop, 0))
+    ])
+  end
+
+  defp saved_to(handle, size, size), do: %{handle | at: size, size: size, saved: size, file_size: size}
+
+  # No longer at the end, so from here on it is changed in place.
+  defp saved_to(handle, stop, size),
+    do: %{handle | type: :update, readable?: false, pos: stop, at: 0, window: "", size: size, saved: size}
 
   # Forgets what could not be saved, so the file can still be used.
   defp discard(state, id) do
@@ -705,7 +759,7 @@ defmodule Lua.VM.Files do
       case whence do
         "set" -> 0
         "end" -> handle.size
-        "cur" -> if handle.type == :write, do: handle.size, else: handle.pos
+        "cur" -> if handle.type == :write, do: handle.cursor || handle.size, else: handle.pos
       end
 
     pos = from + offset
@@ -714,7 +768,10 @@ defmodule Lua.VM.Files do
       pos < 0 ->
         {:error, :einval, state}
 
-      handle.type == :write and (pos == handle.size or handle.append?) ->
+      handle.type == :write and handle.append? ->
+        {:ok, pos, put(state, id, %{handle | cursor: pos})}
+
+      handle.type == :write and pos == handle.size ->
         {:ok, pos, state}
 
       # A file open for writing that leaves its end is changed in place.
@@ -728,9 +785,15 @@ defmodule Lua.VM.Files do
 
   @doc "Saves and closes a file."
   def close(state, id) do
-    case flush(state, id) do
-      {:ok, state} -> {:ok, drop(state, id)}
-      {:error, kind, state} -> {:error, kind, drop(state, id)}
+    case state.cold.files.handles[id] do
+      %{temp?: true, path: path} ->
+        {:ok, state |> drop(id) |> remove_temporary(path)}
+
+      _handle ->
+        case flush(state, id) do
+          {:ok, state} -> {:ok, drop(state, id)}
+          {:error, kind, state} -> {:error, kind, drop(state, id)}
+        end
     end
   end
 
