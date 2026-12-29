@@ -133,7 +133,7 @@ defmodule Lua.VM.ProtectedCall do
   def leave_callback(exception, mark, %State{cold: %{callback_mark: outer}}) do
     case raised_after(exception, mark, @original_depth) do
       nil ->
-        disown(exception)
+        disown(Map.delete(exception, :__lua_adopted__))
 
       raised ->
         exception
