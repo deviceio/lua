@@ -8,6 +8,9 @@ of its own.
 
 [Security and sandboxing](sandboxing.md) has the detail behind much of it.
 
+The short examples show one thing at a time, with limits left at their defaults.
+For a script you do not trust, start from `Tenant` below, which sets them all.
+
 One example runs through the guide. Each tenant has a handler script and a
 `%Lua{}` of its own. A `GenServer` keeps the states and runs the tenant's
 handler on every event, thousands of times. Here is a handler. It counts the
@@ -128,6 +131,8 @@ code. Choose the numbers from the largest script and event you expect:
 defmodule Tenant do
   @max_source_bytes 32 * 1024
   @deadline_ms 1_000
+  # What one reply may take to copy, in words of 8 bytes.
+  @max_reply_words 1_000_000
 
   # Errors a script gets for asking for something too big.
   @size_limits [
@@ -139,6 +144,7 @@ defmodule Tenant do
   ]
 
   @options [
+    max_source_bytes: @max_source_bytes,
     max_instructions: 100_000,
     max_call_depth: 200,
     max_string_bytes: 1024 * 1024,
@@ -173,17 +179,19 @@ defmodule Tenant do
   end
 
   defp decode(lua, results) do
-    {:ok, Enum.map(results, &to_elixir(lua, &1))}
+    # One call, so that `:max_decode_nodes` covers the whole reply.
+    reply = lua |> Lua.decode_list!(results) |> Enum.map(&cast/1)
+
+    # A function is one node, and all of its code in every copy.
+    if :erts_debug.flat_size(reply) <= @max_reply_words,
+      do: {:ok, reply},
+      else: {:error, :bad_result, "reply too large"}
   rescue
     error in Lua.RuntimeException -> {:error, :bad_result, Exception.message(error)}
   end
 
-  defp to_elixir(lua, value) do
-    case Lua.decode!(lua, value) do
-      table when is_list(table) -> Lua.Table.deep_cast(table)
-      other -> other
-    end
-  end
+  defp cast(table) when is_list(table), do: Lua.Table.deep_cast(table)
+  defp cast(other), do: other
 
   defp reason(error, lua) do
     cond do
@@ -206,6 +214,18 @@ example's loop spends in a few milliseconds. So set the deadline well above the
 time an honest call takes. A busy machine can stall a call for a while, and a
 deadline close to the real cost then reports `:out_of_time` for a script that
 should have had another answer.
+
+A deadline is checked between steps, so a single long step can pass it by
+seconds. Only killing the process from outside is a hard limit.
+
+`Tenant` decodes a reply with one call to `Lua.decode_list!/2`, so
+`:max_decode_nodes` covers all the results together, not each one. Automatic
+decoding, as in `Lua.eval!/2`, already works this way. The limit counts values,
+not bytes: one string or function can be used in many places of a reply, and a
+copy sent to another process repeats it. So `Tenant` also checks the size of
+the copy, with `:erts_debug.flat_size`, which is not a documented part of OTP.
+That size leaves out large strings, which processes share until one of them
+writes them out.
 
 `Lua.call_function/3` does not raise when the script fails. It returns the
 error and the state, with the writes the script made before it failed.
@@ -726,6 +746,8 @@ the server and copies it to a task each time, and pays for that:
 # isolated
 defmodule Isolated do
   @heap_bytes 100 * 1024 * 1024
+  # What may be sent back to the caller, as the size of the copy.
+  @max_result_bytes 10 * 1024 * 1024
   @timeout_ms 2_000
 
   def run(supervisor, lua, fun) do
@@ -742,15 +764,22 @@ defmodule Isolated do
           include_shared_binaries: true
         })
 
-        fun.(lua)
+        measured(fun.(lua))
       end)
 
     case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, :too_large} -> {{:error, :state_too_large, "state too large"}, lua}
       {:ok, {reply, new_lua}} -> {reply, new_lua}
       {:exit, :killed} -> {{:error, :memory_limit, "killed"}, lua}
       {:exit, _reason} -> {{:error, :crashed, "crashed"}, lua}
       nil -> {{:error, :timeout, "timed out"}, lua}
     end
+  end
+
+  # A copy does not share what the original shares, so measure before sending.
+  defp measured(result) do
+    bytes = :erts_debug.flat_size(result) * :erlang.system_info(:wordsize)
+    if bytes > @max_result_bytes, do: :too_large, else: result
   end
 end
 ```
@@ -797,23 +826,45 @@ deadline cannot interrupt.
 {:ok, [1]} = Tenants.event(server, "globex", %{flood: false})
 {:error, :memory_limit, _} = Tenants.event(server, "globex", %{flood: true})
 
+# One large function kept in 1,000 places is small here and huge in a copy.
+body = String.duplicate("x = x + 1\n", 1_000)
+
+{:error, :state_too_large, _} =
+  Tenants.add(server, "umbrella", """
+  local function f() local x = 0
+  #{body} return x end
+  kept = {}
+  for i = 1, 1000 do kept[i] = f end
+  """)
+
 Tenants.event(server, "globex", %{flood: false})
 #=> {:ok, [2]}
 ```
 
-What survives a kill is the state as it was before that call. A tenant whose
-script was killed while loading is not added. For an event, everything the
-killed call did to its copy is gone: globals, private storage, the outbox.
+What survives a kill, or a state refused as too large, is the state as it was
+before that call. A tenant whose script failed this way while loading is not
+added. For an event, everything the killed call did to its copy is gone: globals, private storage, the outbox.
 `count` was raised during the flood, and the next event still says `2`. Effects
 outside the state, such as a message your function already sent, are not undone.
 A collection that was running emits `:start` and no `:stop`.
 
-The price is that the whole state is copied to the task and back on every event.
-The cost grows with the state. Copying also loses sharing: a state that holds
-one large function in many places can become far larger in the other process.
-No limit of `Lua.new/1` counts this, and the heap limit of the task does not
-cover the copy the server gets back. Measure with your own scripts, and leave room in the heap limit for the state, the call and a
-collection. Keep the timeout of `GenServer.call/3` above the task's.
+The price is that the whole state is copied to the task and back on every
+event. The cost grows with the state. Copying also loses sharing: a state that
+holds one large function in many places can become far larger in the other
+process. No limit of `Lua.new/1` counts this, and the heap limit of the task
+does not cover the copy the server gets back. So `Isolated` measures what it is
+about to send with `:erts_debug.flat_size` and refuses more than
+`@max_result_bytes`, here 10 MB. Large strings are not in that figure, since
+both processes share them. The check takes time that grows with the figure it
+finds, inside the task's timeout. Measure your own states, set the figure above
+the largest one you expect, and leave room in the heap limit for the state, the
+call and a collection. Keep the timeout of `GenServer.call/3` above the task's.
+
+A heap limit is not a promise about the memory of the node. The BEAM checks it
+when it collects, so one large library call can pass it first, and every process
+has a limit of its own, so many jobs together use many times as much. If a
+tenant must not be able to take your application down, run the scripts on a
+separate BEAM node, under a container or systemd limit on memory and CPU.
 
 ### Host functions that run Lua
 
@@ -843,13 +894,17 @@ See [Budgets and host functions](sandboxing.md#budgets-and-host-functions).
 * One state per tenant.
 * The default sandbox or a narrower one. No `Lua.Sandbox.trusted/0`.
 * `:max_source_bytes` set, or your own `byte_size/1` check on the source.
-* `:max_instructions`, `:max_call_depth`, `:max_string_bytes` and
-  `:max_nesting_depth` set.
+* `:max_instructions`, `:max_call_depth`, `:max_string_bytes`,
+  `:max_table_elements`, `:max_decode_nodes` and `:max_nesting_depth` set.
+* A reply decoded with one `Lua.decode_list!/2`, and its size checked before it
+  is sent on.
 * `Lua.set_deadline/2` before every call.
 * `gc: :auto`, or `Lua.gc/2` on a schedule of your own.
 * The state from the last call kept, after errors too.
 * Every `deflua` function checks its arguments, and returns the state.
 * Exception messages kept from tenants.
-* A process with `:max_heap_size` and a timeout, if a tenant must not be able to
-  take the node down.
+* A process with `:max_heap_size` and a timeout, to stop a script that runs long
+  or fills memory.
+* A separate node with container or systemd limits, if a tenant must not be able
+  to take your application down. A heap limit alone does not promise that.
 * Telemetry on collections, and your own around calls.

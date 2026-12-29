@@ -2144,11 +2144,10 @@ defmodule Lua do
 
   The limit is soft. Lua checks the clock at loop iterations, at calls between
   Lua functions, and before every call to an Elixir or standard library
-  function, so it can run a little past the time. No such function starts once
+  function, so a single long step can pass the time by seconds. No such function starts once
   the time is up. Nothing interrupts work between two checks: an Elixir function
   that is already running, or a long `string.rep`, pattern match or table
-  operation. To stop untrusted code for certain, run it in a process you can
-  kill.
+  operation. Only killing the process from outside is a hard limit.
 
   Once the time is up, it stays up on the state returned from the run. Every
   later evaluation on that state raises again at its first check, until you call
