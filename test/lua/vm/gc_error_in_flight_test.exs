@@ -156,13 +156,11 @@ defmodule Lua.VM.GCErrorInFlightTest do
     {:error, error.value, lua}
   end
 
-  # The message `Lua.call_function!/3` raises is all the script gets, whatever
-  # is collected.
-  test "call_function! in a host function hands the script a message" do
+  test "call_function! in a host function hands the script the value, whole" do
     lua = Lua.set!(load(:compiled), [:relay], fn _, lua -> Lua.call_function!(lua, [:fail], []) end)
 
-    assert {[false, message], _lua} = Lua.eval!(lua, "local ok, e = pcall(relay) churn() return ok, e")
-    assert message =~ "error object is a table value"
+    assert {[false, "boom", "deep"], _lua} =
+             Lua.eval!(lua, "local ok, e = pcall(relay) churn() return ok, e.name, e.nested.deep.v")
   end
 
   defp load(engine) do

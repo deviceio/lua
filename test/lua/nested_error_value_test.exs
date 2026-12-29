@@ -202,6 +202,28 @@ defmodule Lua.NestedErrorValueTest do
                  Lua.eval!(lua(opts, callback), "local ok, e = pcall(cb) local t = {} return ok, e.code[1]")
       end
 
+      test "a script's pcall gets the value the callback let through", %{opts: opts} do
+        script = "local ok, e = pcall(cb) local xok, x = xpcall(cb, function(m) return m end) return e.code[1], x.code[1]"
+        assert {[9, 9], _} = Lua.eval!(lua(opts, &call_g/2), script)
+
+        for {raised, expected} <- [{"'boom', 0", "boom"}, {"42", 42}, {"false", false}, {"", nil}] do
+          lua = lua(opts, &call_g/2)
+          {_, lua} = Lua.eval!(lua, "function g() error(#{raised}) end")
+
+          assert {[^expected], _} = Lua.eval!(lua, "local ok, e = pcall(cb) return e")
+        end
+      end
+
+      test "a one-argument host function cannot hand a script another state's value", %{opts: opts} do
+        {_, other} = Lua.eval!(Lua.new(opts), "function g() error(print) end function t() error({}) end")
+
+        for name <- [:g, :t] do
+          lua = Lua.set!(Lua.new(opts), [:cb], fn _ -> Lua.call_function!(other, [name], []) end)
+
+          assert {[false, "error value is from another Lua state"], _} = Lua.eval!(lua, "return pcall(cb)")
+        end
+      end
+
       test "a reference the callback's state does not hold is not handed to pcall", %{opts: opts} do
         stale_state = fn args, lua ->
           try do

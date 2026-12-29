@@ -28,6 +28,7 @@ defmodule Lua.VM.ProtectedCall do
   @vm_errors [RuntimeError, AssertionError, TypeError, ArgumentError]
 
   @host_error_message "error in host function"
+  @foreign_value_message "error value is from another Lua state"
 
   # How many `:original` links `tally/2`, `raised_after/3` and
   # `forget_inner_states/2` follow. The library records the count and the state
@@ -41,8 +42,29 @@ defmodule Lua.VM.ProtectedCall do
   def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
 
   defp caught_value(%module{} = vm_error, true) when module in @vm_errors, do: error_value(vm_error)
+
+  # A Lua error that a host function let through keeps its value, as it does
+  # through a C function in PUC-Lua. A table or function is handed on only when
+  # `leave_callback/3` found it was raised in the state the script continues with.
+  defp caught_value(%Lua.RuntimeException{} = exception, true) do
+    case raised_value(exception) do
+      {:ok, value} -> if reference?(value) and not adopted?(exception), do: @foreign_value_message, else: value
+      :message -> Exception.message(exception)
+    end
+  end
+
   defp caught_value(runtime_exception, true), do: Exception.message(runtime_exception)
   defp caught_value(_host_exception, false), do: @host_error_message
+
+  defp raised_value(%Lua.RuntimeException{original: %Lua.RuntimeException{} = inner}), do: raised_value(inner)
+  defp raised_value(%Lua.RuntimeException{kind: nil}), do: :message
+  defp raised_value(%Lua.RuntimeException{value: value}), do: {:ok, value}
+
+  defp reference?({tag, _}) when tag in [:tref, :udref, :native_func], do: true
+  defp reference?({tag, _, _}) when tag in [:lua_closure, :compiled_closure], do: true
+  defp reference?(_), do: false
+
+  defp adopted?(exception), do: :maps.is_key(:__lua_adopted__, exception)
 
   defp raised_for_script?(%module{}) when module in @vm_errors, do: true
 
@@ -110,13 +132,18 @@ defmodule Lua.VM.ProtectedCall do
   # means nothing here, or names some other object.
   def leave_callback(exception, mark, %State{cold: %{callback_mark: outer}}) do
     case raised_after(exception, mark, @original_depth) do
-      nil -> disown(exception)
-      raised -> put_raised(exception, %{raised | cold: %{raised.cold | callback_mark: outer}})
+      nil ->
+        disown(exception)
+
+      raised ->
+        exception
+        |> put_raised(%{raised | cold: %{raised.cold | callback_mark: outer}})
+        |> Map.put(:__lua_adopted__, true)
     end
   end
 
   defp disown(%Lua.RuntimeException{value: {tag, _}} = exception) when tag in [:tref, :udref],
-    do: %{exception | value: "error value is from another Lua state"}
+    do: %{exception | value: @foreign_value_message}
 
   defp disown(exception), do: exception
 
@@ -164,7 +191,7 @@ defmodule Lua.VM.ProtectedCall do
 
   defp strip(%_{} = exception, depth) do
     exception
-    |> Map.drop([:__lua_state__, :__lua_tally__, :__lua_nested__])
+    |> Map.drop([:__lua_state__, :__lua_tally__, :__lua_nested__, :__lua_adopted__])
     |> clear_state()
     |> strip_original(depth)
   end
