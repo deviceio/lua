@@ -12,6 +12,7 @@ defmodule Lua.VM.Stdlib.Docs do
   # what this library does not have.
 
   alias Lua.VM.Stdlib
+  alias Lua.VM.Stdlib.DocExamples
 
   @modules [
     Stdlib.BaseDocs,
@@ -56,7 +57,7 @@ defmodule Lua.VM.Stdlib.Docs do
       variadic?: Enum.any?(arguments, &String.contains?(&1, "...")),
       doc: text,
       summary: text,
-      examples: [],
+      examples: List.wrap(DocExamples.get(name)),
       source: :stdlib,
       search: String.downcase(Enum.join([name, text | notes], "\n"), :ascii),
       constant?: arguments == [],
