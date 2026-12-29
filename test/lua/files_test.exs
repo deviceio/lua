@@ -985,6 +985,26 @@ defmodule Lua.FilesTest do
     end
   end
 
+  describe "a file system whose sizes and bytes do not agree" do
+    # What is read to be written back has to be all of the file.
+    for kind <- [:short_read, :zero_size, :nil_size], mode <- ["a", "a+", "r+"] do
+      test "#{kind}, mode #{mode}: the file is left as it was" do
+        lua = new(%Lua.TestFiles{kind: unquote(kind), files: VFS.Memory.new(%{"/a" => "important data"})})
+
+        script = """
+        local f = assert(io.open("/a", "#{unquote(mode)}"))
+        local wrote, message = f:write("+")
+        if wrote then wrote, message = f:close() end
+        return wrote and true or false, message
+        """
+
+        assert {[false, message], lua} = Lua.eval!(lua, script)
+        assert message =~ "Input/output error"
+        assert Lua.files(lua).files |> VFS.read_file("/a") |> elem(1) == "important data"
+      end
+    end
+  end
+
   describe "modes that read and write, on a file system that cannot be written" do
     test "w+ and a+ are refused at open" do
       fs = %Lua.TestFiles{kind: :read_only, files: Files.memory(%{"/f" => "x"})}

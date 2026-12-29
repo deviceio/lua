@@ -241,11 +241,17 @@ defmodule Lua do
     made travel on the error. They are kept when the host function lets the error through,
     or raises an exception that keeps the rescued one: `reraise/2`,
     `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
-    field. The script's `pcall` then gets the error value as the failed code raised it,
-    whatever its type, and not the message the host reads from the exception. A table in it
-    is there for the script or for the host to decode. An exception built from nothing but
-    a message carries neither, and the instructions and changes of the failed call are
-    dropped. So are they when the host function rescues the error and returns.
+    field. An exception built from nothing but a message does not keep it, and the
+    instructions and changes of the failed call are dropped. So are they when the host
+    function rescues the error and returns.
+
+    What the script's `pcall` gets depends on which exception leaves the host function.
+    With `reraise/2` or `raise Lua.RuntimeException, e` it is the error value as the failed
+    code raised it, whatever its type, and not the message the host reads from the
+    exception. A table in it is there for the script or for the host to decode. With an
+    exception of your own it is the string `"error in host function"`, even when the
+    rescued one is in its `:original` field. This holds for a limit error, such as
+    `instruction budget exceeded`, as for any other.
 
     To rescue the error and hand its value on yourself, use `call_function/3`, which
     returns the state the value belongs to. A table, function or userdata in an error value
@@ -844,15 +850,27 @@ defmodule Lua do
   """
   @spec sandbox(t(), [atom() | String.t()]) :: t()
   def sandbox(lua, path) do
+    before = lua.state
+
     lua =
       set!(lua, path, fn args ->
         raise Lua.RuntimeException,
               "#{Util.format_function(path, Enum.count(args))} is sandboxed"
       end)
 
+    lua = block_docs(lua, before, path)
+
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
     {started_as, paths} = lua.state.cold.sandbox
     %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, [path | paths]}}}}
+  end
+
+  # A state with no API loaded, as every template is, has no docs to mark.
+  defp block_docs(%{state: %{cold: %{apis: []}}} = lua, _before, _path), do: lua
+
+  defp block_docs(%{state: %{cold: cold} = state} = lua, before, path) do
+    apis = Lua.Doc.block(cold.apis, before, state, Enum.map(List.wrap(path), &to_string/1))
+    %{lua | state: %{state | cold: %{cold | apis: apis}}}
   end
 
   @doc """
@@ -946,7 +964,7 @@ defmodule Lua do
     keys = keys |> List.wrap() |> to_writable_path!()
     {function_name, scope} = List.pop_at(keys, -1)
 
-    {wrapped, state} = wrap_callback(func, lua.state, lua.measured, function_name, scope)
+    {wrapped, state} = wrap_callback(func, lua.state, lua.measured, function_name, scope, true)
 
     state = do_set_nested(state, keys, wrapped)
     %{lua | state: state}
@@ -1612,6 +1630,12 @@ defmodule Lua do
     do_call_function(func, args, lua)
   end
 
+  # `nil`, a boolean or a number is a value, not a name. A host function gets one
+  # when a script passes it where a function is expected.
+  defp resolve_and_call(%__MODULE__{} = lua, value, args) when is_nil(value) or is_boolean(value) or is_number(value) do
+    do_call_function(value, args, lua)
+  end
+
   defp resolve_and_call(%__MODULE__{} = lua, name, args) when is_function(name) do
     {ref, lua} = encode!(lua, name)
     do_call_function(ref, args, lua)
@@ -1621,14 +1645,21 @@ defmodule Lua do
     keys = name |> List.wrap() |> to_lua_path()
     func = do_get_nested(lua.state, keys)
 
-    if is_tuple(func) do
-      do_call_function(func, args, lua)
-    else
-      # Report the *name that was looked up* — not the resolved `nil` — and
-      # reuse the VM's `attempt to call a <type> value (<namewhat> '<name>')`
-      # phrasing so the programmatic boundary matches an in-Lua call.
-      error = Executor.call_type_error(func, call_target_hint(name), lua.state)
-      {:error, error, lua.state}
+    cond do
+      is_tuple(func) ->
+        do_call_function(func, args, lua)
+
+      # Infinity and NaN are numbers held as atoms. They are also valid names,
+      # so they are read as numbers only when no such name is defined.
+      is_nil(func) and name in [:inf, :neg_inf, :nan] ->
+        do_call_function(name, args, lua)
+
+      true ->
+        # Report the *name that was looked up* — not the resolved `nil` — and
+        # reuse the VM's `attempt to call a <type> value (<namewhat> '<name>')`
+        # phrasing so the programmatic boundary matches an in-Lua call.
+        error = host_call_error(func, call_target_hint(name), lua.state)
+        {:error, error, lua.state}
     end
   rescue
     # A table on the way to the name was freed by a collection.
@@ -1651,7 +1682,7 @@ defmodule Lua do
   defp do_call_function({:lua_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
   defp do_call_function({:compiled_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
 
-  # A resolved tuple that isn't one of the callable shapes above — e.g. a
+  # A value that isn't one of the callable shapes above, e.g. a number or a
   # table or userdata reference. No name is available at this layer, so the
   # error is reported by type without a name hint.
   #
@@ -1662,8 +1693,46 @@ defmodule Lua do
   # value-application path, so callable tables are out of scope (and the prior
   # implementation errored on them too).
   defp do_call_function(other, _args, %__MODULE__{state: state}) do
-    {:error, Executor.call_type_error(other, nil, state), state}
+    {:error, host_call_error(other, nil, state), state}
   end
+
+  defp host_call_error(value, name_hint, state),
+    do: %{Executor.call_type_error(value, name_hint, state) | host_call: :unnamed}
+
+  # A host function which called a non-function names itself on the error as it
+  # leaves, in the message and as a frame. The innermost one does. `named?` is
+  # false for a function found inside a value or returned by another, whose
+  # `function_name` is not its own.
+  #
+  # The error is under one wrapper, or two if the function raised it again. No
+  # deeper: walking the whole chain at every level of nested callbacks would be
+  # quadratic in their depth.
+  defp name_host_function(exception, scope, function_name, named?, wrappers \\ 2)
+
+  defp name_host_function(%Lua.RuntimeException{original: original} = exception, scope, function_name, named?, wrappers)
+       when wrappers > 0 do
+    case name_host_function(original, scope, function_name, named?, wrappers - 1) do
+      ^original -> exception
+      named -> %{exception | original: named, value: named.value, call_stack: named.call_stack}
+    end
+  end
+
+  defp name_host_function(%TypeError{host_call: :unnamed} = error, scope, function_name, true, _wrappers) do
+    name = Enum.join(scope ++ [function_name], ".")
+
+    call_stack =
+      case Executor.current_position() do
+        {nil, _source} -> error.call_stack
+        {line, source} -> [%{source: source, line: line, name: name} | error.call_stack]
+      end
+
+    %{error | value: "#{error.value} (in host function '#{name}')", call_stack: call_stack, host_call: :named}
+  end
+
+  defp name_host_function(%TypeError{host_call: :unnamed} = error, _scope, _function_name, false, _wrappers),
+    do: %{error | value: "#{error.value} (in a host function)", host_call: :named}
+
+  defp name_host_function(exception, _scope, _function_name, _named?, _wrappers), do: exception
 
   # A host call into Lua is charged like a library callback: one instruction and
   # one level of `call_depth`. When no Lua is running on the state, this is a
@@ -2081,20 +2150,19 @@ defmodule Lua do
   sorted by name. See `Lua.Doc`.
 
       iex> lua = Lua.load_api(Lua.new(), Lua.API.Help)
-      iex> Enum.map(Lua.docs(lua), & &1.signature)
+      iex> for doc <- Lua.docs(lua), signature <- doc.signatures, do: signature.signature
       ["help.get(name)", "help.search([query])"]
       iex> lua = Lua.sandbox(lua, [:help, :get])
       iex> Enum.map(Lua.docs(lua), & &1.status)
       [:sandboxed, :available]
 
-  Functions set with `set!/3`, also those an `c:Lua.API.install/3` callback
-  sets, are not listed, and a script which replaces a function does not change
-  what is listed.
+  Only what a script can still call is listed: a function which `set!/3`, a
+  script or a later load has replaced or removed is left out, and one blocked
+  with `sandbox/2` has the status `:sandboxed`. Functions set with `set!/3`,
+  also those an `c:Lua.API.install/3` callback sets, are not listed.
   """
   @spec docs(t()) :: [Lua.Doc.t()]
-  def docs(%__MODULE__{state: %{cold: %{apis: apis, sandbox: {_, blocked}}}}) do
-    Lua.Doc.of_state(apis, blocked)
-  end
+  def docs(%__MODULE__{state: state}), do: Lua.Doc.of_state(state)
 
   @doc """
   Gives Lua code running on `lua` a time limit, in milliseconds from now.
@@ -2597,9 +2665,7 @@ defmodule Lua do
   defp relabel(exception, _stacktrace, _module, _name, _scope), do: exception
 
   defp record_api(%{state: %{cold: cold} = state} = lua, module, scope) do
-    key = {module, scope}
-    {_, blocked} = cold.sandbox
-    apis = [{key, length(blocked)} | List.keydelete(cold.apis, key, 0)]
+    apis = Lua.Doc.record(cold.apis, state, module, scope)
 
     %{lua | state: %{state | cold: %{cold | apis: apis}}}
   end
@@ -2632,7 +2698,9 @@ defmodule Lua do
   # there so that the closure keeps them.
   #
   # Returns the state too: measuring is charged to its instruction budget.
-  defp wrap_callback(func, state, hint, function_name, scope) when is_function(func, 1) do
+  defp wrap_callback(func, state, hint, function_name, scope, named? \\ false)
+
+  defp wrap_callback(func, state, hint, function_name, scope, named?) when is_function(func, 1) do
     mark = GC.function_mark(func)
     {size, state} = measure_callback!(func, state, hint, function_name, scope)
 
@@ -2648,14 +2716,16 @@ defmodule Lua do
          rescue
            # This function was handed no state, so no reference it raises can
            # be shown to be this one's.
-           e -> reraise ProtectedCall.disown(e), __STACKTRACE__
+           e ->
+             e = name_host_function(e, scope, function_name, named?)
+             reraise ProtectedCall.disown(e), __STACKTRACE__
          end
        end}
 
     {wrapped, state}
   end
 
-  defp wrap_callback(func, state, hint, function_name, scope) when is_function(func, 2) do
+  defp wrap_callback(func, state, hint, function_name, scope, named?) when is_function(func, 2) do
     mark = GC.function_mark(func)
     {size, state} = measure_callback!(func, state, hint, function_name, scope)
 
@@ -2697,7 +2767,9 @@ defmodule Lua do
                  else: encode_returns(value, state, FunctionSize.hint(func, size), function_name, scope)
            end
          rescue
-           e -> reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
+           e ->
+             e = name_host_function(e, scope, function_name, named?)
+             reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
          end
        end}
 

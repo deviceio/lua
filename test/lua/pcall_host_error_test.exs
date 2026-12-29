@@ -208,4 +208,61 @@ defmodule Lua.PcallHostErrorTest do
       assert error_value =~ "boom"
     end
   end
+
+  describe "what pcall gets from a host function that rescued a nested call" do
+    defmodule OwnError do
+      @moduledoc false
+      defexception [:original, message: "host detail"]
+    end
+
+    @failures [
+      {"error('boom', 0)", "string", "boom"},
+      {"error(42)", "number", "42"},
+      {"error({code = 7})", "table", "table"},
+      {"while true do end", "string", "instruction budget exceeded"}
+    ]
+
+    defp relay_result(raiser, failure) do
+      relay = fn [callback], state ->
+        try do
+          Lua.call_function!(state, callback, [])
+        rescue
+          exception -> raiser.(exception, __STACKTRACE__)
+        end
+      end
+
+      lua = [max_instructions: 1000] |> Lua.new() |> Lua.set!([:relay], relay)
+
+      {[false, type, text], _lua} =
+        Lua.eval!(lua, """
+        local ok, e = pcall(relay, function() #{failure} end)
+        return ok, type(e), tostring(e)
+        """)
+
+      {type, text}
+    end
+
+    test "reraise/2 and Lua.RuntimeException give it the error value" do
+      raisers = [
+        fn exception, stacktrace -> reraise(exception, stacktrace) end,
+        fn exception, _stacktrace -> raise Lua.RuntimeException, exception end
+      ]
+
+      for raiser <- raisers, {failure, type, expected} <- @failures do
+        assert {^type, text} = relay_result(raiser, failure)
+        assert text =~ expected
+      end
+    end
+
+    test "an exception of the host's own gives it the generic message, with or without :original" do
+      raisers = [
+        fn exception, _stacktrace -> raise OwnError, original: exception end,
+        fn _exception, _stacktrace -> raise OwnError end
+      ]
+
+      for raiser <- raisers, {failure, _type, _expected} <- @failures do
+        assert relay_result(raiser, failure) == {"string", @host_error_message}
+      end
+    end
+  end
 end
