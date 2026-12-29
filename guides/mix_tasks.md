@@ -137,7 +137,17 @@ mix lua.bench --workload fibonacci --workload closures
 
 # List available workloads
 mix lua.bench --list
+
+# Is this tree slower than a release?
+mix lua.bench --release v1.2.0
 ```
+
+`--release REF` checks out `REF` in a temporary git worktree, gives it this
+tree's benchmark scripts, and runs a fixed list of them old, new, old. It
+prints only the rows that got worse than their limit (10%, or 15% for the
+scripts that vary more) on two tries, and takes about 20 minutes.
+`--workload` narrows the list, and `--lock DIR` makes runs wait for each
+other on a shared machine. `mix help lua.bench` has the rules.
 
 The task re-runs each script under `MIX_ENV=benchmark` because the
 Benchee, Luerl, and luaport deps are gated to that environment in

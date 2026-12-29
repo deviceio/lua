@@ -13,6 +13,12 @@
 #     end-of-cycle definitive numbers and for the figures we paste into
 #     PR descriptions or ROADMAP.md.
 #
+# A second, independent knob is `LUA_BENCH_SET=short`, which trims what a
+# run measures so that a release comparison is quick: the "eval" rows are
+# skipped (the "chunk" rows time the same program without reading it), the
+# encode/decode script leaves out its 8-item inputs, and quick mode adds a
+# brief memory measurement. `mix lua.bench --release REF` sets it.
+#
 # Usage:
 #
 #     mix run benchmarks/fibonacci.exs                       # quick
@@ -36,10 +42,30 @@ defmodule Bench do
     base =
       case System.get_env("LUA_BENCH_MODE") do
         "full" -> [time: 10, warmup: 2, memory_time: 1]
-        _ -> [time: 3, warmup: 1, memory_time: 0]
+        _ -> [time: 3, warmup: 1, memory_time: if(short?(), do: 0.2, else: 0)]
       end
 
     Keyword.merge(base, extra)
+  end
+
+  @doc """
+  Whether the short set was asked for with `LUA_BENCH_SET=short`.
+  """
+  def short?, do: System.get_env("LUA_BENCH_SET") == "short"
+
+  @doc """
+  `Benchee.run/2`, without the "lua (eval)" job in the short set.
+  """
+  def run(jobs, opts) do
+    jobs = if short?(), do: Map.delete(jobs, "lua (eval)"), else: jobs
+    Benchee.run(jobs, opts)
+  end
+
+  @doc """
+  Returns the input sizes for the encode/decode shapes.
+  """
+  def encode_sizes do
+    if short?(), do: [512], else: [8, 512]
   end
 
   @doc """

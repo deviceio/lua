@@ -625,62 +625,43 @@ build or a test run, and, in a shared setup, the list of other
 sessions that run builds. Do not start another Elixir build while the
 benchmark runs. Laptop on battery or thermally throttled counts as loaded.
 
-How to notice noise afterwards: **run the baseline twice**. If the two runs of
-the same code differ by more than about 5% on a workload, the machine was not
-quiet enough for that workload. Stop, wait, and rerun, or report the workload
-as not measurable. The Luerl rows in each script are a built-in control that
-runs in the same process: compare the ratio of this VM to Luerl on each side,
-not only absolute numbers, because that ratio survives a slow minute.
+**Run the release check.** One command, from the candidate worktree:
 
-Output differs by script. Most print Benchee tables (compare the **median**
-and the ratio to the Luerl row, since averages follow outliers); some print
-a few sections (`string_ops` has several workloads in one run); and
-`encode_decode` prints a plain per-element nanosecond table with no spread, so
-for it the baseline-twice rule is the only noise check. A script that exists in
-the candidate but not in the tag cannot run on the baseline; say it was
-skipped. The scripts take about 15 to 60 seconds in quick mode. Run the
-serial alternation from a script that appends to a progress file, started
-in the background and waited on, not typed one run at a time.
+```bash
+mix lua.bench --release "$TAG" --lock <shared lock directory, if there is one>
+```
 
-Procedure:
+It runs a fixed list of 13 scripts old, new, old, serially, with the
+candidate's scripts in both trees, and takes about 20 minutes. Start it in the
+background and wait on it. The list and limits are in `tasks/bench_release.ex`;
+`mix help lua.bench` explains them.
 
-1. In both trees (baseline worktree and candidate worktree), once:
-   `MIX_ENV=benchmark mix deps.get` and `MIX_ENV=benchmark mix compile`.
-2. Run **serially**, never two at once, alternating sides so drift hits both
-   evenly: for each workload, baseline then candidate then baseline again.
-   Quick mode (`mix lua.bench --workload NAME`, about 16 s each) is enough to
-   find candidates for a regression. For any figure that goes into the
-   changelog or release notes, rerun that workload with `LUA_BENCH_MODE=full`
-   (10 s windows plus memory).
-3. Use the workloads in `benchmarks/` as they are: `mix lua.bench --list`.
-   If a changelog entry claims a speedup on something else, run the script it
-   cites (`benchmarks/vm_new.exs` for `Lua.new/1`, for example).
-4. Read the median (and memory where reported), not the mean. Record per
-   workload: baseline median, candidate median, percent change, the Luerl
-   ratio on both sides, and the baseline's run-to-run spread.
+**Verdict.** A row is over when time or memory is more than **10%** worse than
+the slower of the two runs of the tag (**15%** for `oop`, `pattern_edges` and
+the string scripts, whose rows vary more). The command runs such a script once
+more, in full mode (`table_ops` in quick mode), and prints the row only if it
+is over again. A printed row is "investigate before release". Under the limit,
+note and chase nothing. If the command says the two old runs disagree on many
+rows, the machine was busy: run that script again with `--workload`. A script
+reported as FAILED or skipped was not measured; say so.
 
-**Threshold.** A workload that is more than **10% slower** at the median than
-the baseline, in two runs each, and where the baseline spread is under 5%, is
-"investigate before release". Between 5% and 10% is "note it". Faster by more
-than 10% is a candidate for a changelog line, if it is real and sustained.
-Memory per call up by more than 10% is treated the same way as time. These
-numbers are a starting point; a benchmark whose spread is itself 8% cannot
-support a 10% claim, so say so.
+A script that exists only in the candidate still runs in both trees, unless
+it needs something the tag lacks. A changelog entry that claims a speedup on a
+script outside the list: add it with `--workload` (which replaces the list). For
+a figure that goes into the changelog or release notes, run that one script old,
+new, old with `LUA_BENCH_MODE=full` and quote the median. The full suite
+(`LUA_BENCH_MODE=full mix lua.bench`, about 45 minutes per tree) is run when the
+maintainer asks for it, and is not part of the verdict. An assessment already
+measured script by script stands; do not measure it again.
 
-When a workload crosses the line, find the commit before reporting it:
-bisect between the tag and the candidate (`git bisect run` with a script that
-runs the one workload and compares with a threshold) and confirm the blamed
-commit by running that workload on the commit and its parent, plus the Luerl
-control, serially. A regression you cannot attribute is reported as
-unattributed, with the evidence.
+When a row is over, find the commit before reporting it: bisect between the tag
+and the candidate (`git bisect run` with a script that runs the one workload and
+compares with the limit) and confirm the blamed commit by running that workload
+on the commit and its parent, plus the Luerl control, serially. A regression you
+cannot attribute is reported as unattributed, with the evidence.
 
-**Do not measure what you already know.** A full-mode run of every workload
-against the tag takes hours and holds the release. If you have a recent full
-table from this machine against the same tag, reuse it for code that has not
-changed since (`git diff --stat <sha-of-that-run>.."$CAND" -- lib mix.exs mix.lock`
-shows what has), measure fresh only the workloads that touch what changed, plus a
-small spot check of the rest, and say in the verdict which figures are reused.
-Do not chase a difference that is inside the run-to-run noise.
+The verdict table lists the rows over their limit, or says there were none,
+and one line names the scripts run.
 
 Historical records live in `benchmarks/BASELINE.md` (the 1.0.0 gate; do not
 edit) and `bench_results/` (one directory per released version; see its
