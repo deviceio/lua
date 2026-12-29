@@ -35,8 +35,9 @@ end
 ## Read it from your application
 
 `Lua.docs/1` lists what a script can call, under the names it calls them by: the
-functions you loaded, and the standard library. `source` tells them apart,
-`:host` for yours:
+functions you loaded, and the standard library. `source` tells them apart:
+`:host` for yours, `:stdlib` for the library's, and `:script` for a Lua function
+a script put under a library name:
 
 ```elixir
 # read
@@ -115,8 +116,10 @@ name alone.
 one instruction for each 16 bytes searched or returned and 16 for each function
 listed, the standard library's included. A search looks at all of them, so it
 costs a few thousand instructions whatever it finds, and `help.search()` with no
-query about 6,000. `help.get(name)` costs only what it returns. A doc, summary or example longer than `:max_string_bytes`, or a list
-longer than `:max_table_elements`, raises an error.
+query about 6,000. `help.get(name)` costs what it returns, and two
+instructions for each module you loaded. A doc, summary or example longer than
+`:max_string_bytes`, or a list longer than `:max_table_elements`, raises an
+error.
 
 ## The standard library
 
@@ -145,13 +148,18 @@ results
 | `:available` | It can be called. |
 | `:sandboxed` | The sandbox closed it. |
 | `:removed` | The host or a script took the name away. |
-| `:unavailable` | The library does not have it, or it needs a filesystem and none was given. |
+| `:unavailable` | The library does not have it, or it needs a file system and none was given. |
 
 `compatibility` says what to watch for, with only the keys that apply:
 `:differs` (how it differs from PUC Lua 5.3), `:partial`, `:limits`,
 `:filesystem`, and `default_sandbox: :blocked` when `Lua.new/1` closes it unless
-told otherwise. A function you or a script put under a built-in name is listed
-as `:host`, without the library's text.
+told otherwise.
+
+When something else is put under a built-in name, the entry loses the library's
+text and `source` says what it can. An Elixir function you set is `:host`. A Lua
+function, or another function of the library, is `:script`. A plain value, such
+as a number put at `math.pi`, says nothing of who put it, so it stays `:stdlib`
+and its `doc` says it was changed.
 
 ## Choose what is listed
 

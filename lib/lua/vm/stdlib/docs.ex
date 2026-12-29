@@ -8,7 +8,7 @@ defmodule Lua.VM.Stdlib.Docs do
   # Lua manual writes it, `"s [, i]"`, or a list of those for a function called
   # in more than one way, or `nil` for a value that is not a function. The
   # options are `:differs` (from PUC Lua 5.3), `:partial` and `:limits`, each a
-  # sentence, `fs: true` for what needs a filesystem and `missing: true` for
+  # sentence, `fs: true` for what needs a file system and `missing: true` for
   # what this library does not have.
 
   alias Lua.VM.Stdlib
@@ -40,20 +40,9 @@ defmodule Lua.VM.Stdlib.Docs do
   end
 
   build = fn {name, arguments, text, options} ->
-    notes =
-      Enum.filter(
-        [
-          options[:missing] && "Not available in this library.",
-          options[:differs] && "Differs from PUC Lua 5.3: " <> options[:differs],
-          options[:partial] && "Partial: " <> options[:partial],
-          options[:fs] && "Needs a filesystem.",
-          options[:limits] && "Bounded by " <> options[:limits] <> "."
-        ],
-        & &1
-      )
-
-    summary = if options[:missing], do: "Not available. " <> text, else: text
-    doc = Enum.join([text | notes], "\n\n")
+    # A search reads these too. The doc says only what the function does: the
+    # rest is in `status` and `compatibility`.
+    notes = for key <- [:differs, :partial, :limits], note = options[key], do: note
     arguments = if arguments, do: List.wrap(arguments), else: []
 
     compatibility =
@@ -65,11 +54,11 @@ defmodule Lua.VM.Stdlib.Docs do
     entry = %{
       arities: Enum.map(arguments, &%{arguments: &1, params: parse.(&1)}),
       variadic?: Enum.any?(arguments, &String.contains?(&1, "...")),
-      doc: doc,
-      summary: summary,
+      doc: text,
+      summary: text,
       examples: [],
       source: :stdlib,
-      search: String.downcase(name <> "\n" <> doc, :ascii),
+      search: String.downcase(Enum.join([name, text | notes], "\n"), :ascii),
       constant?: arguments == [],
       missing?: options[:missing] == true,
       filesystem?: options[:fs] == true,

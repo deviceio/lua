@@ -21,36 +21,35 @@ defmodule Lua.VM.Stdlib.Io do
     formats = ~s(Formats are "n", "l", "L", "a" or a byte count.)
 
     [
-      {"io.close", "[file]", "Closes a file, or the default output file.", fs: true,
-       differs: "The standard files cannot be closed."},
+      {"io.close", "[file]", "Closes a file, or the default output file.", fs: true},
       {"io.flush", "", "Writes out what is buffered for the default output file.", fs: true},
       {"io.input", "[file]", "Sets the default input file, from a name or a file, and returns it.", fs: true},
       {"io.lines", "[filename, ...]", "Returns an iterator over the lines of a file. " <> formats, fs: true,
-       limits: "the file limits of the filesystem"},
-      {"io.open", "filename [, mode]", "Opens a file of the state's filesystem, or returns nil and a message.", fs: true,
-       limits: "the file limits of the filesystem"},
+       limits: "the file limits of the file system"},
+      {"io.open", "filename [, mode]", "Opens a file of the state's file system, or returns nil and a message.", fs: true,
+       limits: "the file limits of the file system"},
       {"io.output", "[file]", "Sets the default output file, from a name or a file, and returns it.", fs: true},
       {"io.popen", "prog [, mode]", "Runs a program and returns a file to read or write it.", missing: true},
       {"io.read", "...", "Reads from the default input file. " <> formats, fs: true,
-       limits: "the file limits of the filesystem"},
+       limits: "the file limits of the file system"},
       {"io.stderr", nil, "The standard error file.", fs: true},
       {"io.stdin", nil, "The standard input file.", fs: true},
       {"io.stdout", nil, "The standard output file.", fs: true},
       {"io.tmpfile", "", "Returns a new temporary file, open to read and write.", fs: true},
       {"io.type", "obj", ~s(Returns "file", "closed file", or nil if obj is not a file.), fs: true},
       {"io.write", "...", "Writes strings and numbers to the default output file.", fs: true,
-       limits: "the file limits of the filesystem"},
+       limits: "the file limits of the file system"},
       {"file:close", "", "Closes the file.", fs: true},
       {"file:flush", "", "Writes out what is buffered for the file.", fs: true},
       {"file:lines", "...", "Returns an iterator that reads the file. " <> formats, fs: true},
       {"file:read", "...", "Reads from the file. " <> formats, fs: true,
-       limits: "the file limits of the filesystem; a number is at most 200 characters"},
+       limits: "the file limits of the file system; a number is at most 199 characters"},
       {"file:seek", "[whence [, offset]]", ~s(Moves to a position, from "set", "cur" or "end", and returns it.),
        fs: true},
       {"file:setvbuf", "mode [, size]", "Sets the buffering mode of the file.", fs: true,
        partial: "It changes nothing and returns true."},
       {"file:write", "...", "Writes strings and numbers to the file and returns the file.", fs: true,
-       limits: "the file limits of the filesystem"}
+       limits: "the file limits of the file system"}
     ]
   end
 

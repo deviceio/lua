@@ -90,6 +90,9 @@ defmodule Lua do
 
   @default_sandbox @default_sandbox ++ @sandboxed_debug
 
+  # The same paths as `Lua.docs/1` names them, made once.
+  @default_sandbox_paths Enum.map(@default_sandbox, fn path -> Enum.map(path, &Atom.to_string/1) end)
+
   defimpl Inspect do
     def inspect(_lua, _opts) do
       "#Lua<>"
@@ -768,7 +771,7 @@ defmodule Lua do
 
   @doc false
   # The paths `new/1` closes when it is given no `:sandboxed`.
-  def default_sandbox_paths, do: Enum.map(@default_sandbox, fn path -> Enum.map(path, &Atom.to_string/1) end)
+  def default_sandbox_paths, do: @default_sandbox_paths
 
   @doc false
   # The standard library with nothing closed, as `Lua.new/1` starts from it.
@@ -2227,7 +2230,8 @@ defmodule Lua do
   of the standard library. See `Lua.Doc`.
 
   `source` is `:host` for the former and `:stdlib` for the latter, so your own
-  functions are one `Enum.filter/2` away:
+  functions are one `Enum.filter/2` away. A Lua function a script puts under a
+  standard library name is `:script`, not one of yours:
 
       iex> lua = Lua.load_api(Lua.new(), Lua.API.Help)
       iex> own = Enum.filter(Lua.docs(lua), &(&1.source == :host))
@@ -2246,8 +2250,8 @@ defmodule Lua do
 
   A host function is listed while a script can still call it: one which
   `set!/3`, a script or a later load has replaced or removed is left out. A
-  standard library name stays, as `:removed`, or as `:host` when something else
-  was put under it. Other functions set with `set!/3`, also those an
+  standard library name stays: as `:removed`, or, when something else was put
+  under it, with the `source` `Lua.Doc` describes. Other functions set with `set!/3`, also those an
   `c:Lua.API.install/3` callback sets, are not listed.
   """
   @spec docs(t()) :: [Lua.Doc.t()]

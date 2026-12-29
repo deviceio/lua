@@ -463,6 +463,15 @@ defmodule Lua.API do
         %{}
       end
 
+    # The names kept out of the docs, by name, so that asking about one is a
+    # single map read however many functions the module has.
+    hidden =
+      for attribute <- attributes,
+          name = Atom.to_string(elem(attribute, 0)),
+          not Map.has_key?(docs, name),
+          into: %{},
+          do: {name, true}
+
     quote do
       def __lua_functions__ do
         unquote(Macro.escape(attributes))
@@ -471,6 +480,11 @@ defmodule Lua.API do
       @doc false
       def __lua_api_docs__ do
         unquote(Macro.escape(docs))
+      end
+
+      @doc false
+      def __lua_api_hidden__ do
+        unquote(Macro.escape(hidden))
       end
     end
   end
