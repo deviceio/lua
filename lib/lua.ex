@@ -1343,7 +1343,7 @@ defmodule Lua do
     {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise pass_through(e, lua), __STACKTRACE__
+      reraise e |> pass_through(lua) |> Lua.Fragment.locate_error(chunk), __STACKTRACE__
 
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
@@ -1354,10 +1354,10 @@ defmodule Lua do
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise e |> wrap_error(lua) |> Lua.Fragment.locate_error(chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise e |> wrap_error(lua) |> Lua.Fragment.locate_error(chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   @doc """
@@ -1410,11 +1410,14 @@ defmodule Lua do
     lua = forget_file_error(lua)
 
     try do
-      eval_prototype(lua.state, script, opts[:source])
+      eval_chunk(lua.state, script, opts[:source])
     rescue
       e -> finish_call(lua, {:error, e, lua.state})
     else
-      proto -> eval_protected(lua, proto, opts[:decode])
+      chunk ->
+        with {:error, error, lua} <- eval_protected(lua, current_prototype(chunk), opts[:decode]) do
+          {:error, Lua.Fragment.locate_error(error, chunk), lua}
+        end
     end
   end
 
@@ -1525,14 +1528,14 @@ defmodule Lua do
     %{Lua.RuntimeException.exception(RuntimeError.exception(value: message)) | cause: cause}
   end
 
-  defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
-  defp eval_prototype(_state, %Lua.Chunk{} = chunk, _source), do: current_prototype(chunk)
+  defp eval_chunk(state, script, source) when is_binary(script),
+    do: %Lua.Chunk{prototype: compile_source!(state, script, source)}
 
-  defp eval_prototype(state, %Lua.Program{} = program, source),
-    do: eval_prototype(state, checked_chunk!(state, program), source)
+  defp eval_chunk(_state, %Lua.Chunk{} = chunk, _source), do: chunk
+  defp eval_chunk(state, %Lua.Program{} = program, _source), do: checked_chunk!(state, program)
 
-  defp eval_prototype(state, %Lua.Fragment{} = fragment, source) do
-    eval_prototype(state, Lua.Fragment.to_chunk(fragment, source, state.cold.max_source_bytes), source)
+  defp eval_chunk(state, %Lua.Fragment{} = fragment, source) do
+    Lua.Fragment.to_chunk(fragment, source, state.cold.max_source_bytes)
   rescue
     error in [Lua.Fragment.Error] -> reraise Lua.CompilerException, Exception.message(error), __STACKTRACE__
   end

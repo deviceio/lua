@@ -106,11 +106,33 @@ program.source
 #   ...
 ```
 
-A runtime error from a program names a line of `program.source`.
-`Lua.Program.origin/2` turns that line into the label, file and line of the
-template it came from.
+## Where an error happened
 
-Lua run without compiling reports the template's own lines.
+A runtime error of a program built from templates says which template, and which
+step, wrote the failing line:
+
+```elixir
+steps =
+  for name <- ["load", "check"] do
+    Lua.Fragment.label(~LUA[if stop == #{name} then error("boom") end], name)
+  end
+
+Lua.eval!(Lua.Fragment.join([~LUA[stop = "check"] | steps]))
+#=> ** (Lua.RuntimeException) Lua runtime error: boom (at program:6)
+#=>     written at lib/my_app/flow.ex:3, step "check"
+```
+
+The same is in `error.origin`, as `%{file: ..., line: ..., label: ...}`.
+
+The line in `error.line` is a line of your Elixir file when the templates are all
+in one file and each line stands for one step, and `error.source` is then the
+file's name without its directory, which is also all that `pcall` shows the Lua
+code. Otherwise (several files, one template run for several steps, or a name of
+your own given with `source:`) the lines are those of the program's text, which
+`Lua.Fragment.compile/2` returns, and `error.source` is `"program"` or your name.
+
+A function the program defined, called later with `Lua.call_function/3`, reports
+`error.source` and `error.line` without an origin.
 
 ## When a value cannot be used
 

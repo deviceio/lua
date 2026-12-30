@@ -192,8 +192,9 @@ defmodule Lua.Fragment do
   def scope(piece), do: block([%Statement.Do{body: %Block{stmts: statements!(piece)}, meta: %Meta{}}])
 
   @doc """
-  Names a piece, such as after the workflow step it came from. Errors and
-  `Lua.Program.origin/2` report the name. The innermost name wins.
+  Names a piece, such as after the workflow step it came from. A runtime error
+  raised by the piece reports the name, as `Lua.Program.origin/2` does. The
+  innermost name wins.
   """
   @spec label(t() | Lua.Chunk.t(), term()) :: t()
   def label(piece, label) do
@@ -248,7 +249,8 @@ defmodule Lua.Fragment do
          source = print(block),
          {:ok, printed} <- reparse(source),
          {:ok, proto} <- compile_block(printed, block, opts[:source]) do
-      {:ok, %Program{source: source, chunk: %Lua.Chunk{prototype: proto}, origins: origins(block, printed)}}
+      origins = origins(block, printed)
+      {:ok, %Program{source: source, chunk: %Lua.Chunk{prototype: proto, origins: origins}, origins: origins}}
     end
   end
 
@@ -261,27 +263,86 @@ defmodule Lua.Fragment do
     end
   end
 
-  # Compiles straight from the tree, without going through text, so that error
-  # lines are the templates' own. A state's `:max_source_bytes` is measured on
-  # the program's text, which is only printed when there is a limit.
+  # For `eval!`. A program from one file is compiled straight from its tree, so
+  # that an error's line is that file's own. When a line number could mean two
+  # places, or the caller names the text, the printed program is compiled
+  # instead, and an error names a line of that text. Either way the chunk keeps
+  # where each line came from.
+  #
+  # A state's `:max_source_bytes` is measured on the program's text, which is
+  # only printed when there is a limit or it is compiled.
   @doc false
   def to_chunk(piece, source \\ nil, max_source_bytes \\ :infinity) do
     with {:ok, block} <- assemble(piece),
-         :ok <- check_size(block, max_source_bytes),
-         {:ok, proto} <- compile_block(block, block, source || chunk_name(block)) do
-      %Lua.Chunk{prototype: proto}
+         {name, lines} = own_lines(block, source),
+         {:ok, text, tree} <- tree_to_compile(block, lines, max_source_bytes),
+         {:ok, proto} <- compile_block(tree, block, name) do
+      if text, do: check_size!(text, max_source_bytes)
+      %Lua.Chunk{prototype: proto, origins: origins(block, tree)}
     else
       {:error, error} -> raise error
     end
   end
 
-  defp check_size(_block, :infinity), do: :ok
+  # `{source name, :templates | :printed}`: whose line numbers an error can use.
+  defp own_lines(_block, source) when is_binary(source), do: {source, :printed}
 
-  defp check_size(block, max) do
-    with {:error, message} <- Limits.check_source_size(byte_size(print(block)), max) do
+  defp own_lines(block, nil) do
+    starts =
+      for %{meta: %Meta{start: %{line: line} = start}} <- all_statements(block), do: {start[:file], line, start[:label]}
+
+    case starts |> Enum.map(&elem(&1, 0)) |> Enum.uniq() do
+      [file] ->
+        lines = Enum.map(starts, &elem(&1, 1))
+
+        one_step_a_line? =
+          starts |> Enum.uniq_by(&{elem(&1, 1), elem(&1, 2)}) |> length() == lines |> Enum.uniq() |> length()
+
+        # Without a file, pieces parsed apart all start at line 1.
+        if one_step_a_line? and (file != nil or lines == Enum.sort(lines)),
+          do: {if(file, do: Path.basename(file), else: "template"), :templates},
+          else: {"program", :printed}
+
+      [] ->
+        {"template", :templates}
+
+      _ ->
+        {"program", :printed}
+    end
+  end
+
+  defp tree_to_compile(block, :templates, :infinity), do: {:ok, nil, block}
+  defp tree_to_compile(block, :templates, _max), do: {:ok, print(block), block}
+
+  defp tree_to_compile(block, :printed, max) do
+    text = print(block)
+    check_size!(text, max)
+
+    with {:ok, printed} <- reparse(text), do: {:ok, nil, printed}
+  end
+
+  defp check_size!(text, max) do
+    with {:error, message} <- Limits.check_source_size(byte_size(text), max) do
       raise Lua.CompilerException, message
     end
   end
+
+  # Errors
+
+  # Adds where the failing line was written to a runtime error of a program.
+  @doc false
+  def locate_error(%Lua.RuntimeException{line: line, source: source, origin: nil} = error, %Lua.Chunk{} = chunk)
+      when is_integer(line) do
+    with [_ | _] = origins <- Map.get(chunk, :origins),
+         ^source <- chunk.prototype.source,
+         %{} = origin <- Program.origin(%Program{origins: origins}, line) do
+      %{error | origin: origin}
+    else
+      _ -> error
+    end
+  end
+
+  def locate_error(error, _chunk), do: error
 
   # Assembly
 
@@ -493,23 +554,6 @@ defmodule Lua.Fragment do
       end
 
     Enum.sort_by(origins, &elem(&1, 0))
-  end
-
-  # The one file the program's templates are in, or "template".
-  defp chunk_name(block) do
-    files =
-      block
-      |> all_statements()
-      |> Enum.flat_map(fn
-        %{meta: %Meta{start: %{file: file}}} when is_binary(file) -> [file]
-        _ -> []
-      end)
-      |> Enum.uniq()
-
-    case files do
-      [file] -> file
-      _ -> "template"
-    end
   end
 
   # Pieces
