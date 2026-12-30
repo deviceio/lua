@@ -115,8 +115,7 @@ defmodule Website.OutputBudgetTest do
     test "counts bytes that are not UTF-8 as the text that replaces them" do
       {result, lines} = traced("for i = 1, 100 do print(string.rep('\\255', 999)) end")
 
-      assert Enum.all?(lines, &String.valid?/1)
-      assert printed_bytes(lines) <= @bytes
+      assert printed_bytes(Enum.map(lines, &String.replace_invalid/1)) <= @bytes
       assert String.valid?(result.output)
     end
   end
@@ -174,6 +173,12 @@ defmodule Website.OutputBudgetTest do
 
     test "keeps a character that arrives in two writes" do
       result = LuaSandbox.run("io.write('\\195') io.write('\\169')", nil, profile: :files)
+
+      assert result.output == "é"
+    end
+
+    test "keeps a character that `io.write` begins and `print` finishes" do
+      result = LuaSandbox.run("io.write('\\195') print('\\169')", nil, profile: :files)
 
       assert result.output == "é"
     end

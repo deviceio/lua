@@ -383,10 +383,10 @@ defmodule Website.LuaSandbox do
 
       {lines, bytes} ->
         line = BoundedText.join(args, "\t", bytes, &to_lua_string/1)
-        # Replacing a byte that is not UTF-8 makes the line longer, so the
-        # line is measured after. A cut line does not fit either way.
-        line = String.replace_invalid(line)
-        left = bytes - byte_size(line) - 1
+        # Replacing a byte that is not UTF-8 makes the line longer, so it is
+        # measured as replaced. It is sent as it is: its first bytes may finish a
+        # character that `io.write` began. A cut line does not fit either way.
+        left = bytes - byte_size(String.replace_invalid(line)) - 1
 
         if lines > 0 and left >= 0 do
           send(output_pid, {:line, line})
