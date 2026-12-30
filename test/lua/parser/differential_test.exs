@@ -51,9 +51,9 @@ defmodule Lua.Parser.DifferentialTest do
   if @luac do
     @tag :differential
     @tag timeout: 600_000
-    property "accepts exactly what luac accepts" do
-      path = Path.join(System.tmp_dir!(), "parser_differential_#{System.unique_integer([:positive])}.lua")
-      on_exit(fn -> File.rm(path) end)
+    @tag :tmp_dir
+    property "accepts exactly what luac accepts", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "program.lua")
 
       check all(program <- mutated_program(), max_runs: 2000) do
         # A file that starts with `#` has that line skipped by `luac`.
