@@ -11,7 +11,7 @@ defmodule UntrustedScriptsGuideTest do
           |> Enum.map(&hd/1)
 
   # Modules are defined once for the whole file, in the order the guide has them.
-  for name <- ["tenant", "server", "telemetry", "host functions", "isolated"] do
+  for name <- ["tenant", "server", "telemetry", "host functions", "isolated", "tenant worker"] do
     @blocks |> Enum.find(&String.starts_with?(&1, "# #{name}\n")) |> Code.eval_string()
   end
 
@@ -59,7 +59,9 @@ defmodule UntrustedScriptsGuideTest do
              "# notify",
              "# report struct",
              "# isolated",
-             "# run isolated"
+             "# run isolated",
+             "# tenant worker",
+             "# run tenant workers"
            ]
   end
 
@@ -146,6 +148,150 @@ defmodule UntrustedScriptsGuideTest do
 
   test "a killed call leaves the state as it was" do
     assert_shown("run isolated")
+  end
+
+  describe "one process for each tenant" do
+    setup do
+      start_supervised!({Registry, keys: :unique, name: TenantRegistry})
+      start_supervised!({DynamicSupervisor, name: TenantSupervisor})
+      Process.register(self(), TenantTest)
+      %{tenant: "tenant-#{System.unique_integer([:positive])}"}
+    end
+
+    # `wait()` in a script holds the worker until the test sends `:go`.
+    @waiting """
+    count = 0
+    function handle(event)
+      count = count + 1
+      if event.wait then wait() end
+      return count
+    end
+    """
+
+    defp event(tenant, event, options \\ []) do
+      new = fn ->
+        lua = apply(Tenant, :new, [])
+
+        Lua.set!(lua, [:wait], fn _ ->
+          send(TenantTest, {:waiting, self()})
+
+          receive do
+            :go -> []
+          end
+        end)
+      end
+
+      {source, options} = Keyword.pop(options, :source, @waiting)
+      apply(TenantWorker, :event, [tenant, source, event, Keyword.merge([new: new, timeout: 30_000], options)])
+    end
+
+    defp queued(pid, count) do
+      case Process.info(pid, :message_queue_len) do
+        {_, ^count} ->
+          :ok
+
+        _ ->
+          Process.sleep(1)
+          queued(pid, count)
+      end
+    end
+
+    test "a request whose deadline passes in the queue is not run", %{tenant: tenant} do
+      first = Task.async(fn -> event(tenant, %{wait: true}) end)
+      assert_receive {:waiting, worker}, 30_000
+
+      assert event(tenant, %{}, timeout: 50) == {:error, :out_of_time}
+
+      send(worker, :go)
+      assert Task.await(first) == {:ok, [1]}
+      assert event(tenant, %{}) == {:ok, [2]}
+    end
+
+    test "a full queue is refused at once", %{tenant: tenant} do
+      first = Task.async(fn -> event(tenant, %{wait: true}) end)
+      assert_receive {:waiting, worker}, 30_000
+
+      waiting = for _ <- 1..100, do: Task.async(fn -> event(tenant, %{}) end)
+      queued(worker, 100)
+      assert event(tenant, %{}) == {:error, :busy}
+
+      send(worker, :go)
+      assert Task.await(first) == {:ok, [1]}
+      assert Enum.sort(Task.await_many(waiting, 30_000)) == Enum.map(2..101, &{:ok, [&1]})
+    end
+
+    test "a kill reaches the queue, and no other tenant", %{tenant: tenant} do
+      other = tenant <> "-other"
+      assert event(other, %{}) == {:ok, [1]}
+
+      first = Task.async(fn -> event(tenant, %{wait: true}) end)
+      assert_receive {:waiting, worker}, 30_000
+      second = Task.async(fn -> event(tenant, %{}) end)
+      queued(worker, 1)
+
+      Process.exit(worker, :kill)
+
+      assert Task.await(first) == {:error, :worker_killed}
+      assert Task.await(second) == {:error, :worker_killed}
+      assert event(other, %{}) == {:ok, [2]}
+      assert event(tenant, %{}) == {:ok, [1]}
+    end
+
+    test "a worker is killed although its caller is gone", %{tenant: tenant} do
+      caller = spawn(fn -> event(tenant, %{wait: true}, timeout: 1_000) end)
+      assert_receive {:waiting, worker}, 30_000
+      monitor = Process.monitor(worker)
+
+      Process.exit(caller, :kill)
+
+      assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 30_000
+    end
+
+    test "a worker over its heap is killed, and starts again empty", %{tenant: tenant} do
+      source = """
+      kept = {}
+      function handle()
+        kept[#kept + 1] = string.rep("x", 500000) .. #kept
+        return #kept
+      end
+      """
+
+      replies = Enum.map(1..300, fn _ -> event(tenant, %{}, source: source) end)
+
+      {before, [killed | later]} = Enum.split_while(replies, &match?({:ok, _}, &1))
+      assert killed == {:error, :worker_killed}
+      assert length(before) > 50
+      assert hd(later) == {:ok, [1]}
+    end
+
+    test "a script which does not load is reported, with a bounded message", %{tenant: tenant} do
+      assert {:error, :bad_script, message} = event(tenant, %{}, source: ~S[error(string.rep("x", 100000))])
+      assert byte_size(message) == 1_000
+
+      assert {:error, :bad_script, "source too large"} = event(tenant, %{}, source: String.duplicate(" ", 40_000))
+      assert event(tenant, %{}) == {:ok, [1]}
+    end
+
+    test "loading counts against the deadline", %{tenant: tenant} do
+      new = fn -> apply(Tenant, :new, [[max_instructions: :infinity]]) end
+
+      assert {:error, :out_of_time, _} =
+               event(tenant, %{}, source: "while true do end", new: new, timeout: 50)
+    end
+
+    test "a stopped worker is replaced", %{tenant: tenant} do
+      assert event(tenant, %{}) == {:ok, [1]}
+      [{worker, _}] = Registry.lookup(TenantRegistry, tenant)
+      :ok = GenServer.stop(worker)
+
+      assert event(tenant, %{}) == {:ok, [1]}
+    end
+  end
+
+  test "the tenant workers give what the guide shows" do
+    assert_shown("run tenant workers")
+
+    Enum.each([TenantSupervisor, TenantRegistry], &Supervisor.stop/1)
   end
 
   describe "what the guide says about" do

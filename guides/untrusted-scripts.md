@@ -157,12 +157,14 @@ defmodule Tenant do
 
   def new(options \\ []), do: Lua.new(Keyword.merge(@options, options))
 
-  def load(_lua, source) when byte_size(source) > @max_source_bytes do
+  def load(lua, source, deadline_ms \\ @deadline_ms)
+
+  def load(_lua, source, _deadline_ms) when byte_size(source) > @max_source_bytes do
     {:error, :source_too_large}
   end
 
-  def load(lua, source) do
-    lua = Lua.set_deadline(lua, @deadline_ms)
+  def load(lua, source, deadline_ms) do
+    lua = Lua.set_deadline(lua, deadline_ms)
     {_results, lua} = Lua.eval!(lua, source, source: "handler")
     {:ok, lua}
   rescue
@@ -170,8 +172,8 @@ defmodule Tenant do
   end
 
   # Returns the reply and the state to keep.
-  def call(lua, event) do
-    lua = Lua.set_deadline(lua, @deadline_ms)
+  def call(lua, event, deadline_ms \\ @deadline_ms) do
+    lua = Lua.set_deadline(lua, deadline_ms)
 
     case Lua.call_function(lua, [:handle], [event]) do
       {:ok, results, lua} -> {decode(lua, results), lua}
@@ -205,7 +207,7 @@ defmodule Tenant do
 end
 ```
 
-`call/2` sets the deadline before every call, because a deadline that has
+`Tenant.call` sets the deadline before every call, because a deadline that has
 passed stays passed until you set a new one. The instruction budget needs no
 reset: each `Lua.call_function/3` from the host starts with a full one.
 
@@ -392,8 +394,8 @@ List.last(replies)
 #=> {:ok, [%{"count" => 2000, "user" => "ada"}]}
 ```
 
-One server runs one event at a time, so a slow tenant delays the others. Start
-one server per tenant if that matters.
+One server runs one event at a time, so a slow tenant delays the others. If that
+matters, give [each tenant a process of its own](#one-process-for-each-tenant).
 
 Two options say how often to collect:
 
@@ -867,6 +869,198 @@ has a limit of its own, so many jobs together use many times as much. If a
 tenant must not be able to take your application down, run the scripts on a
 separate BEAM node, under a container or systemd limit on memory and CPU.
 
+### One process for each tenant
+
+The `Tenants` server has one mailbox for everyone, and a runner like `Isolated`
+copies the state on every event. The other shape is one process for each tenant,
+which builds its state, keeps it, and is killed with it when something goes
+wrong. A state never crosses to another process.
+
+One deadline covers the whole request: the wait for the worker, loading the
+script, the call, and reading the reply. The caller sets it, and the worker gets
+what is left of it:
+
+```elixir
+# tenant worker
+defmodule TenantWorker do
+  # A worker which was killed is not restarted. The next request starts one.
+  use GenServer, restart: :temporary
+
+  @heap_bytes 100 * 1024 * 1024
+  # How long past its deadline a request may run before the worker is killed.
+  @grace_ms 500
+  @max_waiting 100
+  @idle_ms 60_000
+
+  # `new` makes the state: add your functions to it there.
+  def event(tenant, source, event, options \\ []) do
+    options = Keyword.validate!(options, timeout: 2_000, new: &Tenant.new/0)
+    deadline = now() + options[:timeout]
+    request({tenant, source, options[:new]}, event, deadline)
+  end
+
+  defp request({tenant, _source, _new} = args, event, deadline) do
+    pid = worker(tenant, args)
+
+    case Process.info(pid, :message_queue_len) do
+      # Refuse at once rather than join a long line. The count is approximate.
+      {_, waiting} when waiting >= @max_waiting ->
+        {:error, :busy}
+
+      _ ->
+        # Long enough for the worker to be killed first, if it has to be.
+        GenServer.call(pid, {:event, event, deadline}, left(deadline) + 2 * @grace_ms)
+    end
+  catch
+    :exit, {:timeout, _} -> {:error, :out_of_time}
+    :exit, {:killed, _} -> {:error, :worker_killed}
+    # The worker stopped before it read the request, so asking again is safe.
+    :exit, {reason, _} when reason in [:noproc, :normal] ->
+      if left(deadline) > 0, do: request(args, event, deadline), else: {:error, :out_of_time}
+  end
+
+  defp worker(tenant, args) do
+    with [] <- Registry.lookup(TenantRegistry, tenant),
+         {:ok, pid} <- DynamicSupervisor.start_child(TenantSupervisor, {__MODULE__, args}) do
+      pid
+    else
+      [{pid, _}] -> pid
+      {:error, {:already_started, pid}} -> pid
+    end
+  end
+
+  def start_link({tenant, _source, _new} = args) do
+    heap = %{
+      size: div(@heap_bytes, :erlang.system_info(:wordsize)),
+      kill: true,
+      error_logger: true,
+      include_shared_binaries: true
+    }
+
+    name = {:via, Registry, {TenantRegistry, tenant}}
+    GenServer.start_link(__MODULE__, args, name: name, spawn_opt: [max_heap_size: heap])
+  end
+
+  # Nothing slow here: the script is loaded by the first request, under its
+  # deadline.
+  @impl GenServer
+  def init({tenant, source, new}) do
+    Logger.metadata(tenant: tenant)
+    {:ok, {:not_loaded, source, new}}
+  end
+
+  @impl GenServer
+  def handle_call({:event, event, deadline}, _from, state) do
+    if left(deadline) == 0 do
+      # It waited too long. The caller has its answer or is about to.
+      {:reply, {:error, :out_of_time}, state, @idle_ms}
+    else
+      # Kills this process if the work below does not come back, whatever it
+      # is doing, and even if the caller is gone.
+      {:ok, timer} = :timer.kill_after(left(deadline) + @grace_ms)
+      result = run(state, event, deadline)
+      {:ok, :cancel} = :timer.cancel(timer)
+
+      case result do
+        {:ok, reply, lua} -> {:reply, reply, lua, @idle_ms}
+        {:error, message} ->
+          why = if left(deadline) == 0, do: :out_of_time, else: :bad_script
+          {:stop, :normal, {:error, why, binary_slice(message, 0, 1_000)}, state}
+      end
+    end
+  end
+
+  @impl GenServer
+  def handle_info(:timeout, state), do: {:stop, :normal, state}
+
+  defp run({:not_loaded, source, new}, event, deadline) do
+    case Tenant.load(new.(), source, left(deadline)) do
+      {:ok, lua} -> run(lua, event, deadline)
+      {:error, :source_too_large} -> {:error, "source too large"}
+      {:error, error} -> {:error, Exception.message(error)}
+    end
+  end
+
+  defp run(lua, event, deadline) do
+    {reply, lua} = Tenant.call(lua, event, left(deadline))
+    {:ok, reply, lua}
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+  defp left(deadline), do: max(deadline - now(), 0)
+end
+```
+
+Start the registry and the supervisor once, in your application's supervision
+tree. Then call `TenantWorker.event/4` from any process. Here a script calls a
+function of yours which never returns, as a stuck database query might:
+
+```elixir
+# run tenant workers
+{:ok, _} = Registry.start_link(keys: :unique, name: TenantRegistry)
+{:ok, _} = DynamicSupervisor.start_link(name: TenantSupervisor)
+
+new = fn -> Lua.set!(Tenant.new(), [:wait], fn _ -> Process.sleep(:infinity) end) end
+
+script = """
+count = 0
+
+function handle(event)
+  count = count + 1
+  if event.spin then while true do end end
+  if event.stuck then wait() end
+  return count
+end
+"""
+
+event = &TenantWorker.event("initech", script, &1, new: new, timeout: 500)
+
+[
+  event.(%{}),
+  # The budget stops the loop. The worker and its state live on, `count` included.
+  elem(event.(%{spin: true}), 1),
+  event.(%{}),
+  # Nothing in the VM can stop this one, so the worker is killed.
+  event.(%{stuck: true}),
+  # A new worker loads the script again.
+  event.(%{})
+]
+#=> [{:ok, [1]}, :out_of_instructions, {:ok, [3]}, {:error, :worker_killed}, {:ok, [1]}]
+```
+
+What a caller can rely on, and what it cannot:
+
+* **A kill takes the state with it.** `count` starts again at 1. Nothing half
+  written is left behind, since the only copy was in the process which died, but
+  nothing is saved either. What must survive belongs in your own storage: send it
+  in with the event, or write it through a function of yours. To keep the state
+  itself through a kill you have to copy it out first, as `Isolated` does.
+* **A kill reaches the queue.** Every request waiting for that worker gets
+  `:worker_killed` too, although it did not run.
+* **An error is not a kill.** A script which fails, or spends its budget or its
+  deadline, keeps what it wrote before that.
+* **What your function did stays done.** A kill can land in the middle of it.
+  Give your own database and HTTP calls a timeout shorter than the deadline.
+* **A request which timed out may still have run.** `:out_of_time` can arrive
+  after the script changed its state or called your function.
+* **The queue.** `GenServer.call/3` makes each caller wait for its answer, which
+  slows a caller that sends events one by one. It does not limit how many callers
+  there are, so the worker refuses with `:busy` past `@max_waiting`. A request
+  whose deadline passes in the queue is not run.
+* **Restarts.** `restart: :temporary` matters. If the supervisor restarted the
+  workers, a tenant which gets one killed again and again would reach the
+  supervisor's restart limit, and it would take every other tenant down with it.
+* **Memory.** The two kinds of limit work together. A limit of `Lua.new/1` ends
+  a call with an error and keeps the state. `max_heap_size` kills the worker, and
+  counts the state, the call and collecting it together, so set `@heap_bytes`
+  well above what a tenant needs. A state which grows with each event reaches it
+  in the end and starts again empty. It is a limit for each worker, so 100
+  tenants can use 100 times as much.
+
+`include_shared_binaries` needs OTP 27 or later. A worker is removed after a
+minute without events. If a tenant's script changes, stop its worker with
+`GenServer.stop/1`, or the old script stays.
+
 ### Host functions that run Lua
 
 A function of yours that calls back into the script has to follow these rules,
@@ -892,7 +1086,8 @@ See [Budgets and host functions](sandboxing.md#budgets-and-host-functions).
 
 ## Checklist
 
-* One state per tenant.
+* One state per tenant, and one process for each tenant if they must not wait
+  for each other.
 * The default sandbox or a narrower one. No `Lua.Sandbox.trusted/0`.
 * `:max_source_bytes` set, or your own `byte_size/1` check on the source.
 * `:max_instructions`, `:max_call_depth`, `:max_string_bytes`,

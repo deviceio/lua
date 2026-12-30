@@ -1207,7 +1207,10 @@ defmodule Lua do
   ### Options
   * `:decode` - (default `true`) By default, all values returned from Lua scripts are decoded.
                 This may not be desirable if you need to modify a table reference or access a function call.
-                Pass `decode: false` as an option to return encoded values
+                Pass `decode: false` as an option to return encoded values. Each table, function
+                or userdata then comes back with a preview for printing, which takes time and
+                memory for a big table (bounded by `:max_decode_nodes`). If you only hand
+                the values back to Lua, `call_function/3` returns bare references.
   * `:source` - (default `"<eval>"`) Source name attached to the compiled chunk. Surfaces in
                 runtime errors as `at <source>:<line>:` and in stack traces. Pick a name that
                 identifies where this script came from (e.g. `"my_script.lua"`). When the script
