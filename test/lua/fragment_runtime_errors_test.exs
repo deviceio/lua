@@ -116,6 +116,84 @@ defmodule Lua.FragmentRuntimeErrorsTest do
     assert {:error, %{origin: nil}, _} = Lua.call_function(lua, :fail, [])
   end
 
+  describe "a function left behind by another program" do
+    defp library do
+      {_, lua} =
+        Lua.eval!(Lua.new(), Fragment.parse!("function check(v)\n  error(v)\nend\n", file: "lib/check.ex"))
+
+      lua
+    end
+
+    defp caller(text), do: Fragment.parse!(text, file: "lib/caller.ex")
+
+    test "is not reported as written in the caller" do
+      piece = caller("local a = 1\ncheck('bad')")
+
+      for run <- [&Lua.eval!/2, fn lua, piece -> raise elem(Lua.eval(lua, piece), 1) end] do
+        assert %{line: 2, origin: nil} = assert_raise(Lua.RuntimeException, fn -> run.(library(), piece) end)
+      end
+    end
+
+    test "nor when the host calls a function of the caller which calls it" do
+      {_, lua} = Lua.eval!(library(), caller("function go()\n  check('bad')\nend"))
+
+      assert {:error, %{origin: nil}, _} = Lua.call_function(lua, :go, [])
+      assert %{origin: nil} = assert_raise(Lua.RuntimeException, fn -> Lua.call_function!(lua, :go, []) end)
+    end
+
+    test "nor after a protected call has unwound past its definition" do
+      text = "pcall(function()\n  function other() end\n  error('x')\nend)\ncheck('bad')"
+
+      assert %{origin: nil} = assert_raise(Lua.RuntimeException, fn -> Lua.eval!(library(), caller(text)) end)
+    end
+
+    test "the caller's own lines outside those of the functions keep their origin" do
+      piece = caller("\n\n\n\n\nerror('mine')")
+
+      assert %{origin: %{file: "lib/caller.ex", line: 6}} =
+               assert_raise(Lua.RuntimeException, fn -> Lua.eval!(library(), piece) end)
+    end
+
+    test "an error from an evaluation inside a host function is not placed in the outer program" do
+      lua =
+        Lua.set!(library(), [:inner], fn _, inner ->
+          Lua.eval!(inner, Fragment.parse!("\ncheck('in')", file: "lib/inner.ex"))
+        end)
+
+      assert %{origin: nil} =
+               assert_raise(Lua.RuntimeException, fn -> Lua.eval!(lua, caller("local a\ninner()")) end)
+    end
+
+    # The function that failed has to bring its own origins with it, which needs
+    # the line numbers of runtime errors.
+    @tag skip: "origins travel with the source name only"
+    test "names the file and line it was written at" do
+      error = assert_raise(Lua.RuntimeException, fn -> Lua.eval!(library(), caller("local a = 1\ncheck('bad')")) end)
+
+      assert %{file: "lib/check.ex", line: 2} = error.origin
+    end
+  end
+
+  # Neither has a line to look up.
+  describe "an error that does not name its line" do
+    @tag skip: "needs the line numbers of runtime errors"
+    test "an index error inside a Lua function" do
+      line = __ENV__.line + 1
+      piece = ~LUA[local function f(t) return t.a.b end return f(#{%{}})]
+
+      assert %{origin: %{line: ^line}} = fail!(piece)
+    end
+
+    @tag skip: "needs the line numbers of runtime errors"
+    test "an Elixir raise in a host function" do
+      lua = Lua.set!(Lua.new(), [:boom], fn _ -> raise "boom" end)
+      line = __ENV__.line + 1
+      piece = ~LUA[local a = #{1} boom()]
+
+      assert %{origin: %{line: ^line}} = assert_raise(Lua.RuntimeException, fn -> Lua.eval!(lua, piece) end)
+    end
+  end
+
   test "parse_chunk/1 takes every kind of script" do
     piece = ~LUA[return #{1}]
     program = Fragment.compile!(piece)

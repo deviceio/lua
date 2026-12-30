@@ -61,6 +61,9 @@ defmodule Lua.VM.State do
               # blocked since. A record only; the functions in `tables` are what a
               # script gets.
               sandbox: {:trusted, []},
+              # Where the lines of the programs built from templates were written,
+              # by source name. See `Lua.Fragment.remember/2`.
+              templated: %{},
               # The functions `Lua.sandbox/2` put in place of those it closed, for
               # the docs to know them by.
               sandbox_stubs: [],
@@ -449,11 +452,12 @@ defmodule Lua.VM.State do
   # What a protected call keeps from the raise. Most errors change none of it, and
   # then the map already held serves.
   # `apis` describes functions in `tables`, so it goes where they go.
-  defp carried_cold(%{rand_state: rand, sandbox: sandbox, files: files, apis: apis} = entry, %{
+  defp carried_cold(%{rand_state: rand, sandbox: sandbox, files: files, apis: apis, templated: seen} = entry, %{
          rand_state: rand,
          sandbox: sandbox,
          files: files,
-         apis: apis
+         apis: apis,
+         templated: seen
        }), do: entry
 
   defp carried_cold(entry, raised) do
@@ -465,6 +469,7 @@ defmodule Lua.VM.State do
         files: raised.files,
         apis: raised.apis
     }
+    |> Map.put(:templated, Map.get(raised, :templated, %{}))
   end
 
   defp kept_deadline(_entry, :passed), do: :passed

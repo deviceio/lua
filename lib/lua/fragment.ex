@@ -44,6 +44,7 @@ defmodule Lua.Fragment do
   alias Lua.Parser
   alias Lua.Program
   alias Lua.VM.Limits
+  alias Lua.VM.State
 
   # The parts of syntax tree one program may have.
   @max_nodes 5_000_000
@@ -551,27 +552,86 @@ defmodule Lua.Fragment do
   # Errors
 
   # Adds where the failing line was written to a runtime error of a program.
+  #
+  # An error names its line and the source name, not the function that failed,
+  # and every program compiled from templates has the same names. So a state
+  # keeps the tables of the programs that left functions behind, and `:origin` is
+  # given only when none of them says otherwise: missing, never wrong.
   @doc false
-  def locate_error(%Lua.RuntimeException{origin: nil} = error, %Lua.Chunk{prototype: proto}) do
-    case origin_at(proto, error) do
-      nil -> error
-      origin -> %{error | origin: origin}
+  def locate_error(%Lua.RuntimeException{origin: nil} = error, %Lua.Chunk{prototype: proto}, states) do
+    case proto do
+      # An error from an evaluation inside this one has had its answer.
+      %{origins: [_ | _]} when not is_map_key(error, :__lua_located__) ->
+        Map.put(%{error | origin: origin_at(proto, error, states)}, :__lua_located__, true)
+
+      _ ->
+        error
     end
   end
 
-  def locate_error(error, _chunk), do: error
+  def locate_error(error, _chunk, _states), do: error
 
-  # Where the line an error names was written, when the error is from `proto`'s
-  # text. A prototype compiled by an earlier release has no `:origins` key.
+  # Where the line an error names was written, when it can only be from
+  # `proto`'s text. A prototype compiled by an earlier release has no `:origins`
+  # key.
   @doc false
-  def origin_at(%{source: source} = proto, %{source: source, line: line}) when is_integer(line) do
-    case Map.get(proto, :origins) do
-      [_ | _] = origins -> Program.find_origin(origins, line)
+  def origin_at(%{source: source} = proto, %{source: source, line: line}, states) when is_integer(line) do
+    with [_ | _] = origins <- Map.get(proto, :origins),
+         origin when origin != nil <- Program.find_origin(origins, line),
+         true <- Enum.all?(states, &agrees?(&1, source, line, origin)) do
+      origin
+    else
       _ -> nil
     end
   end
 
-  def origin_at(_proto, _error), do: nil
+  def origin_at(_proto, _error, _states), do: nil
+
+  # The most programs of one source name a state keeps tables for. With more,
+  # their errors have no `:origin`.
+  @max_remembered 16
+
+  # Called as a program is run. One that defines no function leaves nothing that
+  # could fail later.
+  @doc false
+  def remember(%State{cold: cold} = state, %{origins: [_ | _] = origins, prototypes: [_ | _] = functions} = proto) do
+    remembered = Map.get(cold, :templated, %{})
+    tables = Map.get(remembered, proto.source, %{})
+
+    cond do
+      tables == :many or Map.has_key?(tables, origins) ->
+        state
+
+      map_size(tables) < @max_remembered ->
+        put_remembered(state, remembered, proto.source, Map.put(tables, origins, functions))
+
+      true ->
+        put_remembered(state, remembered, proto.source, :many)
+    end
+  end
+
+  def remember(state, _proto), do: state
+
+  defp put_remembered(%State{cold: cold} = state, remembered, source, tables),
+    do: %{state | cold: Map.put(cold, :templated, Map.put(remembered, source, tables))}
+
+  # No function a state remembers, among those which have the line, was written
+  # anywhere else.
+  defp agrees?(%State{cold: cold}, source, line, origin) do
+    case cold |> Map.get(:templated, %{}) |> Map.get(source, %{}) do
+      :many ->
+        false
+
+      tables ->
+        Enum.all?(tables, fn {origins, functions} ->
+          not Enum.any?(functions, &has_line?(&1, line)) or Program.find_origin(origins, line) == origin
+        end)
+    end
+  end
+
+  defp agrees?(_no_state, _source, _line, _origin), do: true
+
+  defp has_line?(%{lines: {first, last}} = proto, line), do: line >= first and line <= last_line(proto, last)
 
   # Every function of the program keeps the part of the table that covers its
   # own lines, so that one the host calls later can still say where it failed.
