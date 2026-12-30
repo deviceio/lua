@@ -78,11 +78,15 @@ defmodule Lua.VM.State do
               loading: %{}
             },
             call_stack: [],
-            # How many `call_stack` frames there were when a library function or
-            # a metamethod last called into Lua. Those frames are not the
-            # running function's callers as a script counts them, so a level of
-            # `error` stops there.
-            call_floor: 0,
+            # The last call which the script did not write as a call, as
+            # `{frames, caller}`: how many `call_stack` frames there were, and
+            # what made it. Those frames are not the running function's callers
+            # as a script counts them, so a level of `error` stops there.
+            # `caller` is `:library` for a library function or the host calling
+            # a Lua function, `:native` for one calling a library function,
+            # `{line, source}` or `:unknown` for a metamethod or the iterator of
+            # a `for`, and `:none` when there was no such call.
+            call_floor: {0, :none},
             # Call depth tracked as an O(1) counter that moves in lockstep
             # with `call_stack` — `length(call_stack)` would be O(depth) per
             # call — plus host calls into Lua, which push no frame (see
@@ -200,7 +204,7 @@ defmodule Lua.VM.State do
   @type t :: %__MODULE__{
           cold: cold(),
           call_stack: list(),
-          call_floor: non_neg_integer(),
+          call_floor: {non_neg_integer(), :none | :library | :native | :unknown | {non_neg_integer(), binary()}},
           call_depth: non_neg_integer(),
           host_depth: non_neg_integer(),
           max_call_depth: pos_integer() | :infinity,
@@ -491,11 +495,11 @@ defmodule Lua.VM.State do
   defp kept_deadline(entry, _raised), do: entry
 
   @doc false
-  # Runs `fun`, which returns `{result, state}`, for a library function that
-  # calls into Lua without `Executor.call_function/3`: see `call_floor`.
+  # Runs `fun`, which returns `{result, state}`, for a library function or the
+  # host calling into Lua without `Executor.call_function/3`: see `call_floor`.
   @spec above_floor(t(), (t() -> {term(), t()})) :: {term(), t()}
   def above_floor(%__MODULE__{call_floor: floor} = state, fun) do
-    {result, state} = fun.(%{state | call_floor: frame_count(state)})
+    {result, state} = fun.(%{state | call_floor: {frame_count(state), :library}})
     {result, %{state | call_floor: floor}}
   end
 

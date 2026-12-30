@@ -291,7 +291,7 @@ defmodule Lua.VM.Stdlib do
     {line, source} = Executor.current_position()
     level = Args.opt_integer([message | rest], 2, "error", 1)
     state = Limits.charge!(state, frames_walked(level, state))
-    {prefix_line, prefix_source} = level_position(Executor.script_position(), {line, source}, level, state)
+    {prefix_line, prefix_source} = level_position(script_position(state), {line, source}, level, state)
     prefixed = position_prefixed(message, level, prefix_line, prefix_source)
     state = charge_prefixed(state, message, prefixed)
 
@@ -308,31 +308,60 @@ defmodule Lua.VM.Stdlib do
     raise RuntimeError, value: nil, line: line, source: source, state: state
   end
 
+  # The position of the script's own call of the running library function, or
+  # none when a library function called it (`pcall(error, "m")`).
+  defp script_position(%{call_floor: {_frames, :native}}), do: {nil, nil}
+  defp script_position(_state), do: Executor.current_position()
+
   # The frame of a level above 2 is reached by walking the ones above it.
   # Whether there is such a frame is known without walking.
-  defp frames_walked(level, %{call_floor: floor} = state) do
+  defp frames_walked(level, %{call_floor: {floor, _caller}} = state) do
     skipped = level - 2
     if skipped > 0 and skipped < State.frame_count(state) - floor, do: skipped, else: 0
   end
 
   # Where the function at `level` is running: 1 is the caller of `error`, 2 is
   # that function's caller, and so on (Lua 5.3 §6.1). A level that reaches a
-  # library function, a metamethod or the host has no position.
+  # library function or the host has no position. One that goes past a
+  # metamethod, whose caller's line is not known, keeps the line of `error`.
+  #
   # A library function called `error` (`pcall(error, "m", 2)`): level 1 is that
   # function, and level 2 is the line which called it.
-  defp level_position({nil, _}, caller, 2, _state), do: caller
-  defp level_position({nil, _}, _caller, _level, _state), do: {nil, nil}
+  defp level_position({nil, _}, current, 2, _state), do: current
+  defp level_position({nil, _}, _current, _level, _state), do: {nil, nil}
 
-  defp level_position(position, _caller, level, _state) when level < 2, do: position
+  defp level_position(position, _current, level, _state) when level < 2, do: position
 
-  defp level_position(_position, _caller, level, %{call_stack: stack, call_floor: floor} = state) do
+  defp level_position(_position, current, level, %{call_stack: stack, call_floor: {floor, caller}} = state) do
     skipped = level - 2
+    above = State.frame_count(state) - floor
 
-    if skipped < State.frame_count(state) - floor do
-      [frame | _] = Enum.drop(stack, skipped)
-      {Executor.frame_line(frame), Executor.frame_source(frame)}
-    else
-      {nil, nil}
+    cond do
+      skipped < above ->
+        [frame | _] = Enum.drop(stack, skipped)
+        frame_position(frame, current)
+
+      # The frames end at a function which something other than a script line
+      # called: see `State.call_floor`.
+      skipped == above and caller == :library ->
+        {nil, nil}
+
+      skipped == above and is_tuple(caller) ->
+        caller
+
+      caller != :none and skipped <= State.frame_count(state) + 1 ->
+        current
+
+      true ->
+        {nil, nil}
+    end
+  end
+
+  # A chunk compiled by an earlier version has no line for its calls.
+  defp frame_position(frame, current) do
+    case Executor.frame_line(frame) do
+      0 -> current
+      line -> {line, Executor.frame_source(frame)}
     end
   end
 
@@ -361,7 +390,7 @@ defmodule Lua.VM.Stdlib do
         end
 
       {line, source} = Executor.current_position()
-      {prefix_line, prefix_source} = Executor.script_position()
+      {prefix_line, prefix_source} = script_position(state)
       prefixed = position_prefixed(message, 1, prefix_line, prefix_source)
       state = charge_prefixed(state, message, prefixed)
 
@@ -398,6 +427,27 @@ defmodule Lua.VM.Stdlib do
   # (reference Lua invokes the handler before the stack unwinds, with the
   # heap intact).
   defp lua_xpcall([func, handler | args], state) do
+    check_message_handler!(handler, state)
+    protected_xpcall(func, handler, args, state)
+  end
+
+  defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
+
+  # Refused before `f` runs: an error from `f` would otherwise be lost to the
+  # failure to call the handler with it.
+  defp check_message_handler!({kind, _, _}, _state) when kind in [:lua_closure, :compiled_closure], do: :ok
+  defp check_message_handler!({:native_func, _}, _state), do: :ok
+
+  defp check_message_handler!({:tref, id} = handler, state) do
+    if metafield(state, id, "__call") == nil, do: not_a_message_handler!(handler)
+  end
+
+  defp check_message_handler!(handler, _state), do: not_a_message_handler!(handler)
+
+  defp not_a_message_handler!(handler),
+    do: raise(ArgumentError.type_error("xpcall", 2, "function", Value.type_name(handler)))
+
+  defp protected_xpcall(func, handler, args, state) do
     {results, state} = Executor.call_function(func, args, state)
     {[true | results], state}
   rescue
@@ -407,8 +457,6 @@ defmodule Lua.VM.Stdlib do
       {value, state} = charge_message(state, exception, value)
       run_xpcall_handler(handler, value, state)
   end
-
-  defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
 
   # A type or argument error builds its message from names the script chose,
   # anew at every raise, so a long one a script catches is charged. A message
@@ -575,9 +623,22 @@ defmodule Lua.VM.Stdlib do
   defp first_three([a, b, c | _]), do: [a, b, c]
   defp first_three(results), do: Enum.take(results ++ [nil, nil, nil], 3)
 
-  # ipairs(v) — returns iterator function, v, 0. As in PUC-Lua any value is
-  # taken, and one that cannot be indexed raises when the iterator reads it.
+  # ipairs(v) — returns iterator function, v, 0. As in PUC-Lua any value with an
+  # index is taken. One which cannot have an index is named here, rather than by
+  # the iterator's first read, which could not say what was wrong with the call.
   defp lua_ipairs([value | _], state) do
+    case Value.type_name(value) do
+      type when type in ["nil", "boolean", "number", "function"] ->
+        raise ArgumentError.type_error("ipairs", 1, "table", type)
+
+      _ ->
+        ipairs_iterator(value, state)
+    end
+  end
+
+  defp lua_ipairs([], _state), do: raise(ArgumentError.value_expected("ipairs", 1))
+
+  defp ipairs_iterator(value, state) do
     # Per Lua 5.3 §6.1, ipairs reads through the indexing operator, so
     # __index is honoured. Iteration stops at the first nil.
     iterator =
@@ -593,8 +654,6 @@ defmodule Lua.VM.Stdlib do
 
     {[iterator, value, 0], state}
   end
-
-  defp lua_ipairs([], _state), do: raise(ArgumentError.value_expected("ipairs", 1))
 
   # select(index, ...) — returns arguments starting from index
   # select('#', ...) — returns count of arguments
@@ -807,12 +866,55 @@ defmodule Lua.VM.Stdlib do
 
   # One line, "chunk:line: message", as PUC-Lua's load returns it.
   defp load_error_message([%{position: %{line: line}, message: message}], chunk_id),
-    do: "#{chunk_id}:#{line}: #{one_line(message)}"
+    do: "#{chunk_id}:#{line}: #{plain_syntax(one_line(message))}"
 
   defp load_error_message([%{message: message}], chunk_id), do: "#{chunk_id}: #{one_line(message)}"
   defp load_error_message(message, chunk_id) when is_binary(message), do: "#{chunk_id}: #{one_line(message)}"
 
   defp one_line(message), do: message |> String.split("\n", trim: true) |> Enum.map_join(" ", &String.trim/1)
+
+  # The parser names the tokens it wanted as it holds them
+  # ("Expected :keyword::end, got :eof"). A script reads them as they are
+  # written, as PUC-Lua words it.
+  defp plain_syntax("Expected :" <> _ = message) do
+    case Regex.run(~r/\AExpected (:\w+(?:::\w+)?)(?:, got (.+))?\z/, message) do
+      [_, wanted] -> "#{token_text(wanted)} expected"
+      [_, wanted, got] -> "#{token_text(wanted)} expected near #{token_text(got)}"
+      nil -> message
+    end
+  end
+
+  defp plain_syntax(message), do: message
+
+  @token_text %{
+    "lparen" => "(",
+    "rparen" => ")",
+    "lbrace" => "{",
+    "rbrace" => "}",
+    "lbracket" => "[",
+    "rbracket" => "]",
+    "semicolon" => ";",
+    "comma" => ",",
+    "dot" => ".",
+    "colon" => ":",
+    "double_colon" => "::",
+    "assign" => "="
+  }
+
+  defp token_text(":eof"), do: "<eof>"
+  defp token_text(":identifier"), do: "<name>"
+  defp token_text(":number"), do: "<number>"
+  defp token_text(":keyword::" <> word), do: "'#{word}'"
+  defp token_text(":identifier:" <> literal), do: "'#{String.trim(literal, "\"")}'"
+  defp token_text(":number:" <> literal), do: "'#{literal}'"
+  defp token_text(":string" <> _), do: "<string>"
+
+  defp token_text(token) do
+    case Regex.run(~r/\A:(?:delimiter|operator)::(\w+)\z/, token) do
+      [_, name] -> "'#{Map.get(@token_text, name, name)}'"
+      nil -> token
+    end
+  end
 
   # setmetatable(table, metatable) — sets the metatable for a table
   defp lua_setmetatable([{:tref, _} = tref, metatable | _], state) do
@@ -1249,7 +1351,7 @@ defmodule Lua.VM.Stdlib do
   # `luaL_error` does.
   defp raise_script_error(message, state) do
     {line, source} = Executor.current_position()
-    {prefix_line, prefix_source} = Executor.script_position()
+    {prefix_line, prefix_source} = script_position(state)
 
     raise RuntimeError,
       value: message,

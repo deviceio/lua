@@ -143,11 +143,11 @@ defmodule Lua.VM.NextvarSemanticsTest do
       end
     end
 
-    test "ipairs takes any value, and raises only when iterating one that cannot be indexed" do
+    test "ipairs takes a value with an index, and raises 'bad argument' for one without" do
       assert {[], _} = Lua.eval!(Lua.new(), "for _ in ipairs('hello') do end")
 
-      assert_raise Lua.RuntimeException, ~r/attempt to index a number value/, fn ->
-        Lua.eval!(Lua.new(), "for _ in ipairs(42) do end")
+      assert_raise Lua.RuntimeException, ~r/bad argument #1 to 'ipairs'/, fn ->
+        Lua.eval!(Lua.new(), "ipairs(42)")
       end
     end
   end

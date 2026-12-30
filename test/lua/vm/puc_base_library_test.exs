@@ -71,10 +71,6 @@ defmodule Lua.VM.PucBaseLibraryTest do
 
     for {name, script} <- [
           {"pcall", ~S[return select(2, pcall(function() error("m", 2) end))]},
-          {"a metamethod", ~S[
-            local t = setmetatable({}, {__index = function() error("m", 2) end})
-            return select(2, pcall(function() return t.x end))
-          ]},
           {"a sort comparator", ~S[
             return select(2, pcall(function()
               table.sort({2, 1}, function() error("m", 2) end)
@@ -88,6 +84,43 @@ defmodule Lua.VM.PucBaseLibraryTest do
         ] do
       test "a level that reaches #{name} gives no position" do
         assert run(unquote(script)) == ["m"]
+      end
+    end
+
+    test "a level that reaches a __call metamethod or a for iterator names the line which called it" do
+      assert run(~S[
+        local check = setmetatable({}, {__call = function() error("m", 2) end})
+        return select(2, pcall(function()
+          check()
+        end))
+      ]) == ["t.lua:4: m"]
+
+      assert run(~S[
+        return select(2, pcall(function()
+          for x in function() error("m", 2) end do end
+        end))
+      ]) == ["t.lua:3: m"]
+    end
+
+    for {name, script} <- [
+          {"__index", "return t.x"},
+          {"__newindex", "t.x = 1"},
+          {"__add", "return t + 1"},
+          {"__eq", "return t == setmetatable({}, getmetatable(t))"},
+          {"__lt", "return t < t"},
+          {"__concat", "return t .. 'x'"},
+          {"__len", "return #t"},
+          {"__unm", "return -t"}
+        ] do
+      test "a level past #{name}, whose caller's line is not known, keeps the line of error" do
+        assert run("""
+               local function fail() error("m", 2) end
+               local t = setmetatable({}, {__index = fail, __newindex = fail, __add = fail, __eq = fail,
+                 __lt = fail, __concat = fail, __len = fail, __unm = fail})
+               return select(2, pcall(function()
+                 #{unquote(script)}
+               end))
+               """) == ["t.lua:1: m"]
       end
     end
 
@@ -121,6 +154,24 @@ defmodule Lua.VM.PucBaseLibraryTest do
     test "reports an error raised by the handler" do
       assert run(~S[return xpcall(error, function() error("again") end, "x")]) ==
                [false, "error in error handling"]
+    end
+
+    test "refuses a handler which cannot be called, before running the function" do
+      for {handler, type} <- [{"nil", "nil"}, {"1", "number"}, {"{}", "table"}, {"'f'", "string"}] do
+        assert [false, message, false] =
+                 run("""
+                 local ran = false
+                 local ok, message = pcall(xpcall, function() ran = true end, #{handler})
+                 return ok, message, ran
+                 """)
+
+        assert message =~ "bad argument #2 to 'xpcall' (function expected, got #{type})"
+      end
+    end
+
+    test "takes a table with a __call metamethod as the handler" do
+      assert run(~S[return xpcall(error, setmetatable({}, {__call = function(_, m) return m end}), "boom")]) ==
+               [false, "boom"]
     end
   end
 
@@ -158,11 +209,11 @@ defmodule Lua.VM.PucBaseLibraryTest do
   end
 
   describe "ipairs" do
-    test "takes any value and raises when it cannot be indexed" do
-      assert ~S[return pcall(ipairs, 5)] |> run() |> hd() == true
-
-      assert [false, message] = run(~S[return pcall(function() for _ in ipairs(5) do end end)])
-      assert message =~ "attempt to index a number value"
+    test "names a value which cannot be indexed" do
+      for {value, type} <- [{"nil", "nil"}, {"1", "number"}, {"true", "boolean"}, {"print", "function"}] do
+        assert [false, message] = run("return pcall(ipairs, #{value})")
+        assert message =~ "bad argument #1 to 'ipairs' (table expected, got #{type})"
+      end
     end
 
     test "reads through the metatable of a value that is not a table" do
@@ -191,6 +242,20 @@ defmodule Lua.VM.PucBaseLibraryTest do
         assert [nil, message] = run("return load(#{unquote(args)})")
         assert String.starts_with?(message, unquote(message)), message
         refute message =~ "\n"
+      end
+    end
+
+    for {source, message} <- [
+          {"if x then", "t:1: 'end' expected near <eof>"},
+          {"while x end", "t:1: 'do' expected near 'end'"},
+          {"if x end", "t:1: 'then' expected near 'end'"},
+          {"for i = 1 do end", "t:1: ',' expected near 'do'"},
+          {"local t = {} t[1 = 2", "t:1: ']' expected near '='"},
+          {"goto x", "t: no visible label 'x' for goto at line 1"},
+          {"do goto l end local a ::l:: return a", "t: goto 'l' at line 1 jumps into the scope of local 'a'"}
+        ] do
+      test "words the error in #{inspect(source)} as a script writes it" do
+        assert run("return load(#{inspect(unquote(source))}, '=t')") == [nil, unquote(message)]
       end
     end
 

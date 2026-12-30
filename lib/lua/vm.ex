@@ -67,10 +67,20 @@ defmodule Lua.VM do
     state = if was_running, do: State.charge_call!(state), else: state
 
     # Execute the prototype instructions
-    {results, _final_regs, final_state} =
-      Executor.execute(proto.instructions, registers, [], proto, %{state | running: true})
+    entry_floor = state.call_floor
+    floor = if was_running, do: {State.frame_count(state), :library}, else: entry_floor
 
-    final_state = %{final_state | running: was_running, call_depth: entry_depth, host_depth: entry_host_depth}
+    {results, _final_regs, final_state} =
+      Executor.execute(proto.instructions, registers, [], proto, %{state | running: true, call_floor: floor})
+
+    final_state = %{
+      final_state
+      | running: was_running,
+        call_depth: entry_depth,
+        host_depth: entry_host_depth,
+        call_floor: entry_floor
+    }
+
     {:ok, results, final_state}
   end
 end

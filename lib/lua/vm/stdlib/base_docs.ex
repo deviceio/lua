@@ -13,11 +13,16 @@ defmodule Lua.VM.Stdlib.BaseDocs do
        partial:
          ~s(Without the gc option "count" returns 0. "step", "setpause" and "setstepmul" do nothing, and "stop" does not stop.)},
       {"dofile", "[filename]", "Runs a Lua file.", missing: true},
-      {"error", "message [, level]", "Raises an error with message as its value.", limits: "max_string_bytes"},
+      {"error", "message [, level]", "Raises an error with message as its value.",
+       partial:
+         "A level beyond a function which a library function or a metamethod other than __call ran may name the line of error itself, where PUC Lua names a line further out.",
+       limits: "max_string_bytes"},
       {"getmetatable", "object", "Returns the metatable of object, or its __metatable field.", []},
       {"ipairs", "t", "Returns an iterator over t[1], t[2] and so on, up to the first nil.", []},
       {"load", "chunk [, chunkname [, mode [, env]]]", "Compiles a string or a reader function into a function.",
-       differs: "There are no binary chunks: a mode without \"t\" loads nothing.",
+       differs:
+         "There are no binary chunks: a mode without \"t\" loads nothing. debug.getinfo gives the source of a loaded" <>
+           " chunk as error messages name it, such as cfg or [string \"...\"], not the chunkname or text as given.",
        limits: "max_source_bytes, max_string_bytes and the instruction budget"},
       {"loadfile", "[filename [, mode [, env]]]", "Compiles a Lua file.", missing: true},
       {"next", "table [, index]", "Returns the next key of a table and its value.", []},
@@ -40,7 +45,9 @@ defmodule Lua.VM.Stdlib.BaseDocs do
       {"type", "v", "Returns the type of v as a string.", []},
       {"unpack", "list [, i [, j]]", "The same as table.unpack.", differs: "Not a global in Lua 5.3.",
        limits: "max_table_elements"},
-      {"xpcall", "f, msgh, ...", "Like pcall, with msgh called to handle the error.", limits: "max_call_depth"},
+      {"xpcall", "f, msgh, ...", "Like pcall, with msgh called to handle the error.",
+       differs: "msgh runs after the failing calls have returned, so debug.traceback in it does not show them.",
+       limits: "max_call_depth"},
       {"package.config", nil, "The separators used in file patterns.", []},
       {"package.loaded", nil, "The modules already loaded, by name.", []},
       {"package.path", nil, "A list of file patterns, as in PUC Lua.",
