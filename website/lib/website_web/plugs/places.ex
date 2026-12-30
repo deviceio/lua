@@ -7,7 +7,8 @@ defmodule DemoWeb.Plugs.Places do
   its place: the process that answered the upgrade is the one that then serves
   the socket, and the place ends with it.
 
-  The health check and static files take no place. An endpoint takes this with
+  The health check and static files take no place, and neither does the code
+  reloader that development pages stay connected to. An endpoint takes this with
   `@before_compile`, because a plug declared in an endpoint runs after its
   sockets have been dispatched.
   """
@@ -28,6 +29,7 @@ defmodule DemoWeb.Plugs.Places do
   defp kind(%{path_info: []}), do: :request
   defp kind(%{path_info: ["health"]}), do: nil
   defp kind(%{path_info: ["live", "websocket"]}), do: :socket
+  defp kind(%{path_info: ["phoenix", "live_reload" | _]}), do: nil
 
   defp kind(%{path_info: [first | _]}),
     do: if(first in DemoWeb.static_paths(), do: nil, else: :request)

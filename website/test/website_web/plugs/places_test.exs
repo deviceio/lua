@@ -55,6 +55,13 @@ defmodule DemoWeb.Plugs.PlacesTest do
     assert get(from("198.51.100.13"), "/robots.txt").status == 200
   end
 
+  test "the development code reloader needs no place, however many tabs hold it" do
+    fill("198.51.100.16", :request)
+
+    conn = from("198.51.100.16") |> Map.put(:path_info, ["phoenix", "live_reload", "socket"])
+    refute DemoWeb.Plugs.Places.call(conn, & &1).halted
+  end
+
   test "a live page over the address's limit is sent to the page that says why" do
     fill("198.51.100.14", :page)
 
