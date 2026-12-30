@@ -49,9 +49,12 @@ defmodule Website.LuaSandbox do
   @max_listed_instructions 500
 
   # What one run may hand back as text: its printed output, and separately
-  # its returned values. The page keeps both for as long as it is open.
+  # its returned values, each in bytes of UTF-8 with the separators a page puts
+  # between lines or values. A note that something was left out comes on top.
+  # The page keeps both for as long as it is open.
   @max_output_lines 5_000
   @max_output_bytes 100_000
+  @output_truncated "… output truncated"
 
   @doc """
   Returns the version of the `:lua` package this site is built against,
@@ -302,7 +305,7 @@ defmodule Website.LuaSandbox do
       status: :error,
       output: "",
       returns: [],
-      error: "Execution failed: #{inspect(reason)}",
+      error: bounded_error("Execution failed: #{inspect(reason)}"),
       duration_us: System.monotonic_time(:microsecond) - started,
       bytecode: []
     }
@@ -320,13 +323,10 @@ defmodule Website.LuaSandbox do
     lua =
       (limits ++ sandbox_options(profile))
       |> Lua.new()
-      |> Lua.set!([:print], fn args ->
-        # One byte over the cap is enough for the collector to see that the
-        # line does not fit.
-        line = BoundedText.join(args, "\t", @max_output_bytes + 1, &to_lua_string/1)
-
-        send(output_pid, {:line, line})
-        []
+      # One byte more than the cap, for the newline that `output_text/2` drops.
+      |> Lua.put_private(:print_room, {@max_output_lines, @max_output_bytes + 1})
+      |> Lua.set!([:print], fn args, state ->
+        {[], print_line(state, args, output_pid)}
       end)
 
     try do
@@ -372,6 +372,32 @@ defmodule Website.LuaSandbox do
     end
   end
 
+  # What is left of the printed allowance is counted here, by the sender, so
+  # that a line which does not fit is never sent. The first one says so, and
+  # after it `print` converts and sends nothing. The count is in the Lua state,
+  # which a `pcall` carries over an error.
+  defp print_line(state, args, output_pid) do
+    case Lua.get_private!(state, :print_room) do
+      :full ->
+        state
+
+      {lines, bytes} ->
+        line = BoundedText.join(args, "\t", bytes, &to_lua_string/1)
+        # Replacing a byte that is not UTF-8 makes the line longer, so the
+        # line is measured after. A cut line does not fit either way.
+        line = String.replace_invalid(line)
+        left = bytes - byte_size(line) - 1
+
+        if lines > 0 and left >= 0 do
+          send(output_pid, {:line, line})
+          Lua.put_private(state, :print_room, {lines - 1, left})
+        else
+          send(output_pid, :truncated)
+          Lua.put_private(state, :print_room, :full)
+        end
+    end
+  end
+
   defp listing(_proto, %{bytecode: false}), do: []
   defp listing(proto, _opts), do: disassemble(proto)
 
@@ -379,16 +405,23 @@ defmodule Website.LuaSandbox do
   # before anything else reads it.
   @max_error_bytes 10_000
 
-  defp error_text(exception) do
-    message = Exception.message(exception)
+  defp error_text(exception), do: exception |> Exception.message() |> bounded_error()
 
-    if byte_size(message) <= @max_error_bytes do
-      strip_ansi(message)
-    else
-      kept = message |> BoundedText.take(@max_error_bytes) |> String.replace_invalid()
-      strip_ansi(kept) <> "… error truncated"
-    end
+  defp bounded_error(message) do
+    head = message |> BoundedText.take(@max_error_bytes) |> String.replace_invalid()
+    text = head |> valid_prefix(@max_error_bytes) |> strip_ansi()
+
+    if byte_size(message) <= @max_error_bytes and byte_size(head) <= @max_error_bytes,
+      # A copy, so that no slice of a larger binary goes to the page.
+      do: :binary.copy(text),
+      else: text <> "… error truncated"
   end
+
+  # At most `max_bytes` of valid `text`, without half a character at the end.
+  defp valid_prefix(text, max_bytes) when byte_size(text) <= max_bytes, do: text
+
+  defp valid_prefix(text, max_bytes),
+    do: text |> BoundedText.take(max_bytes) |> String.replace_invalid("")
 
   defp strip_ansi(s) when is_binary(s) do
     String.replace(s, ~r/\e\[[\d;]*[\x40-\x7E]/, "")
@@ -420,6 +453,9 @@ defmodule Website.LuaSandbox do
     receive do
       {:line, line} ->
         kept |> collect(line, "\n") |> collect_loop()
+
+      :truncated ->
+        collect_loop(put_elem(kept, 3, true))
 
       # What `io.write` sends, when the collector stands in for standard output.
       {:io_request, from, reply_as, request} ->
@@ -464,29 +500,37 @@ defmodule Website.LuaSandbox do
   # ends, so that writing a character at a time is held to the byte cap and not
   # cut at #{@max_output_lines} calls.
   defp collect({acc, lines, bytes, false}, text, ending) do
-    bytes = bytes + byte_size(text)
+    bytes = bytes + byte_size(text) + byte_size(ending)
 
     # The size is looked at first: finding every newline of a huge string
-    # would itself take more memory than this process has.
-    if bytes > @max_output_bytes do
+    # would itself take more memory than this process has. The one byte over
+    # is for the newline that is dropped at the end.
+    if bytes > @max_output_bytes + 1 do
       {acc, lines, bytes, true}
     else
       lines = lines + if(ending == "\n", do: 1, else: length(:binary.matches(text, "\n")))
 
       if lines > @max_output_lines,
         do: {acc, lines, bytes, true},
-        else: {[[text, ending] | acc], lines, bytes, false}
+        # A copy: a slice would keep the whole of a large string alive here.
+        else: {[[:binary.copy(text), ending] | acc], lines, bytes, false}
     end
   end
 
-  # The newline that ends the last line is left off.
+  # The newline that ends the last line is left off. What `io.write` sends may
+  # be any bytes, and a character may arrive in two writes, so the whole is made
+  # valid UTF-8 here, and held to the cap again since that can lengthen it.
   defp output_text(chunks, truncated) do
     text = IO.iodata_to_binary(chunks)
+    text = if truncated, do: text, else: String.replace_suffix(text, "\n", "")
+    text = String.replace_invalid(text)
+    truncated = truncated or byte_size(text) > @max_output_bytes
+    text = valid_prefix(text, @max_output_bytes)
 
     cond do
-      not truncated -> String.replace_suffix(text, "\n", "")
-      text == "" or String.ends_with?(text, "\n") -> text <> "… output truncated"
-      true -> text <> "\n… output truncated"
+      not truncated -> text
+      text == "" or String.ends_with?(text, "\n") -> text <> @output_truncated
+      true -> text <> "\n" <> @output_truncated
     end
   end
 
@@ -513,15 +557,16 @@ defmodule Website.LuaSandbox do
   defp to_lua_string(other), do: inspect(other)
 
   # A script can return the same value many thousands of times over, so the
-  # returned values share one budget, like printed lines do.
+  # returned values share one budget, like printed lines do. Each value after
+  # the first also costs the ", " a page writes before it.
   defp inspect_returns(values) do
     values
     |> Enum.reduce_while({[], 0, 0}, fn value, {texts, count, bytes} ->
       text = inspect_value(value)
-      bytes = bytes + byte_size(text)
+      bytes = bytes + byte_size(text) + if(count == 0, do: 0, else: 2)
 
       if count == @max_output_lines or bytes > @max_output_bytes do
-        {:halt, {["… output truncated" | texts], count, bytes}}
+        {:halt, {[@output_truncated | texts], count, bytes}}
       else
         {:cont, {[text | texts], count + 1, bytes}}
       end
