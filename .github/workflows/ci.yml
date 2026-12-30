@@ -32,6 +32,7 @@ jobs:
           - elixir: "1.20.0"
             otp: "29.0"
             bootstrap_beam: true
+            newest: true
 
     steps:
       - name: Checkout
@@ -77,10 +78,19 @@ jobs:
         name: Install dependencies
         run: mix deps.get
 
+      # A newer compiler warns about more, and release.yml publishes on this
+      # pair: a warning fails here instead of showing up at release time.
+      - name: Compile with warnings as errors
+        if: matrix.newest
+        run: |
+          mix compile --warnings-as-errors
+          MIX_ENV=test mix compile --warnings-as-errors
+
       - name: Run tests
         # :lua53 is opt-in locally (excluded by default); include it here so
         # the curated Lua 5.3 suite stays enforced in CI.
-        run: mix test --include lua53
+        # The flag covers warnings from the test files, which only compile here.
+        run: mix test --include lua53 ${{ matrix.newest && '--warnings-as-errors' || '' }}
 
       - name: Format
         run: mix format --check-formatted
