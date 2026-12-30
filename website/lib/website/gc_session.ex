@@ -53,6 +53,8 @@ defmodule Website.GcSession do
     max_nodes: 300,
     max_edges: 600,
     history: 200,
+    # The collections of one request that are sent to the page.
+    events: 200,
     output_lines: 200
   }
 
@@ -194,16 +196,25 @@ defmodule Website.GcSession do
 
   defp choice(value, choices, default), do: if(value in choices, do: value, else: default)
 
-  # Lines wait in the session's mailbox, which is what bounds how many there are.
+  # Lines wait in the session's mailbox until the request is over. How many the
+  # request has printed is counted in the Lua state: the mailbox also holds the
+  # collector's events, so its length says nothing about the lines.
   defp print_function(session, max_lines) do
-    fn args ->
-      {:message_queue_len, waiting} = Process.info(session, :message_queue_len)
+    fn args, lua ->
+      printed = Lua.get_private!(lua, :printed)
 
-      if waiting < max_lines do
-        send(session, {:print, args |> BoundedText.join("\t", 201, &text/1) |> cut(200)})
+      cond do
+        printed < max_lines ->
+          send(session, {:print, args |> BoundedText.join("\t", 201, &text/1) |> cut(200)})
+
+        printed == max_lines ->
+          send(session, {:print, "… output truncated"})
+
+        true ->
+          :ok
       end
 
-      []
+      {[], Lua.put_private(lua, :printed, min(printed + 1, max_lines + 1))}
     end
   end
 
@@ -273,7 +284,8 @@ defmodule Website.GcSession do
   defp serve_now(state, fun) do
     {:ok, killer} = :timer.kill_after(state.limits.kill_ms)
 
-    {state, error} = fun.(%{state | events: []})
+    lua = Lua.put_private(state.lua, :printed, 0)
+    {state, error} = fun.(%{state | lua: lua, events: []})
     {view, state} = view(state)
     output = take_output()
 
@@ -296,8 +308,14 @@ defmodule Website.GcSession do
     case deadline - System.monotonic_time(:millisecond) do
       remaining when remaining > 0 ->
         case run_once(state, source, remaining) do
-          {:ok, state} -> run_times(state, source, left - 1, deadline)
-          {:error, message} -> {state, message}
+          {:ok, state} ->
+            run_times(state, source, left - 1, deadline)
+
+          {:error, message} ->
+            # A run that failed may have collected before it did. Its events are
+            # shown, but its state is thrown away, so what it freed is not counted.
+            {_events, taken} = take_events(state)
+            {%{taken | freed: state.freed}, message}
         end
 
       _ ->
@@ -371,7 +389,7 @@ defmodule Website.GcSession do
     after
       0 ->
         events = Enum.reverse(acc)
-        {events, %{state | events: state.events ++ events}}
+        {events, %{state | events: Enum.take(state.events ++ events, -state.limits.events)}}
     end
   end
 
