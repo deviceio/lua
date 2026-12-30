@@ -42,7 +42,6 @@ defmodule Lua.StdlibDocsTest do
   # For every entry which says it differs or is partial, a script which is true
   # when it does.
   @claims %{
-    "assert" => "return select(2, pcall(function() assert(false, 'm') end)) == 'm'",
     "collectgarbage" => """
     local before = collectgarbage('count') collectgarbage('stop')
     return before == 0 and collectgarbage('step') == 0 and collectgarbage('setpause', 1) == 0
@@ -78,13 +77,6 @@ defmodule Lua.StdlibDocsTest do
     return trace:find(':1:', 1, true) == nil and a == b
     """,
     "debug.upvalueid" => "local u = 1 return debug.upvalueid(function() return u end, 1) == nil",
-    "error" => """
-    local function f() error('m', 2) end
-    local _, e = pcall(function()
-      f()
-    end)
-    return e:find(':1:', 1, true) ~= nil
-    """,
     "file:setvbuf" => "return io.tmpfile():setvbuf('anything') == true",
     "ipairs" => "return not pcall(ipairs, 'abc')",
     "lfs.attributes" => "local t = lfs.attributes('a') return t.mode == 'file' and t.size == 2 and t.ino == nil",

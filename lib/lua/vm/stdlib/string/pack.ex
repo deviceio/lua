@@ -696,5 +696,5 @@ defmodule Lua.VM.Stdlib.String.Pack do
   defp power_of_two?(n) when n >= 1, do: (n &&& n - 1) == 0
   defp power_of_two?(_), do: false
 
-  defp raise_runtime(msg), do: raise(RuntimeError, value: msg)
+  defp raise_runtime(msg), do: raise(RuntimeError, value: msg, position: :caller)
 end

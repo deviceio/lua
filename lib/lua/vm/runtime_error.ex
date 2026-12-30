@@ -33,7 +33,7 @@ defmodule Lua.VM.RuntimeError do
   # raw `:value`, so host-facing rendering (which adds its own
   # `at source:line:` header) never doubles the location.
   @derive {Inspect, except: [:state]}
-  defexception [:value, :lua_value, :source, :call_stack, :line, :state]
+  defexception [:value, :lua_value, :source, :call_stack, :line, :state, :position]
 
   @impl true
   def exception(opts) do
@@ -45,7 +45,8 @@ defmodule Lua.VM.RuntimeError do
       source: Keyword.get(opts, :source) || auto_source,
       call_stack: Keyword.get(opts, :call_stack, []),
       line: Keyword.get(opts, :line) || auto_line,
-      state: Keyword.get(opts, :state)
+      state: Keyword.get(opts, :state),
+      position: Keyword.get(opts, :position)
     }
   end
 

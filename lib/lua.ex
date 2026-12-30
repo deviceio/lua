@@ -8,6 +8,7 @@ defmodule Lua do
 
   import Lua.VM.Special, only: [is_special: 1]
 
+  alias Lua.Compiler.Bytecode
   alias Lua.Sandbox
   alias Lua.Util
   alias Lua.VM.AssertionError
@@ -1474,8 +1475,10 @@ defmodule Lua do
     Display.wrap_results(decoded, state, decode?)
   end
 
-  defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
-  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
+  # A chunk kept from an earlier release says which form it is in. One from
+  # before formats were numbered has no `:format` key.
+  defp current_prototype(%Lua.Chunk{format: 3, prototype: proto}), do: proto
+  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Bytecode.upgrade(proto)
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)

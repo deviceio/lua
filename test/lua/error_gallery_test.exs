@@ -75,7 +75,9 @@ defmodule Lua.ErrorGalleryTest do
      """},
     {"for_loop_non_number", "for i = 1, \"x\" do end", [],
      """
-     Lua runtime error: 'for' limit must be a number
+     Lua runtime error: at gallery.lua:1:
+
+       'for' limit must be a number
 
      Suggestion:
        Numeric for loops need number values for the start, limit, and step. Check the loop bounds.\
@@ -121,16 +123,16 @@ defmodule Lua.ErrorGalleryTest do
      Lua runtime error: runtime error: stack overflow
 
      Stack trace:
-       gallery.lua:0: in function 'f'
-       gallery.lua:0: in function 'f'
-       gallery.lua:0: in function 'f'
-       gallery.lua:0: in function 'f'
-       gallery.lua:0: in function 'f'
-       gallery.lua:0: in function 'f'
-       gallery.lua:0: in function 'f'
+       gallery.lua:1: in function 'f'
+       gallery.lua:1: in function 'f'
+       gallery.lua:1: in function 'f'
+       gallery.lua:1: in function 'f'
+       gallery.lua:1: in function 'f'
+       gallery.lua:1: in function 'f'
+       gallery.lua:1: in function 'f'
        ... 20 more frames ...
-       gallery.lua:0: in function 'f'
-       gallery.lua:0: in function 'f'
+       gallery.lua:1: in function 'f'
+       gallery.lua:1: in function 'f'
        gallery.lua:2: in function 'f'\
      """}
   ]

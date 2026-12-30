@@ -45,7 +45,8 @@ defmodule Lua.VM.ArgumentError do
     :line,
     :source,
     :call_stack,
-    :state
+    :state,
+    :position
   ]
 
   @impl true
@@ -63,7 +64,8 @@ defmodule Lua.VM.ArgumentError do
       line: Keyword.get(opts, :line) || auto_line,
       source: Keyword.get(opts, :source) || auto_source,
       call_stack: Keyword.get(opts, :call_stack, []),
-      state: Keyword.get(opts, :state)
+      state: Keyword.get(opts, :state),
+      position: Keyword.get(opts, :position, :caller)
     }
   end
 
@@ -190,6 +192,6 @@ defmodule Lua.VM.ArgumentError do
   """
   @spec wrong_number_of_arguments(String.t()) :: RuntimeError.t()
   def wrong_number_of_arguments(function_name) do
-    RuntimeError.exception(value: "wrong number of arguments to '#{function_name}'")
+    RuntimeError.exception(value: "wrong number of arguments to '#{function_name}'", position: :caller)
   end
 end

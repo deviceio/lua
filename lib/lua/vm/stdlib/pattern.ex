@@ -462,7 +462,7 @@ defmodule Lua.VM.Stdlib.Pattern do
   # A callback runs Lua on the same tally: lend it the fuel, take back the rest.
   defp apply_replacement(repl, whole_match, captures, size, state, fuel) when is_function(repl, 2) do
     lent = store_fuel(state, fuel)
-    if :unfinished in captures, do: raise(RuntimeError, value: "unfinished capture", state: lent)
+    if :unfinished in captures, do: raise(RuntimeError, value: "unfinished capture", position: :caller, state: lent)
 
     args = if captures == [], do: [whole_match], else: captures
     {result, state} = repl.(args, lent)
@@ -499,11 +499,11 @@ defmodule Lua.VM.Stdlib.Pattern do
   # those effects (Lua 5.3 §2.3). The non-stateful `gsub/4` entry calls with
   # `state == nil`, so only attach when a real `%State{}` is in scope.
   defp raise_invalid_replacement(other, %State{} = state) do
-    raise RuntimeError, value: "invalid replacement value (a #{Util.typeof(other)})", state: state
+    raise RuntimeError, value: "invalid replacement value (a #{Util.typeof(other)})", position: :caller, state: state
   end
 
   defp raise_invalid_replacement(other, _state) do
-    raise RuntimeError, value: "invalid replacement value (a #{Util.typeof(other)})"
+    raise RuntimeError, value: "invalid replacement value (a #{Util.typeof(other)})", position: :caller
   end
 
   # Builds iodata rather than a binary: literal runs and captures are
@@ -541,7 +541,7 @@ defmodule Lua.VM.Stdlib.Pattern do
           whole
 
         true ->
-          raise RuntimeError, value: "invalid capture index %#{idx}"
+          raise RuntimeError, value: "invalid capture index %#{idx}", position: :caller
       end
 
     [capture_to_binary(value), replace_captures(rest, whole, captures)]
@@ -552,14 +552,14 @@ defmodule Lua.VM.Stdlib.Pattern do
   end
 
   defp replace_directive(_other, _whole, _captures) do
-    raise RuntimeError, value: "invalid use of '%' in replacement string"
+    raise RuntimeError, value: "invalid use of '%' in replacement string", position: :caller
   end
 
   # Captures from `()` (position captures) are integers; everything else is
   # already a binary. Coerce to a binary so iodata-flattening downstream
   # doesn't reinterpret integers as raw bytes.
   defp capture_to_binary(value) when is_binary(value), do: value
-  defp capture_to_binary(:unfinished), do: raise(RuntimeError, value: "unfinished capture")
+  defp capture_to_binary(:unfinished), do: raise(RuntimeError, value: "unfinished capture", position: :caller)
   defp capture_to_binary(value) when is_integer(value), do: Integer.to_string(value)
   defp capture_to_binary(value), do: Value.to_string(value)
 
@@ -1124,6 +1124,6 @@ defmodule Lua.VM.Stdlib.Pattern do
   defp settle!(fuel, %State{max_instructions: max} = state) when is_integer(fuel), do: State.tick!(state, max - 1)
 
   defp settle!({:fault, message, fuel}, state) do
-    raise RuntimeError, value: message, state: store_fuel(state, fuel)
+    raise RuntimeError, value: message, position: :caller, state: store_fuel(state, fuel)
   end
 end

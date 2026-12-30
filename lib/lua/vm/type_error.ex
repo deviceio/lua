@@ -15,6 +15,7 @@ defmodule Lua.VM.TypeError do
   # automatically.
 
   alias Lua.VM.ErrorFormatter
+  alias Lua.VM.Position
 
   @type t :: %__MODULE__{}
 
@@ -25,7 +26,7 @@ defmodule Lua.VM.TypeError do
   @derive {Inspect, except: [:state]}
   # `:host_call` is `:unnamed` for a call of a non-function made through
   # `Lua.call_function/3`, until the host function it was made in is named.
-  defexception [:value, :source, :call_stack, :line, :error_kind, :value_type, :state, :host_call]
+  defexception [:value, :source, :call_stack, :line, :error_kind, :value_type, :state, :host_call, :position]
 
   @impl true
   def exception(opts) do
@@ -38,7 +39,8 @@ defmodule Lua.VM.TypeError do
       line: Keyword.get(opts, :line) || auto_line,
       error_kind: Keyword.get(opts, :error_kind),
       value_type: Keyword.get(opts, :value_type),
-      state: Keyword.get(opts, :state)
+      state: Keyword.get(opts, :state),
+      position: Keyword.get_lazy(opts, :position, fn -> Position.at(opts[:line], opts[:source]) end)
     }
   end
 

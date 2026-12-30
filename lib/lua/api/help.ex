@@ -187,7 +187,7 @@ defmodule Lua.API.Help do
 
   defp check_elements!(%{state: state}, list) do
     if length(list) > state.cold.max_table_elements do
-      raise RuntimeError, value: "too many results", state: state
+      raise RuntimeError, value: "too many results", position: :caller, state: state
     end
   end
 end

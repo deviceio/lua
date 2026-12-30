@@ -187,50 +187,55 @@ defmodule Lua.Compiler.Bytecode do
     end
   end
 
-  # The call opcodes that carry a call stack entry, second from the end.
-  @call_opcodes [@op_call_one, @op_call_zero, @op_call_multi, @op_call_self | @static_arity_calls]
+  # The other opcodes that can raise. Each carries its source line last.
+  @raising_opcodes [
+    @op_get_field,
+    @op_get_field_upvalue,
+    @op_set_field_upvalue,
+    @op_get_table,
+    @op_set_table,
+    @op_set_field,
+    @op_self,
+    @op_length,
+    @op_concatenate,
+    @op_add,
+    @op_subtract,
+    @op_multiply,
+    @op_divide,
+    @op_floor_divide,
+    @op_modulo,
+    @op_power,
+    @op_negate,
+    @op_add_k,
+    @op_subtract_k,
+    @op_multiply_k,
+    @op_bitwise_and,
+    @op_bitwise_or,
+    @op_bitwise_xor,
+    @op_shift_left,
+    @op_shift_right,
+    @op_bitwise_not,
+    @op_less_than,
+    @op_less_equal,
+    @op_greater_than,
+    @op_greater_equal,
+    @op_less_than_k,
+    @op_less_equal_k
+  ]
 
   @doc """
-  Bring the bytecode of a prototype from an earlier release up to date.
+  Encode a prototype from an earlier release again, from the instructions it
+  carries.
 
-  Up to 1.1.0 a call opcode carried the name hint of the callee. It now carries
-  the whole call stack entry, `{source, 0, name_hint}`. A chunk that was
-  compiled by an earlier release and kept, for example with
-  `:erlang.term_to_binary/1`, has the old form and needs this before it runs.
-
-  Call it once, and only on a prototype in the old form.
+  Its bytecode may be of an older form: up to 1.1.0 a call opcode carried only
+  the name of the callee, and up to 1.2.0 most opcodes that can raise carried no
+  source line. A chunk that was kept, for example with `:erlang.term_to_binary/1`,
+  needs this before it runs.
   """
   @spec upgrade(Prototype.t()) :: Prototype.t()
-  def upgrade(%Prototype{} = proto) do
-    bytecode = proto.bytecode && upgrade_code(proto.bytecode, proto.source)
-    %{proto | bytecode: bytecode, prototypes: Enum.map(proto.prototypes, &upgrade/1)}
-  end
+  def upgrade(%Prototype{} = proto), do: proto |> drop_bytecode() |> compile()
 
-  defp upgrade_code(code, source) do
-    code |> Tuple.to_list() |> Enum.map(&upgrade_entry(&1, source)) |> List.to_tuple()
-  end
-
-  defp upgrade_entry(entry, source) when elem(entry, 0) in @call_opcodes do
-    hint_at = tuple_size(entry) - 2
-    put_elem(entry, hint_at, {source, 0, elem(entry, hint_at)})
-  end
-
-  defp upgrade_entry({@op_test, reg, then_code, else_code}, source),
-    do: {@op_test, reg, upgrade_code(then_code, source), upgrade_code(else_code, source)}
-
-  defp upgrade_entry({@op_numeric_for, base, loop_var, body}, source),
-    do: {@op_numeric_for, base, loop_var, upgrade_code(body, source)}
-
-  defp upgrade_entry({@op_while_loop, test_reg, cond_code, body}, source),
-    do: {@op_while_loop, test_reg, upgrade_code(cond_code, source), upgrade_code(body, source)}
-
-  defp upgrade_entry({@op_repeat_loop, test_reg, body, cond_code}, source),
-    do: {@op_repeat_loop, test_reg, upgrade_code(body, source), upgrade_code(cond_code, source)}
-
-  defp upgrade_entry({@op_generic_for, base, var_regs, body, line}, source),
-    do: {@op_generic_for, base, var_regs, upgrade_code(body, source), line}
-
-  defp upgrade_entry(other, _source), do: other
+  defp drop_bytecode(proto), do: %{proto | bytecode: nil, prototypes: Enum.map(proto.prototypes, &drop_bytecode/1)}
 
   @doc """
   True when `proto` and every prototype nested within it carry a `bytecode`
@@ -254,11 +259,8 @@ defmodule Lua.Compiler.Bytecode do
   #
   # `:source_line` opcodes are stripped from the bytecode entirely — keeping
   # them would cost one no-op dispatch each (~228k extra cycles for fib(25))
-  # — and instead update the rolling `where`. Call opcodes
-  # (`:call_one`/`:call_zero`/`:call_multi`) bake that line into their own
-  # tuple so the dispatcher can pass it through to the executor at native-
-  # call boundaries without any parallel lookup table. Other opcodes ignore
-  # the line.
+  # — and instead update the rolling `where`, which `annotate_line/2` bakes
+  # into the opcodes that can raise.
 
   defp encode_list([], acc, _where), do: {:ok, Enum.reverse(acc)}
 
@@ -276,33 +278,36 @@ defmodule Lua.Compiler.Bytecode do
     end
   end
 
-  # Bakes the current source line into the call opcodes and `:generic_for`,
-  # and into the call opcodes the frame that the call pushes on the call stack:
-  # `{source, 0, name_hint}` is the same each time the call runs. With the line
-  # there, the dispatcher can attribute native-call errors without a parallel
-  # lookup table. `:generic_for` carries its own line because the iterator
-  # is invoked at the `for` statement before the body's `:source_line`
-  # opcodes run, so a native iterator raising mid-step (e.g. `error()`)
-  # would otherwise leak `:0:`. Other opcodes pass through unchanged —
-  # line attribution for non-call raise sites (binops, indexing, concat)
-  # is deferred.
+  # Bakes the current source line into each opcode that can raise, and into
+  # the call opcodes the frame that the call pushes on the call stack:
+  # `{source, line, name_hint}` is the same each time the call runs. With the
+  # line there, the dispatcher attributes an error without a parallel lookup
+  # table, at no cost until something raises. `:generic_for` and
+  # `:numeric_for` carry the line of their `for` statement, which the body's
+  # own `:source_line` opcodes would otherwise hide.
   defp annotate_line({tag, base, hint}, {line, source}) when tag in @static_arity_calls,
-    do: {tag, base, {source, 0, hint}, line}
+    do: {tag, base, {source, line, hint}, line}
 
   defp annotate_line({@op_call_one, base, args, hint}, {line, source}),
-    do: {@op_call_one, base, args, {source, 0, hint}, line}
+    do: {@op_call_one, base, args, {source, line, hint}, line}
 
   defp annotate_line({@op_call_zero, base, args, hint}, {line, source}),
-    do: {@op_call_zero, base, args, {source, 0, hint}, line}
+    do: {@op_call_zero, base, args, {source, line, hint}, line}
 
   defp annotate_line({@op_call_multi, base, args, results, hint}, {line, source}),
-    do: {@op_call_multi, base, args, results, {source, 0, hint}, line}
+    do: {@op_call_multi, base, args, results, {source, line, hint}, line}
 
   defp annotate_line({@op_call_self, base, args, results, hint}, {line, source}),
-    do: {@op_call_self, base, args, results, {source, 0, hint}, line}
+    do: {@op_call_self, base, args, results, {source, line, hint}, line}
 
   defp annotate_line({@op_generic_for, base, var_regs, body}, {line, _source}),
     do: {@op_generic_for, base, var_regs, body, line}
+
+  defp annotate_line({@op_numeric_for, base, loop_var, body}, {line, _source}),
+    do: {@op_numeric_for, base, loop_var, body, line}
+
+  defp annotate_line(encoded, {line, _source}) when elem(encoded, 0) in @raising_opcodes,
+    do: Tuple.insert_at(encoded, tuple_size(encoded), line)
 
   defp annotate_line(other, _where), do: other
 
@@ -652,8 +657,8 @@ defmodule Lua.Compiler.Bytecode do
     {@op_test, reg, resolve_gotos(then_bc, anc), resolve_gotos(else_bc, anc)}
   end
 
-  defp resolve_entry({@op_numeric_for, base, loop_var, body_bc}, pc, labels, ancestors) do
-    {@op_numeric_for, base, loop_var, resolve_gotos(body_bc, [{labels, pc, @loop_weight} | ancestors])}
+  defp resolve_entry({@op_numeric_for, base, loop_var, body_bc, line}, pc, labels, ancestors) do
+    {@op_numeric_for, base, loop_var, resolve_gotos(body_bc, [{labels, pc, @loop_weight} | ancestors]), line}
   end
 
   defp resolve_entry({@op_while_loop, test_reg, cond_bc, body_bc}, pc, labels, ancestors) do

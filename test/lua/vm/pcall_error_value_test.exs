@@ -163,7 +163,7 @@ defmodule Lua.VM.PcallErrorValueTest do
           )
 
         assert [false, "string", err] = results
-        assert err == "bad argument #1 to 'pairs' (table expected, got string)"
+        assert err == "test.lua:2: bad argument #1 to 'pairs' (table expected, got string)"
       end
     end
 
@@ -375,7 +375,7 @@ defmodule Lua.VM.PcallErrorValueTest do
       {[false, "string", compiled], _} = run(code, :compiled)
       {[false, "string", interpreted], _} = run(code, :interpreted)
 
-      assert compiled == "bad argument #1 to 'pairs' (table expected, got string)"
+      assert compiled == "test.lua:2: bad argument #1 to 'pairs' (table expected, got string)"
       assert compiled == interpreted
     end
   end

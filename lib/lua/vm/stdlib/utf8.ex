@@ -159,7 +159,7 @@ defmodule Lua.VM.Stdlib.Utf8 do
 
     case decode_at(s, posi) do
       {cp, len} -> collect_codepoints(s, posi + len, posj, [cp | acc], count + 1, max_count)
-      :invalid -> raise RuntimeError, value: "invalid UTF-8 code"
+      :invalid -> raise RuntimeError, value: "invalid UTF-8 code", position: :caller
     end
   end
 
@@ -282,7 +282,7 @@ defmodule Lua.VM.Stdlib.Utf8 do
 
   defp do_offset(s, n, pos, len) do
     if pos < len and continuation_byte?(:binary.at(s, pos)) do
-      raise RuntimeError, value: "initial position is a continuation byte"
+      raise RuntimeError, value: "initial position is a continuation byte", position: :caller
     end
 
     # PUC decrements n by one before entering the advance loop, so
@@ -363,7 +363,7 @@ defmodule Lua.VM.Stdlib.Utf8 do
     else
       case decode_at(s, pos) do
         {cp, _len} -> {[pos, cp], state}
-        :invalid -> raise RuntimeError, value: "invalid UTF-8 code"
+        :invalid -> raise RuntimeError, value: "invalid UTF-8 code", position: :caller
       end
     end
   end

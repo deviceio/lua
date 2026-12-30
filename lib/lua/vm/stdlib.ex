@@ -15,6 +15,7 @@ defmodule Lua.VM.Stdlib do
   alias Lua.VM.FileHandle
   alias Lua.VM.GC
   alias Lua.VM.Limits
+  alias Lua.VM.Position
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
@@ -274,23 +275,18 @@ defmodule Lua.VM.Stdlib do
   end
 
   # error(message [, level]) — raises a Lua runtime error.
-  # The executor stashes the calling source position in the process dict
-  # before invoking native callbacks (see `Lua.VM.Executor.execute/5`), so
-  # this raise picks up `at <source>:<line>:` automatically. If the function
-  # is called outside a Lua execution (or from a context where no line was
-  # set), `current_position/0` returns `{nil, nil}` and the message just
-  # omits the location.
   #
-  # Per Lua 5.3 §6.1 the raised value passes through pcall/xpcall verbatim,
-  # and string messages gain a `source:line:` prefix unless `level == 0`.
-  # The prefixed view lives in `:lua_value` (Lua-facing only); `:value`
-  # stays raw so host rendering is untouched. Levels >= 2 (attribute to the
-  # caller's caller) need per-frame lines the call stack does not carry and
-  # are treated as level 1 for now.
+  # The raised value passes through pcall/xpcall unchanged, except that a
+  # string takes a `source:line:` prefix (Lua 5.3 §6.1) naming the place
+  # `level` points at. The prefixed value is `:lua_value`; `:value` stays as
+  # the script gave it, and `:line` and `:source` are the call to `error`,
+  # which is what the host's message names.
+  defp lua_error([], state), do: lua_error([nil], state)
+
   defp lua_error([message | rest], state) do
     {line, source} = Executor.current_position()
     level = Args.opt_integer([message | rest], 2, "error", 1)
-    prefixed = position_prefixed(message, level, line, source)
+    prefixed = prefix_position(message, level, line, source, state)
     state = charge_prefixed(state, message, prefixed)
 
     raise RuntimeError,
@@ -301,21 +297,35 @@ defmodule Lua.VM.Stdlib do
       state: state
   end
 
-  defp lua_error([], state) do
-    {line, source} = Executor.current_position()
-    raise RuntimeError, value: nil, line: line, source: source, state: state
+  # Only a string takes a prefix, and none with level 0. Level 1 is the line
+  # calling `error`, level 2 the line calling the function that calls `error`,
+  # and so on up the stack. A level that lands on something other than a line
+  # of Lua gets none, as when `pcall` itself called the function.
+  defp prefix_position(message, level, line, source, state) when is_binary(message) and level != 0 do
+    case error_position(level, line, source, state) do
+      {source, line} -> "#{source}:#{line}: #{message}"
+      nil -> message
+    end
   end
 
-  # §6.1 position prefix: only string messages, only when `level ~= 0`, and
-  # only when the executor recorded a usable position. A `{nil, _}` position
-  # (native call inside a compiled closure — the dispatcher does not plumb
-  # per-call lines yet) omits the prefix rather than emit a wrong line.
-  defp position_prefixed(message, level, line, source)
-       when is_binary(message) and level != 0 and is_integer(line) and is_binary(source) do
-    "#{source}:#{line}: #{message}"
+  defp prefix_position(message, _level, _line, _source, _state), do: message
+
+  defp error_position(_level, _line, _source, %{protected_stack: :error}), do: nil
+  defp error_position(level, line, source, _state) when level < 2, do: Position.at(line, source)
+
+  defp error_position(level, _line, _source, %{call_stack: call_stack, protected_stack: protected}) do
+    case outer_frame(call_stack, protected, level - 2) do
+      {source, line, _name_hint} -> Position.at(line, source)
+      nil -> nil
+    end
   end
 
-  defp position_prefixed(message, _level, _line, _source), do: message
+  # The frame `skip` below the top, never one that was on the stack before the
+  # innermost protected call: its function was called by `pcall`, not by Lua.
+  defp outer_frame(protected, protected, _skip), do: nil
+  defp outer_frame([frame | _], _protected, 0), do: frame
+  defp outer_frame([_ | rest], protected, skip), do: outer_frame(rest, protected, skip - 1)
+  defp outer_frame([], _protected, _skip), do: nil
 
   # Adding the prefix copies the message.
   defp charge_prefixed(state, message, message), do: state
@@ -345,7 +355,7 @@ defmodule Lua.VM.Stdlib do
   # made before raising are kept via the exception's state snapshot
   # (Lua 5.3 §2.3) — see `Lua.VM.ProtectedCall.unwind/2`.
   defp lua_pcall([func | args], state) do
-    {results, state} = Executor.call_function(func, args, state)
+    {results, state} = call_protected(func, args, state)
     {[true | results], state}
   rescue
     exception ->
@@ -364,7 +374,7 @@ defmodule Lua.VM.Stdlib do
   # (reference Lua invokes the handler before the stack unwinds, with the
   # heap intact).
   defp lua_xpcall([func, handler | args], state) do
-    {results, state} = Executor.call_function(func, args, state)
+    {results, state} = call_protected(func, args, state)
     {[true | results], state}
   rescue
     exception ->
@@ -375,6 +385,15 @@ defmodule Lua.VM.Stdlib do
   end
 
   defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
+
+  # A failed call leaves the caller's state, the one before this mark, for
+  # `ProtectedCall.unwind/2` to build on, so only success has to restore it.
+  # `:error` marks `pcall(error, ...)`, where no line of Lua calls `error`.
+  defp call_protected(func, args, %{protected_stack: outer} = state) do
+    mark = if func == {:native_func, &lua_error/2}, do: :error, else: state.call_stack
+    {results, state} = Executor.call_function(func, args, %{state | protected_stack: mark})
+    {results, %{state | protected_stack: outer}}
+  end
 
   # A type or argument error builds its message from names the script chose,
   # anew at every raise, so a long one a script catches is charged. A message
@@ -499,6 +518,7 @@ defmodule Lua.VM.Stdlib do
           function_name: "next",
           arg_num: 2,
           details: "invalid key to 'next'",
+          position: nil,
           state: state
 
       nil ->
@@ -708,7 +728,7 @@ defmodule Lua.VM.Stdlib do
         mt = State.fetch_table!(state, mt_id)
 
         if Map.has_key?(mt.data, "__metatable") do
-          raise RuntimeError, value: "cannot change a protected metatable"
+          raise RuntimeError, value: "cannot change a protected metatable", position: :caller
         end
 
       _ ->
@@ -854,7 +874,7 @@ defmodule Lua.VM.Stdlib do
         end
 
       _ ->
-        raise RuntimeError, value: "'package.loaded' must be a table", state: state
+        raise RuntimeError, value: "'package.loaded' must be a table", position: :caller, state: state
     end
   end
 
@@ -876,7 +896,7 @@ defmodule Lua.VM.Stdlib do
   defp fetch_package!(state) do
     case State.get_global(state, "package") do
       {:tref, package_id} -> State.fetch_table!(state, package_id)
-      _ -> raise RuntimeError, value: "'package' must be a table", state: state
+      _ -> raise RuntimeError, value: "'package' must be a table", position: :caller, state: state
     end
   end
 
@@ -886,7 +906,7 @@ defmodule Lua.VM.Stdlib do
   defp find_loader(modname, package, state) do
     case Map.get(package.data, "searchers") do
       {:tref, searchers_id} -> find_loader(modname, searchers_id, 1, [], 0, state)
-      _ -> raise RuntimeError, value: "'package.searchers' must be a table", state: state
+      _ -> raise RuntimeError, value: "'package.searchers' must be a table", position: :caller, state: state
     end
   end
 
@@ -896,6 +916,7 @@ defmodule Lua.VM.Stdlib do
       nil ->
         raise RuntimeError,
           value: IO.iodata_to_binary(["module '#{modname}' not found:" | Enum.reverse(reasons)]),
+          position: :caller,
           state: state
 
       searcher ->
@@ -1004,6 +1025,7 @@ defmodule Lua.VM.Stdlib do
   defp raise_load_error(modname, file_path, msg, state) do
     raise RuntimeError,
       value: "error loading module '#{modname}' from file '#{file_path}':\n#{msg}",
+      position: :caller,
       state: state
   end
 
@@ -1147,7 +1169,7 @@ defmodule Lua.VM.Stdlib do
 
   # dofile stub — not supported in embedded mode
   defp lua_dofile(_args, _state) do
-    raise RuntimeError, value: "dofile not supported in embedded mode"
+    raise RuntimeError, value: "dofile not supported in embedded mode", position: :caller
   end
 
   # Install global 'unpack' as alias for table.unpack

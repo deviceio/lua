@@ -469,7 +469,8 @@ defmodule Lua.VM.Stdlib.Table do
   defp default_compare(a, b) do
     raise ArgumentError,
       function_name: "table.sort",
-      details: "attempt to compare #{Util.typeof(a)} with #{Util.typeof(b)}"
+      details: "attempt to compare #{Util.typeof(a)} with #{Util.typeof(b)}",
+      position: nil
   end
 
   # table.pack(...)
@@ -503,7 +504,7 @@ defmodule Lua.VM.Stdlib.Table do
     # Reject an oversized result count before materialising anything, with
     # the message `lua_checkstack` gives at PUC's stack limit.
     if i <= j and j - i >= state.cold.max_table_elements do
-      raise RuntimeError.exception(value: "too many results to unpack")
+      raise RuntimeError.exception(value: "too many results to unpack", position: :caller)
     end
 
     state = Limits.charge!(state, j - i + 1)

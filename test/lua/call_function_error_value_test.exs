@@ -333,7 +333,7 @@ defmodule Lua.CallFunctionErrorValueTest do
       # Indexing nil inside a compiled body raises without line info, and
       # the exception falls back to `current_position/0`. A leaked position
       # would attribute this error to first.lua:4 instead of no line.
-      assert %TypeError{error_kind: :index_non_table, line: nil, source: "second.lua"} =
+      assert %TypeError{error_kind: :index_non_table, line: 3, source: "second.lua"} =
                error.original
 
       message = Lua.format_exception(error)
