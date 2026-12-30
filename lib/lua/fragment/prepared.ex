@@ -33,10 +33,20 @@ defmodule Lua.Fragment.Prepared do
   # What can be prepared of a parsed template, or nil. `paths` leads to each
   # hole's node, in the order of the holes.
   @spec build(map(), pos_integer()) :: t() | nil
-  # An expression does not run by itself, so there is nothing to prepare.
-  def build(%{kind: :expr}, _holes), do: nil
+  def build(template, holes) do
+    case attempt(template, holes) do
+      {:error, _reason} -> nil
+      prepared -> prepared
+    end
+  end
 
-  def build(%{kind: kind, ast: ast}, holes) do
+  # As `build/2`, saying why when what stops it is that the template does not
+  # compile.
+  @spec attempt(map(), pos_integer()) :: t() | nil | {:error, String.t()}
+  # An expression does not run by itself, so there is nothing to prepare.
+  def attempt(%{kind: :expr}, _holes), do: nil
+
+  def attempt(%{kind: kind, ast: ast}, holes) do
     with {:ok, found} <- find(ast, [], []),
          paths = found |> Enum.sort() |> Enum.map(&elem(&1, 1)),
          true <- Enum.map(Enum.sort(found), &elem(&1, 0)) == Enum.to_list(0..(holes - 1)),
@@ -51,13 +61,14 @@ defmodule Lua.Fragment.Prepared do
         text_bytes: byte_size(text)
       }
     else
+      {:error, reason} -> {:error, reason}
       _ -> nil
     end
   end
 
   # A label is only part of where each line came from, so a prepared template
   # keeps what was compiled.
-  def label(%{proto: proto} = prepared, label), do: %{prepared | proto: proto |> relabel(label) |> Fragment.rename()}
+  def label(%{proto: proto} = prepared, label), do: %{prepared | proto: proto |> relabel(label) |> Fragment.renamed()}
 
   defp relabel(proto, label) do
     origins = Enum.map(proto.origins, fn {line, origin} -> {line, %{origin | label: origin.label || label}} end)
@@ -167,7 +178,8 @@ defmodule Lua.Fragment.Prepared do
     end
   rescue
     # What does not compile by itself is compiled once it is filled, and fails then.
-    _ in [Lua.CompilerException, Lua.Fragment.Error] -> :error
+    error in [Lua.CompilerException] -> {:error, Exception.message(error)}
+    error in [Lua.Fragment.Error] -> {:error, error.reason}
   end
 
   # The holes whose constant is part of an instruction other than the one that

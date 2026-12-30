@@ -241,8 +241,17 @@ defmodule Lua.Fragment.Template do
   end
 
   # For the `p` modifier, on a template which cannot be compiled with its module.
-  @spec not_prepared!(map(), map()) :: no_return()
-  def not_prepared!(site, hole) do
+  @spec not_prepared!(map(), map(), nil | {:error, String.t()}) :: no_return()
+  def not_prepared!(site, hole, {:error, reason}),
+    do:
+      raise_at(
+        site,
+        hole.line,
+        hole_column(site.text, hole),
+        "the p modifier: this template does not compile: " <> reason
+      )
+
+  def not_prepared!(site, hole, nil) do
     raise_at(
       site,
       hole.line,

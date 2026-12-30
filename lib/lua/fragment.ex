@@ -45,8 +45,11 @@ defmodule Lua.Fragment do
   alias Lua.Program
   alias Lua.VM.Limits
 
-  # The parts of syntax tree one program may have.
-  @max_nodes 5_000_000
+  # What a program may come to is bounded in bytes, by the bound on a string a
+  # program builds: each part of its tree counts for about what it takes in
+  # memory, and each name and string for its own length. A state with a
+  # `:max_source_bytes` holds the program's text to that as well.
+  @part_bytes 1024
 
   @typedoc """
   A piece of a program. `:kind` says where it can go: `:expr` where a value
@@ -343,7 +346,11 @@ defmodule Lua.Fragment do
   Whether the piece is prepared: compiled with the module its template is in, so
   that running it only writes its values in, without compiling.
 
-  A template is prepared when it is statements which run by themselves, every
+  A chunk, such as a template with no hole which runs by itself, is compiled
+  already, so it is prepared. A fragment with no hole, such as an expression, is
+  not: it is compiled as part of the program it is put in.
+
+  A template with holes is prepared when it is statements which run by themselves, every
   hole is where a value goes, and every value is `nil`, a boolean, a number, a
   string, an atom, or a list, map or struct of these. The `p` modifier of `~LUA`
   fails the build for a template whose shape rules that out. `inspect/1` shows
@@ -359,6 +366,7 @@ defmodule Lua.Fragment do
       false
   """
   @spec prepared?(piece()) :: boolean()
+  def prepared?(%Lua.Chunk{}), do: true
   def prepared?(%__MODULE__{prepared: prepared}), do: prepared != nil
   def prepared?(piece), do: match?(%__MODULE__{prepared: {_, _, _}}, fragment!(piece))
 
@@ -444,7 +452,7 @@ defmodule Lua.Fragment do
     depth = size.depth + extra_depth
 
     if (max_bytes == :infinity or text_bound(prepared, values, extra_depth, extra_parts) <= max_bytes) and
-         size.nodes + extra_parts <= @max_nodes and
+         fits_memory?(size.nodes + extra_parts, size.bytes + string_bytes(Tuple.to_list(values))) and
          (max_depth == :infinity or (depth * 2 <= max_depth and size.blocks <= max_depth)) do
       %Lua.Chunk{prototype: Prepared.prototype(prepared, values), format: Prepared.format(values)}
     else
@@ -570,6 +578,13 @@ defmodule Lua.Fragment do
     raise Lua.CompilerException, "chunk has too many syntax levels (limit is #{limit}, #{what})"
   end
 
+  defp fits_memory?(parts, bytes), do: parts * @part_bytes + bytes <= Limits.max_string_bytes()
+
+  defp too_large do
+    "the program is too large: it may take #{Limits.max_string_bytes()} bytes, counting #{@part_bytes} for each " <>
+      "part of its syntax tree"
+  end
+
   # A fragment can hold one piece many times over, and so stand for far more than
   # the memory it takes. Counts it, and stops where it is past what a program may
   # be, so that nothing after walks it without end.
@@ -591,8 +606,8 @@ defmodule Lua.Fragment do
     }
 
     cond do
-      size.nodes > @max_nodes ->
-        throw({:too_big, "the program has more than #{@max_nodes} parts"})
+      not fits_memory?(size.nodes, size.bytes) ->
+        throw({:too_big, too_large()})
 
       # No text is shorter than a quarter of its parts.
       max != :infinity and size.nodes > 4 * max + 16 ->
@@ -609,9 +624,11 @@ defmodule Lua.Fragment do
   defp measure(text, _at, size, max) when is_binary(text) do
     size = %{size | bytes: size.bytes + byte_size(text)}
 
-    if max != :infinity and size.bytes > max,
-      do: throw({:too_big, "source exceeds max_source_bytes (#{max} bytes)"}),
-      else: size
+    cond do
+      max != :infinity and size.bytes > max -> throw({:too_big, "source exceeds max_source_bytes (#{max} bytes)"})
+      not fits_memory?(size.nodes, size.bytes) -> throw({:too_big, too_large()})
+      true -> size
+    end
   end
 
   defp measure(_other, _at, size, _max), do: size
@@ -666,26 +683,51 @@ defmodule Lua.Fragment do
   # An error names its line and the source name, not the function that failed. So
   # that the two find the right place, a name that was not given ends in a hash of
   # where the program's lines were written: programs that differ in that do not
-  # share a name.
+  # share a name. The line is part of it, since two templates of one file differ
+  # in nothing else. A path outside the project counts by its folder and file
+  # alone, so that the name does not change with where the project is built.
   defp chunk_name(base, []), do: base
 
   defp chunk_name(base, origins) do
-    hash = origins |> :erlang.phash2(4_294_967_296) |> Integer.to_string(16) |> String.downcase()
+    places = Enum.map(origins, fn {line, origin} -> {line, %{origin | file: portable(origin.file)}} end)
+    hash = places |> :erlang.phash2(4_294_967_296) |> Integer.to_string(16) |> String.downcase()
     base <> "-" <> String.pad_leading(hash, 8, "0")
   end
 
-  # A prepared template's prototype after its origins changed. The name is also in
-  # the calls it makes.
+  defp portable(file) when is_binary(file) do
+    if Path.type(file) == :absolute, do: file |> Path.split() |> Enum.take(-2) |> Path.join(), else: file
+  end
+
+  defp portable(file), do: file
+
+  # A prepared template's prototype after its origins changed. The name is where
+  # the compiler wrote it, in the line instructions and the calls, and a string
+  # of the script which happens to equal it stays.
   @doc false
-  def rename(%{source: old, origins: origins} = proto), do: rename(proto, old, chunk_name("template", origins))
+  def renamed(%{source: old, origins: origins} = proto), do: rename_source(proto, old, chunk_name("template", origins))
 
-  defp rename(old, old, new), do: new
-  defp rename([head | tail], old, new), do: [rename(head, old, new) | rename(tail, old, new)]
+  defp rename_source(%Lua.Compiler.Prototype{source: old} = proto, old, new) do
+    %{
+      proto
+      | source: new,
+        instructions: rename_source(proto.instructions, old, new),
+        bytecode: rename_source(proto.bytecode, old, new),
+        goto_targets: Map.new(proto.goto_targets, fn {label, target} -> {label, rename_source(target, old, new)} end),
+        prototypes: rename_source(proto.prototypes, old, new)
+    }
+  end
 
-  defp rename(tuple, old, new) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> rename(old, new) |> List.to_tuple()
+  defp rename_source({:source_line, line, old}, old, new), do: {:source_line, line, new}
+  defp rename_source({old, 0, hint}, old, new), do: {new, 0, hint}
+  defp rename_source([head | tail], old, new), do: [rename_source(head, old, new) | rename_source(tail, old, new)]
 
-  defp rename(map, old, new) when is_map(map), do: :maps.map(fn _key, value -> rename(value, old, new) end, map)
-  defp rename(other, _old, _new), do: other
+  defp rename_source(tuple, old, new) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> rename_source(old, new) |> List.to_tuple()
+
+  defp rename_source(map, old, new) when is_map(map),
+    do: :maps.map(fn _key, value -> rename_source(value, old, new) end, map)
+
+  defp rename_source(other, _old, _new), do: other
 
   # Every function of the program keeps the part of the table that covers its
   # own lines, so that one the host calls later can still say where it failed.

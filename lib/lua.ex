@@ -934,9 +934,9 @@ defmodule Lua do
         end)
 
       # Where every hole takes a value, the template is compiled here, once.
-      case Lua.Fragment.Prepared.build(template, length(holes)) do
-        nil ->
-          if modifiers == ~c"p", do: Template.not_prepared!(site, hd(holes))
+      case Lua.Fragment.Prepared.attempt(template, length(holes)) do
+        unprepared when not is_map(unprepared) ->
+          if modifiers == ~c"p", do: Template.not_prepared!(site, hd(holes), unprepared)
 
           quote do
             Lua.Fragment.Fill.fill(unquote(Macro.escape(template)), unquote(values))

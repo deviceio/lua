@@ -79,7 +79,7 @@ defmodule Lua.AST.PrettyPrinter do
   @spec print(ast_node, opts) :: String.t()
   def print(node, opts \\ []) do
     indent_size = Keyword.get(opts, :indent, 2)
-    node |> do_print(0, indent_size) |> IO.iodata_to_binary()
+    node |> do_print(0, indent_size) |> iodata() |> IO.iodata_to_binary()
   end
 
   # Chunk
@@ -450,26 +450,58 @@ defmodule Lua.AST.PrettyPrinter do
 
   # A call with several arguments which do not fit on a line has one to a line.
   # One holding a function or a wrapped table already reads as several lines.
+  #
+  # A call is returned with the summary of its text, `{:printed, iodata, width,
+  # broken?}`, so that what holds it need not read it again: asking at every call
+  # of a chain would otherwise read the chain once for each.
   defp print_call(prefix, args, level, indent_size) do
     printed = Enum.map(args, &do_print(&1, level, indent_size))
     one_line = [prefix, ?(, Enum.intersperse(printed, ", "), ?)]
 
-    if is_integer(indent_size) and indent_size > 0 and match?([_, _ | _], printed) and
-         not multiline?(one_line) and not fits?(one_line, @width - level * indent_size) do
-      inner = indent(level + 1, indent_size)
+    if is_integer(indent_size) and indent_size > 0 do
+      {width, broken?} = summary(one_line, {0, false})
 
-      [
-        prefix,
-        "(\n",
-        Enum.map_intersperse(args, ",\n", &[inner, do_print(&1, level + 1, indent_size)]),
-        ?\n,
-        indent(level, indent_size),
-        ?)
-      ]
+      if match?([_, _ | _], printed) and not broken? and width > @width - level * indent_size do
+        inner = indent(level + 1, indent_size)
+
+        wrapped = [
+          prefix,
+          "(\n",
+          Enum.map_intersperse(args, ",\n", &[inner, do_print(&1, level + 1, indent_size)]),
+          ?\n,
+          indent(level, indent_size),
+          ?)
+        ]
+
+        {:printed, wrapped, 0, true}
+      else
+        {:printed, one_line, width, broken?}
+      end
     else
       one_line
     end
   end
+
+  # How many characters `text` has, counted no further than past the width of a
+  # line, and whether it holds a line break.
+  defp summary([head | tail], acc), do: summary(tail, summary(head, acc))
+  defp summary([], acc), do: acc
+  defp summary({:printed, _, more, inner?}, {width, broken?}), do: {wider(width, more), broken? or inner?}
+  defp summary(?\n, {width, _broken?}), do: {width, true}
+  defp summary(char, {width, broken?}) when is_integer(char), do: {wider(width, 1), broken?}
+
+  defp summary(text, {width, broken?}) do
+    # A character is at most four bytes, so a longer binary need not be counted.
+    more = if byte_size(text) > 4 * @width, do: @width + 1, else: String.length(text)
+    {wider(width, more), broken? or multiline?(text)}
+  end
+
+  defp wider(width, more), do: min(width + more, @width + 1)
+
+  # The text without the summaries.
+  defp iodata([head | tail]), do: [iodata(head) | iodata(tail)]
+  defp iodata({:printed, text, _, _}), do: iodata(text)
+  defp iodata(text), do: text
 
   defp indent(_level, :inline), do: ""
   defp indent(level, indent_size), do: String.duplicate(" ", min(level, @max_indent) * indent_size)
@@ -483,6 +515,7 @@ defmodule Lua.AST.PrettyPrinter do
   defp room(_text, left) when left < 0, do: -1
   defp room([head | tail], left), do: room(tail, room(head, left))
   defp room([], left), do: left
+  defp room({:printed, _, width, broken?}, left), do: if(broken? or width > left, do: -1, else: left - width)
   defp room(char, left) when is_integer(char), do: if(char == ?\n, do: -1, else: left - 1)
 
   defp room(text, left) do
@@ -490,10 +523,6 @@ defmodule Lua.AST.PrettyPrinter do
     if byte_size(text) > 4 * left or multiline?(text), do: -1, else: max(left - String.length(text), -1)
   end
 
-  # Stops at the first line break.
-  defp multiline?([head | tail]), do: multiline?(head) or multiline?(tail)
-  defp multiline?([]), do: false
-  defp multiline?(char) when is_integer(char), do: char == ?\n
   defp multiline?(text), do: :binary.match(text, "\n") != :nomatch
 
   defp nl(:inline), do: " "
@@ -635,6 +664,7 @@ defmodule Lua.AST.PrettyPrinter do
 
   defp first_byte([head | tail]), do: first_byte(head) || first_byte(tail)
   defp first_byte([]), do: nil
+  defp first_byte({:printed, text, _, _}), do: first_byte(text)
   defp first_byte(char) when is_integer(char), do: char
   defp first_byte(<<byte, _::binary>>), do: byte
   defp first_byte(""), do: nil
@@ -775,14 +805,19 @@ defmodule Lua.AST.PrettyPrinter do
   defp format_comment(%{type: :multi, text: text}, _position), do: long_comment(text, 0)
 
   # Uses the lowest level whose closing bracket first occurs where the comment
-  # is meant to end.
+  # is meant to end. A level is taken if the text holds "]", that many "=" and
+  # then "]" or its own end. The text is read once, whatever it holds.
   defp long_comment(text, level) do
-    equals = String.duplicate("=", level)
-    close = "]" <> equals <> "]"
+    taken =
+      text
+      |> :binary.split("]", [:global])
+      |> tl()
+      |> Enum.filter(&(&1 == String.duplicate("=", byte_size(&1))))
+      |> MapSet.new(&byte_size/1)
 
-    case :binary.split(text <> close, close) do
-      [^text, ""] -> "--[" <> equals <> "[" <> text <> close
-      _ -> long_comment(text, level + 1)
-    end
+    free = level |> Stream.iterate(&(&1 + 1)) |> Enum.find(&(not MapSet.member?(taken, &1)))
+    equals = String.duplicate("=", free)
+
+    "--[" <> equals <> "[" <> text <> "]" <> equals <> "]"
   end
 end

@@ -367,9 +367,14 @@ Lua.Fragment.prepared?(~LUA|return player[#{key}]|)
 #=> false
 ```
 
+A template with no hole which runs by itself is a chunk, compiled with your
+module, and so prepared. An expression with no hole is not: it is compiled as
+part of the program it is put in.
+
 `inspect/1` shows the same, as `#Lua.Fragment<return 7, compiled>`. To hold a
 template to it, give it the `p` modifier, as in `~LUA|return #{id}|p`, and your
-build fails if its shape means it is compiled when run. A state whose
+build fails if its shape means it is compiled when run, or if it does not
+compile at all. A state whose
 `:max_source_bytes` or `:max_nesting_depth` the program comes near compiles it
 all the same, to hold it to the limit.
 
@@ -437,8 +442,17 @@ The same is in `error.origin`, as `%{file: ..., line: ..., label: ...}`.
 Lua code never sees a file of yours. Through `pcall` and `debug` the program is
 called the name you gave with `source:`, or `"template-"` or `"program-"` and
 eight characters such as `"template-3f9c01ab"`, and that is `error.source` too.
-The characters come from where the program's lines were written, so two programs
-assembled from different places do not share a name. When the templates are all
+The characters come from where the program's lines were written (the file, the
+line and the step), so two programs assembled from different places do not share
+a name. A file inside your project counts by its path there, and one outside it
+by its folder and file name, so the name does not change with where you build. It
+does change when a line is added above a template: where a script or your own
+code matches on the name, give one with `source:` to `Lua.Fragment.compile/2`.
+The characters are no secret, as a script can check a guess of your paths and
+steps against them, so keep names of customers out of labels when the scripts are
+not yours.
+
+When the templates are all
 in one file and each line stands for one step, the name starts with `"template"`
 and `error.line` counts the lines of the template that failed. Otherwise (several
 files, one template run for several steps, or your own `source:`) it counts the
@@ -518,6 +532,12 @@ A filled template runs like any other program: `:stdout`, `:sandbox`, the files
 and the limits of the state apply to it. `:max_source_bytes` and
 `:max_nesting_depth` are measured on the program's text, as for a script given as
 a string, so a value that nests deeply takes its levels too.
+
+A program has a largest size even with no such option: 256 MiB, counting 1024
+bytes for each part of its syntax tree and each name and string at its length.
+That is some 260,000 parts, reached by putting fragments in fragments many times
+over or by very large data in holes. Pass large data with `args:`, or put it in
+the state with `Lua.set!/3`.
 
 ## With Styler
 
