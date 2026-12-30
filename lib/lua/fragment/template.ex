@@ -171,6 +171,33 @@ defmodule Lua.Fragment.Template do
     end
   end
 
+  # What the compiler says about a template that parses, at the `goto` it means
+  # when it is about one.
+  def compile_error!(site, message) do
+    {line, at} =
+      with [_, label] <- Regex.run(~r/no visible label '(\w+)'/, message),
+           [{offset, _}] <- Regex.run(~r/\bgoto\s+#{label}\b/, site.text, return: :index) do
+        lines = site.text |> binary_part(0, offset) |> String.split("\n")
+        {length(lines), String.length(List.last(lines)) + 1}
+      else
+        _ -> {1, 1}
+      end
+
+    raise_at(site, line, at, message)
+  end
+
+  # For the `c` modifier, which checks a whole program: a hole would leave part
+  # of it unchecked until it runs.
+  def hole_in_program!(site, hole) do
+    raise_at(
+      site,
+      hole.line,
+      hole_column(site.text, hole),
+      "the c modifier checks a whole program when the module is compiled, so it takes no holes. " <>
+        "Drop the c, or for a table's length write `# {...}`"
+    )
+  end
+
   @spec misplaced!(term(), term(), term(), map()) :: no_return()
   defp misplaced!(scanned, hole, holes, site) do
     around =

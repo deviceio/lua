@@ -896,7 +896,10 @@ defmodule Lua do
       #iex> ~LUA":not_lua"
       ** (Lua.CompilerException) Failed to compile Lua!
 
-  The `c` modifier is accepted and does nothing: the code is always compiled.
+  The `c` modifier asks for a whole program. The template takes no holes, and it
+  is a compile error unless it is a `Lua.Chunk` on its own, so a `break` outside
+  a loop or a `goto` without its label is found when the module is compiled.
+  Without `c`, such a template is a fragment for a larger program.
   """
   defmacro sigil_LUA({:<<>>, meta, [text]}, modifiers) when is_binary(text) and modifiers in [[], ~c"c"] do
     # A heredoc's text starts on the line after the sigil.
@@ -905,8 +908,11 @@ defmodule Lua do
     site = %{text: text, file: file, first_line: first_line, column: template_column(meta)}
     {scanned, holes} = Template.scan(site)
 
+    whole_program? = modifiers == ~c"c"
+    if whole_program? and holes != [], do: Template.hole_in_program!(site, hd(holes))
+
     if holes == [] do
-      Macro.escape(constant_template(scanned, site))
+      Macro.escape(constant_template(scanned, site, whole_program?))
     else
       {kind, ast} = Template.parse!(scanned, holes, site)
       template = %{kind: kind, ast: Template.locate(ast, file, first_line), file: file}
@@ -942,8 +948,6 @@ defmodule Lua do
             "#{Macro.to_string(code)} with #{inspect(modifiers)}"
   end
 
-  # A template without holes: a chunk, or a fragment when it is one expression or
-  # a piece that only a program around it completes, such as a loop's `break`.
   # From a line and column of a sigil's text to the column of the Elixir file.
   # A heredoc's lines are indented; other sigils start after `~LUA` and the
   # delimiter, and their later lines at the start of the file's.
@@ -954,7 +958,10 @@ defmodule Lua do
     end
   end
 
-  defp constant_template(text, site) do
+  # A template without holes: a chunk, or a fragment when it is one expression or
+  # a piece that only a program around it completes, such as a loop's `break`.
+  # With `c` it has to be a chunk.
+  defp constant_template(text, site, whole_program?) do
     %{file: file, first_line: first_line} = site
 
     case Lua.Parser.parse_structured(text, snippet: true) do
@@ -967,10 +974,13 @@ defmodule Lua do
 
           {:error, message} ->
             # a `goto` to a label that the program around it will have
-            if to_string(message) =~ "no visible label",
+            if not whole_program? and to_string(message) =~ "no visible label",
               do: %Lua.Fragment{kind: :block, ast: block},
-              else: raise(Lua.CompilerException, to_string(message))
+              else: Template.compile_error!(site, to_string(message))
         end
+
+      {:error, _} when whole_program? ->
+        Template.syntax_error!(text, [], site)
 
       {:error, _} ->
         with {:ok, tokens} <- Lua.Lexer.tokenize_snippet(text),

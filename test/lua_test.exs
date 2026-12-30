@@ -86,8 +86,22 @@ defmodule LuaTest do
       assert %Lua.Chunk{} = ~LUA[print("hello")]
     end
 
-    test "it accepts the c modifier, which changes nothing" do
+    test "with the c modifier it is a chunk" do
       assert %Lua.Chunk{} = ~LUA[print("hello")]c
+    end
+
+    test "the c modifier rejects what is not a whole program when the module compiles" do
+      for {code, reason} <- [
+            {"break", ~r/break/},
+            {"goto nope", ~r/:2:6: no visible label 'nope' for goto/},
+            {"1 + 1", ~r/isn.t a Lua statement/},
+            {"return \#{1}", ~r/takes no holes/}
+          ] do
+        source = "import Lua\n~LUA\"#{code}\"c"
+
+        error = assert_raise Lua.CompilerException, fn -> Code.eval_string(source) end
+        assert Exception.message(error) =~ reason, "#{code}: #{Exception.message(error)}"
+      end
     end
 
     test "it can handle multi-line programs" do
