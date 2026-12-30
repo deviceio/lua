@@ -289,7 +289,9 @@ defmodule Lua.VM.Stdlib do
     {prefixed, at} = ErrorLevel.raised(message, level, {line, source}, state)
     state = charge_prefixed(state, message, prefixed)
 
-    error = RuntimeError.exception(value: message, lua_value: prefixed, line: line, source: source, state: state)
+    # Built as a struct: a script can catch this in a loop, and
+    # `RuntimeError.exception/1` looks up each option in turn.
+    error = %RuntimeError{value: message, lua_value: prefixed, line: line, source: source, call_stack: [], state: state}
     raise with_error_level(error, at)
   end
 

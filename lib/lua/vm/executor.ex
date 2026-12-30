@@ -3876,14 +3876,20 @@ defmodule Lua.VM.Executor do
   end
 
   defp raise_index_type_error(value, line, source, name_hint, state) do
-    raise TypeError,
+    # Built as a struct: a script can catch this in a loop, and
+    # `TypeError.exception/1` looks up each option in turn.
+    {current_line, current_source} = current_position()
+
+    raise %TypeError{
       value: "attempt to index a #{Value.type_name(value)} value" <> format_target_hint(name_hint),
-      line: line,
-      source: source,
+      line: line || current_line,
+      source: source || current_source,
+      call_stack: [],
       position: Position.at(line, source) || :operator,
       error_kind: :index_non_table,
       value_type: value_type(value),
       state: state
+    }
   end
 
   # Formats a `name_hint` tagged-tuple (or `nil`) as the
