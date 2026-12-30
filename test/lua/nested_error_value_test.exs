@@ -754,6 +754,80 @@ defmodule Lua.NestedErrorValueTest do
         end
       end
 
+      test "a host exception around a rescued one keeps its table", %{opts: opts} do
+        wrapping = fn [fun], lua ->
+          try do
+            Lua.call_function!(lua, fun, [])
+          rescue
+            e -> reraise WrappedError, [original: e], __STACKTRACE__
+          end
+        end
+
+        lua = opts |> Lua.new() |> Lua.set!([:wrap], wrapping)
+        {_, lua} = Lua.eval!(lua, "function go() wrap(function() error({code = 9}) end) end")
+
+        assert {:error, exception, lua} = Lua.call_function(lua, [:go], [])
+        assert [{"code", 9}] = Lua.decode!(lua, raised_value(exception.original.original))
+      end
+
+      test "a table raised through many nested host functions resolves", %{opts: opts} do
+        lua = opts |> Lua.new() |> Lua.set!([:relay], &relay/2)
+
+        {_, lua} =
+          Lua.eval!(lua, """
+          function down(n)
+            if n == 0 then error({code = 9}) end
+            relay(function() down(n - 1) end)
+          end
+          """)
+
+        for depth <- [5, 6, 20] do
+          assert {:error, exception, after_call} = Lua.call_function(lua, [:down], [depth])
+          assert [{"code", 9}] = Lua.decode!(after_call, raised_value(exception))
+          assert {:error, exception, after_eval} = Lua.eval(lua, "down(#{depth})")
+          assert [{"code", 9}] = Lua.decode!(after_eval, raised_value(exception))
+        end
+      end
+
+      test "raising a rescued reference again never names another table", %{opts: opts} do
+        callback = fn _, lua ->
+          try do
+            call_g([], lua)
+          rescue
+            e in Lua.RuntimeException ->
+              {_, lua} = Lua.encode!(lua, %{who: "something else"})
+              Lua.call_function!(lua, [:error], [e.value])
+          end
+        end
+
+        lua = lua(opts, callback)
+
+        assert {[false, message], _} = Lua.eval!(lua, "return pcall(cb)")
+        assert message == @dead_table
+
+        assert {:error, exception, _} = Lua.call_function(lua, [:inner], [])
+        assert raised_value(exception) == @dead_table
+
+        exception = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, "cb()") end
+        assert Exception.message(exception) =~ "it was made by a call that failed"
+      end
+
+      test "using a rescued reference says why, and only why", %{opts: opts} do
+        callback = fn _, lua ->
+          try do
+            call_g([], lua)
+          rescue
+            e in Lua.RuntimeException -> {[nil, e.value], lua}
+          end
+        end
+
+        script = "local _, value = cb() return pcall(function() return value.code end)"
+
+        assert {[false, message], _} = Lua.eval!(lua(opts, callback), script)
+        assert message =~ "cannot use a table that is not in this Lua state: it was made by a call that failed"
+        refute message =~ "collection"
+      end
+
       test "a table resolves through a deflua function", %{opts: opts} do
         lua = opts |> Lua.new() |> Lua.load_api(Callback)
         {_, lua} = Lua.eval!(lua, @script)

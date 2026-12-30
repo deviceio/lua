@@ -1489,7 +1489,7 @@ defmodule Lua do
   defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
-    wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
+    wrapper = exception |> ProtectedCall.forfeit() |> Lua.RuntimeException.exception() |> strip_for(state)
     ProtectedCall.carry_over(wrapper, exception, state)
   end
 
@@ -1751,13 +1751,15 @@ defmodule Lua do
     error = ProtectedCall.carry_over(strip_for(e, lua.state), e, lua.state)
     # One raised by `call_function!/3` or `eval!/2` and let through: the state
     # returned here holds what its references name.
-    finish_error(lua, ProtectedCall.restore(error), ProtectedCall.unwind(new_state, e))
+    finish_error(lua, ProtectedCall.restore(error, lua.state), ProtectedCall.unwind(new_state, e))
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
     # A host exception carries no `:state`, so the callee's writes and tally
-    # are recovered here.
-    finish_error(lua, wrap_error(e, lua), ProtectedCall.unwind(new_state, e))
+    # are recovered here. One may wrap what `call_function!/3` or `eval!/2`
+    # raised, so it is restored as that would be.
+    error = ProtectedCall.restore(wrap_error(e, lua), lua.state)
+    finish_error(lua, error, ProtectedCall.unwind(new_state, e))
   end
 
   # Defensive: every `resolve_and_call/3` error path yields an exception today.

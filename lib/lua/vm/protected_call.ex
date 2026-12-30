@@ -35,8 +35,8 @@ defmodule Lua.VM.ProtectedCall do
   @failed_call_message "it was made by a call that failed. To hand it on, make that call with " <>
                          "Lua.call_function/3 and return the state it gives you"
 
-  # How many `:original` links `tally/2`, `raised_after/3`, `map_references/3` and
-  # `forget_inner_states/2` follow. The library records the count and the state
+  # How many `:original` links `tally/2`, `raised_after/3`, `forget_inner_states/2`
+  # and, inside a running evaluation, `restore/2` follow. The library records the count and the state
   # on each wrapper it builds, so they only have to see past wrappers a host
   # built by hand, and a fixed bound keeps unwinding linear in the callback depth.
   @original_depth 4
@@ -112,11 +112,24 @@ defmodule Lua.VM.ProtectedCall do
   # the next thing it makes. Ids below zero are never given out: under one, the
   # reference names nothing wherever it is taken. `restore/1` and
   # `caught_value/1` undo this where the failed run's state is carried on.
-  def hold_back(exception, %State{next_id: next_id}),
-    do: map_references(exception, &held_back(&1, next_id), @original_depth)
+  #
+  # Inside a running evaluation each exception in the chain is marked with the
+  # highest id still named at or below it. A mark under `next_id` says there is
+  # nothing left to hold from there down, which is what keeps unwinding linear in
+  # the callback depth.
+  def hold_back(exception, %State{next_id: next_id, running: inside?}), do: hold(exception, next_id, inside?)
 
-  # For a caller that is handed the state along with the exception.
-  def restore(exception), do: map_references(exception, &restored/1, @original_depth)
+  # For a caller that is handed the state along with the exception. The outermost
+  # call takes the whole chain. A call inside a running evaluation stops after a
+  # fixed depth, again to stay linear.
+  def restore(exception, %State{running: true}), do: map_references(exception, &restored/1, @original_depth)
+  def restore(exception, %State{}), do: map_references(exception, &restored/1, :all)
+
+  # A VM exception that already refers to something held back was raised with a
+  # reference rescued from an earlier failure: `error(e.value)`, say. Nothing
+  # holds what it named, so it must not be restored with what this failure made.
+  def forfeit(%module{} = exception) when module in @vm_errors, do: replace_references(exception, &forfeited/1)
+  def forfeit(exception), do: exception
 
   defp held_back({tag, id}, next_id) when tag in [:tref, :udref] and id >= next_id, do: {tag, -id - 1}
   defp held_back(value, _next_id), do: value
@@ -124,10 +137,50 @@ defmodule Lua.VM.ProtectedCall do
   defp restored({tag, id}) when tag in [:tref, :udref] and id < 0, do: {tag, -id - 1}
   defp restored(value), do: value
 
-  defp map_references(%_{original: original} = exception, fun, depth) when is_exception(original) and depth > 0,
-    do: replace_references(%{exception | original: map_references(original, fun, depth - 1)}, fun)
+  defp forfeited({tag, id} = reference) when tag in [:tref, :udref] and id < 0, do: resolvable(reference, nil)
+  defp forfeited(value), do: value
 
-  defp map_references(exception, fun, _depth), do: replace_references(exception, fun)
+  defp hold(%{__lua_newest__: newest} = exception, next_id, _inside?) when newest < next_id, do: exception
+
+  defp hold(exception, next_id, inside?) do
+    {exception, newest_below} =
+      case exception do
+        %{original: original} when is_exception(original) ->
+          original = hold(original, next_id, inside?)
+          {%{exception | original: original}, Map.get(original, :__lua_newest__, -1)}
+
+        _ ->
+          {exception, -1}
+      end
+
+    exception = replace_references(exception, &held_back(&1, next_id))
+    if inside?, do: Map.put(exception, :__lua_newest__, max(newest_below, newest_named(exception))), else: exception
+  end
+
+  # The highest id `replace_references/2` would be given on this exception.
+  defp newest_named(%module{} = exception) when module == Lua.RuntimeException or module in @vm_errors,
+    do: max(named_id(Map.get(exception, :value)), named_id(Map.get(exception, :lua_value)))
+
+  defp newest_named(_exception), do: -1
+
+  defp named_id({:encoded_reason, seen}), do: named_id(seen)
+  defp named_id({tag, id}) when tag in [:tref, :udref], do: id
+  defp named_id(_), do: -1
+
+  # Drops the marks of `hold/3` from what it changes.
+  defp map_references(exception, fun, depth) do
+    exception =
+      case exception do
+        %{original: original} when is_exception(original) and depth != 0 ->
+          deeper = if depth == :all, do: :all, else: depth - 1
+          %{exception | original: map_references(original, fun, deeper)}
+
+        _ ->
+          exception
+      end
+
+    exception |> Map.delete(:__lua_newest__) |> replace_references(fun)
+  end
 
   # Whether an exception already carries an instruction count. The key is not a
   # field of any exception struct, so this asks through `:maps`: the type checker
@@ -283,6 +336,7 @@ defmodule Lua.VM.ProtectedCall do
   defp strip(%_{} = exception, depth) do
     exception
     |> Map.drop([:__lua_state__, :__lua_tally__, :__lua_nested__])
+    |> forget_marks(depth)
     |> forget_disowned(depth)
     |> clear_state()
     |> strip_original(depth)
@@ -295,6 +349,10 @@ defmodule Lua.VM.ProtectedCall do
   # `:original`, as it can the other keys used for unwinding.
   defp forget_disowned(exception, :all), do: Map.delete(exception, :__lua_disowned__)
   defp forget_disowned(exception, :outer), do: exception
+
+  # The marks of `hold/3` are for the levels inside a running evaluation.
+  defp forget_marks(exception, :all), do: Map.delete(exception, :__lua_newest__)
+  defp forget_marks(exception, :outer), do: exception
 
   defp clear_state(%{state: %State{}} = exception), do: %{exception | state: nil}
   defp clear_state(exception), do: exception

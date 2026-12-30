@@ -3037,7 +3037,7 @@ defmodule Lua.VM.Dispatcher do
   defp table_value(%{tables: tables} = state, id, cs, cd, instruction_count) do
     case tables do
       %{^id => table} -> table
-      _ -> State.dangling_table!(sync(state, cs, cd, instruction_count))
+      _ -> State.dangling_table!(sync(state, cs, cd, instruction_count), id)
     end
   end
 

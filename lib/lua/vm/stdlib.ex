@@ -478,7 +478,7 @@ defmodule Lua.VM.Stdlib do
     table =
       case state.tables do
         %{^id => table} -> table
-        _ -> State.dangling_table!(state)
+        _ -> State.dangling_table!(state, id)
       end
 
     # Eagerly flush any deferred-append `order_tail` and build the O(1)
