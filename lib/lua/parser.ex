@@ -1540,6 +1540,8 @@ defmodule Lua.Parser do
 
   # Expect a specific token type
   defp expect(tokens, expected_type) do
+    tokens = skip_comments(tokens)
+
     case peek(tokens) do
       {^expected_type, _, _} = token ->
         {_, rest} = consume(tokens)
@@ -1576,6 +1578,8 @@ defmodule Lua.Parser do
 
   # Expect a specific token type and value
   defp expect(tokens, expected_type, expected_value) do
+    tokens = skip_comments(tokens)
+
     case peek(tokens) do
       {^expected_type, ^expected_value, _} = token ->
         {_, rest} = consume(tokens)
