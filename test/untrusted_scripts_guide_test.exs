@@ -267,6 +267,7 @@ defmodule UntrustedScriptsGuideTest do
     test "a script which does not load is reported, with a bounded message", %{tenant: tenant} do
       assert {:error, :bad_script, message} = event(tenant, %{}, source: ~S[error(string.rep("x", 100000))])
       assert byte_size(message) == 1_000
+      assert :binary.referenced_byte_size(message) == 1_000
 
       assert {:error, :bad_script, "source too large"} = event(tenant, %{}, source: String.duplicate(" ", 40_000))
       assert event(tenant, %{}) == {:ok, [1]}
@@ -277,6 +278,15 @@ defmodule UntrustedScriptsGuideTest do
 
       assert {:error, :out_of_time, _} =
                event(tenant, %{}, source: "while true do end", new: new, timeout: 50)
+    end
+
+    test "starting the worker counts against the deadline", %{tenant: tenant} do
+      :ok = :sys.suspend(TenantSupervisor)
+
+      assert event(tenant, %{}, timeout: 50) == {:error, :out_of_time}
+
+      :ok = :sys.resume(TenantSupervisor)
+      assert event(tenant, %{}) == {:ok, [1]}
     end
 
     test "a stopped worker is replaced", %{tenant: tenant} do

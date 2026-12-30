@@ -899,15 +899,18 @@ defmodule TenantWorker do
     request({tenant, source, options[:new]}, event, deadline)
   end
 
-  defp request({tenant, _source, _new} = args, event, deadline) do
-    pid = worker(tenant, args)
+  defp request(args, event, deadline) do
+    pid = worker(args, deadline)
 
-    case Process.info(pid, :message_queue_len) do
+    cond do
+      is_nil(pid) ->
+        {:error, :out_of_time}
+
       # Refuse at once rather than join a long line. The count is approximate.
-      {_, waiting} when waiting >= @max_waiting ->
+      waiting(pid) >= @max_waiting ->
         {:error, :busy}
 
-      _ ->
+      true ->
         # Long enough for the worker to be killed first, if it has to be.
         GenServer.call(pid, {:event, event, deadline}, left(deadline) + 2 * @grace_ms)
     end
@@ -919,13 +922,28 @@ defmodule TenantWorker do
       if left(deadline) > 0, do: request(args, event, deadline), else: {:error, :out_of_time}
   end
 
-  defp worker(tenant, args) do
-    with [] <- Registry.lookup(TenantRegistry, tenant),
-         {:ok, pid} <- DynamicSupervisor.start_child(TenantSupervisor, {__MODULE__, args}) do
-      pid
-    else
+  defp waiting(pid) do
+    case Process.info(pid, :message_queue_len) do
+      {_, waiting} -> waiting
+      nil -> 0
+    end
+  end
+
+  defp worker({tenant, _source, _new} = args, deadline) do
+    case Registry.lookup(TenantRegistry, tenant) do
       [{pid, _}] -> pid
-      {:error, {:already_started, pid}} -> pid
+      [] -> start(args, deadline)
+    end
+  end
+
+  # Starting a child has no timeout of its own, so a task asks for it.
+  defp start(args, deadline) do
+    task = Task.async(DynamicSupervisor, :start_child, [TenantSupervisor, {__MODULE__, args}])
+
+    case Task.yield(task, left(deadline)) || Task.shutdown(task) do
+      {:ok, {:ok, pid}} -> pid
+      {:ok, {:error, {:already_started, pid}}} -> pid
+      nil -> nil
     end
   end
 
@@ -946,7 +964,7 @@ defmodule TenantWorker do
   @impl GenServer
   def init({tenant, source, new}) do
     Logger.metadata(tenant: tenant)
-    {:ok, {:not_loaded, source, new}}
+    {:ok, {:not_loaded, source, new}, @idle_ms}
   end
 
   @impl GenServer
@@ -965,7 +983,9 @@ defmodule TenantWorker do
         {:ok, reply, lua} -> {:reply, reply, lua, @idle_ms}
         {:error, message} ->
           why = if left(deadline) == 0, do: :out_of_time, else: :bad_script
-          {:stop, :normal, {:error, why, binary_slice(message, 0, 1_000)}, state}
+          # A copy, since a slice would keep the whole message alive.
+          message = :binary.copy(binary_slice(message, 0, 1_000))
+          {:stop, :normal, {:error, why, message}, state}
       end
     end
   end
