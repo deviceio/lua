@@ -157,6 +157,31 @@ defmodule Lua.VM.Executor do
   @spec call_function(term(), list(), State.t()) :: {list(), State.t()}
   def call_function(callee, args, state), do: call_resolving_call_metamethod(callee, args, state, 0)
 
+  @doc false
+  # Whether a value which is not a function can be called through `__call`.
+  def call_metamethod?(value, state), do: lookup_metamethod(value, "__call", state) != nil
+
+  # A `__call` which is a Lua function, or one which resolves through another.
+  defp call_metamethod_of_call({tag, _, _} = closure, args, state, caller) when tag in [:lua_closure, :compiled_closure],
+    do: call_at_floor(closure, args, state, caller)
+
+  defp call_metamethod_of_call(callee, args, state, _caller), do: call_resolving_call_metamethod(callee, args, state, 1)
+
+  # A call which the VM makes for the script and not a library function: a
+  # metamethod, or the iterator of a `for`. `caller` is the line of the script
+  # which made it, when that is known.
+  defp call_from_script(callee, args, state, caller \\ :unknown)
+
+  defp call_from_script({tag, _, _} = closure, args, state, caller) when tag in [:lua_closure, :compiled_closure],
+    do: call_at_floor(closure, args, state, caller)
+
+  defp call_from_script(callee, args, state, _caller), do: call_function(callee, args, state)
+
+  defp call_at_floor(callee, args, %State{call_floor: floor} = state, caller) do
+    {results, new_state} = charge_and_call(callee, args, %{state | call_floor: {State.frame_count(state), caller}})
+    {results, %{new_state | call_floor: floor}}
+  end
+
   # For a native function that calls back many times and keeps no table, closure
   # or userdata that a call made. `floor` is `next_id` from before the first
   # call, so that a later call may free what an earlier one left behind.
@@ -170,10 +195,10 @@ defmodule Lua.VM.Executor do
       )
       when tag in [:lua_closure, :compiled_closure], do: enter_closure(closure, args, state, floor)
 
-  def call_callback({tag, _, _} = closure, args, %State{call_depth: depth} = state, floor)
+  def call_callback({tag, _, _} = closure, args, %State{call_depth: depth, host_depth: host} = state, floor)
       when tag in [:lua_closure, :compiled_closure] do
     {results, new_state} = enter_closure(closure, args, State.charge_call!(state), floor)
-    {results, %{new_state | call_depth: depth}}
+    {results, %{new_state | call_depth: depth, host_depth: host}}
   end
 
   def call_callback(callee, args, state, _floor), do: call_function(callee, args, state)
@@ -282,21 +307,20 @@ defmodule Lua.VM.Executor do
          %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
        ), do: call_function_uncharged(function, args, state)
 
-  defp charge_and_call(function, args, %State{call_depth: depth} = state) do
+  defp charge_and_call(function, args, %State{call_depth: depth, host_depth: host} = state) do
     {results, new_state} = call_function_uncharged(function, args, State.charge_call!(state))
-    {results, %{new_state | call_depth: depth}}
+    {results, %{new_state | call_depth: depth, host_depth: host}}
   end
 
-  defp call_resolving_call_metamethod({:lua_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
-
-  defp call_resolving_call_metamethod({:compiled_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
+  # A function called from here gets no call frame, so `error` must know what
+  # called it: see `State.call_floor`.
+  defp call_resolving_call_metamethod({tag, _, _} = closure, args, state, _)
+       when tag in [:lua_closure, :compiled_closure], do: call_at_floor(closure, args, state, :library)
 
   # A native function reached from here was not called by Lua code, so what it
   # raises names no line.
   defp call_resolving_call_metamethod({:native_func, _} = native, args, state, _hops) do
-    charge_and_call(native, args, state)
+    call_at_floor(native, args, state, :native)
   rescue
     e -> reraise Position.bare(e), __STACKTRACE__
   end
@@ -711,7 +735,7 @@ defmodule Lua.VM.Executor do
           state: state
 
       call_mm ->
-        call_resolving_call_metamethod(call_mm, [other | args], state, 1)
+        call_metamethod_of_call(call_mm, [other | args], state, {line, proto.source})
     end
   end
 
@@ -1693,7 +1717,7 @@ defmodule Lua.VM.Executor do
           call_mm ->
             args = collect_args(regs, base + 1, total_args)
             state = stamp_tally(state, instruction_count)
-            {results, state} = call_resolving_call_metamethod(call_mm, [other | args], state, 1)
+            {results, state} = call_metamethod_of_call(call_mm, [other | args], state, {line, proto.source})
             instruction_count = state.instruction_count
 
             continue_after_call(
@@ -3544,15 +3568,16 @@ defmodule Lua.VM.Executor do
 
   defp call_value(callable, args, proto, state, line), do: call_value(callable, args, proto, state, line, 0)
 
-  defp call_value({:lua_closure, _, _} = closure, args, _proto, state, _line, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_value({:lua_closure, _, _} = closure, args, proto, state, line, _hops),
+    do: call_from_script(closure, args, state, {line, proto.source})
 
-  defp call_value({:compiled_closure, _, _} = closure, args, _proto, state, _line, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_value({:compiled_closure, _, _} = closure, args, proto, state, line, _hops),
+    do: call_from_script(closure, args, state, {line, proto.source})
 
   defp call_value({:native_func, _} = native, args, proto, %State{call_depth: depth} = state, line, hops) when hops > 0 do
+    %{host_depth: host} = state
     {results, new_state} = call_value(native, args, proto, State.charge_call!(state), line, 0)
-    {results, %{new_state | call_depth: depth}}
+    {results, %{new_state | call_depth: depth, host_depth: host}}
   end
 
   defp call_value({:native_func, fun}, args, proto, state, line, _hops) do
@@ -3742,7 +3767,7 @@ defmodule Lua.VM.Executor do
             index_value(idx_tbl, key, state, line, source, name_hint)
 
           func when is_tuple(func) ->
-            {results, state} = call_function(func, [value, key], state)
+            {results, state} = call_from_script(func, [value, key], state)
             {List.first(results), state}
 
           other ->
@@ -3776,7 +3801,7 @@ defmodule Lua.VM.Executor do
         table_index(index_table, key, state, depth)
 
       func when is_tuple(func) ->
-        {results, state} = call_function(func, [value, key], state)
+        {results, state} = call_from_script(func, [value, key], state)
         {List.first(results), state}
 
       other ->
@@ -3877,6 +3902,8 @@ defmodule Lua.VM.Executor do
     table_index(tref, key, state, 0)
   end
 
+  def table_index(value, key, state), do: index_through(value, key, state, 0, nil, nil)
+
   defp table_index({:tref, id}, key, state, depth) do
     state = charge_hops(state, depth)
 
@@ -3903,7 +3930,7 @@ defmodule Lua.VM.Executor do
                 table_index(index_table, key, state, depth + 1)
 
               func when is_tuple(func) ->
-                {results, state} = call_function(func, [{:tref, id}, key], state)
+                {results, state} = call_from_script(func, [{:tref, id}, key], state)
                 {List.first(results), state}
 
               other ->
@@ -3997,7 +4024,7 @@ defmodule Lua.VM.Executor do
               table_newindex(newindex_table, key, value, state, depth + 1)
 
             func when is_tuple(func) ->
-              {_results, state} = call_function(func, [{:tref, id}, key, value], state)
+              {_results, state} = call_from_script(func, [{:tref, id}, key, value], state)
               state
 
             other ->
@@ -4152,15 +4179,15 @@ defmodule Lua.VM.Executor do
         {default_fn.(), state}
 
       {:native_func, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       {:lua_closure, _, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       {:compiled_closure, _, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       _ ->

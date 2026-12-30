@@ -1159,8 +1159,12 @@ defmodule Lua.VM.Stdlib.String do
           raise_bad_replacement(repl)
       end
 
-    {result, count, state} = Pattern.gsub_stateful(s, pattern, repl_fn, state, max_n)
-    {[result, count], state}
+    # A replacement function is called by gsub, not by a line of the script, so
+    # `error` with a level finds no position past it.
+    State.above_floor(state, fn state ->
+      {result, count, state} = Pattern.gsub_stateful(s, pattern, repl_fn, state, max_n)
+      {[result, count], state}
+    end)
   end
 
   defp string_gsub(args, state) do

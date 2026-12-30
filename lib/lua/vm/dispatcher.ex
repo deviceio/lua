@@ -1120,7 +1120,7 @@ defmodule Lua.VM.Dispatcher do
       # by one frame at the mode boundary.
       #
       # `call_info` is the entry that the call pushes on the call stack,
-      # `{source, 0, name_hint}`. It never changes at a call site, so the
+      # `{source, line, name_hint}`. It never changes at a call site, so the
       # encoder bakes it into the opcode. The callee's prototype is matched
       # once, because each read of one field searches the struct again.
       #
@@ -1594,8 +1594,7 @@ defmodule Lua.VM.Dispatcher do
       # `line` is carried for shape parity with the other call opcodes and
       # for tooling that reads the encoded stream; the handler never needs
       # it, because a self-call can never reach the native bridge that
-      # attributes errors to a source line, and the frame's own line slot
-      # is `0` for every dispatcher-side call.
+      # attributes errors to a source line, and `call_info` has it already.
       {@op_call_self, base, arg_count, result_count, call_info, _line} ->
         callee_regs = init_callee_regs(proto.max_registers, proto.param_count, regs, base + 1, arg_count)
 

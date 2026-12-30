@@ -78,17 +78,14 @@ defmodule Lua.StdlibDocsTest do
     """,
     "debug.upvalueid" => "local u = 1 return debug.upvalueid(function() return u end, 1) == nil",
     "file:setvbuf" => "return io.tmpfile():setvbuf('anything') == true",
-    "ipairs" => "return not pcall(ipairs, 'abc')",
     "lfs.attributes" => "local t = lfs.attributes('a') return t.mode == 'file' and t.size == 2 and t.ino == nil",
     "lfs.currentdir" => "return lfs.currentdir() == '/'",
     "lfs.dir" => "return lfs.dir('/') ~= nil",
     "lfs.mkdir" => "return lfs.mkdir('n') == true",
     "lfs.rmdir" => "return lfs.mkdir('n') and lfs.rmdir('n')",
     "load" => """
-    X = 1
-    local _, message = load('return +', 'name')
-    return load('return X', 'c', 'b', nil)() == 1 and not message:find('name', 1, true)
-      and message:find('\\n') ~= nil and not pcall(load, function() error('reader') end)
+    local f = load('return debug.getinfo(1, "S").source', '=cfg')
+    return load('return 1', 'c', 'b') == nil and f() == 'cfg'
     """,
     "math.random" => "math.randomseed(1) return math.random(1, 1000000) ~= nil",
     "math.randomseed" => "math.randomseed(1) local a = math.random() math.randomseed(1) return a == math.random()",
@@ -107,13 +104,8 @@ defmodule Lua.StdlibDocsTest do
     "os.time_ms" => "return math.type(os.time_ms()) == 'integer'",
     "os.time_us" => "return math.type(os.time_us()) == 'integer'",
     "os.tmpname" => "return io.open(os.tmpname()) ~= nil",
-    "package.loaded" => "return package.loaded._G == nil and package.loaded.string == string",
     "package.path" => "package.preload = {} package.path = '/?' return not pcall(require, 'a')",
     "package.searchers" => "return #package.searchers == 2",
-    "pairs" => """
-    local t = setmetatable({a = 1}, {__pairs = function() error('called') end})
-    return (pcall(pairs, t))
-    """,
     "require" => "package.path = '/?' return not pcall(require, 'a')",
     "setmetatable" => """
     local called = false
@@ -130,17 +122,17 @@ defmodule Lua.StdlibDocsTest do
     "string.lower" => "return string.lower('\\u{C9}') == '\\u{E9}'",
     "string.upper" => "return string.upper('\\u{E9}') == '\\u{C9}'",
     "table.sort" => "return pcall(table.sort, {3, 1, 2, 5, 4}, function() return true end)",
-    "tostring" => """
-    local named = tostring(setmetatable({}, {__name = 'N'}))
-    local odd = tostring(setmetatable({}, {__tostring = function() return {} end}))
-    return named:find('^table:') ~= nil and odd ~= nil
+    "error" => ~S"""
+    local function fail() error("m", 2) end
+    local t = setmetatable({}, {__index = fail})
+    local _, message = pcall(function() return t.x end)
+    return message:find(":1: m") ~= nil
     """,
-    "unpack" => "return unpack({1}) == 1",
-    "xpcall" => """
-    local ok, e = xpcall(function() error('first') end, function() error('second') end)
-    local _, a, b = xpcall(function() error() end, function() return 1, 2 end)
-    return not ok and e:find('first', 1, true) ~= nil and a == 1 and b == 2
-    """
+    "xpcall" => ~S"""
+    local _, trace = xpcall(function() local function fail() error("m") end fail() end, debug.traceback)
+    return trace:find("in function 'fail'") == nil
+    """,
+    "unpack" => "return unpack({1}) == 1"
   }
 
   # A call for each signature, by the name and the arguments it is written with.

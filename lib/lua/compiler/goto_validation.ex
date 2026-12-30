@@ -97,7 +97,8 @@ defmodule Lua.Compiler.GotoValidation do
         :ok
 
       {:ok, ctx} ->
-        {:error, "no visible label '#{newest_pending(ctx.pending)}' for goto"}
+        {name, line} = newest_pending(ctx.pending)
+        {:error, "no visible label '#{name}' for goto#{at_line(line)}"}
 
       {:error, _} = err ->
         err
@@ -119,10 +120,17 @@ defmodule Lua.Compiler.GotoValidation do
   end
 
   defp newest_pending(pending) do
-    {name, _gotos} = Enum.max_by(pending, fn {_name, [{seq, _nact} | _]} -> seq end)
+    {name, [{_seq, _nact, line} | _]} = Enum.max_by(pending, fn {_name, [{seq, _nact, _line} | _]} -> seq end)
 
-    name
+    {name, line}
   end
+
+  defp goto_line(%{start: %{line: line}}), do: line
+  defp goto_line(_meta), do: nil
+
+  # A chunk built by hand may carry no positions.
+  defp at_line(nil), do: ""
+  defp at_line(line), do: " at line #{line}"
 
   # ── Block walk ───────────────────────────────────────────────────────────
   #
@@ -135,7 +143,7 @@ defmodule Lua.Compiler.GotoValidation do
   # so it waits for it like any forward goto.
   #
   # `ctx.pending` holds the forward gotos not yet matched: by name, each entry
-  # `{seq, nact}`, newest first. `ctx.seq` orders gotos and block exits, and
+  # `{seq, nact, line}`, newest first. `ctx.seq` orders gotos and block exits, and
   # `ctx.block_seq` is its value on entry to the current block. A label can
   # satisfy exactly the gotos written inside its block, which are those with
   # `seq >= ctx.block_seq`: they sit at the front of the list, so it takes them
@@ -253,7 +261,7 @@ defmodule Lua.Compiler.GotoValidation do
 
   # ── Statements that affect goto legality ─────────────────────────────────
 
-  defp check_statement(%Statement.Goto{label: name}, ctx) do
+  defp check_statement(%Statement.Goto{label: name, meta: meta}, ctx) do
     case Map.get(ctx.labels, name) do
       # Backward jump to a label already in scope (this block or an enclosing
       # one). A backward jump lands where its locals were already in scope, so
@@ -265,7 +273,7 @@ defmodule Lua.Compiler.GotoValidation do
         # Forward (or enclosing-but-later) reference: defer. The goto's active
         # local count and position are captured so the local-scope and
         # visibility checks can run when the label appears.
-        goto = {ctx.seq, ctx.nact}
+        goto = {ctx.seq, ctx.nact, goto_line(meta)}
         {:ok, %{ctx | pending: Map.update(ctx.pending, name, [goto], &[goto | &1]), seq: ctx.seq + 1}}
     end
   end
@@ -344,15 +352,15 @@ defmodule Lua.Compiler.GotoValidation do
     {matched, rest} =
       ctx.pending
       |> Map.get(name, [])
-      |> Enum.split_while(fn {seq, _nact} -> seq >= ctx.block_seq end)
+      |> Enum.split_while(fn {seq, _nact, _line} -> seq >= ctx.block_seq end)
 
     case not label_end? && crossing_goto(matched, label_nact, ctx.clamps) do
-      {_seq, goto_nact} ->
+      {_seq, goto_nact, line} ->
         # The crossed local is the first one in scope at the label that was not
         # in scope at the goto — index `goto_nact` in the label's live locals.
         # `locals` is newest first.
         crossed = Enum.at(ctx.locals, length(ctx.locals) - 1 - goto_nact, "?")
-        {:error, "jumps into the scope of local '#{crossed}'"}
+        {:error, "goto '#{name}'#{at_line(line)} jumps into the scope of local '#{crossed}'"}
 
       _ when rest == [] ->
         {:ok, %{ctx | pending: Map.delete(ctx.pending, name)}}
@@ -363,13 +371,13 @@ defmodule Lua.Compiler.GotoValidation do
   end
 
   # The newest of the matched gotos that had fewer locals active than the
-  # label has, as `{seq, nact}`, or nil.
+  # label has, as `{seq, nact, line}`, or nil.
   defp crossing_goto(matched, label_nact, clamps) do
-    Enum.reduce(matched, nil, fn {seq, nact}, newest ->
+    Enum.reduce(matched, nil, fn {seq, nact, line}, newest ->
       nact = effective_nact(clamps, seq, nact)
 
       if label_nact > nact and (newest == nil or seq > elem(newest, 0)),
-        do: {seq, nact},
+        do: {seq, nact, line},
         else: newest
     end)
   end

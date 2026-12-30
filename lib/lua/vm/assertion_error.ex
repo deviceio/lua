@@ -22,7 +22,7 @@ defmodule Lua.VM.AssertionError do
   # rolling back to their entry snapshot. It is out-of-band metadata: it never
   # participates in `message` and stays `nil` when no state was in scope.
   @derive {Inspect, except: [:state]}
-  defexception [:value, :source, :call_stack, :line, :state, :position]
+  defexception [:value, :lua_value, :source, :call_stack, :line, :state]
 
   @impl true
   def exception(opts) do
@@ -30,11 +30,11 @@ defmodule Lua.VM.AssertionError do
 
     %__MODULE__{
       value: Keyword.get(opts, :value),
+      lua_value: Keyword.get(opts, :lua_value),
       source: Keyword.get(opts, :source) || auto_source,
       call_stack: Keyword.get(opts, :call_stack, []),
       line: Keyword.get(opts, :line) || auto_line,
-      state: Keyword.get(opts, :state),
-      position: Keyword.get(opts, :position, :caller)
+      state: Keyword.get(opts, :state)
     }
   end
 

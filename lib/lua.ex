@@ -1885,8 +1885,9 @@ defmodule Lua do
          args,
          %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
        ) do
-    {results, new_state} = Executor.call_function_uncharged(function, args, %{state | running: true})
-    {:ok, results, %{new_state | running: state.running}}
+    entry = host_floor(%{state | running: true}, state.running)
+    {results, new_state} = Executor.call_function_uncharged(function, args, entry)
+    {:ok, results, %{new_state | call_floor: state.call_floor, running: state.running}}
   rescue
     e -> {:error, e, %{recover_state(e, state) | running: state.running}}
   end
@@ -1895,12 +1896,25 @@ defmodule Lua do
     entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
 
     try do
-      {results, new_state} = Executor.call_function_uncharged(function, args, State.charge_call!(entry))
-      {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
+      called = State.charge_call!(entry)
+      {results, new_state} = Executor.call_function_uncharged(function, args, host_floor(called, running))
+
+      {:ok, results,
+       %{
+         new_state
+         | call_depth: entry.call_depth,
+           host_depth: entry.host_depth,
+           call_floor: entry.call_floor,
+           running: running
+       }}
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
     end
   end
+
+  # A call made while Lua is running: see `State.call_floor`.
+  defp host_floor(state, false), do: state
+  defp host_floor(state, true), do: %{state | call_floor: {State.frame_count(state), :library}}
 
   # This is a protected-call boundary like pcall: trapping the error
   # unwinds control state, but heap effects the callee made before raising

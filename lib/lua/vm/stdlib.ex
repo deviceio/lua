@@ -15,7 +15,6 @@ defmodule Lua.VM.Stdlib do
   alias Lua.VM.FileHandle
   alias Lua.VM.GC
   alias Lua.VM.Limits
-  alias Lua.VM.Position
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
@@ -287,46 +286,86 @@ defmodule Lua.VM.Stdlib do
   defp lua_error([message | rest], state) do
     {line, source} = Executor.current_position()
     level = Args.opt_integer([message | rest], 2, "error", 1)
-    {prefixed, frame_depth} = prefix_position(message, level, line, source, state)
+    state = Limits.charge!(state, frames_walked(level, state))
+    {prefix_line, prefix_source} = level_position(script_position(state), {line, source}, level, state)
+    prefixed = position_prefixed(message, level, prefix_line, prefix_source)
     state = charge_prefixed(state, message, prefixed)
 
     raise RuntimeError,
       value: message,
       lua_value: prefixed,
-      frame_depth: frame_depth,
       line: line,
       source: source,
       state: state
   end
 
-  # Only a string takes a prefix, and none with level 0. Level 1 is the line
-  # calling `error`, level 2 the line calling the function that calls `error`,
-  # and so on up the stack. A level that lands on something other than a line
-  # of Lua gets none, as when `pcall` itself called the function.
-  defp prefix_position(message, level, line, source, state) when is_binary(message) and level != 0 do
-    case error_position(level, line, source, state) do
-      {source, line, depth} -> {"#{source}:#{line}: #{message}", depth}
-      nil -> {message, nil}
+  # The position of the script's own call of the running library function, or
+  # none when a library function called it (`pcall(error, "m")`).
+  defp script_position(%{call_floor: {_frames, :native}}), do: {nil, nil}
+  defp script_position(_state), do: Executor.current_position()
+
+  # The frame of a level above 2 is reached by walking the ones above it.
+  # Whether there is such a frame is known without walking.
+  defp frames_walked(level, %{call_floor: {floor, _caller}} = state) do
+    skipped = level - 2
+    if skipped > 0 and skipped < State.frame_count(state) - floor, do: skipped, else: 0
+  end
+
+  # Where the function at `level` is running: 1 is the caller of `error`, 2 is
+  # that function's caller, and so on (Lua 5.3 §6.1). A level that reaches a
+  # library function or the host has no position. One that goes past a
+  # metamethod, whose caller's line is not known, keeps the line of `error`.
+  #
+  # A library function called `error` (`pcall(error, "m", 2)`): level 1 is that
+  # function, and level 2 is the line which called it.
+  defp level_position({nil, _}, current, 2, _state), do: current
+  defp level_position({nil, _}, _current, _level, _state), do: {nil, nil}
+
+  defp level_position(position, _current, level, _state) when level < 2, do: position
+
+  defp level_position(_position, current, level, %{call_stack: stack, call_floor: {floor, caller}} = state) do
+    skipped = level - 2
+    above = State.frame_count(state) - floor
+
+    cond do
+      skipped < above ->
+        [frame | _] = Enum.drop(stack, skipped)
+        frame_position(frame, current)
+
+      # The frames end at a function which something other than a script line
+      # called: see `State.call_floor`.
+      skipped == above and caller == :library ->
+        {nil, nil}
+
+      skipped == above and is_tuple(caller) ->
+        caller
+
+      caller != :none and skipped <= State.frame_count(state) + 1 ->
+        current
+
+      true ->
+        {nil, nil}
     end
   end
 
-  defp prefix_position(message, _level, _line, _source, _state), do: {message, nil}
-
-  defp error_position(level, line, source, _state) when level < 2, do: frame_position(line, source, nil)
-
-  defp error_position(level, _line, _source, %{call_stack: call_stack}) do
-    case Enum.drop(call_stack, level - 2) do
-      [{source, line, _name_hint} | below] -> frame_position(line, source, length(below) + 1)
-      [] -> nil
+  # A chunk compiled by an earlier version has no line for its calls.
+  defp frame_position(frame, current) do
+    case Executor.frame_line(frame) do
+      0 -> current
+      line -> {line, Executor.frame_source(frame)}
     end
   end
 
-  defp frame_position(line, source, depth) do
-    case Position.at(line, source) do
-      {source, line} -> {source, line, depth}
-      nil -> nil
-    end
+  # §6.1 position prefix: only string messages, only when `level ~= 0`, and
+  # only when the executor recorded a usable position. A `{nil, _}` position
+  # (native call inside a compiled closure — the dispatcher does not plumb
+  # per-call lines yet) omits the prefix rather than emit a wrong line.
+  defp position_prefixed(message, level, line, source)
+       when is_binary(message) and level != 0 and is_integer(line) and is_binary(source) do
+    "#{source}:#{line}: #{message}"
   end
+
+  defp position_prefixed(message, _level, _line, _source), do: message
 
   # Adding the prefix copies the message.
   defp charge_prefixed(state, message, message), do: state
@@ -342,7 +381,11 @@ defmodule Lua.VM.Stdlib do
         end
 
       {line, source} = Executor.current_position()
-      raise AssertionError, value: message, line: line, source: source, state: state
+      {prefix_line, prefix_source} = script_position(state)
+      prefixed = position_prefixed(message, 1, prefix_line, prefix_source)
+      state = charge_prefixed(state, message, prefixed)
+
+      raise AssertionError, value: message, lua_value: prefixed, line: line, source: source, state: state
     else
       {[value | rest], state}
     end
@@ -356,11 +399,10 @@ defmodule Lua.VM.Stdlib do
   # made before raising are kept via the exception's state snapshot
   # (Lua 5.3 §2.3) — see `Lua.VM.ProtectedCall.unwind/2`.
   defp lua_pcall([func | args], state) do
-    {results, state} = call_protected(func, args, state)
+    {results, state} = Executor.call_function(func, args, state)
     {[true | results], state}
   rescue
     exception ->
-      exception = within_call(exception, func, state)
       state = ProtectedCall.unwind(state, exception)
       value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
       {value, state} = charge_message(state, exception, value)
@@ -376,41 +418,34 @@ defmodule Lua.VM.Stdlib do
   # (reference Lua invokes the handler before the stack unwinds, with the
   # heap intact).
   defp lua_xpcall([func, handler | args], state) do
-    {results, state} = call_protected(func, args, state)
+    check_message_handler!(handler, state)
+    protected_xpcall(func, handler, args, state)
+  end
+
+  defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
+
+  # Refused before `f` runs: an error from `f` would otherwise be lost to the
+  # failure to call the handler with it.
+  defp check_message_handler!({kind, _, _}, _state) when kind in [:lua_closure, :compiled_closure], do: :ok
+  defp check_message_handler!({:native_func, _}, _state), do: :ok
+
+  defp check_message_handler!(handler, state) do
+    if !Executor.call_metamethod?(handler, state), do: not_a_message_handler!(handler)
+  end
+
+  defp not_a_message_handler!(handler),
+    do: raise(ArgumentError.type_error("xpcall", 2, "function", Value.type_name(handler)))
+
+  defp protected_xpcall(func, handler, args, state) do
+    {results, state} = Executor.call_function(func, args, state)
     {[true | results], state}
   rescue
     exception ->
-      exception = within_call(exception, func, state)
       state = ProtectedCall.unwind(state, exception)
       value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
       {value, state} = charge_message(state, exception, value)
       run_xpcall_handler(handler, value, state)
   end
-
-  defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
-
-  # `pcall(error, ...)` calls `error` from no line of Lua: its level 1 is
-  # `pcall`, and level 2 is the line calling `pcall`.
-  defp call_protected(func, args, state) do
-    args = if func == {:native_func, &lua_error/2}, do: one_level_down(args), else: args
-    Executor.call_function(func, args, state)
-  end
-
-  defp one_level_down([message]), do: [message, 0]
-  defp one_level_down([message, nil | _]), do: [message, 0]
-  defp one_level_down([message, level | _]) when is_number(level) and level >= 1, do: [message, level - 1]
-  defp one_level_down(args), do: args
-
-  # `error` with a level above 1 may name the line of a frame that was already
-  # running when the protected call began. `pcall` called the function that ran
-  # then, not that line, so the value stays bare. Unless `pcall` called `error`
-  # itself, when the levels count on from the line calling `pcall`.
-  defp within_call(%RuntimeError{frame_depth: depth, value: value} = error, func, %{call_stack: entry})
-       when is_integer(depth) do
-    if depth > length(entry) or func == {:native_func, &lua_error/2}, do: error, else: %{error | lua_value: value}
-  end
-
-  defp within_call(error, _func, _state), do: error
 
   # A type or argument error builds its message from names the script chose,
   # anew at every raise, and a position prefix copies the message it goes on,
@@ -434,14 +469,23 @@ defmodule Lua.VM.Stdlib do
   defp new_copy?(%{position: {_source, _line}}), do: true
   defp new_copy?(_exception), do: false
 
-  # If the handler itself fails, return the original error — keeping any
-  # heap effects the handler made before its own error.
+  # The handler's first result is the error value. An error raised by the
+  # handler itself ends as PUC-Lua's does, keeping the heap effects made before
+  # it. A spent budget or deadline is the host's stop, and keeps its message.
   defp run_xpcall_handler(handler, error_msg, state) do
     {handler_results, state} = Executor.call_function(handler, [error_msg], state)
-    {[false | handler_results], state}
+    {[false, List.first(handler_results)], state}
   rescue
     e ->
-      {[false, error_msg], ProtectedCall.unwind(state, e)}
+      # `caught_value/1`, not `error_value/1`: the handler may call a host
+      # function, which can raise any exception.
+      message =
+        case ProtectedCall.caught_value(e) do
+          limit when limit in ["instruction budget exceeded", "deadline exceeded"] -> limit
+          _ -> "error in error handling"
+        end
+
+      {[false, message], ProtectedCall.unwind(state, e)}
   end
 
   # rawget(table, key) — get without metamethods
@@ -555,18 +599,43 @@ defmodule Lua.VM.Stdlib do
 
   defp lua_next(args, _state), do: raise(table_argument_error("next", args))
 
-  # pairs(table) — returns next, table, nil
-  defp lua_pairs([{:tref, _} = tref | _], state) do
-    next_func = State.get_global(state, "next")
-    {[next_func, tref, nil], state}
+  # pairs(table) — returns next, table, nil, or the first three results of the
+  # table's __pairs metamethod called with it (Lua 5.3 §6.1).
+  defp lua_pairs([{:tref, id} = tref | _], state) do
+    case metafield(state, id, "__pairs") do
+      nil ->
+        {[State.get_global(state, "next"), tref, nil], state}
+
+      metamethod ->
+        {results, state} = Executor.call_function(metamethod, [tref], state)
+        {first_three(results), state}
+    end
   end
 
   defp lua_pairs([], _state), do: raise(ArgumentError.value_expected("pairs", 1))
 
   defp lua_pairs([v | _], _state), do: raise(ArgumentError.type_error("pairs", 1, "table", Value.type_name(v)))
 
-  # ipairs(table) — returns iterator function, table, 0
-  defp lua_ipairs([{:tref, _} = tref | _], state) do
+  # Without copying the results, of which there may be many.
+  defp first_three([a, b, c | _]), do: [a, b, c]
+  defp first_three(results), do: Enum.take(results ++ [nil, nil, nil], 3)
+
+  # ipairs(v) — returns iterator function, v, 0. As in PUC-Lua any value with an
+  # index is taken. One which cannot have an index is named here, rather than by
+  # the iterator's first read, which could not say what was wrong with the call.
+  defp lua_ipairs([value | _], state) do
+    case Value.type_name(value) do
+      type when type in ["nil", "boolean", "number", "function"] ->
+        raise ArgumentError.type_error("ipairs", 1, "table", type)
+
+      _ ->
+        ipairs_iterator(value, state)
+    end
+  end
+
+  defp lua_ipairs([], _state), do: raise(ArgumentError.value_expected("ipairs", 1))
+
+  defp ipairs_iterator(value, state) do
     # Per Lua 5.3 §6.1, ipairs reads through the indexing operator, so
     # __index is honoured. Iteration stops at the first nil.
     iterator =
@@ -580,12 +649,8 @@ defmodule Lua.VM.Stdlib do
          end
        end}
 
-    {[iterator, tref, 0], state}
+    {[iterator, value, 0], state}
   end
-
-  defp lua_ipairs([], _state), do: raise(ArgumentError.value_expected("ipairs", 1))
-
-  defp lua_ipairs([v | _], _state), do: raise(ArgumentError.type_error("ipairs", 1, "table", Value.type_name(v)))
 
   # select(index, ...) — returns arguments starting from index
   # select('#', ...) — returns count of arguments
@@ -620,66 +685,93 @@ defmodule Lua.VM.Stdlib do
   # Returns the compiled function, or (nil, error message) on failure.
   # The chunk name and mode are checked as `luaL_optstring` checks them.
   defp lua_load(args, state) do
-    _chunkname = Args.opt_string(args, 2, "load", nil)
-    _mode = Args.opt_string(args, 3, "load", nil)
+    chunkname = Args.opt_string(args, 2, "load", nil)
+    mode = Args.opt_string(args, 3, "load", nil)
 
-    load_chunk(args, state)
+    mode = mode || "bt"
+    # The mode is a string of the script's, and may be a long one.
+    state = Limits.charge!(state, byte_size(mode))
+    options = %{chunkname: chunkname, mode: mode, text?: String.contains?(mode, "t"), env: load_env_arg(args, state)}
+
+    load_chunk(args, options, state)
   end
 
-  defp load_chunk([chunk | rest], state) when is_binary(chunk) do
-    compile_loaded_chunk(chunk, load_env_arg(rest, state), state)
+  defp load_chunk([chunk | _], options, state) when is_binary(chunk) do
+    compile_loaded_chunk(chunk, options.chunkname || chunk, options, state)
   end
 
-  defp load_chunk([{tag, _, _} = reader | rest], state) when tag in [:lua_closure, :compiled_closure] do
-    load_from_reader(reader, load_env_arg(rest, state), state)
+  defp load_chunk([{tag, _, _} = reader | _], options, state) when tag in [:lua_closure, :compiled_closure] do
+    load_from_reader(reader, options, state)
   end
 
-  defp load_chunk([{:native_func, _} = reader | rest], state) do
-    load_from_reader(reader, load_env_arg(rest, state), state)
+  defp load_chunk([{:native_func, _} = reader | _], options, state) do
+    load_from_reader(reader, options, state)
   end
 
   # A number is a string chunk, as for any string argument.
-  defp load_chunk([chunk | rest], state) when is_lua_number(chunk) do
-    load_chunk([Value.to_string(chunk) | rest], state)
+  defp load_chunk([chunk | rest], options, state) when is_lua_number(chunk) do
+    load_chunk([Value.to_string(chunk) | rest], options, state)
   end
 
-  defp load_chunk([other | _], _state), do: Args.type_error!(other, 1, "load", "function")
-  defp load_chunk([], _state), do: Args.type_error!(:no_value, 1, "load", "function")
+  defp load_chunk([other | _], _options, _state), do: Args.type_error!(other, 1, "load", "function")
+  defp load_chunk([], _options, _state), do: Args.type_error!(:no_value, 1, "load", "function")
 
   # Calls the reader function in a loop, accumulating string pieces until
   # it signals end-of-chunk (nil or ""). Bails out with `(nil, error_msg)`
   # if the reader ever returns a non-string non-nil value, mirroring the
   # behavior of Lua 5.3's reference implementation.
-  defp load_from_reader(reader, env, state) do
+  defp load_from_reader(reader, options, state) do
     # Only strings come out of the reader, so what one call leaves behind the
     # next may free.
-    case collect_reader_chunks(reader, state.next_id, state, [], 0) do
-      {:ok, source, state} ->
-        compile_loaded_chunk(source, env, state)
+    result =
+      State.above_floor(state, fn state ->
+        collect_reader_chunks(reader, state.next_id, state, options.text?, [], 0)
+      end)
 
-      {:error, msg, state} ->
-        {[nil, msg], state}
+    case result do
+      {{:ok, source}, state} -> compile_loaded_chunk(source, options.chunkname || "=(load)", options, state)
+      {{:error, msg}, state} -> {[nil, msg], state}
     end
   end
 
   # The optional 4th argument to `load(chunk, chunkname, mode, env)` is the
-  # environment the loaded chunk sees as `_ENV`. When absent or nil it defaults
-  # to the current global table `_G` (Lua 5.3 §6.1).
-  defp load_env_arg([_chunkname, _mode, env | _], _state) when env != nil, do: env
-  defp load_env_arg(_rest, state), do: State.g_ref(state)
+  # environment the loaded chunk sees as `_ENV`, nil included. When it is not
+  # given, that is the global table `_G` (Lua 5.3 §6.1).
+  defp load_env_arg([_chunk, _chunkname, _mode, env | _], _state), do: env
+  defp load_env_arg(_args, state), do: State.g_ref(state)
 
-  defp collect_reader_chunks(reader, floor, state, acc, size) do
-    {results, state} = Executor.call_callback(reader, [], state, floor)
+  # An error the reader raises is load's own failure: (nil, the error value).
+  defp call_reader(reader, floor, state) do
+    {:ok, Executor.call_callback(reader, [], state, floor)}
+  rescue
+    exception ->
+      state = ProtectedCall.unwind(state, exception)
 
+      {value, state} =
+        charge_message(state, exception, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state))
+
+      {:error, value, state}
+  end
+
+  defp collect_reader_chunks(reader, floor, state, text?, acc, size) do
+    case call_reader(reader, floor, state) do
+      {:ok, {results, state}} -> take_reader_chunk(results, reader, floor, state, text?, acc, size)
+      {:error, value, state} -> {{:error, value}, state}
+    end
+  end
+
+  # When the mode refuses a text chunk the first piece settles it, and the reader
+  # is not called again.
+  defp take_reader_chunk(results, reader, floor, state, text?, acc, size) do
     case results do
       [] ->
-        {:ok, IO.iodata_to_binary(Enum.reverse(acc)), state}
+        {{:ok, IO.iodata_to_binary(Enum.reverse(acc))}, state}
 
       [nil | _] ->
-        {:ok, IO.iodata_to_binary(Enum.reverse(acc)), state}
+        {{:ok, IO.iodata_to_binary(Enum.reverse(acc))}, state}
 
       ["" | _] ->
-        {:ok, IO.iodata_to_binary(Enum.reverse(acc)), state}
+        {{:ok, IO.iodata_to_binary(Enum.reverse(acc))}, state}
 
       [piece | _] when is_binary(piece) ->
         # A reader that never signals end-of-input would otherwise accumulate
@@ -695,28 +787,63 @@ defmodule Lua.VM.Stdlib do
         # own `(nil, message)`, and before anything is joined.
         case Limits.check_source_size(size, state.cold.max_source_bytes) do
           :ok ->
-            Limits.check_string_size!(size, state.max_string_bytes)
-            collect_reader_chunks(reader, floor, state, [piece | acc], size)
+            Limits.check_string_size!(size, state.max_string_bytes, state)
+
+            if text?,
+              do: collect_reader_chunks(reader, floor, state, text?, [piece | acc], size),
+              else: {{:ok, piece}, state}
 
           {:error, msg} ->
-            {:error, msg, state}
+            {{:error, msg}, state}
         end
 
       [bad | _] ->
-        {:error, "reader function must return a string (got #{Value.type_name(bad)})", state}
+        {{:error, "reader function must return a string (got #{Value.type_name(bad)})"}, state}
     end
   end
 
-  defp compile_loaded_chunk(source, env, state) do
+  # This library has no binary chunks, so a mode without "t" loads nothing.
+  defp compile_loaded_chunk(_source, _chunkname, %{text?: false, mode: mode}, state) do
+    # The message copies the mode.
+    state = Limits.charge!(state, byte_size(mode))
+    {[nil, "attempt to load a text chunk (mode is '#{mode}')"], state}
+  end
+
+  defp compile_loaded_chunk(source, chunkname, %{env: env}, state) do
     case Limits.check_source_size(byte_size(source), state.cold.max_source_bytes) do
-      :ok -> compile_chunk(source, env, Limits.charge_compile!(state, source))
+      :ok -> compile_chunk(source, chunk_id(chunkname), env, Limits.charge_compile!(state, source))
       {:error, msg} -> {[nil, msg], state}
     end
   end
 
-  defp compile_chunk(source, env, state) do
-    with {:ok, ast} <- Lua.Parser.parse(source, max_nesting_depth: state.cold.max_nesting_depth),
-         {:ok, prototype} <- Lua.Compiler.compile(ast) do
+  # How messages name a chunk, as PUC-Lua's `luaO_chunkid` writes it: "=name"
+  # is name, "@file" is file, and any other name is the start of a string's
+  # first line, inside [string "..."].
+  defp chunk_id("=" <> name), do: chunk_id_part(name, 59)
+
+  defp chunk_id("@" <> name) when byte_size(name) <= 59, do: chunk_id_part(name, 59)
+
+  defp chunk_id("@" <> name), do: "..." <> chunk_id_part(binary_part(name, byte_size(name) - 56, 56), 56)
+
+  defp chunk_id(source) do
+    [line | rest] = :binary.split(binary_part(source, 0, min(byte_size(source), 46)), "\n")
+
+    if rest == [] and byte_size(source) < 45 do
+      ~s([string "#{chunk_id_part(line, 45)}"])
+    else
+      ~s([string "#{chunk_id_part(line, 45)}..."])
+    end
+  end
+
+  # A copy, so that the name does not keep a whole source alive. Messages are
+  # UTF-8, so a byte that is not part of a character is replaced.
+  defp chunk_id_part(name, max) do
+    name |> binary_part(0, min(byte_size(name), max)) |> String.replace_invalid() |> :binary.copy()
+  end
+
+  defp compile_chunk(source, chunk_id, env, state) do
+    with {:ok, ast} <- Lua.Parser.parse_structured(source, max_nesting_depth: state.cold.max_nesting_depth),
+         {:ok, prototype} <- Lua.Compiler.compile(ast, source: chunk_id) do
       # A loaded chunk's sole upvalue is `_ENV`. Back it with a real cell
       # holding `env` so `load_env` sources it (instead of `_G`), the chunk's
       # global writes route through `env`, and `debug.getupvalue`/`setupvalue`
@@ -734,13 +861,61 @@ defmodule Lua.VM.Stdlib do
 
       {[closure], state}
     else
-      {:error, reason} ->
-        error_msg = format_parse_error(reason)
-        {[nil, error_msg], state}
+      {:error, reason} -> {[nil, load_error_message(reason, chunk_id)], state}
     end
   end
 
-  defp format_parse_error(error) when is_binary(error), do: error
+  # One line, "chunk:line: message", as PUC-Lua's load returns it.
+  defp load_error_message([%{position: %{line: line}, message: message}], chunk_id),
+    do: "#{chunk_id}:#{line}: #{plain_syntax(one_line(message))}"
+
+  defp load_error_message([%{message: message}], chunk_id), do: "#{chunk_id}: #{one_line(message)}"
+  defp load_error_message(message, chunk_id) when is_binary(message), do: "#{chunk_id}: #{one_line(message)}"
+
+  defp one_line(message), do: message |> String.split("\n", trim: true) |> Enum.map_join(" ", &String.trim/1)
+
+  # The parser names the tokens it wanted as it holds them
+  # ("Expected :keyword::end, got :eof"). A script reads them as they are
+  # written, as PUC-Lua words it.
+  defp plain_syntax("Expected :" <> _ = message) do
+    case Regex.run(~r/\AExpected (:\w+(?:::\w+)?)(?:, got (.+))?\z/, message) do
+      [_, wanted] -> "#{token_text(wanted)} expected"
+      [_, wanted, got] -> "#{token_text(wanted)} expected near #{token_text(got)}"
+      nil -> message
+    end
+  end
+
+  defp plain_syntax(message), do: message
+
+  @token_text %{
+    "lparen" => "(",
+    "rparen" => ")",
+    "lbrace" => "{",
+    "rbrace" => "}",
+    "lbracket" => "[",
+    "rbracket" => "]",
+    "semicolon" => ";",
+    "comma" => ",",
+    "dot" => ".",
+    "colon" => ":",
+    "double_colon" => "::",
+    "assign" => "="
+  }
+
+  defp token_text(":eof"), do: "<eof>"
+  defp token_text(":identifier"), do: "<name>"
+  defp token_text(":number"), do: "<number>"
+  defp token_text(":keyword::" <> word), do: "'#{word}'"
+  defp token_text(":identifier:" <> literal), do: "'#{String.trim(literal, "\"")}'"
+  defp token_text(":number:" <> literal), do: "'#{literal}'"
+  defp token_text(":string" <> _), do: "<string>"
+
+  defp token_text(token) do
+    case Regex.run(~r/\A:(?:delimiter|operator)::(\w+)\z/, token) do
+      [_, name] -> "'#{Map.get(@token_text, name, name)}'"
+      nil -> token
+    end
+  end
 
   # setmetatable(table, metatable) — sets the metatable for a table
   defp lua_setmetatable([{:tref, _} = tref, metatable | _], state) do
@@ -872,7 +1047,8 @@ defmodule Lua.VM.Stdlib do
     # Cache "package" itself in package.loaded, and hand the caller the
     # `loaded` tref so the library installs that follow do not each re-resolve
     # it through the `package` global.
-    {cache_in_loaded(state, loaded_tref, "package", package_tref), loaded_tref}
+    state = cache_in_loaded(state, loaded_tref, "package", package_tref)
+    {cache_in_loaded(state, loaded_tref, "_G", State.g_ref(state)), loaded_tref}
   end
 
   # require(modname) — loads a Lua module
@@ -1125,7 +1301,9 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
-  # Convert a value to string, checking for __tostring metamethod
+  # A value as `tostring` writes it (Lua 5.3 `luaL_tolstring`): what
+  # `__tostring` returns, else for a table with a string `__name` that name in
+  # place of its type.
   defp value_to_string_with_mt(value, state) do
     case value do
       {:udref, id} = udref ->
@@ -1135,28 +1313,55 @@ defmodule Lua.VM.Stdlib do
         end
 
       {:tref, id} ->
-        table = State.fetch_table!(state, id)
-
-        case table.metatable do
-          {:tref, mt_id} ->
-            mt = State.fetch_table!(state, mt_id)
-
-            case Map.get(mt.data, "__tostring") do
-              nil ->
-                {Value.to_string(value), state}
-
-              tostring_fn ->
-                {results, state} = Executor.call_function(tostring_fn, [value], state)
-                {List.first(results) || "nil", state}
-            end
-
-          _ ->
-            {Value.to_string(value), state}
+        case metafield(state, id, "__tostring") do
+          nil -> named_string(value, metafield(state, id, "__name"), state)
+          metamethod -> call_tostring(metamethod, value, state)
         end
 
       _ ->
         {Value.to_string(value), state}
     end
+  end
+
+  defp call_tostring(metamethod, value, state) do
+    case Executor.call_function(metamethod, [value], state) do
+      {[result | _], state} when is_binary(result) -> {result, state}
+      {[result | _], state} when is_lua_number(result) -> {Value.to_string(result), state}
+      {_, state} -> raise_script_error("'__tostring' must return a string", state)
+    end
+  end
+
+  # The name is a string of the script's and the result copies it, so it is held
+  # to the string limit and charged, before it is built.
+  defp named_string(value, name, state) when is_binary(name) do
+    [_type, address] = :binary.split(Value.to_string(value), ": ")
+    size = byte_size(name) + 2 + byte_size(address)
+    Limits.check_string_size!(size, state.max_string_bytes, state)
+    state = Limits.charge!(state, size)
+    {"#{name}: #{address}", state}
+  end
+
+  defp named_string(value, _name, state), do: {Value.to_string(value), state}
+
+  defp metafield(state, id, name) do
+    case State.fetch_table!(state, id).metatable do
+      {:tref, mt_id} -> Map.get(State.fetch_table!(state, mt_id).data, name)
+      _ -> nil
+    end
+  end
+
+  # An error a library function raises in the script's own line, as PUC-Lua's
+  # `luaL_error` does.
+  defp raise_script_error(message, state) do
+    {line, source} = Executor.current_position()
+    {prefix_line, prefix_source} = script_position(state)
+
+    raise RuntimeError,
+      value: message,
+      lua_value: position_prefixed(message, 1, prefix_line, prefix_source),
+      line: line,
+      source: source,
+      state: state
   end
 
   # Takes the options of Lua 5.3 and 5.4. With `gc: :auto` they answer for the

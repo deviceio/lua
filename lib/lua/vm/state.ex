@@ -78,12 +78,25 @@ defmodule Lua.VM.State do
               loading: %{}
             },
             call_stack: [],
+            # The last call which the script did not write as a call, as
+            # `{frames, caller}`: how many `call_stack` frames there were, and
+            # what made it. Those frames are not the running function's callers
+            # as a script counts them, so a level of `error` stops there.
+            # `caller` is `:library` for a library function or the host calling
+            # a Lua function, `:native` for one calling a library function,
+            # `{line, source}` or `:unknown` for a metamethod or the iterator of
+            # a `for`, and `:none` when there was no such call.
+            call_floor: {0, :none},
             # Call depth tracked as an O(1) counter that moves in lockstep
             # with `call_stack` — `length(call_stack)` would be O(depth) per
             # call — plus host calls into Lua, which push no frame (see
             # `charge_call!/1`). `max_call_depth` bounds it; `:infinity` (the
             # default) means no limit. See `check_call_depth!/1`.
             call_depth: 0,
+            # The levels of `call_depth` which have no `call_stack` frame, so
+            # that the number of frames is known without counting them: see
+            # `frame_count/1`. It moves with `call_depth`.
+            host_depth: 0,
             max_call_depth: :infinity,
             # Ceiling for any single string the VM will build (`..` and the
             # string-building stdlib functions). Defaults to the practical
@@ -191,7 +204,9 @@ defmodule Lua.VM.State do
   @type t :: %__MODULE__{
           cold: cold(),
           call_stack: list(),
+          call_floor: {non_neg_integer(), :none | :library | :native | :unknown | {non_neg_integer(), binary()}},
           call_depth: non_neg_integer(),
+          host_depth: non_neg_integer(),
           max_call_depth: pos_integer() | :infinity,
           max_string_bytes: pos_integer() | :infinity,
           max_instructions: pos_integer() | :infinity,
@@ -359,7 +374,7 @@ defmodule Lua.VM.State do
   def charge_call!(
         %__MODULE__{max_instructions: :infinity, deadline: :infinity, max_call_depth: max, call_depth: call_depth} = state
       )
-      when call_depth < max, do: %{state | call_depth: call_depth + 1}
+      when call_depth < max, do: %{state | call_depth: call_depth + 1, host_depth: state.host_depth + 1}
 
   def charge_call!(
         %__MODULE__{
@@ -370,22 +385,31 @@ defmodule Lua.VM.State do
           call_depth: call_depth
         } = state
       )
-      when tally + 1 < limit and call_depth < max, do: %{state | instruction_count: tally + 1, call_depth: call_depth + 1}
+      when tally + 1 < limit and call_depth < max,
+      do: %{state | instruction_count: tally + 1, call_depth: call_depth + 1, host_depth: state.host_depth + 1}
 
   # Every call checks the deadline: a library function running callbacks may
   # pass no other check.
   def charge_call!(%__MODULE__{} = state), do: state |> check_deadline!() |> count_call!()
 
   defp count_call!(%__MODULE__{max_call_depth: :infinity, instruction_count: recorded} = state),
-    do: %{state | instruction_count: tick!(state, recorded), call_depth: state.call_depth + 1}
+    do: unframed_call(state, tick!(state, recorded))
 
   defp count_call!(%__MODULE__{call_depth: call_depth, max_call_depth: max, instruction_count: recorded} = state)
-       when call_depth < max, do: %{state | instruction_count: tick!(state, recorded), call_depth: call_depth + 1}
+       when call_depth < max, do: unframed_call(state, tick!(state, recorded))
 
   defp count_call!(%__MODULE__{instruction_count: recorded} = state) do
     ticked_state = %{state | instruction_count: tick!(state, recorded)}
     check_call_depth!(ticked_state)
   end
+
+  defp unframed_call(%{call_depth: depth, host_depth: host} = state, tally),
+    do: %{state | instruction_count: tally, call_depth: depth + 1, host_depth: host + 1}
+
+  @doc false
+  # The number of `call_stack` frames, in constant time.
+  @spec frame_count(t()) :: non_neg_integer()
+  def frame_count(%__MODULE__{call_depth: depth, host_depth: host}), do: depth - host
 
   @doc """
   Recovers the state a protected call should continue with after trapping
@@ -400,7 +424,7 @@ defmodule Lua.VM.State do
 
   | kept from `raised` (heap)              | restored from `entry` (control) |
   |----------------------------------------|---------------------------------|
-  | `tables`, `userdata`, `next_id`        | `call_stack`, `call_depth`        |
+  | `tables`, `userdata`, `next_id`        | `call_stack`, `call_depth`, `host_depth` |
   | `upvalue_cells`                          | `open_upvalues`                 |
   | `metatables`, `upvalue_cells`, `private` | `multi_return_count`          |
   | `rand_state`                           | `loading`                       |
@@ -469,6 +493,15 @@ defmodule Lua.VM.State do
 
   defp kept_deadline(_entry, :passed), do: :passed
   defp kept_deadline(entry, _raised), do: entry
+
+  @doc false
+  # Runs `fun`, which returns `{result, state}`, for a library function or the
+  # host calling into Lua without `Executor.call_function/3`: see `call_floor`.
+  @spec above_floor(t(), (t() -> {term(), t()})) :: {term(), t()}
+  def above_floor(%__MODULE__{call_floor: floor} = state, fun) do
+    {result, state} = fun.(%{state | call_floor: {frame_count(state), :library}})
+    {result, %{state | call_floor: floor}}
+  end
 
   @doc """
   Returns the `_G` table reference.

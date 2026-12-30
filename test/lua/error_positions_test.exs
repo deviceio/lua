@@ -276,7 +276,8 @@ defmodule Lua.ErrorPositionsTest do
       return one, two, f()
       """
 
-      assert {["a", "<eval>:3: a", "<eval>:4: b"], _} = Lua.eval!(new_lua(), script)
+      # Past the line calling `pcall` there is no position.
+      assert {["a", "<eval>:3: a", "b"], _} = Lua.eval!(new_lua(), script)
     end
 
     test "level 2 names the line of the caller" do

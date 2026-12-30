@@ -223,7 +223,7 @@ defmodule Lua.VM.PcallErrorValueTest do
         assert results == [false, "table", 2]
       end
 
-      test "an erroring handler falls back to the original raw value" do
+      test "an erroring handler gives \"error in error handling\"" do
         {results, _state} =
           run(
             """
@@ -232,12 +232,12 @@ defmodule Lua.VM.PcallErrorValueTest do
             end, function(_)
               error("handler boom")
             end)
-            return ok, type(err), err and err.code
+            return ok, err
             """,
             @engine
           )
 
-        assert results == [false, "table", 2]
+        assert results == [false, "error in error handling"]
       end
     end
 
