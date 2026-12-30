@@ -9,6 +9,50 @@ defmodule Lua.AST.PrettyPrinterTest do
   alias Lua.AST.PrettyPrinter
   alias Lua.Parser
 
+  describe "layout" do
+    defp reprint(code) do
+      {:ok, ast} = Parser.parse(code)
+      PrettyPrinter.print(ast)
+    end
+
+    test "comments inside a table are kept" do
+      for code <- [
+            "local t = {\n  a = 1,  -- first\n  b = 2  -- second\n}\n",
+            "return {\n  -- nothing yet\n}\n",
+            "return {\n  1,  --[[x]] -- y\n  -- z\n  2  -- w\n}\n"
+          ] do
+        assert reprint(code) == code
+      end
+    end
+
+    test "a table with comments still parses when printed on one line" do
+      {:ok, ast} = Parser.parse("return {1, -- a\n 2 -- b\n}")
+      one_line = PrettyPrinter.print(ast, indent: :inline)
+
+      assert {:ok, _} = Parser.parse(one_line)
+      assert one_line =~ "--[[ a]]"
+      assert one_line =~ "--[[ b]]"
+    end
+
+    test "a call which does not fit on a line has an argument to a line" do
+      code = "some.long.library_function(first_argument_name, second_argument_name, third_argument, {a = 1})"
+
+      assert reprint(code) == """
+             some.long.library_function(
+               first_argument_name,
+               second_argument_name,
+               third_argument,
+               {a = 1}
+             )
+             """
+    end
+
+    test "an empty block takes no line of its own" do
+      assert reprint("while x do end") == "while x do\nend\n"
+      assert reprint("if x then else y() end") == "if x then\nelse\n  y()\nend\n"
+    end
+  end
+
   describe "literals" do
     test "prints nil" do
       assert PrettyPrinter.print(chunk([return_stmt([nil_lit()])])) == "return nil\n"

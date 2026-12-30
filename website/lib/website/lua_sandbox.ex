@@ -1780,13 +1780,14 @@ defmodule Website.LuaSandbox do
         slug: "sigil",
         title: "The `~LUA` sigil",
         chapter: :integration,
-        objective: "Validate Lua at Elixir compile time and pre-compile chunks for hot paths.",
+        objective: "Check Lua at Elixir compile time and put Elixir values into it safely.",
         body: """
-        `~LUA"..."` parses your Lua at *Elixir compile time*. A typo
-        crashes `mix compile`, not your release on a Tuesday. The `c`
-        modifier emits a pre-compiled `%Lua.Chunk{}`; `Lua.eval!(lua,
-        chunk)` skips the parser at runtime. Use this for repeatedly
-        executed snippets and config-as-code.
+        `~LUA"..."` parses and compiles your Lua at *Elixir compile time*.
+        A typo crashes `mix compile`, not your release on a Tuesday, and
+        `Lua.eval!/2` runs the result without parsing anything again.
+
+        A `\#{}` hole takes an Elixir value when the line runs. The value
+        arrives in Lua as data, whatever it holds.
         """,
         exercise:
           "Drop the closing `end` of an inner function and run. Lua.ex compiles fine here (the playground re-parses every Run), but as a `~LUA` body the same typo crashes `mix compile`.",
@@ -1794,18 +1795,17 @@ defmodule Website.LuaSandbox do
         defmodule Money do
           import Lua
 
-          # Parsed at Elixir compile time; runtime still parses.
-          def discount_lua,
+          # Parsed and compiled at Elixir compile time.
+          def discount,
             do: ~LUA"return amount * (1 - pct/100)"
 
-          # Parsed AND compiled at Elixir compile time. Re-runs skip
-          # the parser entirely.
-          def discount_chunk,
-            do: ~LUA"return amount * (1 - pct/100)"c
+          # `pct` is filled in when this function runs.
+          def discount(pct),
+            do: ~LUA"return amount * (1 - \#{pct}/100)"
         end
 
         lua = Lua.new() |> Lua.set!([:amount], 100) |> Lua.set!([:pct], 15)
-        {[total], _} = Lua.eval!(lua, Money.discount_chunk())
+        {[total], _} = Lua.eval!(lua, Money.discount())
         """,
         source: """
         -- The body of the ~LUA chunk above. Edit and re-run.

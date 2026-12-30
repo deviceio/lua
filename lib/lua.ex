@@ -8,6 +8,8 @@ defmodule Lua do
 
   import Lua.VM.Special, only: [is_special: 1]
 
+  alias Lua.Fragment.Error
+  alias Lua.Fragment.Template
   alias Lua.Sandbox
   alias Lua.Util
   alias Lua.VM.AssertionError
@@ -36,6 +38,9 @@ defmodule Lua do
 
   @external_resource external_resource
   @type t :: %__MODULE__{}
+
+  @typedoc "What `eval!/2` and `load_chunk!/2` run."
+  @type script :: String.t() | Lua.Chunk.t() | Lua.Fragment.piece() | Lua.Program.t()
 
   # Compiler.compile/1 currently always succeeds but the spec allows {:error, _}
   # for future-proofing. Suppress dialyzer warnings on those defensive branches.
@@ -211,7 +216,8 @@ defmodule Lua do
     not read past the limit, and a `load` reader is stopped at
     the first piece that passes it, before the pieces are joined. It does not apply to
     `Lua.parse_chunk/1` or the `~LUA` sigil, which take no state, or to a chunk that is
-    already compiled. Accepts a positive integer or `:infinity` for no limit.
+    already compiled. A `Lua.Fragment` or `Lua.Program`, whose text is often built from
+    data, is measured on its text when it is evaluated or loaded. Accepts a positive integer or `:infinity` for no limit.
 
         iex> lua = Lua.new(max_source_bytes: 32, sandboxed: [])
         iex> {[result, message], _lua} = Lua.eval!(lua, "return load(('x'):rep(33))")
@@ -860,40 +866,137 @@ defmodule Lua do
     do: raise(ArgumentError, ":gc_major_pause must be an integer of at least 100, got: #{inspect(other)}")
 
   @doc """
-  Write Lua code that is parsed at compile-time.
+  Lua written in Elixir source, parsed while the module compiles.
 
-      iex> ~LUA"return 2 + 2"
-      "return 2 + 2"
+  Without holes it is a compiled `t:Lua.Chunk.t/0`:
 
-  If the code cannot be lexed and parsed, it raises a `Lua.CompilerException`
+      iex> {values, _lua} = Lua.eval!(~LUA"return 2 + 2")
+      iex> values
+      [4]
+
+  `\#{}` is a hole. It holds an Elixir expression whose result is put into the
+  program as a value, a name or a piece of Lua, never as source text, and the
+  sigil is then a `t:Lua.Fragment.t/0`:
+
+      iex> name = "Ada"
+      iex> {values, _lua} = Lua.eval!(~LUA[return "hi " .. \#{name}])
+      iex> values
+      ["hi Ada"]
+
+  Text that is one expression rather than statements, such as
+  `~LUA[{retries = 3}]`, is a fragment too. See `Lua.Fragment` for the builders
+  and the guide "Composing Lua programs" for every position a hole can be in.
+
+  A hole cannot sit inside a Lua string, comment or name. For the text `\#{`
+  itself write `\\\#{`, and write the length of a table constructor as `# {...}`.
+
+  If the code cannot be lexed and parsed, a `Lua.CompilerException` is raised
+  while the module compiles:
 
       #iex> ~LUA":not_lua"
       ** (Lua.CompilerException) Failed to compile Lua!
 
-  As an optimization, the `c` modifier can be used to return a pre-compiled Lua chunk
+  The `c` modifier asks for a whole program. The template takes no holes, and it
+  is a compile error unless it is a `Lua.Chunk` on its own, so a `break` outside
+  a loop or a `goto` without its label is found when the module is compiled.
+  Without `c`, such a template is a fragment for a larger program.
 
-      iex> ~LUA"return 2 + 2"c
+  The `p` modifier asks for a prepared template, one compiled with the module so
+  that running it only writes the values in. It is a compile error where a hole
+  stands for a statement, a name, a key or something called, since that is
+  compiled each time it runs. What a hole is given can still take that path;
+  `Lua.Fragment.prepared?/1` tells.
   """
-  defmacro sigil_LUA(code, opts) do
-    code =
-      case code do
-        {:<<>>, _, [literal]} -> literal
-        _ -> raise "~Lua only accepts string literals, received:\n\n#{Macro.to_string(code)}"
+  defmacro sigil_LUA({:<<>>, meta, [text]}, modifiers) when is_binary(text) and modifiers in [[], ~c"c", ~c"p"] do
+    # A heredoc's text starts on the line after the sigil.
+    first_line = if meta[:indentation], do: __CALLER__.line + 1, else: __CALLER__.line
+    file = Path.relative_to_cwd(__CALLER__.file)
+    site = %{text: text, file: file, first_line: first_line, column: template_column(meta)}
+    {scanned, holes} = Template.scan(site)
+
+    whole_program? = modifiers == ~c"c"
+    if whole_program? and holes != [], do: Template.hole_in_program!(site, hd(holes))
+
+    if holes == [] do
+      Macro.escape(constant_template(scanned, site, whole_program?))
+    else
+      {kind, ast} = Template.parse!(scanned, holes, site)
+      template = %{kind: kind, ast: Template.locate(ast, file, first_line), file: file}
+
+      values =
+        Enum.map(holes, fn hole ->
+          position = Template.position(text, hole, first_line, site.column)
+
+          quoted =
+            Code.string_to_quoted!(hole.code, line: position.line, column: position.column + 2, columns: true, file: file)
+
+          {quoted, Macro.escape(position)}
+        end)
+
+      # Where every hole takes a value, the template is compiled here, once.
+      case Lua.Fragment.Prepared.attempt(template, length(holes)) do
+        unprepared when not is_map(unprepared) ->
+          if modifiers == ~c"p", do: Template.not_prepared!(site, hd(holes), unprepared)
+
+          quote do
+            Lua.Fragment.Fill.fill(unquote(Macro.escape(template)), unquote(values))
+          end
+
+        prepared ->
+          quote do
+            Lua.Fragment.Prepared.fill(unquote(Macro.escape(template)), unquote(Macro.escape(prepared)), unquote(values))
+          end
       end
+    end
+  end
 
-    chunk =
-      case Lua.Parser.parse(code) do
-        {:ok, ast} ->
-          proto = Lua.Compiler.compile!(ast)
-          %Lua.Chunk{prototype: proto}
+  defmacro sigil_LUA(code, modifiers) do
+    raise ArgumentError,
+          "~LUA takes a string literal and no modifier other than c or p, received: " <>
+            "#{Macro.to_string(code)} with #{inspect(modifiers)}"
+  end
 
-        {:error, msg} ->
-          raise Lua.CompilerException, msg
-      end
+  # From a line and column of a sigil's text to the column of the Elixir file.
+  # A heredoc's lines are indented; other sigils start after `~LUA` and the
+  # delimiter, and their later lines at the start of the file's.
+  defp template_column(meta) do
+    case meta[:indentation] do
+      nil -> fn line, at -> if line == 1, do: (meta[:column] || 1) + 4 + at, else: at end
+      indentation -> fn _line, at -> indentation + at end
+    end
+  end
 
-    case opts do
-      [?c] -> Macro.escape(chunk)
-      _ -> code
+  # A template without holes: a chunk, or a fragment when it is one expression or
+  # a piece that only a program around it completes, such as a loop's `break`.
+  # With `c` it has to be a chunk.
+  defp constant_template(text, site, whole_program?) do
+    %{file: file, first_line: first_line} = site
+
+    case Lua.Parser.parse_structured(text, snippet: true) do
+      {:ok, ast} ->
+        block = Template.locate(ast.block, file, first_line)
+
+        case Lua.Compiler.compile(ast, source: "<eval>") do
+          {:ok, prototype} ->
+            %Lua.Chunk{prototype: prototype, ast: block}
+
+          {:error, message} ->
+            # a `goto` to a label that the program around it will have
+            if not whole_program? and to_string(message) =~ "no visible label",
+              do: %Lua.Fragment{kind: :block, ast: block},
+              else: Template.compile_error!(site, to_string(message))
+        end
+
+      {:error, _} when whole_program? ->
+        Template.syntax_error!(text, [], site)
+
+      {:error, _} ->
+        with {:ok, tokens} <- Lua.Lexer.tokenize_snippet(text),
+             {:ok, kind, ast} <- Lua.Parser.parse_template(tokens) do
+          %Lua.Fragment{kind: kind, ast: Template.locate(ast, file, first_line)}
+        else
+          _ -> Template.syntax_error!(text, [], site)
+        end
     end
   end
 
@@ -1213,16 +1316,26 @@ defmodule Lua do
                 identifies where this script came from (e.g. `"my_script.lua"`). When the script
                 is a pre-compiled `t:Lua.Chunk.t/0`, `:source` is accepted but ignored — the
                 chunk already carries the source name it was compiled with.
+  * `:args` - (default `[]`) Values the script reads with `...`, encoded as
+              `call_function/3` encodes its arguments. A script compiled once
+              with `load_chunk!/2` can run with different values:
+
+                  iex> {chunk, lua} = Lua.load_chunk!(Lua.new(), "local a, b = ... return a + b")
+                  iex> {values, _lua} = Lua.eval!(lua, chunk, args: [40, 2])
+                  iex> values
+                  [42]
+
   """
-  @spec eval!(String.t() | Lua.Chunk.t()) :: {[term()], t()}
-  @spec eval!(t() | String.t() | Lua.Chunk.t(), String.t() | Lua.Chunk.t() | keyword()) ::
-          {[term()], t()}
-  @spec eval!(t(), String.t() | Lua.Chunk.t(), keyword()) :: {[term()], t()}
+  @spec eval!(script()) :: {[term()], t()}
+  @spec eval!(t() | script(), script() | keyword()) :: {[term()], t()}
+  @spec eval!(t(), script(), keyword()) :: {[term()], t()}
   def eval!(script) do
     eval!(new(), script, [])
   end
 
-  def eval!(script, opts) when is_binary(script) or is_struct(script, Lua.Chunk) do
+  def eval!(script, opts)
+      when is_binary(script) or is_struct(script, Lua.Chunk) or is_struct(script, Lua.Fragment) or
+             is_struct(script, Lua.Program) or is_list(script) do
     eval!(new(), script, opts)
   end
 
@@ -1230,59 +1343,25 @@ defmodule Lua do
     eval!(lua, script, [])
   end
 
-  def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
-    opts = Keyword.validate!(opts, decode: true, source: "<eval>")
-
-    proto = compile_source!(state, script, opts[:source])
-    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
-
-    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
-  rescue
-    e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise pass_through(e, lua), __STACKTRACE__
-
-    # Library bug, not a Lua program error — keep the full Elixir
-    # stack so the failing internal call site is visible.
-    e in [InternalError] ->
-      reraise wrap_error(e, lua), __STACKTRACE__
-
-    # Pass the VM exception itself (not just its message) so the
-    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
-    # picks up `:line`, `:source`, and `:call_stack`.
-    e in [RuntimeError, TypeError, AssertionError] ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
-
-    e ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  def eval!(%__MODULE__{} = lua, script, opts) when is_binary(script) do
+    # Before the rescues: a bad option is the caller's mistake, not the script's.
+    check_args!(Keyword.get(opts, :args, []))
+    eval_source!(lua, script, opts)
   end
 
-  def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
-    # `:source` is accepted for symmetry with the string clause but ignored: a
-    # chunk was already compiled with its source name baked into the prototype,
-    # and that name wins. Pass `:source` at `load_chunk!/2`/compile time to set it.
-    opts = Keyword.validate!(opts, decode: true, source: nil)
-    proto = current_prototype(chunk)
+  def eval!(%__MODULE__{} = lua, %Lua.Program{} = program, opts), do: eval!(lua, checked_chunk!(lua.state, program), opts)
 
-    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
+  def eval!(%__MODULE__{} = lua, pieces, opts) when is_list(pieces), do: eval!(lua, Lua.Fragment.fragment!(pieces), opts)
 
-    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
-  rescue
-    e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise pass_through(e, lua), __STACKTRACE__
+  # A fragment is compiled from its tree, so error lines are its templates' own.
+  def eval!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment, opts) do
+    {source, opts} = Keyword.pop(opts, :source)
+    eval!(lua, Lua.Fragment.to_chunk(fragment, source, lua.state.cold), opts)
+  end
 
-    # Library bug, not a Lua program error — keep the full Elixir
-    # stack so the failing internal call site is visible.
-    e in [InternalError] ->
-      reraise wrap_error(e, lua), __STACKTRACE__
-
-    # Pass the VM exception itself (not just its message) so the
-    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
-    # picks up `:line`, `:source`, and `:call_stack`.
-    e in [RuntimeError, TypeError, AssertionError] ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
-
-    e ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  def eval!(%__MODULE__{} = lua, %Lua.Chunk{} = chunk, opts) do
+    check_args!(Keyword.get(opts, :args, []))
+    eval_compiled!(lua, chunk, opts)
   end
 
   @doc """
@@ -1293,8 +1372,8 @@ defmodule Lua do
 
       iex> {:ok, [42], _lua} = Lua.eval(Lua.new(), "return 42")
 
-  It takes the same scripts, chunks and options as `eval!/3`, and `values` are
-  the values `eval!/3` would return.
+  It takes the same scripts and options as `eval!/3`, and `values` are the
+  values `eval!/3` would return.
 
   ## Errors
 
@@ -1325,19 +1404,103 @@ defmodule Lua do
 
   An option that `eval!/3` does not accept raises an `ArgumentError`.
   """
-  @spec eval(t(), String.t() | Lua.Chunk.t(), keyword()) ::
+  @spec eval(t(), script(), keyword()) ::
           {:ok, [term()], t()} | {:error, Lua.RuntimeException.t() | Lua.CompilerException.t(), t()}
-  def eval(%__MODULE__{} = lua, script, opts \\ []) when is_binary(script) or is_struct(script, Lua.Chunk) do
+  def eval(%__MODULE__{} = lua, script, opts \\ [])
+      when is_binary(script) or is_struct(script, Lua.Chunk) or is_struct(script, Lua.Fragment) or
+             is_struct(script, Lua.Program) or is_list(script) do
+    # A list of pieces is one fragment; a list of anything else raises here.
+    script = if is_list(script), do: Lua.Fragment.fragment!(script), else: script
+
     # Outside the rescues below: a bad option is the caller's mistake, not the script's.
-    opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"))
+    opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"), args: [])
+    args = check_args!(opts[:args])
     lua = forget_file_error(lua)
 
     try do
-      eval_prototype(lua.state, script, opts[:source])
+      chunk = eval_chunk(lua.state, script, opts[:source])
+      {proto, state} = with_args(lua, lua.state, current_prototype(chunk), args)
+      {chunk, proto, %{lua | state: state}}
     rescue
       e -> finish_call(lua, {:error, e, lua.state})
     else
-      proto -> eval_protected(lua, proto, opts[:decode])
+      {chunk, proto, lua} ->
+        with {:error, error, lua} <- eval_protected(lua, proto, opts[:decode]) do
+          {:error, Lua.Fragment.locate_error(error, chunk), lua}
+        end
+    end
+  end
+
+  defp eval_source!(%__MODULE__{state: state} = lua, script, opts) do
+    opts = Keyword.validate!(opts, decode: true, source: "<eval>", args: [])
+
+    proto = compile_source!(state, script, opts[:source])
+    {proto, state} = with_args(lua, state, proto, opts[:args])
+    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
+
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
+  rescue
+    e in [Lua.RuntimeException, Lua.CompilerException] ->
+      reraise pass_through(e, lua), __STACKTRACE__
+
+    # Library bug, not a Lua program error — keep the full Elixir
+    # stack so the failing internal call site is visible.
+    e in [InternalError] ->
+      reraise wrap_error(e, lua), __STACKTRACE__
+
+    # Pass the VM exception itself (not just its message) so the
+    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
+    # picks up `:line`, `:source`, and `:call_stack`.
+    e in [RuntimeError, TypeError, AssertionError] ->
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+
+    e ->
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  defp eval_compiled!(%__MODULE__{state: state} = lua, chunk, opts) do
+    # `:source` is accepted for symmetry with the string clause but ignored: a
+    # chunk was already compiled with its source name baked into the prototype,
+    # and that name wins. Pass `:source` at `load_chunk!/2`/compile time to set it.
+    opts = Keyword.validate!(opts, decode: true, source: nil, args: [])
+    {proto, state} = with_args(lua, state, current_prototype(chunk), opts[:args])
+
+    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
+
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
+  rescue
+    e in [Lua.RuntimeException, Lua.CompilerException] ->
+      reraise e |> pass_through(lua) |> Lua.Fragment.locate_error(chunk), __STACKTRACE__
+
+    # Library bug, not a Lua program error — keep the full Elixir
+    # stack so the failing internal call site is visible.
+    e in [InternalError] ->
+      reraise wrap_error(e, lua), __STACKTRACE__
+
+    # Pass the VM exception itself (not just its message) so the
+    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
+    # picks up `:line`, `:source`, and `:call_stack`.
+    e in [RuntimeError, TypeError, AssertionError] ->
+      reraise e |> wrap_error(lua) |> Lua.Fragment.locate_error(chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
+
+    e ->
+      reraise e |> wrap_error(lua) |> Lua.Fragment.locate_error(chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  defp check_args!(args) when is_list(args), do: args
+  defp check_args!(args), do: raise(ArgumentError, "the :args option takes a list, got: #{inspect(args)}")
+
+  # The arguments of a script, which it reads with `...`.
+  defp with_args(_lua, state, proto, []), do: {proto, state}
+
+  defp with_args(%__MODULE__{measured: hint}, state, proto, args) when is_list(args) do
+    if Util.list_encoded?(args) do
+      {%{proto | varargs: args}, state}
+    else
+      case encode_arguments(args, state, hint) do
+        {:ok, args, state} -> {%{proto | varargs: args}, state}
+        {:error, exception} -> raise exception
+      end
     end
   end
 
@@ -1448,8 +1611,32 @@ defmodule Lua do
     %{Lua.RuntimeException.exception(RuntimeError.exception(value: message)) | cause: cause}
   end
 
-  defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
-  defp eval_prototype(_state, %Lua.Chunk{} = chunk, _source), do: current_prototype(chunk)
+  defp eval_chunk(state, script, source) when is_binary(script),
+    do: %Lua.Chunk{prototype: compile_source!(state, script, source)}
+
+  defp eval_chunk(_state, %Lua.Chunk{} = chunk, _source), do: chunk
+  defp eval_chunk(state, %Lua.Program{} = program, _source), do: checked_chunk!(state, program)
+
+  defp eval_chunk(state, %Lua.Fragment{} = fragment, source) do
+    Lua.Fragment.to_chunk(fragment, source, state.cold)
+  rescue
+    error in [Error] -> reraise compile_error(error), __STACKTRACE__
+  end
+
+  defp compile_error(%Error{} = error) do
+    %Lua.CompilerException{errors: [Exception.message(error)], file: error.file, line: error.line}
+  end
+
+  # A program's text is often built from data, so it is measured against the
+  # state that runs it.
+  defp checked_chunk!(%State{} = state, %Lua.Program{source: source, chunk: chunk, depth: depth}) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(source), state.cold.max_source_bytes) do
+      raise Lua.CompilerException, msg
+    end
+
+    Lua.Fragment.check_nesting!(source, depth, state.cold.max_nesting_depth)
+    chunk
+  end
 
   defp compile_source!(%State{} = state, script, source) do
     with {:error, msg} <- Limits.check_source_size(byte_size(script), state.cold.max_source_bytes) do
@@ -1474,11 +1661,32 @@ defmodule Lua do
     Display.wrap_results(decoded, state, decode?)
   end
 
-  defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
-  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
+  # A chunk that a release before 1.2.0 compiled, read back from storage, has no
+  # `:format` key at all.
+  defp current_prototype(%Lua.Chunk{prototype: proto} = chunk) do
+    case Map.get(chunk, :format) do
+      nil ->
+        Lua.Compiler.Bytecode.upgrade(proto)
+
+      format when format in [2, 3] ->
+        proto
+
+      format ->
+        raise ArgumentError,
+              "this chunk is in format #{inspect(format)}, which this version of :lua cannot run; " <>
+                "compile it again from its source"
+    end
+  end
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
+
+    wrapper =
+      case exception do
+        %{__lua_origin__: origin} -> %{wrapper | origin: origin}
+        _ -> wrapper
+      end
+
     ProtectedCall.carry_over(wrapper, exception, state)
   end
 
@@ -1552,6 +1760,12 @@ defmodule Lua do
 
       iex> {:ok, %Lua.Chunk{}} = Lua.parse_chunk("local foo = 1")
 
+  It takes every `t:script/0`. A fragment of statements is assembled and
+  compiled, and a program or chunk is compiled already:
+
+      iex> import Lua
+      iex> {:ok, %Lua.Chunk{}} = Lua.parse_chunk(~LUA[return \#{1}])
+
   Errors found during parsing are returned as a `Lua.CompilerException`. Call
   `Exception.message/1` to render them, or read the formatted list off its
   `:errors` field:
@@ -1562,8 +1776,19 @@ defmodule Lua do
       true
 
   """
-  @spec parse_chunk(String.t()) :: {:ok, Lua.Chunk.t()} | {:error, Lua.CompilerException.t()}
-  def parse_chunk(code), do: parse_chunk(code, [])
+  @spec parse_chunk(script()) :: {:ok, Lua.Chunk.t()} | {:error, Lua.CompilerException.t()}
+  def parse_chunk(code) when is_binary(code), do: parse_chunk(code, [])
+  def parse_chunk(%Lua.Chunk{} = chunk), do: {:ok, chunk}
+  def parse_chunk(%Lua.Program{chunk: chunk}), do: {:ok, chunk}
+
+  def parse_chunk(pieces) when is_list(pieces), do: parse_chunk(Lua.Fragment.fragment!(pieces))
+
+  def parse_chunk(%Lua.Fragment{} = fragment) do
+    {:ok, Lua.Fragment.to_chunk(fragment, nil, %{max_source_bytes: :infinity, max_nesting_depth: :infinity})}
+  rescue
+    e in [Lua.CompilerException] -> {:error, e}
+    e in [Error] -> {:error, compile_error(e)}
+  end
 
   defp parse_chunk(code, parse_opts) do
     case Lua.Parser.parse_structured(code, parse_opts) do
@@ -1595,7 +1820,7 @@ defmodule Lua do
 
       iex> {%Lua.Chunk{}, %Lua{}} = Lua.load_chunk!(Lua.new(), ~LUA[return 2 + 2]c)
   """
-  @spec load_chunk!(t(), String.t() | Lua.Chunk.t()) :: {Lua.Chunk.t(), t()}
+  @spec load_chunk!(t(), script()) :: {Lua.Chunk.t(), t()}
   def load_chunk!(%__MODULE__{} = lua, code) when is_binary(code) do
     with {:error, msg} <- Limits.check_source_size(byte_size(code), lua.state.cold.max_source_bytes) do
       raise Lua.CompilerException, msg
@@ -1609,6 +1834,14 @@ defmodule Lua do
 
   def load_chunk!(%__MODULE__{} = lua, %Lua.Chunk{} = chunk) do
     {chunk, lua}
+  end
+
+  def load_chunk!(%__MODULE__{} = lua, %Lua.Program{} = program), do: {checked_chunk!(lua.state, program), lua}
+
+  def load_chunk!(%__MODULE__{} = lua, pieces) when is_list(pieces), do: load_chunk!(lua, Lua.Fragment.fragment!(pieces))
+
+  def load_chunk!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment) do
+    {Lua.Fragment.to_chunk(fragment, nil, lua.state.cold), lua}
   end
 
   @doc """
@@ -3127,14 +3360,25 @@ defmodule Lua do
   # made from inside a callback are usually Lua values already.
   defp encode_and_call(function, args, %__MODULE__{state: state, measured: hint}) do
     if Util.list_encoded?(args) do
-      charge_and_call(function, args, state)
+      function |> charge_and_call(args, state) |> place_error(function)
     else
       case encode_arguments(args, state, hint) do
-        {:ok, args, state} -> charge_and_call(function, args, state)
+        {:ok, args, state} -> function |> charge_and_call(args, state) |> place_error(function)
         {:error, exception} -> {:error, exception, state}
       end
     end
   end
+
+  # A function of a program put together from templates knows where its lines
+  # were written, which the error it raised does not.
+  defp place_error({:error, exception, state} = result, {_kind, proto, _upvalues}) do
+    case Lua.Fragment.origin_at(proto, exception) do
+      nil -> result
+      origin -> {:error, Map.put(exception, :__lua_origin__, origin), state}
+    end
+  end
+
+  defp place_error(result, _function), do: result
 
   defp encode_arguments(args, state, hint) do
     {args, state} = encode_measured(args, state, &wrap_callback(&1, &2, hint, :anonymous, []))
@@ -3145,13 +3389,50 @@ defmodule Lua do
 
     _e in [ArgumentError, FunctionClauseError] ->
       # The arguments are host data, so the message leaves them out.
-      {:error, Lua.RuntimeException.exception(ArgumentError.exception("cannot encode the arguments into Lua values"))}
+      message = "cannot encode the arguments into Lua values" <> unencodable(args)
+      {:error, Lua.RuntimeException.exception(ArgumentError.exception(message))}
 
     # Anything else an encoder raises, for the caller to wrap like a failure of
     # the function.
     e ->
       {:error, e}
   end
+
+  # Which argument has no Lua form, and what kind of thing it is.
+  defp unencodable(args) do
+    args
+    |> Enum.with_index(1)
+    |> Enum.find_value("", fn {arg, i} ->
+      case no_lua_form(arg) do
+        nil -> nil
+        kind -> ": argument #{i} of :args #{if kind == arg_kind(arg), do: "is", else: "holds"} #{kind}" <> named_hint(arg)
+      end
+    end)
+  end
+
+  defp no_lua_form(value) do
+    cond do
+      Util.encoded?(value) or is_atom(value) or is_function(value) -> nil
+      is_struct(value) -> nil
+      is_map(value) -> Enum.find_value(value, fn {k, v} -> no_lua_form(k) || no_lua_form(v) end)
+      is_list(value) and not List.improper?(value) -> Enum.find_value(value, &list_item/1)
+      true -> arg_kind(value)
+    end
+  end
+
+  defp list_item({key, value}) when is_atom(key) or is_binary(key), do: no_lua_form(value)
+  defp list_item(value), do: no_lua_form(value)
+
+  defp arg_kind(value) when is_pid(value), do: "a pid, which has no Lua form"
+  defp arg_kind(value) when is_port(value), do: "a port, which has no Lua form"
+  defp arg_kind(value) when is_reference(value), do: "a reference, which has no Lua form"
+  defp arg_kind(value) when is_tuple(value), do: "a tuple, which has no Lua form"
+  defp arg_kind(value) when is_list(value), do: "an improper list, which has no Lua form"
+  defp arg_kind(_), do: "a value with no Lua form"
+
+  # `args: [total: 5]` is a list of one tuple, where a table was meant.
+  defp named_hint({key, _}) when is_atom(key), do: ". For a table with names, put a map in the list: args: [%{...}]"
+  defp named_hint(_), do: ""
 
   # A host exception like the one above, so `pcall` does not see the advice. The
   # message leaves the returned value out: a table-shaped value is the one most

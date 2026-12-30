@@ -82,12 +82,26 @@ defmodule LuaTest do
       end
     end
 
-    test "it returns the Lua string by default" do
-      assert ~LUA[print("hello")] == ~S[print("hello")]
+    test "it returns a compiled chunk" do
+      assert %Lua.Chunk{} = ~LUA[print("hello")]
     end
 
-    test "it returns chunks with the ~LUA c option" do
+    test "with the c modifier it is a chunk" do
       assert %Lua.Chunk{} = ~LUA[print("hello")]c
+    end
+
+    test "the c modifier rejects what is not a whole program when the module compiles" do
+      for {code, reason} <- [
+            {"break", ~r/break/},
+            {"goto nope", ~r/:2:6: no visible label 'nope' for goto/},
+            {"1 + 1", ~r/isn.t a Lua statement/},
+            {"return \#{1}", ~r/takes no holes/}
+          ] do
+        source = "import Lua\n~LUA\"#{code}\"c"
+
+        error = assert_raise Lua.CompilerException, fn -> Code.eval_string(source) end
+        assert Exception.message(error) =~ reason, "#{code}: #{Exception.message(error)}"
+      end
     end
 
     test "it can handle multi-line programs" do

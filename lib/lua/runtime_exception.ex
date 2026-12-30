@@ -30,6 +30,8 @@ defmodule Lua.RuntimeException do
     * `:call_stack`  — list of Lua frames at failure
     * `:cause`       — the `Lua.FileError` behind a file that could not
       be saved, or `nil`
+    * `:origin`     — for a program put together from `~LUA` templates, a map of
+      the `:file`, `:line` and `:label` that wrote the failing line, or `nil`
 
   An exception that leaves the outermost call holds no VM state. Inside a host
   function, an exception from a nested call that failed still holds that call's
@@ -52,7 +54,7 @@ defmodule Lua.RuntimeException do
 
   @type t :: %__MODULE__{}
 
-  defexception [:original, :kind, :value, :state, :line, :source, :call_stack, :cause]
+  defexception [:original, :kind, :value, :state, :line, :source, :call_stack, :cause, :origin]
 
   @impl true
   def exception({:lua_error, error, _state}) do
@@ -104,6 +106,8 @@ defmodule Lua.RuntimeException do
   # source location so a log line carries the "where" without a multi-line
   # block. The rich render lives in `format/1`.
   @impl true
+  def message(%__MODULE__{origin: %{} = origin} = e), do: message(%{e | origin: nil}) <> origin_suffix(origin)
+
   def message(%__MODULE__{original: %__MODULE__{} = inner} = e), do: wrapped_message(inner, [location_suffix(e)])
 
   def message(%__MODULE__{original: original} = e) when is_exception(original) do
@@ -135,6 +139,8 @@ defmodule Lua.RuntimeException do
   string use `Exception.message/1`; for structured data use `to_map/2`.
   """
   @spec format(t()) :: String.t()
+  def format(%__MODULE__{origin: %{} = origin} = e), do: format(%{e | origin: nil}) <> origin_suffix(origin)
+
   def format(%__MODULE__{original: original}) when is_exception(original) do
     prefix_message(rich(original))
   end
@@ -152,6 +158,9 @@ defmodule Lua.RuntimeException do
   """
   @spec to_map(t(), keyword()) :: map()
   def to_map(exception, opts \\ [])
+
+  def to_map(%__MODULE__{origin: %{} = origin} = e, opts),
+    do: %{e | origin: nil} |> to_map(opts) |> Map.put(:origin, origin)
 
   def to_map(%__MODULE__{original: %RuntimeError{} = o}, opts), do: RuntimeError.to_map(o, opts)
 
@@ -197,6 +206,13 @@ defmodule Lua.RuntimeException do
   defp location_suffix(%__MODULE__{source: source}) when not is_nil(source), do: " (at #{source})"
   defp location_suffix(%__MODULE__{line: line}) when not is_nil(line), do: " (at line #{line})"
   defp location_suffix(_), do: ""
+
+  defp origin_suffix(%{file: file, line: line, label: label}) do
+    at = if file, do: "#{file}:#{line}", else: "line #{line} of a template"
+    step = if label, do: ", step #{inspect(label, limit: 5, printable_limit: 60)}", else: ""
+
+    "\n    written at " <> at <> step
+  end
 
   defp prefix_message(@runtime_prefix <> _ = msg), do: msg
   defp prefix_message(msg), do: @runtime_prefix <> msg

@@ -32,7 +32,7 @@ defmodule DemoWeb.Snippets do
       label: "sigil.exs",
       source: ~S'''
       # Compile Lua at compile-time with the
-      # ~LUA sigil. `c` returns a compiled chunk,
+      # ~LUA sigil. It returns a compiled chunk,
       # ready to run on any state.
 
       import Lua, only: [sigil_LUA: 2]
@@ -41,7 +41,7 @@ defmodule DemoWeb.Snippets do
         local total = 0
         for i = 1, 100 do total = total + i end
         return total
-      """c
+      """
 
       {[5050], _state} = Lua.run(Lua.new(), chunk)
       '''

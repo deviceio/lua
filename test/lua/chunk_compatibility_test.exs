@@ -1,6 +1,8 @@
 defmodule Lua.ChunkCompatibilityTest do
   use ExUnit.Case, async: true
 
+  import Lua, only: [sigil_LUA: 2]
+
   # The chunk below is this source, compiled by version 1.1.0 and written with
   # `:erlang.term_to_binary/1`. Its call opcodes have the old form.
   @source """
@@ -74,6 +76,33 @@ defmodule Lua.ChunkCompatibilityTest do
 
   test "the chunk under test has no format key, as 1.1.0 wrote it" do
     refute Map.has_key?(old_chunk(), :format)
+  end
+
+  test "a chunk that makes a table from a value says so in its format, and runs after being stored" do
+    list = [1, 2]
+
+    chunk =
+      Lua.Fragment.to_chunk(~LUA|local t = #{list} return t[2]|, nil, %{
+        max_source_bytes: :infinity,
+        max_nesting_depth: :infinity
+      })
+
+    assert chunk.format == 3
+    stored = chunk |> :erlang.term_to_binary() |> :erlang.binary_to_term()
+    assert {[2], _lua} = Lua.eval!(Lua.new(), stored)
+  end
+
+  test "a chunk that any 1.2 release can run keeps format 2" do
+    {:ok, chunk} = Lua.parse_chunk("local t = {1, 2} return t[2]")
+    assert chunk.format == 2
+  end
+
+  test "a chunk in a format this release does not know is refused before it runs" do
+    {:ok, chunk} = Lua.parse_chunk("error('ran')")
+
+    assert_raise Lua.RuntimeException, ~r/format 4.*compile it again/, fn ->
+      Lua.eval!(Lua.new(), %{chunk | format: 4})
+    end
   end
 
   # Each of these was also compiled by 1.1.0, under the name "stored.lua". The

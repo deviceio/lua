@@ -52,7 +52,9 @@ defprotocol Lua.Encoder do
   lists of such values, `{:userdata, term}`, or functions. It may also return
   a value which is already encoded, such as a table reference, on its own and
   not inside a map or list. It may return other structs, which are encoded in
-  turn, up to a fixed depth.
+  turn, up to a fixed depth. In a hole of a `~LUA` template it may also return
+  a `Lua.Fragment`, which puts code in the program, not a value: build it only
+  from text you trust.
 
   `to_lua/1` must have no side effects, and may run more than once for one
   value: a return which holds a function is encoded twice.

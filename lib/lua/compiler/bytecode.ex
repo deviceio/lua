@@ -149,6 +149,10 @@ defmodule Lua.Compiler.Bytecode do
   # A `goto` to a preceding label: `@op_goto` that also ticks `:max_instructions`.
   @op_goto_back 77
 
+  # A whole table in one instruction. Codegen never emits it: only a template
+  # compiled with its module does, for a table put in one of its holes.
+  @op_load_table 78
+
   # The call opcodes whose tuple is `{tag, base, name_hint}` before
   # `annotate_line/2` bakes the source line in.
   @static_arity_calls [
@@ -361,6 +365,8 @@ defmodule Lua.Compiler.Bytecode do
   defp encode(instr, _where), do: encode(instr)
 
   defp encode({:load_constant, dest, value}), do: {:ok, {@op_load_constant, dest, value}}
+
+  defp encode({:load_table, dest, spec}), do: {:ok, {@op_load_table, dest, spec}}
 
   defp encode({:load_boolean, dest, value}), do: {:ok, {@op_load_boolean, dest, value}}
 
@@ -700,6 +706,7 @@ defmodule Lua.Compiler.Bytecode do
 
   @spec op_load_constant() :: pos_integer()
   def op_load_constant, do: @op_load_constant
+  def op_load_table, do: @op_load_table
   def op_load_boolean, do: @op_load_boolean
   def op_load_nil, do: @op_load_nil
   def op_move, do: @op_move

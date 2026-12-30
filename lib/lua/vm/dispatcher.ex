@@ -156,6 +156,7 @@ defmodule Lua.VM.Dispatcher do
 
   # A `goto` to a preceding label: `@op_goto` that also ticks `:max_instructions`.
   @op_goto_back 77
+  @op_load_table 78
 
   @doc """
   Execute a compiled prototype against `args` and `state`.
@@ -1566,6 +1567,11 @@ defmodule Lua.VM.Dispatcher do
 
       {@op_new_table, dest} ->
         {tref, state} = State.alloc_table(state)
+        regs = :erlang.setelement(dest + 1, regs, tref)
+        resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
+
+      {@op_load_table, dest, spec} ->
+        {tref, state, instruction_count} = Lua.VM.Literal.load(spec, sync(state, cs, cd), instruction_count)
         regs = :erlang.setelement(dest + 1, regs, tref)
         resume(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 

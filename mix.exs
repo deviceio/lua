@@ -23,6 +23,9 @@ defmodule Lua.MixProject do
     FileError,
     Lua.Table,
     Lua.Chunk,
+    Lua.Fragment,
+    Lua.Program,
+    Lua.Fragment.Error,
     Lua.RuntimeException,
     Lua.CompilerException,
     Error,
@@ -96,9 +99,11 @@ defmodule Lua.MixProject do
             Lua.Table,
             Lua.Chunk
           ],
+          "Composing Lua": [Lua.Fragment, Lua.Program],
           Errors: [
             Lua.RuntimeException,
             Lua.CompilerException,
+            Lua.Fragment.Error,
             Error
           ],
           "Mix Tasks": [Eval]
@@ -107,11 +112,13 @@ defmodule Lua.MixProject do
           "guides/working-with-lua.livemd": [title: "Working with Lua"],
           "guides/migrating-to-1.0.md": [title: "Migrating to 1.0"],
           "guides/upgrading-to-1.2.md": [title: "Upgrading to 1.2"],
+          "guides/upgrading-to-2.0.md": [title: "Upgrading to 2.0"],
           "guides/sandboxing.md": [title: "Security & Sandboxing"],
           "guides/untrusted-scripts.md": [title: "Running Untrusted Scripts"],
           "guides/files.md": [title: "Giving Scripts Files"],
           "guides/require-and-libraries.md": [title: "require & Libraries"],
           "guides/function-docs.md": [title: "Documenting your functions"],
+          "guides/composing-lua-programs.md": [title: "Composing Lua programs"],
           "guides/mix_tasks.md": [title: "Mix Tasks & the ~LUA sigil"],
           "guides/examples/quickstart.livemd": [title: "Quickstart"],
           "guides/examples/userdata.livemd": [title: "Userdata"],
@@ -128,11 +135,13 @@ defmodule Lua.MixProject do
             "guides/working-with-lua.livemd",
             "guides/migrating-to-1.0.md",
             "guides/upgrading-to-1.2.md",
+            "guides/upgrading-to-2.0.md",
             "guides/sandboxing.md",
             "guides/untrusted-scripts.md",
             "guides/files.md",
             "guides/require-and-libraries.md",
             "guides/function-docs.md",
+            "guides/composing-lua-programs.md",
             "guides/mix_tasks.md"
           ],
           Examples: ~r{guides/examples/}

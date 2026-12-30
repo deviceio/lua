@@ -270,6 +270,14 @@ defmodule Lua.VM.Value do
 
   # Host exceptions, so `pcall` does not see them. They name the struct's module
   # and leave its fields out.
+  defp raise_no_encoder!(module) when module in [Lua.Fragment, Lua.Program] do
+    raise Lua.RuntimeException,
+          ArgumentError.exception(
+            "cannot encode #{inspect(module)} struct into a Lua value: it is a piece of program, not a value. " <>
+              "Put it in a ~LUA template's hole, or run it with Lua.eval!/2."
+          )
+  end
+
   defp raise_no_encoder!(module) do
     raise Lua.RuntimeException,
           ArgumentError.exception(

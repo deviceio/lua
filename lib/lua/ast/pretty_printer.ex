@@ -37,6 +37,15 @@ defmodule Lua.AST.PrettyPrinter do
 
   @min_integer -0x8000_0000_0000_0000
 
+  # A table or a call longer than this is written with a field or an argument to
+  # a line.
+  @width 80
+
+  # Lines are indented no further than this many levels, so that the text of a
+  # deeply nested tree grows with the tree and not with the square of it. No
+  # program a parser takes by default nests so far.
+  @max_indent 200
+
   @statements [
     Statement.Assign,
     Statement.Local,
@@ -70,7 +79,7 @@ defmodule Lua.AST.PrettyPrinter do
   @spec print(ast_node, opts) :: String.t()
   def print(node, opts \\ []) do
     indent_size = Keyword.get(opts, :indent, 2)
-    do_print(node, 0, indent_size)
+    node |> do_print(0, indent_size) |> iodata() |> IO.iodata_to_binary()
   end
 
   # Chunk
@@ -91,12 +100,12 @@ defmodule Lua.AST.PrettyPrinter do
 
   defp do_print(%Expr.Number{} = number, _level, _indent_size), do: format_number(number)
 
-  defp do_print(%Expr.String{value: s}, _level, _indent_size), do: "\"#{escape_string(s, [])}\""
+  defp do_print(%Expr.String{value: s}, _level, _indent_size), do: [?", escape_string(s, ""), ?"]
 
   defp do_print(%Expr.Vararg{}, _level, _indent_size), do: "..."
 
   defp do_print(%Expr.Paren{inner: inner}, level, indent_size) do
-    "(#{do_print(inner, level, indent_size)})"
+    [?(, do_print(inner, level, indent_size), ?)]
   end
 
   defp do_print(%Expr.Var{name: name}, _level, _indent_size), do: name
@@ -106,20 +115,22 @@ defmodule Lua.AST.PrettyPrinter do
     right_str = print_expr_with_parens(right, op, :right, level, indent_size)
     op_str = format_binop(op)
 
-    "#{left_str} #{op_str} #{right_str}"
+    [left_str, " ", op_str, " ", right_str]
   end
 
   defp do_print(%Expr.UnOp{op: op, operand: operand}, level, indent_size) do
     operand_str = do_print(operand, level, indent_size)
 
     case operand do
-      %Expr.BinOp{} -> "#{format_unop(op)}(#{operand_str})"
+      %Expr.BinOp{} -> [format_unop(op), ?(, operand_str, ?)]
       _ -> join_unop(format_unop(op), operand_str)
     end
   end
 
-  defp do_print(%Expr.Table{fields: fields}, level, indent_size) do
-    if fields == [] do
+  defp do_print(%Expr.Table{fields: fields, meta: meta}, level, indent_size) do
+    comments = meta && meta.metadata[:field_comments]
+
+    if fields == [] and is_nil(comments) do
       "{}"
     else
       field_strs =
@@ -130,49 +141,47 @@ defmodule Lua.AST.PrettyPrinter do
           {:record, key, value} ->
             key_str = format_table_key(key, level + 1, indent_size)
             value_str = do_print(value, level + 1, indent_size)
-            "#{key_str} = #{value_str}"
+            [key_str, " = ", value_str]
         end)
 
-      "{#{Enum.join(field_strs, ", ")}}"
+      if comments do
+        print_commented_fields(Enum.zip(field_strs, comments), meta.metadata.dangling_comments, level, indent_size)
+      else
+        print_fields(field_strs, level, indent_size)
+      end
     end
   end
 
   defp do_print(%Expr.Call{func: func, args: args}, level, indent_size) do
-    func_str = print_prefix(func, level, indent_size)
-    args_str = Enum.map_join(args, ", ", &do_print(&1, level, indent_size))
-
-    "#{func_str}(#{args_str})"
+    print_call(print_prefix(func, level, indent_size), args, level, indent_size)
   end
 
   defp do_print(%Expr.MethodCall{object: obj, method: method, args: args}, level, indent_size) do
-    obj_str = print_prefix(obj, level, indent_size)
-    args_str = Enum.map_join(args, ", ", &do_print(&1, level, indent_size))
-
-    "#{obj_str}:#{method}(#{args_str})"
+    print_call([print_prefix(obj, level, indent_size), ?:, method], args, level, indent_size)
   end
 
   defp do_print(%Expr.Index{table: table, key: key}, level, indent_size) do
     table_str = print_prefix(table, level, indent_size)
     key_str = do_print(key, level, indent_size)
 
-    "#{table_str}[#{key_str}]"
+    [table_str, ?[, key_str, ?]]
   end
 
   defp do_print(%Expr.Property{table: table, field: field}, level, indent_size) do
     table_str = print_prefix(table, level, indent_size)
-    "#{table_str}.#{field}"
+    [table_str, ?., field]
   end
 
   defp do_print(%Expr.Function{params: params, body: body}, level, indent_size) do
     params_str =
-      Enum.map_join(params, ", ", fn
+      Enum.map_intersperse(params, ", ", fn
         :vararg -> "..."
         name -> name
       end)
 
     body_str = print_block_body(body, level + 1, indent_size)
 
-    "function(#{params_str})#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}end"
+    ["function(", params_str, ?), nl(indent_size), body_str, indent(level, indent_size), "end"]
   end
 
   # Statements
@@ -182,33 +191,44 @@ defmodule Lua.AST.PrettyPrinter do
   end
 
   defp print_statement(%Statement.Assign{targets: targets, values: values}, level, indent_size) do
-    targets_str = Enum.map_join(targets, ", ", &do_print(&1, level, indent_size))
-    values_str = Enum.map_join(values, ", ", &do_print(&1, level, indent_size))
+    targets_str = Enum.map_intersperse(targets, ", ", &do_print(&1, level, indent_size))
+    values_str = Enum.map_intersperse(values, ", ", &do_print(&1, level, indent_size))
 
-    "#{indent(level, indent_size)}#{targets_str} = #{values_str}"
+    [indent(level, indent_size), targets_str, " = ", values_str]
   end
 
   defp print_statement(%Statement.Local{names: names, values: values}, level, indent_size) do
-    names_str = Enum.join(names, ", ")
+    names_str = Enum.intersperse(names, ", ")
 
     if values && values != [] do
-      values_str = Enum.map_join(values, ", ", &do_print(&1, level, indent_size))
-      "#{indent(level, indent_size)}local #{names_str} = #{values_str}"
+      values_str = Enum.map_intersperse(values, ", ", &do_print(&1, level, indent_size))
+      [indent(level, indent_size), "local ", names_str, " = ", values_str]
     else
-      "#{indent(level, indent_size)}local #{names_str}"
+      [indent(level, indent_size), "local ", names_str]
     end
   end
 
   defp print_statement(%Statement.LocalFunc{name: name, params: params, body: body}, level, indent_size) do
     params_str =
-      Enum.map_join(params, ", ", fn
+      Enum.map_intersperse(params, ", ", fn
         :vararg -> "..."
         name -> name
       end)
 
     body_str = print_block_body(body, level + 1, indent_size)
 
-    "#{indent(level, indent_size)}local function #{name}(#{params_str})#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}end"
+    [
+      indent(level, indent_size),
+      "local function ",
+      name,
+      ?(,
+      params_str,
+      ?),
+      nl(indent_size),
+      body_str,
+      indent(level, indent_size),
+      "end"
+    ]
   end
 
   defp print_statement(
@@ -217,18 +237,29 @@ defmodule Lua.AST.PrettyPrinter do
          indent_size
        ) do
     params_str =
-      Enum.map_join(params, ", ", fn
+      Enum.map_intersperse(params, ", ", fn
         :vararg -> "..."
         param_name -> param_name
       end)
 
     body_str = print_block_body(body, level + 1, indent_size)
 
-    "#{indent(level, indent_size)}function #{format_func_name(name, is_method)}(#{params_str})#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}end"
+    [
+      indent(level, indent_size),
+      "function ",
+      format_func_name(name, is_method),
+      ?(,
+      params_str,
+      ?),
+      nl(indent_size),
+      body_str,
+      indent(level, indent_size),
+      "end"
+    ]
   end
 
   defp print_statement(%Statement.CallStmt{call: call}, level, indent_size) do
-    "#{indent(level, indent_size)}#{do_print(call, level, indent_size)}"
+    [indent(level, indent_size), do_print(call, level, indent_size)]
   end
 
   defp print_statement(
@@ -243,39 +274,50 @@ defmodule Lua.AST.PrettyPrinter do
       Enum.map(elseifs, fn {c, b} ->
         c_str = do_print(c, level, indent_size)
         b_str = print_block_body(b, level + 1, indent_size)
-        "#{indent(level, indent_size)}elseif #{c_str} then#{nl(indent_size)}#{b_str}"
+        [indent(level, indent_size), "elseif ", c_str, " then", nl(indent_size), b_str]
       end)
 
     else_str =
       if else_block do
         b_str = print_block_body(else_block, level + 1, indent_size)
-        "#{indent(level, indent_size)}else#{nl(indent_size)}#{b_str}"
+        [indent(level, indent_size), "else", nl(indent_size), b_str]
       end
 
-    parts = ["#{indent(level, indent_size)}if #{cond_str} then#{nl(indent_size)}#{then_str}"] ++ elseif_strs
-
-    parts =
-      if else_str do
-        parts ++ [else_str]
-      else
-        parts
-      end
-
-    Enum.join(parts, "") <> "#{indent(level, indent_size)}end"
+    [
+      indent(level, indent_size),
+      "if ",
+      cond_str,
+      " then",
+      nl(indent_size),
+      then_str,
+      elseif_strs,
+      else_str || [],
+      indent(level, indent_size),
+      "end"
+    ]
   end
 
   defp print_statement(%Statement.While{condition: cond, body: body}, level, indent_size) do
     cond_str = do_print(cond, level, indent_size)
     body_str = print_block_body(body, level + 1, indent_size)
 
-    "#{indent(level, indent_size)}while #{cond_str} do#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}end"
+    [
+      indent(level, indent_size),
+      "while ",
+      cond_str,
+      " do",
+      nl(indent_size),
+      body_str,
+      indent(level, indent_size),
+      "end"
+    ]
   end
 
   defp print_statement(%Statement.Repeat{body: body, condition: cond}, level, indent_size) do
     body_str = print_block_body(body, level + 1, indent_size)
     cond_str = do_print(cond, level, indent_size)
 
-    "#{indent(level, indent_size)}repeat#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}until #{cond_str}"
+    [indent(level, indent_size), "repeat", nl(indent_size), body_str, indent(level, indent_size), "until ", cond_str]
   end
 
   defp print_statement(
@@ -289,59 +331,206 @@ defmodule Lua.AST.PrettyPrinter do
 
     step_str =
       if step do
-        ", #{do_print(step, level, indent_size)}"
+        [", ", do_print(step, level, indent_size)]
       else
-        ""
+        []
       end
 
-    "#{indent(level, indent_size)}for #{var} = #{start_str}, #{limit_str}#{step_str} do#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}end"
+    [
+      indent(level, indent_size),
+      "for ",
+      var,
+      " = ",
+      start_str,
+      ", ",
+      limit_str,
+      step_str,
+      " do",
+      nl(indent_size),
+      body_str,
+      indent(level, indent_size),
+      "end"
+    ]
   end
 
   defp print_statement(%Statement.ForIn{vars: vars, iterators: iterators, body: body}, level, indent_size) do
-    vars_str = Enum.join(vars, ", ")
-    iterators_str = Enum.map_join(iterators, ", ", &do_print(&1, level, indent_size))
+    vars_str = Enum.intersperse(vars, ", ")
+    iterators_str = Enum.map_intersperse(iterators, ", ", &do_print(&1, level, indent_size))
     body_str = print_block_body(body, level + 1, indent_size)
 
-    "#{indent(level, indent_size)}for #{vars_str} in #{iterators_str} do#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}end"
+    [
+      indent(level, indent_size),
+      "for ",
+      vars_str,
+      " in ",
+      iterators_str,
+      " do",
+      nl(indent_size),
+      body_str,
+      indent(level, indent_size),
+      "end"
+    ]
   end
 
   defp print_statement(%Statement.Do{body: body}, level, indent_size) do
     body_str = print_block_body(body, level + 1, indent_size)
 
-    "#{indent(level, indent_size)}do#{nl(indent_size)}#{body_str}#{indent(level, indent_size)}end"
+    [indent(level, indent_size), "do", nl(indent_size), body_str, indent(level, indent_size), "end"]
   end
 
   defp print_statement(%Statement.Return{values: values}, level, indent_size) do
     if values == [] do
-      "#{indent(level, indent_size)}return"
+      [indent(level, indent_size), "return"]
     else
-      values_str = Enum.map_join(values, ", ", &do_print(&1, level, indent_size))
-      "#{indent(level, indent_size)}return #{values_str}"
+      values_str = Enum.map_intersperse(values, ", ", &do_print(&1, level, indent_size))
+      [indent(level, indent_size), "return ", values_str]
     end
   end
 
   defp print_statement(%Statement.Break{}, level, indent_size) do
-    "#{indent(level, indent_size)}break"
+    [indent(level, indent_size), "break"]
   end
 
   defp print_statement(%Statement.Goto{label: label}, level, indent_size) do
-    "#{indent(level, indent_size)}goto #{label}"
+    [indent(level, indent_size), "goto ", label]
   end
 
   defp print_statement(%Statement.Label{name: name}, level, indent_size) do
-    "#{indent(level, indent_size)}::#{name}::"
+    [indent(level, indent_size), "::", name, "::"]
   end
 
   # Helpers
 
   # `indent_size` is `:inline` while a statement is printed on one line.
+  # A table that does not fit on a line, or holds a function, is written with a
+  # field to a line.
+  defp print_fields(fields, level, indent_size) do
+    one_line = [?{, Enum.intersperse(fields, ", "), ?}]
+
+    if is_integer(indent_size) and indent_size > 0 and not fits?(one_line, @width - level * indent_size) do
+      inner = indent(level + 1, indent_size)
+
+      ["{\n", Enum.map_intersperse(fields, ",\n", &[inner, &1]), ?\n, indent(level, indent_size), ?}]
+    else
+      one_line
+    end
+  end
+
+  defp print_commented_fields(fields, dangling, level, indent_size) do
+    inner = indent(level + 1, indent_size)
+    position = if indent_size == :inline, do: :inline, else: :end_of_line
+    own_lines = fn comments -> Enum.map(comments, &[inner, format_comment(&1, position)]) end
+    last = length(fields) - 1
+
+    lines =
+      fields
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {{field, %{before: before, after: trailing}}, i} ->
+        separator = if i == last, do: "", else: ","
+        own_lines.(before) ++ [[inner, field, separator, print_trailing(trailing, position)]]
+      end)
+
+    [
+      ?{,
+      nl(indent_size),
+      Enum.intersperse(lines ++ own_lines.(dangling), nl(indent_size)),
+      nl(indent_size),
+      indent(level, indent_size),
+      ?}
+    ]
+  end
+
+  # Only the last comment on a line can be one which runs to the end of it.
+  defp print_trailing([], _position), do: ""
+
+  defp print_trailing(comments, position) do
+    {before, [last]} = Enum.split(comments, -1)
+    ["  ", Enum.map(before, &[format_comment(&1, :inline), " "]), format_comment(last, position)]
+  end
+
+  # A call with several arguments which do not fit on a line has one to a line.
+  # One holding a function or a wrapped table already reads as several lines.
+  #
+  # A call is returned with the summary of its text, `{:printed, iodata, width,
+  # broken?}`, so that what holds it need not read it again: asking at every call
+  # of a chain would otherwise read the chain once for each.
+  defp print_call(prefix, args, level, indent_size) do
+    printed = Enum.map(args, &do_print(&1, level, indent_size))
+    one_line = [prefix, ?(, Enum.intersperse(printed, ", "), ?)]
+
+    if is_integer(indent_size) and indent_size > 0 do
+      {width, broken?} = summary(one_line, {0, false})
+
+      if match?([_, _ | _], printed) and not broken? and width > @width - level * indent_size do
+        inner = indent(level + 1, indent_size)
+
+        wrapped = [
+          prefix,
+          "(\n",
+          Enum.map_intersperse(args, ",\n", &[inner, do_print(&1, level + 1, indent_size)]),
+          ?\n,
+          indent(level, indent_size),
+          ?)
+        ]
+
+        {:printed, wrapped, 0, true}
+      else
+        {:printed, one_line, width, broken?}
+      end
+    else
+      one_line
+    end
+  end
+
+  # How many characters `text` has, counted no further than past the width of a
+  # line, and whether it holds a line break.
+  defp summary([head | tail], acc), do: summary(tail, summary(head, acc))
+  defp summary([], acc), do: acc
+  defp summary({:printed, _, more, inner?}, {width, broken?}), do: {wider(width, more), broken? or inner?}
+  defp summary(?\n, {width, _broken?}), do: {width, true}
+  defp summary(char, {width, broken?}) when is_integer(char), do: {wider(width, 1), broken?}
+
+  defp summary(text, {width, broken?}) do
+    # A character is at most four bytes, so a longer binary need not be counted.
+    more = if byte_size(text) > 4 * @width, do: @width + 1, else: String.length(text)
+    {wider(width, more), broken? or multiline?(text)}
+  end
+
+  defp wider(width, more), do: min(width + more, @width + 1)
+
+  # The text without the summaries.
+  defp iodata([head | tail]), do: [iodata(head) | iodata(tail)]
+  defp iodata({:printed, text, _, _}), do: iodata(text)
+  defp iodata(text), do: text
+
   defp indent(_level, :inline), do: ""
-  defp indent(level, indent_size), do: String.duplicate(" ", level * indent_size)
+  defp indent(level, indent_size), do: String.duplicate(" ", min(level, @max_indent) * indent_size)
+
+  # Whether `text` is one line of no more than `width` characters. It reads no
+  # further than it takes to tell, so asking at every level of a tree does not
+  # read the tree once for each.
+  defp fits?(text, width), do: room(text, width) >= 0
+
+  # What is left of `width` after `text`, or -1 if it does not fit.
+  defp room(_text, left) when left < 0, do: -1
+  defp room([head | tail], left), do: room(tail, room(head, left))
+  defp room([], left), do: left
+  defp room({:printed, _, width, broken?}, left), do: if(broken? or width > left, do: -1, else: left - width)
+  defp room(char, left) when is_integer(char), do: if(char == ?\n, do: -1, else: left - 1)
+
+  defp room(text, left) do
+    # A character is at most four bytes, so a longer binary need not be counted.
+    if byte_size(text) > 4 * left or multiline?(text), do: -1, else: max(left - String.length(text), -1)
+  end
+
+  defp multiline?(text), do: :binary.match(text, "\n") != :nomatch
 
   defp nl(:inline), do: " "
   defp nl(_indent_size), do: "\n"
 
-  defp print_block_body(%Block{stmts: []}, _level, indent_size), do: nl(indent_size)
+  # On one line, the space keeps the words around an empty block apart.
+  defp print_block_body(%Block{stmts: []}, _level, :inline), do: " "
+  defp print_block_body(%Block{stmts: []}, _level, _indent_size), do: ""
 
   defp print_block_body(%Block{stmts: [first | rest]}, level, indent_size) do
     {following, _last} =
@@ -349,7 +538,7 @@ defmodule Lua.AST.PrettyPrinter do
         {print_following_stmt(stmt, previous, level, indent_size), stmt}
       end)
 
-    Enum.join([do_print(first, level, indent_size) | following], nl(indent_size)) <> nl(indent_size)
+    [Enum.intersperse([do_print(first, level, indent_size) | following], nl(indent_size)), nl(indent_size)]
   end
 
   # A ";" separates two statements that would otherwise be read differently:
@@ -365,12 +554,19 @@ defmodule Lua.AST.PrettyPrinter do
   defp print_following_stmt(stmt, previous, level, indent_size) do
     printed = do_print(stmt, level, indent_size)
 
-    if needs_separator?(stmt, previous, indent_size) do
-      "#{indent(level, indent_size)};#{nl(indent_size)}#{printed}"
-    else
-      printed
-    end
+    printed =
+      if needs_separator?(stmt, previous, indent_size) do
+        [indent(level, indent_size), ?;, nl(indent_size), printed]
+      else
+        printed
+      end
+
+    # A blank line between the statements of two labelled steps.
+    if is_integer(indent_size) and step(stmt) != step(previous), do: [nl(indent_size), printed], else: printed
   end
+
+  defp step(%{meta: %{start: %{label: label}}}), do: label
+  defp step(_stmt), do: nil
 
   defp needs_separator?(_stmt, %Statement.Return{values: []}, _indent_size), do: true
 
@@ -399,7 +595,7 @@ defmodule Lua.AST.PrettyPrinter do
     if prefix_expression?(expr) do
       do_print(expr, level, indent_size)
     else
-      "(#{do_print(expr, level, indent_size)})"
+      [?(, do_print(expr, level, indent_size), ?)]
     end
   end
 
@@ -408,7 +604,7 @@ defmodule Lua.AST.PrettyPrinter do
     expr_str = do_print(expr, level, indent_size)
 
     if needs_parens?(expr, parent_op, position) do
-      "(#{expr_str})"
+      [?(, expr_str, ?)]
     else
       expr_str
     end
@@ -463,8 +659,15 @@ defmodule Lua.AST.PrettyPrinter do
   defp binop_precedence(:pow), do: 12
 
   # `- -a` needs the space: `--a` is a comment.
-  defp join_unop("-", "-" <> _ = operand), do: "- " <> operand
-  defp join_unop(op, operand), do: op <> operand
+  defp join_unop("-", operand), do: [if(first_byte(operand) == ?-, do: "- ", else: "-"), operand]
+  defp join_unop(op, operand), do: [op, operand]
+
+  defp first_byte([head | tail]), do: first_byte(head) || first_byte(tail)
+  defp first_byte([]), do: nil
+  defp first_byte({:printed, text, _, _}), do: first_byte(text)
+  defp first_byte(char) when is_integer(char), do: char
+  defp first_byte(<<byte, _::binary>>), do: byte
+  defp first_byte(""), do: nil
 
   # The parser gets a negative integer only from a hexadecimal literal that wraps
   # around, so a node it read is printed that way and keeps its shape. A node
@@ -483,19 +686,19 @@ defmodule Lua.AST.PrettyPrinter do
 
   # Control bytes and bytes that are not UTF-8 are written as three-digit
   # decimal escapes, so that a digit following one is not read as part of it.
-  defp escape_string(<<>>, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
-  defp escape_string(<<?\\, rest::binary>>, acc), do: escape_string(rest, ["\\\\" | acc])
-  defp escape_string(<<?", rest::binary>>, acc), do: escape_string(rest, ["\\\"" | acc])
-  defp escape_string(<<?\n, rest::binary>>, acc), do: escape_string(rest, ["\\n" | acc])
-  defp escape_string(<<?\r, rest::binary>>, acc), do: escape_string(rest, ["\\r" | acc])
-  defp escape_string(<<?\t, rest::binary>>, acc), do: escape_string(rest, ["\\t" | acc])
+  defp escape_string(<<>>, acc), do: acc
+  defp escape_string(<<?\\, rest::binary>>, acc), do: escape_string(rest, acc <> "\\\\")
+  defp escape_string(<<?", rest::binary>>, acc), do: escape_string(rest, acc <> "\\\"")
+  defp escape_string(<<?\n, rest::binary>>, acc), do: escape_string(rest, acc <> "\\n")
+  defp escape_string(<<?\r, rest::binary>>, acc), do: escape_string(rest, acc <> "\\r")
+  defp escape_string(<<?\t, rest::binary>>, acc), do: escape_string(rest, acc <> "\\t")
 
   defp escape_string(<<char::utf8, rest::binary>>, acc) when char >= 0x20 and char != 0x7F,
-    do: escape_string(rest, [<<char::utf8>> | acc])
+    do: escape_string(rest, <<acc::binary, char::utf8>>)
 
   defp escape_string(<<byte, rest::binary>>, acc) do
     digits = byte |> Integer.to_string() |> String.pad_leading(3, "0")
-    escape_string(rest, ["\\" <> digits | acc])
+    escape_string(rest, <<acc::binary, ?\\, digits::binary>>)
   end
 
   defp format_binop(op) do
@@ -543,11 +746,11 @@ defmodule Lua.AST.PrettyPrinter do
         if Lexer.name?(s) do
           s
         else
-          "[#{do_print(key, level, indent_size)}]"
+          [?[, do_print(key, level, indent_size), ?]]
         end
 
       _ ->
-        "[#{do_print(key, level, indent_size)}]"
+        [?[, do_print(key, level, indent_size), ?]]
     end
   end
 
@@ -568,23 +771,17 @@ defmodule Lua.AST.PrettyPrinter do
     leading =
       stmt.meta
       |> leading_comments()
-      |> Enum.map(&(indent(level, indent_size) <> format_comment(&1, indent_size) <> nl(indent_size)))
+      |> Enum.map(&[indent(level, indent_size), format_comment(&1, indent_size), nl(indent_size)])
 
     case trailing_comment(stmt.meta) do
       nil ->
-        IO.iodata_to_binary([leading, stmt_printer.(indent_size)])
+        [leading, stmt_printer.(indent_size)]
 
       comment ->
         # Inside another one-line statement, code still follows this comment.
         position = if indent_size == :inline, do: :inline, else: :end_of_line
 
-        IO.iodata_to_binary([
-          leading,
-          indent(level, indent_size),
-          stmt_printer.(:inline),
-          "  ",
-          format_comment(comment, position)
-        ])
+        [leading, indent(level, indent_size), stmt_printer.(:inline), "  ", format_comment(comment, position)]
     end
   end
 
@@ -608,14 +805,19 @@ defmodule Lua.AST.PrettyPrinter do
   defp format_comment(%{type: :multi, text: text}, _position), do: long_comment(text, 0)
 
   # Uses the lowest level whose closing bracket first occurs where the comment
-  # is meant to end.
+  # is meant to end. A level is taken if the text holds "]", that many "=" and
+  # then "]" or its own end. The text is read once, whatever it holds.
   defp long_comment(text, level) do
-    equals = String.duplicate("=", level)
-    close = "]" <> equals <> "]"
+    taken =
+      text
+      |> :binary.split("]", [:global])
+      |> tl()
+      |> Enum.filter(&(&1 == String.duplicate("=", byte_size(&1))))
+      |> MapSet.new(&byte_size/1)
 
-    case :binary.split(text <> close, close) do
-      [^text, ""] -> "--[" <> equals <> "[" <> text <> close
-      _ -> long_comment(text, level + 1)
-    end
+    free = level |> Stream.iterate(&(&1 + 1)) |> Enum.find(&(not MapSet.member?(taken, &1)))
+    equals = String.duplicate("=", free)
+
+    "--[" <> equals <> "[" <> text <> "]" <> equals <> "]"
   end
 end

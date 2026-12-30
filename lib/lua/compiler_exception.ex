@@ -8,6 +8,9 @@ defmodule Lua.CompilerException do
   ANSI color on a TTY) use `Lua.format_exception/1`, which is what
   `mix lua.eval` prints. For structured data use `to_map/1`.
 
+  For a `~LUA` sigil, `:file`, `:line` and `:column` say where in the Elixir
+  file the mistake is, and the message shows the line.
+
   The `:errors` field carries the bare, ANSI-free error messages (no location
   header or source context) for programmatic inspection and clean logging.
   """
@@ -20,7 +23,7 @@ defmodule Lua.CompilerException do
   # original code, so `message/1` can render the rich report lazily. They stay
   # `nil` for non-parser inputs (compiler/lexer errors), which fall back to
   # joining the `:errors` strings.
-  defexception errors: [], diagnostics: nil, source: nil
+  defexception errors: [], diagnostics: nil, source: nil, file: nil, line: nil, column: nil
 
   # Structured parse errors — defer formatting to `message/1` so the ANSI gate
   # is evaluated when the message is written, not frozen at construction.
@@ -30,6 +33,10 @@ defmodule Lua.CompilerException do
       source: source,
       errors: Enum.map(diagnostics, &clean_message/1)
     }
+  end
+
+  def exception(template: message, file: file, line: line, column: column) do
+    %__MODULE__{errors: [message], file: file, line: line, column: column}
   end
 
   def exception(formatted: errors) when is_list(errors) do
@@ -74,12 +81,12 @@ defmodule Lua.CompilerException do
   structured diagnostics are present (lexer/compiler errors).
   """
   @spec format(t()) :: String.t()
-  def format(%__MODULE__{diagnostics: [_ | _] = diagnostics, source: source}) do
+  def format(%__MODULE__{diagnostics: [_ | _] = diagnostics, source: source} = exception) do
     rendered = Enum.map_join(diagnostics, "\n", &Error.format(&1, source))
 
     """
     Failed to compile Lua!
-
+    #{location(exception)}
     #{rendered}
     """
   end
@@ -99,6 +106,12 @@ defmodule Lua.CompilerException do
   end
 
   def to_map(%__MODULE__{}), do: []
+
+  # The diagnostics count lines in the text alone, so the file is said first.
+  defp location(%__MODULE__{file: nil}), do: ""
+
+  defp location(%__MODULE__{file: file, line: line, column: column}),
+    do: "\n" <> Enum.map_join(Enum.reject([file, line, column], &is_nil/1), ":", &to_string/1)
 
   defp clean_message(%Error{message: message}) when is_binary(message), do: String.trim(message)
   defp clean_message(%Error{}), do: ""

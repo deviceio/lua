@@ -366,8 +366,10 @@ Open any of them in Livebook, or read them rendered under **Examples** on
 - Full API reference on [HexDocs](https://hexdocs.pm/lua).
 - The [Working with Lua](guides/working-with-lua.livemd) guide is a Livebook
   walkthrough of the embedding patterns.
-- The [`~LUA` sigil and Mix tasks](https://github.com/deviceio/lua/blob/main/guides/mix_tasks.md)
-  guide covers compile-time validation and tooling.
+- [Composing Lua programs](guides/composing-lua-programs.md) covers `#{}` holes in
+  `~LUA` templates, which put Elixir values into Lua as data, never as code.
+- The [Mix tasks](https://github.com/deviceio/lua/blob/main/guides/mix_tasks.md)
+  guide covers running Lua files from the command line.
 - The [Security and sandboxing](guides/sandboxing.md) guide covers the sandbox,
   allocation guards, recursion limits, and bounding CPU and memory.
 - The [`require` and third-party libraries](guides/require-and-libraries.md)

@@ -31,6 +31,8 @@ defmodule Lua.Lexer do
           | {:operator, atom(), position()}
           | {:delimiter, atom(), position()}
           | {:comment, :single | :multi, String.t(), position()}
+          # A template's hole. `Lua.Fragment.Template` puts these in; no text lexes to one.
+          | {:hole, non_neg_integer(), position()}
           | {:eof, position()}
 
   @compile {:inline, position: 3, utf8_width: 1, chunked_text: 4}
@@ -53,6 +55,21 @@ defmodule Lua.Lexer do
   def tokenize(code) when is_binary(code) do
     # Handle shebang on first line (Unix convention: #! means interpreter directive)
     src = strip_shebang(code)
+    do_tokenize(src, [], src, 1, 0, 0)
+  end
+
+  # As `tokenize/1`, for the text of a template or of `Lua.Fragment.parse/2`:
+  # there a first line such as `# items` is the length operator, and only `#!` is
+  # left out.
+  @doc false
+  @spec tokenize_snippet(String.t()) :: {:ok, [token()]} | {:error, term()}
+  def tokenize_snippet(code) when is_binary(code) do
+    src =
+      case code do
+        <<"#!", rest::binary>> -> strip_first_line(rest)
+        _ -> code
+      end
+
     do_tokenize(src, [], src, 1, 0, 0)
   end
 
