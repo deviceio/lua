@@ -194,7 +194,7 @@ defmodule Lua.Compiler.Bytecode do
   Bring the bytecode of a prototype from an earlier release up to date.
 
   Up to 1.1.0 a call opcode carried the name hint of the callee. It now carries
-  the whole call stack entry, `{source, 0, name_hint}`. A chunk that was
+  the whole call stack entry, `{source, line, name_hint}`. A chunk that was
   compiled by an earlier release and kept, for example with
   `:erlang.term_to_binary/1`, has the old form and needs this before it runs.
 
@@ -212,7 +212,7 @@ defmodule Lua.Compiler.Bytecode do
 
   defp upgrade_entry(entry, source) when elem(entry, 0) in @call_opcodes do
     hint_at = tuple_size(entry) - 2
-    put_elem(entry, hint_at, {source, 0, elem(entry, hint_at)})
+    put_elem(entry, hint_at, {source, elem(entry, hint_at + 1), elem(entry, hint_at)})
   end
 
   defp upgrade_entry({@op_test, reg, then_code, else_code}, source),
@@ -278,7 +278,7 @@ defmodule Lua.Compiler.Bytecode do
 
   # Bakes the current source line into the call opcodes and `:generic_for`,
   # and into the call opcodes the frame that the call pushes on the call stack:
-  # `{source, 0, name_hint}` is the same each time the call runs. With the line
+  # `{source, line, name_hint}` is the same each time the call runs. With the line
   # there, the dispatcher can attribute native-call errors without a parallel
   # lookup table. `:generic_for` carries its own line because the iterator
   # is invoked at the `for` statement before the body's `:source_line`
@@ -287,19 +287,19 @@ defmodule Lua.Compiler.Bytecode do
   # line attribution for non-call raise sites (binops, indexing, concat)
   # is deferred.
   defp annotate_line({tag, base, hint}, {line, source}) when tag in @static_arity_calls,
-    do: {tag, base, {source, 0, hint}, line}
+    do: {tag, base, {source, line, hint}, line}
 
   defp annotate_line({@op_call_one, base, args, hint}, {line, source}),
-    do: {@op_call_one, base, args, {source, 0, hint}, line}
+    do: {@op_call_one, base, args, {source, line, hint}, line}
 
   defp annotate_line({@op_call_zero, base, args, hint}, {line, source}),
-    do: {@op_call_zero, base, args, {source, 0, hint}, line}
+    do: {@op_call_zero, base, args, {source, line, hint}, line}
 
   defp annotate_line({@op_call_multi, base, args, results, hint}, {line, source}),
-    do: {@op_call_multi, base, args, results, {source, 0, hint}, line}
+    do: {@op_call_multi, base, args, results, {source, line, hint}, line}
 
   defp annotate_line({@op_call_self, base, args, results, hint}, {line, source}),
-    do: {@op_call_self, base, args, results, {source, 0, hint}, line}
+    do: {@op_call_self, base, args, results, {source, line, hint}, line}
 
   defp annotate_line({@op_generic_for, base, var_regs, body}, {line, _source}),
     do: {@op_generic_for, base, var_regs, body, line}

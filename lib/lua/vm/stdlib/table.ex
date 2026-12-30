@@ -319,11 +319,15 @@ defmodule Lua.VM.Stdlib.Table do
     state = Limits.charge!(state, sort_comparisons(len))
     table = State.fetch_table!(state, id)
 
-    if table.metatable == nil do
-      sort_plain(id, table, len, comp, state)
-    else
-      sort_via_metamethods(tref, len, comp, state)
-    end
+    # The comparator is called by sort, not by a line of the script, so `error`
+    # with a level finds no position past it.
+    State.above_floor(state, fn state ->
+      if table.metatable == nil do
+        sort_plain(id, table, len, comp, state)
+      else
+        sort_via_metamethods(tref, len, comp, state)
+      end
+    end)
   end
 
   defp table_sort([tref | _], _state) do
