@@ -733,6 +733,10 @@ defmodule Lua.Parser do
   # of the `(`, `.`, `[` or `{` which makes it, for the line of a runtime error.
   defp at(%{line: line}), do: Meta.new(nil, nil, %{at: line})
 
+  # A method call can raise twice: at its name, where the method is looked up,
+  # and at the `(`, string or `{` which calls it.
+  defp at(%{line: line}, %{line: name_line}), do: Meta.new(nil, nil, %{at: line, name_at: name_line})
+
   # Helper: parse list of names (for local declarations, for loops)
   defp parse_name_list(tokens) do
     case expect(tokens, :identifier) do
@@ -1025,14 +1029,14 @@ defmodule Lua.Parser do
         {_, rest} = consume(tokens)
 
         case expect(rest, :identifier) do
-          {:ok, {_, method, _}, rest2} ->
+          {:ok, {_, method, name_pos}, rest2} ->
             # Method calls support syntactic sugar: obj:method"str" or obj:method{...}
             case rest2 do
               # Regular method call with parentheses
               [{:delimiter, :lparen, pos} | _] ->
                 case parse_call_args(rest2, levels) do
                   {:ok, args, rest3} ->
-                    new_left = %Expr.MethodCall{object: left, method: method, args: args, meta: at(pos)}
+                    new_left = %Expr.MethodCall{object: left, method: method, args: args, meta: at(pos, name_pos)}
                     parse_infix(new_left, rest3, min_prec, true, levels)
 
                   {:error, reason} ->
@@ -1042,14 +1046,14 @@ defmodule Lua.Parser do
               # Method call with string literal (syntactic sugar)
               [{:string, value, pos} | rest3] ->
                 string_arg = %Expr.String{value: value, meta: Meta.new(pos)}
-                new_left = %Expr.MethodCall{object: left, method: method, args: [string_arg], meta: at(pos)}
+                new_left = %Expr.MethodCall{object: left, method: method, args: [string_arg], meta: at(pos, name_pos)}
                 parse_infix(new_left, rest3, min_prec, true, levels)
 
               # Method call with table constructor (syntactic sugar)
               [{:delimiter, :lbrace, pos} | _] ->
                 case parse_table(rest2, levels) do
                   {:ok, table, rest3} ->
-                    new_left = %Expr.MethodCall{object: left, method: method, args: [table], meta: at(pos)}
+                    new_left = %Expr.MethodCall{object: left, method: method, args: [table], meta: at(pos, name_pos)}
                     parse_infix(new_left, rest3, min_prec, true, levels)
 
                   {:error, reason} ->

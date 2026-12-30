@@ -215,6 +215,13 @@ defmodule Lua.Compiler.Codegen do
   defp line_of(%{meta: %{start: %{line: line}}}), do: line
   defp line_of(_node), do: nil
 
+  # The part of a method call which looks the method up.
+  defp method_name(%{meta: %{metadata: %{name_at: line} = metadata} = meta} = call) do
+    %{call | meta: %{meta | metadata: %{metadata | at: line}}}
+  end
+
+  defp method_name(call), do: call
+
   # A runtime error names the line of the last `:source_line` before it. A
   # statement emits one, so only an instruction on some other line needs its
   # own: a statement which spans lines, or a condition. `ctx.line` is the line
@@ -1515,7 +1522,7 @@ defmodule Lua.Compiler.Codegen do
     # Compile the object expression
     {object_instructions, obj_reg, ctx} = gen_expr(obj_expr, ctx)
 
-    {self_line, ctx} = at_line(method_call, ctx)
+    {self_line, ctx} = at_line(method_name(method_call), ctx)
 
     # self instruction: R[base+1] = obj, R[base] = obj["method"]
     self_instruction = Instruction.self_instr(base_reg, obj_reg, method, obj_hint)

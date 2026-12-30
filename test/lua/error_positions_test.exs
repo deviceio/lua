@@ -340,6 +340,10 @@ defmodule Lua.ErrorPositionsTest do
     while_condition_again: {"local n = 1\nwhile n < 2 do\n  local q = 1\n  n = {}\nend", 2},
     while_index_again: {"local t = {x = 1}\nwhile t.x do\n  local q = 1\n  t = nil\nend", 2},
     repeat_condition: {"repeat\n  local x = 1\nuntil nothing.x", 3},
+    method_lookup_above_its_arguments: {"local t\nt:foo\n()", 2},
+    method_lookup_above_its_string: {"local t\nt:foo\n'x'", 2},
+    method_lookup_above_its_table: {"local t\nt:foo\n{}", 2},
+    method_call_below_its_name: {"local t = {}\nt:foo\n()", 3},
     iterator_again:
       {"local n = 0\nlocal function it()\n  n = n + 1\n  if n == 2 then error('again', 2) end\n  return n\nend\nfor _ in it do\n  local z = 1\nend",
        7},
