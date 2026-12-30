@@ -501,12 +501,15 @@ defmodule Lua.StdlibDocsTest do
   end
 
   # The default state where it can call the name, and one that allows it otherwise.
-  defp state_for(%{status: :available}), do: Lua.new()
+  defp state_for(%{status: :available}), do: Lua.new(stderr: &ignore/1)
 
   defp state_for(%{compatibility: %{filesystem: true}}),
-    do: Lua.new(sandbox: Lua.Sandbox.files(Lua.Sandbox.trusted(), %{}))
+    do: Lua.new(sandbox: Lua.Sandbox.files(Lua.Sandbox.trusted(), %{}), stderr: &ignore/1)
 
-  defp state_for(_doc), do: Lua.new(sandboxed: [])
+  defp state_for(_doc), do: Lua.new(sandboxed: [], stderr: &ignore/1)
+
+  # What an example writes to standard error stays out of the test output.
+  defp ignore(_data), do: :ok
 
   defp words(line), do: line |> String.split() |> Enum.join(" ")
 

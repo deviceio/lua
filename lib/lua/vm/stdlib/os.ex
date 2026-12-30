@@ -164,23 +164,42 @@ defmodule Lua.VM.Stdlib.Os do
   defp os_date(args, state) do
     format = Args.opt_string(args, 1, "os.date", "%c")
     state = Limits.charge!(state, byte_size(format))
-    {format, utc?} = strip_utc_flag(format)
-    time = Args.opt_integer(args, 2, "os.date", nil) || System.os_time(:second)
 
-    dt = to_datetime(time, utc?)
+    # The format is paid for whether or not what follows raises.
+    Util.keep_charge(state, fn state ->
+      # Every time is UTC, so a leading "!" changes nothing.
+      format = strip_utc_flag(format)
+      time = Args.opt_integer(args, 2, "os.date", nil) || System.os_time(:second)
+      date = to_date(time)
 
-    case format do
-      "*t" -> date_table(dt, state)
-      _ -> formatted_date(format, dt, state)
-    end
+      case format do
+        "*t" -> date_table(time, state)
+        _ -> formatted_date(format, date, state)
+      end
+    end)
   end
 
   # A directive can expand to many bytes, so the growth over the format, which
-  # is already charged, is charged too.
-  defp formatted_date(format, dt, state) do
-    result = strftime(format, dt, state.max_string_bytes)
-    {[result], Limits.charge!(state, byte_size(result) - byte_size(format))}
+  # is already charged, is charged too, also when the format is refused partway.
+  defp formatted_date(format, date, state) do
+    case expand_directives(format, date, state.max_string_bytes, 0, []) do
+      {:ok, result} ->
+        {[result], charge_expansion!(state, byte_size(result), format)}
+
+      {:too_large, size} ->
+        state = charge_expansion!(state, size, format)
+        Limits.check_string_size!(size, state.max_string_bytes, state)
+
+      {:invalid, conversion, size} ->
+        raise ArgumentError,
+          function_name: "os.date",
+          arg_num: 1,
+          details: "invalid conversion specifier '%#{conversion}'",
+          state: charge_expansion!(state, size, format)
+    end
   end
+
+  defp charge_expansion!(state, built, format), do: Limits.charge!(state, max(built - byte_size(format), 0))
 
   # os.getenv(name) — value of an environment variable, or nil.
   defp os_getenv(args, state) do
@@ -198,7 +217,12 @@ defmodule Lua.VM.Stdlib.Os do
     category = Args.opt_string(args, 2, "os.setlocale", "all")
 
     if category not in @locale_categories do
-      raise ArgumentError, function_name: "os.setlocale", arg_num: 2, details: "invalid option '#{category}'"
+      # The message holds a copy of the category.
+      state = Limits.charge!(state, byte_size(category))
+
+      Util.keep_charge(state, fn _state ->
+        raise ArgumentError, function_name: "os.setlocale", arg_num: 2, details: "invalid option '#{category}'"
+      end)
     end
 
     {[if(locale in [nil, "C", ""], do: "C")], state}
@@ -236,11 +260,10 @@ defmodule Lua.VM.Stdlib.Os do
     # takes the state after it to whatever traps the error.
     {value, state} = Executor.table_index(tref, key, state)
 
-    try do
-      {date_value(value, key, delta, default), state}
-    rescue
-      e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
-    end
+    # A numeric string is read from end to end.
+    state = if is_binary(value), do: Limits.charge!(state, byte_size(value)), else: state
+
+    Util.keep_charge(state, &{date_value(value, key, delta, default), &1})
   end
 
   defp date_value(nil, key, _delta, :required),
@@ -312,22 +335,26 @@ defmodule Lua.VM.Stdlib.Os do
     era * 146_097 + day_of_era - 719_468
   end
 
-  defp strip_utc_flag("!" <> rest), do: {rest, true}
-  defp strip_utc_flag(format), do: {format, false}
+  defp strip_utc_flag("!" <> rest), do: rest
+  defp strip_utc_flag(format), do: format
 
-  # The sandbox has no timezone database, so local time and UTC are
-  # treated as identical. The utc? flag is parsed for compatibility with
-  # the leading '!' but does not change the result.
-  defp to_datetime(time, _utc?) do
-    case DateTime.from_unix(time, :second) do
-      {:ok, datetime} -> datetime
-      {:error, _reason} -> raise RuntimeError, value: "time result cannot be represented in this installation"
+  # The date of a time, with the year held, as `os.time` holds it, to what a C
+  # `struct tm` can: the year less 1900 is an `int`.
+  defp to_date(time) do
+    fields = Map.new(date_fields(time))
+
+    %{"year" => year, "month" => month, "day" => day, "yday" => yday, "wday" => wday} = fields
+    %{"hour" => hour, "min" => min, "sec" => sec} = fields
+
+    if year - 1900 < @c_int_min or year - 1900 > @c_int_max do
+      raise RuntimeError, value: "time result cannot be represented in this installation"
     end
+
+    %{year: year, month: month, day: day, yday: yday, wday: wday, hour: hour, min: min, sec: sec}
   end
 
-  defp date_table(%DateTime{} = dt, state) do
-    fields = dt |> DateTime.to_unix() |> date_fields() |> Map.new()
-    {tref, state} = State.alloc_table(state, fields)
+  defp date_table(time, state) do
+    {tref, state} = State.alloc_table(state, Map.new(date_fields(time)))
     {[tref], state}
   end
 
@@ -375,19 +402,25 @@ defmodule Lua.VM.Stdlib.Os do
   # so a long format multiplies. The format is walked one directive at a
   # time and the running size checked as each expands, so an oversized
   # result is refused partway rather than built.
-  defp strftime(format, %DateTime{} = dt, max_bytes), do: expand_directives(format, dt, max_bytes, 0, [])
-
-  defp expand_directives(format, dt, max_bytes, size, acc) do
+  defp expand_directives(format, date, max_bytes, size, acc) do
     case :binary.split(format, "%") do
       [literal, rest] ->
-        {value, rest} = convert_directive(rest, dt)
-        size = size + byte_size(literal) + byte_size(value)
-        Limits.check_string_size!(size, max_bytes)
-        expand_directives(rest, dt, max_bytes, size, [acc, literal, value])
+        case convert_directive(rest, date) do
+          {value, rest} ->
+            case size + byte_size(literal) + byte_size(value) do
+              size when size > max_bytes -> {:too_large, size}
+              size -> expand_directives(rest, date, max_bytes, size, [acc, literal, value])
+            end
+
+          :invalid ->
+            {:invalid, refused_conversion(rest), size + byte_size(literal)}
+        end
 
       [literal] ->
-        Limits.check_string_size!(size + byte_size(literal), max_bytes)
-        IO.iodata_to_binary([acc, literal])
+        case size + byte_size(literal) do
+          size when size > max_bytes -> {:too_large, size}
+          _size -> {:ok, IO.iodata_to_binary([acc, literal])}
+        end
     end
   end
 
@@ -399,12 +432,7 @@ defmodule Lua.VM.Stdlib.Os do
   defp convert_directive(<<?O, c, rest::binary>>, dt) when c in ~c"deHImMSuUVwWy", do: {directive_value(c, dt), rest}
   defp convert_directive(<<c, rest::binary>>, dt) when c in @conversions, do: {directive_value(c, dt), rest}
 
-  defp convert_directive(rest, _dt) do
-    raise ArgumentError,
-      function_name: "os.date",
-      arg_num: 1,
-      details: "invalid conversion specifier '%#{refused_conversion(rest)}'"
-  end
+  defp convert_directive(_rest, _dt), do: :invalid
 
   defp refused_conversion(<<modifier, c::utf8, _::binary>>) when modifier in ~c"EO", do: <<modifier, c::utf8>>
   defp refused_conversion(<<c::utf8, _::binary>>), do: <<c::utf8>>
@@ -419,19 +447,19 @@ defmodule Lua.VM.Stdlib.Os do
   defp directive_value(?e, dt), do: space_pad2(dt.day)
   defp directive_value(?H, dt), do: pad2(dt.hour)
   defp directive_value(?I, dt), do: pad2(Integer.mod(dt.hour - 1, 12) + 1)
-  defp directive_value(?M, dt), do: pad2(dt.minute)
-  defp directive_value(?S, dt), do: pad2(dt.second)
+  defp directive_value(?M, dt), do: pad2(dt.min)
+  defp directive_value(?S, dt), do: pad2(dt.sec)
   defp directive_value(?p, dt), do: if(dt.hour < 12, do: "AM", else: "PM")
   defp directive_value(?A, dt), do: weekday_name(dt)
   defp directive_value(?a, dt), do: binary_part(weekday_name(dt), 0, 3)
   defp directive_value(?B, dt), do: month_name(dt)
   defp directive_value(c, dt) when c in ~c"bh", do: binary_part(month_name(dt), 0, 3)
-  defp directive_value(?j, dt), do: pad3(day_of_year(dt))
-  defp directive_value(?u, dt), do: Integer.to_string(Date.day_of_week(dt))
-  defp directive_value(?w, dt), do: Integer.to_string(rem(Date.day_of_week(dt), 7))
+  defp directive_value(?j, dt), do: pad3(dt.yday)
+  defp directive_value(?u, dt), do: Integer.to_string(weekday(dt))
+  defp directive_value(?w, dt), do: Integer.to_string(dt.wday - 1)
   # Weeks of the year counted from the first Sunday, or the first Monday.
-  defp directive_value(?U, dt), do: pad2(div(day_of_year(dt) + 6 - rem(Date.day_of_week(dt), 7), 7))
-  defp directive_value(?W, dt), do: pad2(div(day_of_year(dt) + 7 - Date.day_of_week(dt), 7))
+  defp directive_value(?U, dt), do: pad2(div(dt.yday + 6 - (dt.wday - 1), 7))
+  defp directive_value(?W, dt), do: pad2(div(dt.yday + 7 - weekday(dt), 7))
   # The ISO 8601 week and the year that week belongs to.
   defp directive_value(?V, dt), do: dt |> iso_week() |> elem(1) |> pad2()
   defp directive_value(?G, dt), do: dt |> iso_week() |> elem(0) |> Integer.to_string()
@@ -453,13 +481,14 @@ defmodule Lua.VM.Stdlib.Os do
   defp directive_value(?t, _dt), do: "\t"
   defp directive_value(?%, _dt), do: "%"
 
-  defp minute_second(dt), do: pad2(dt.minute) <> ":" <> pad2(dt.second)
+  defp minute_second(dt), do: pad2(dt.min) <> ":" <> pad2(dt.sec)
 
-  defp day_of_year(dt), do: dt |> DateTime.to_date() |> Date.day_of_year()
+  # 1 is Monday, 7 is Sunday.
+  defp weekday(dt), do: Integer.mod(dt.wday - 2, 7) + 1
 
   # A week runs Monday to Sunday and belongs to the year its Thursday is in.
   defp iso_week(dt) do
-    thursday = day_of_year(dt) + 4 - Date.day_of_week(dt)
+    thursday = dt.yday + 4 - weekday(dt)
 
     cond do
       thursday < 1 -> {dt.year - 1, div(thursday + days_in_year(dt.year - 1) - 1, 7) + 1}
@@ -474,11 +503,8 @@ defmodule Lua.VM.Stdlib.Os do
   @months {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
            "December"}
 
-  defp weekday_name(%DateTime{} = dt) do
-    elem(@weekdays, Date.day_of_week(DateTime.to_date(dt)) - 1)
-  end
-
-  defp month_name(%DateTime{} = dt), do: elem(@months, dt.month - 1)
+  defp weekday_name(dt), do: elem(@weekdays, weekday(dt) - 1)
+  defp month_name(dt), do: elem(@months, dt.month - 1)
 
   defp pad2(n), do: n |> Integer.to_string() |> String.pad_leading(2, "0")
   defp space_pad2(n), do: n |> Integer.to_string() |> String.pad_leading(2, " ")

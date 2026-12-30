@@ -73,7 +73,8 @@ defmodule Lua.VM.Stdlib.Debug do
       {"debug.traceback", "[message [, level]]", "Returns a string with a traceback of the call stack.",
        differs:
          "The lines name no function: one run by pcall or as a callback keeps no name. There is no \"[C]\"" <>
-           " line for a library function.", limits: "max_string_bytes"},
+           " line for a library function. The message handler of xpcall runs after the failing calls have" <>
+           " returned, so a traceback taken in it does not show them.", limits: "max_string_bytes"},
       {"debug.upvalueid", "f, n", "Returns an identifier for an upvalue of a function.",
        partial: "It returns nil for every upvalue: there is no light userdata here to identify one with."},
       {"debug.debug", "", "Starts an interactive prompt.", missing: true},
@@ -141,6 +142,8 @@ defmodule Lua.VM.Stdlib.Debug do
   # Levels 1 and 2 exist on any stack. Above that, walk only as far as the
   # level asks: measuring the whole stack costs its depth on every call.
   defp debug_getinfo([level | rest], state) when is_integer(level) and level > 2 do
+    state = charge_walk!(state, level - 2)
+
     case Enum.drop(state.call_stack, level - 3) do
       [] -> {[nil], state}
       _frames -> frame_info([level | rest], state)
@@ -255,6 +258,9 @@ defmodule Lua.VM.Stdlib.Debug do
     }
   end
 
+  # Reaching a frame walks those above it, so they are charged.
+  defp charge_walk!(state, frames), do: Limits.charge!(state, min(max(frames, 0), state.call_depth))
+
   # A source as PUC-Lua's `short_src` writes it: without the `=` or `@` which
   # says what kind of name it is, and quoted when it is the chunk's own text.
   defp short_source(<<kind, name::binary>>) when kind in [?=, ?@], do: name
@@ -311,21 +317,24 @@ defmodule Lua.VM.Stdlib.Debug do
         header
       end
 
-    # A deep stack makes a long traceback, so the size is tracked per frame
-    # and the walk refuses as soon as it passes the ceiling.
-    Limits.check_string_size!(byte_size(prefix), state.max_string_bytes, state)
+    # The frames skipped are paid for before the walk.
+    state = charge_walk!(state, level - 2)
 
+    # A deep stack makes a long traceback, so the size is tracked per frame
+    # and the walk stops as soon as it passes the ceiling. What was built is
+    # paid for before it is refused.
     {lines, size} =
       level
       |> traceback_positions(state)
-      |> Enum.reduce({[prefix], byte_size(prefix)}, fn {line, source}, {acc, size} ->
+      |> Enum.reduce_while({[prefix], byte_size(prefix)}, fn {line, source}, {acc, size} ->
         entry = "\n\t#{source || "?"}:#{line || 0}: in ?"
         size = size + byte_size(entry)
-        Limits.check_string_size!(size, state.max_string_bytes, state)
-        {[entry | acc], size}
+        step = if size > state.max_string_bytes, do: :halt, else: :cont
+        {step, {[entry | acc], size}}
       end)
 
     state = Limits.charge!(state, size)
+    Limits.check_string_size!(size, state.max_string_bytes, state)
     {[lines |> Enum.reverse() |> IO.iodata_to_binary()], state}
   end
 
@@ -333,11 +342,14 @@ defmodule Lua.VM.Stdlib.Debug do
   # those above it are the calls which led there. The entries name no function,
   # because one run by `pcall` or as a callback has no frame to carry its name.
   defp traceback_positions(level, state) do
-    callers = Stream.map(state.call_stack, &{Executor.frame_line(&1), Executor.frame_source(&1)})
+    position = &{Executor.frame_line(&1), Executor.frame_source(&1)}
 
     case level do
-      level when level > 1 -> Stream.drop(callers, level - 2)
-      _ -> Stream.concat(List.wrap(stack_position_for_level(1, state)), callers)
+      level when level > 1 ->
+        state.call_stack |> Enum.drop(level - 2) |> Stream.map(position)
+
+      _ ->
+        Stream.concat(List.wrap(stack_position_for_level(1, state)), Stream.map(state.call_stack, position))
     end
   end
 

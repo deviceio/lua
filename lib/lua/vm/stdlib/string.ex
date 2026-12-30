@@ -136,7 +136,7 @@ defmodule Lua.VM.Stdlib.String do
            bytes ->
              case Limits.charge!(state, bytes) do
                ^state -> function.(args, state)
-               charged -> keep_charge(charged, &function.(args, &1))
+               charged -> Util.keep_charge(charged, &function.(args, &1))
              end
          end
      end}
@@ -150,13 +150,6 @@ defmodule Lua.VM.Stdlib.String do
 
   defp numeral_bytes([_ | rest], 0, count) when count > 0, do: numeral_bytes(rest, 0, count - 1)
   defp numeral_bytes(_args, _skip, _count), do: 0
-
-  # An error raised after a charge must take the charge to whatever traps it.
-  defp keep_charge(state, fun) do
-    fun.(state)
-  rescue
-    e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
-  end
 
   # string.lower(s) - converts string to lowercase
   defp string_lower([str | _], state) when is_binary(str) do
@@ -339,7 +332,7 @@ defmodule Lua.VM.Stdlib.String do
   # string.format(formatstring, ...) - formats strings with C-style format specifiers
   defp string_format([fmt | args], state) when is_binary(fmt) do
     scanned = format_bytes(state, fmt, args)
-    keep_charge(Limits.charge!(state, scanned), &render_charged_format(&1, fmt, args, scanned))
+    Util.keep_charge(Limits.charge!(state, scanned), &render_charged_format(&1, fmt, args, scanned))
   end
 
   defp string_format(args, state) do
@@ -365,7 +358,11 @@ defmodule Lua.VM.Stdlib.String do
   defp finish_format({:tostring, arg, segments, args, acc, argn, size}, state, scanned) do
     {string, state} = format_string_of(arg, state)
 
-    keep_charge(state, fn state ->
+    # The string a metamethod gave is read and copied like any argument.
+    state = Limits.charge!(state, byte_size(string))
+    scanned = scanned + byte_size(string)
+
+    Util.keep_charge(state, fn state ->
       rendered = render_format(segments, [string | args], acc, argn, size, state.max_string_bytes)
       finish_format(rendered, state, scanned)
     end)
@@ -613,8 +610,8 @@ defmodule Lua.VM.Stdlib.String do
   # corrupt that literal, so %q never threads through the width/sign machinery
   # (PUC-Lua likewise refuses to apply modifiers to %q). Every other conversion
   # takes the padding pipeline below.
-  defp apply_format_spec({_flags, _width, _precision, ?q}, arg, argn) do
-    format_quoted(arg, argn)
+  defp apply_format_spec({_flags, _width, _precision, ?q}, _arg, _argn) do
+    raise ArgumentError, function_name: "string.format", details: "specifier '%q' cannot have modifiers"
   end
 
   defp apply_format_spec({flags, width, precision, specifier}, arg, argn) do
@@ -674,7 +671,7 @@ defmodule Lua.VM.Stdlib.String do
       ?A -> format_spec_hexfloat(arg, precision, flags, :upper)
       ?c -> format_char(arg)
       ?s -> format_spec_string(arg, precision, flags, width)
-      # Reached by a bare %q; one with modifiers is answered before this.
+      # Reached by a bare %q; one with modifiers is refused before this.
       ?q -> format_quoted(arg, argn)
       _ -> raise ArgumentError, function_name: "string.format", details: "invalid option '%#{<<specifier>>}'"
     end
@@ -1060,7 +1057,7 @@ defmodule Lua.VM.Stdlib.String do
     else
       plain = plain != nil and plain != false
       state = Limits.charge!(state, byte_size(pattern))
-      keep_charge(state, &find_from(s, pattern, init, plain, &1))
+      Util.keep_charge(state, &find_from(s, pattern, init, plain, &1))
     end
   end
 

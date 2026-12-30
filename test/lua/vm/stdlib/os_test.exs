@@ -31,14 +31,22 @@ defmodule Lua.VM.Stdlib.OsTest do
                Lua.eval!(~S[return pcall(os.date, "%Y", 2^60)])
     end
 
-    test "os.date covers the same range of times on every Elixir version" do
+    test "os.date formats every year os.time accepts" do
       first = -377_705_116_800
       last = 253_402_300_799
 
       assert {["-9999-01-01 00:00:00", "9999-12-31 23:59:59"], _} =
                Lua.eval!(~s[return os.date("!%Y-%m-%d %H:%M:%S", #{first}), os.date("!%Y-%m-%d %H:%M:%S", #{last})])
 
-      for outside <- [first - 1, last + 1] do
+      assert {["12000-01-01", 12_000, "10000"], _} =
+               Lua.eval!(~s"""
+               local t = os.time({year = 12000, month = 1, day = 1})
+               return os.date("!%Y-%m-%d", t), os.date("*t", t).year, os.date("!%Y", #{last + 1})
+               """)
+    end
+
+    test "os.date rejects a year a C struct tm cannot hold" do
+      for outside <- [-(2 ** 60), 2 ** 60] do
         assert {[false, "time result cannot be represented in this installation"], _} =
                  Lua.eval!(~s[return pcall(os.date, "%Y", #{outside})])
       end
