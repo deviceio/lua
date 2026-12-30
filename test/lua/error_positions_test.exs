@@ -318,4 +318,93 @@ defmodule Lua.ErrorPositionsTest do
       assert {["<eval>:2: boom"], _} = Lua.eval!(new_lua(), script)
     end
   end
+
+  # `{name, program, line}`: the line the reference interpreter names for a
+  # program which spans lines.
+  @multiline [
+    call_chain: {"local t = {}\nlocal r = t\n  .a\n  .b", 4},
+    method_chain: {"local s = 'x'\nlocal r = s\n  :upper()\n  :nope()", 4},
+    concat: {"local r = 'x'\n  .. 'y'\n  .. nothing", 3},
+    operator: {"local r = 1\n  + 2\n  + nothing", 3},
+    operand_below: {"local r = 1 +\n  nothing", 1},
+    index_below: {"local r = nothing\n  .x", 2},
+    table_field: {"local t = {\n  a = 1,\n  b = nothing.x,\n  c = 2\n}", 3},
+    table_call: {"local t = {\n  1,\n  f = nothing(),\n}", 3},
+    call_over_lines: {"nothing(\n  1,\n  2\n)", 1},
+    error_over_lines: {"error(\n  'boom'\n)", 1},
+    right_of_and: {"if true and\n  nothing.x then end", 2},
+    right_of_or: {"local r = false or\n  nothing.x", 2},
+    after_and: {"local a = true and\n  1\nlocal r = nothing.x", 3},
+    assignment_value: {"local t = {}\nt.x =\n  nothing.y", 3},
+    elseif_condition: {"if false then\n  local a = 1\nelseif nothing.x then\nend", 3},
+    while_condition_again: {"local n = 1\nwhile n < 2 do\n  local q = 1\n  n = {}\nend", 2},
+    while_index_again: {"local t = {x = 1}\nwhile t.x do\n  local q = 1\n  t = nil\nend", 2},
+    repeat_condition: {"repeat\n  local x = 1\nuntil nothing.x", 3},
+    iterator_again:
+      {"local n = 0\nlocal function it()\n  n = n + 1\n  if n == 2 then error('again', 2) end\n  return n\nend\nfor _ in it do\n  local z = 1\nend",
+       7},
+    after_a_call_returns:
+      {"local function helper(x)\n  local y = x\n\n  return y\nend\nlocal r = helper(1) + nothing", 6},
+    after_a_call_in_the_same_statement:
+      {"local function helper(x)\n  return x and x\nend\nlocal r = {helper(1), nothing.x}", 4},
+    newindex_level_2:
+      {"local t = setmetatable({}, {__newindex = function()\n  error('read only', 2)\nend})\nlocal z = 1\nt.x = 1", 5},
+    index_level_2:
+      {"local t = setmetatable({}, {__index = function()\n  error('unknown', 2)\nend})\nlocal z = 1\nlocal r = t.x", 5}
+  ]
+
+  describe "a statement which spans lines" do
+    for {name, {program, line}} <- @multiline, context <- [:top_level, :function, :interpreter] do
+      test "#{name}, in #{context}" do
+        wrapper = @contexts[unquote(context)]
+        {before, _} = wrapper
+        line = newlines(before) + unquote(line)
+
+        exception = failure(new_lua(), wrap(wrapper, unquote(program)))
+
+        assert String.starts_with?(exception.value, "<eval>:#{line}: ")
+        # With `error(_, 2)` the value names the caller, and the exception the
+        # line which raised.
+        if unquote(name) not in [:iterator_again, :newindex_level_2, :index_level_2],
+          do: assert({exception.source, exception.line} == {"<eval>", line})
+      end
+    end
+
+    test "a chunk of its own name is named, and the caller's line comes back after it" do
+      script = """
+      local f = load([[
+      local t = ...
+
+      return t.a.b
+      ]], "@other.lua")
+      local _, inner = pcall(f, {})
+      local _, outer = pcall(function()
+        f({a = {}})
+        return nothing.x
+      end)
+      return inner, outer
+      """
+
+      assert {[inner, outer], _} = Lua.eval!(new_lua(), script)
+      assert inner =~ ~r/^other\.lua:3: /
+      assert outer =~ ~r/^<eval>:9: /
+    end
+  end
+
+  describe "the lines of a statement which spans lines, against reference Lua" do
+    @describetag :differential
+    @describetag :tmp_dir
+
+    for {name, {program, line}} <- @multiline do
+      test "#{name}", %{tmp_dir: dir} do
+        path = Path.join(dir, "case.lua")
+        File.write!(path, unquote(program))
+
+        {output, 1} = System.cmd("lua", [path], stderr_to_stdout: true)
+
+        assert [_, line] = Regex.run(~r/case\.lua:(\d+):/, output)
+        assert String.to_integer(line) == unquote(line)
+      end
+    end
+  end
 end

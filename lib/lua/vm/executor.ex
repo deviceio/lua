@@ -961,18 +961,20 @@ defmodule Lua.VM.Executor do
         end
 
       # After generic_for body — call iterator and re-check
-      [{:cps_generic_for, base, var_regs, body, rest, outer_cont} | _] ->
+      [{:cps_generic_for, base, var_regs, body, rest, outer_cont, for_line} | _] ->
         iter_func = elem(regs, base)
         invariant_state = elem(regs, base + 1)
         control = elem(regs, base + 2)
 
         state = stamp_tally(state, instruction_count)
-        {results, state} = call_value(iter_func, [invariant_state, control], proto, state, line)
+        # The body moved `line` on. The call of the iterator, and what an error
+        # in it names, belong to the line of the `for`.
+        {results, state} = call_value(iter_func, [invariant_state, control], proto, state, for_line)
         instruction_count = state.instruction_count
         first_result = List.first(results)
 
         if first_result == nil do
-          check_execute(rest, regs, upvalues, proto, state, outer_cont, frames, line, instruction_count)
+          check_execute(rest, regs, upvalues, proto, state, outer_cont, frames, for_line, instruction_count)
         else
           {state, instruction_count} = tick(state, instruction_count)
           regs = put_elem(regs, base + 2, first_result)
@@ -987,8 +989,19 @@ defmodule Lua.VM.Executor do
           state = gc(state, regs, frames)
 
           loop_exit_cont = [{:loop_exit, rest} | outer_cont]
-          body_done = {:cps_generic_for, base, var_regs, body, rest, outer_cont}
-          do_execute(body, regs, upvalues, proto, state, [body_done | loop_exit_cont], frames, line, instruction_count)
+          body_done = {:cps_generic_for, base, var_regs, body, rest, outer_cont, for_line}
+
+          do_execute(
+            body,
+            regs,
+            upvalues,
+            proto,
+            state,
+            [body_done | loop_exit_cont],
+            frames,
+            for_line,
+            instruction_count
+          )
         end
 
       # Continuation stack exhausted — check frames for pending function return
@@ -1410,7 +1423,7 @@ defmodule Lua.VM.Executor do
       state = gc(state, regs, frames)
 
       loop_exit_cont = [{:loop_exit, rest} | cont]
-      body_done = {:cps_generic_for, base, var_regs, body, rest, cont}
+      body_done = {:cps_generic_for, base, var_regs, body, rest, cont, line}
       do_execute(body, regs, upvalues, proto, state, [body_done | loop_exit_cont], frames, line, instruction_count)
     end
   end
