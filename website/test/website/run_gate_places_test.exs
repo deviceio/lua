@@ -153,6 +153,12 @@ defmodule Website.RunGatePlacesTest do
     assert {_, {:error, :full}} = enter(gate, :page, :f)
   end
 
+  test "the gate runs ahead of the pages it counts" do
+    gate = gate()
+
+    assert Process.info(Process.whereis(gate), :priority) == {:priority, :high}
+  end
+
   test "a gate that does not answer holds nobody up" do
     gate = gate()
     :sys.suspend(gate)

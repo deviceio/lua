@@ -14,6 +14,10 @@ defmodule DemoWeb.PagePlace do
 
   alias Website.RunGate
 
+  # How often, at most, a page tells the gate it is in use. Visitors choose how
+  # many events they send, and the gate is one process for the whole site.
+  @touch_every_ms 5_000
+
   # A path of this site, short enough to be carried in another address.
   @path ~r"\A/(?![/\\])[A-Za-z0-9_\-./~%?=&+]{0,4000}\z"
 
@@ -54,12 +58,10 @@ defmodule DemoWeb.PagePlace do
   defp follow(socket) do
     socket
     |> attach_hook(:place_used, :handle_event, fn _event, _params, socket ->
-      RunGate.touch()
-      {:cont, socket}
+      {:cont, used(socket)}
     end)
     |> attach_hook(:place_moved, :handle_params, fn _params, url, socket ->
-      RunGate.touch()
-      {:cont, assign(socket, :place_path, path_of(url))}
+      {:cont, socket |> used() |> assign(:place_path, path_of(url))}
     end)
     |> attach_hook(:place_evicted, :handle_info, fn
       {RunGate, :evicted}, socket ->
@@ -68,5 +70,17 @@ defmodule DemoWeb.PagePlace do
       _message, socket ->
         {:cont, socket}
     end)
+  end
+
+  defp used(socket) do
+    now = System.monotonic_time(:millisecond)
+    told = socket.private[:place_touched]
+
+    if told && now - told < @touch_every_ms do
+      socket
+    else
+      RunGate.touch()
+      put_private(socket, :place_touched, now)
+    end
   end
 end

@@ -194,6 +194,11 @@ defmodule Website.RunGate do
 
   @impl true
   def init(opts) do
+    # Every page's and socket's place goes through this one process. At the
+    # others' priority it gets no more of a busy machine than any one page
+    # does, and the pages together can leave it far behind.
+    Process.flag(:priority, :high)
+
     state =
       opts
       |> Keyword.delete(:name)

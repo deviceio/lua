@@ -182,6 +182,28 @@ defmodule DemoWeb.Plugs.PlacesTest do
     assert RunGate.open(RunGate, key).page == 0
   end
 
+  test "a page tells the gate it is in use once in a while, not at every event" do
+    {:ok, view, _html} = live(from("198.51.100.40"), ~p"/playground/hello")
+
+    touched = fn ->
+      render(view)
+      :sys.get_state(RunGate).places[{view.pid, :page}].touched
+    end
+
+    at_mount = touched.()
+    Process.sleep(5)
+    for _ <- 1..20, do: render_hook(view, "source-changed", %{"source" => "return 1"})
+    assert touched.() == at_mount
+
+    # As if the last telling were long ago.
+    :sys.replace_state(view.pid, fn state ->
+      put_in(state.socket.private[:place_touched], System.monotonic_time(:millisecond) - 10_000)
+    end)
+
+    render_hook(view, "source-changed", %{"source" => "return 2"})
+    assert touched.() > at_mount
+  end
+
   describe "over a real connection" do
     setup do
       server =
