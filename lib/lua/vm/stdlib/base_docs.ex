@@ -15,7 +15,7 @@ defmodule Lua.VM.Stdlib.BaseDocs do
       {"dofile", "[filename]", "Runs a Lua file.", missing: true},
       {"error", "message [, level]", "Raises an error with message as its value.",
        partial:
-         "A level beyond a function which a library function or a metamethod other than __call ran may name the line of error itself, where PUC Lua names a line further out.",
+         "A level beyond a function which a library function or a metamethod other than __call, __index and __newindex ran may name the line of error itself, where PUC Lua names a line further out.",
        limits: "max_string_bytes"},
       {"getmetatable", "object", "Returns the metatable of object, or its __metatable field.", []},
       {"ipairs", "t", "Returns an iterator over t[1], t[2] and so on, up to the first nil.", []},

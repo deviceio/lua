@@ -124,8 +124,8 @@ defmodule Lua.StdlibDocsTest do
     "table.sort" => "return pcall(table.sort, {3, 1, 2, 5, 4}, function() return true end)",
     "error" => ~S"""
     local function fail() error("m", 2) end
-    local t = setmetatable({}, {__index = fail})
-    local _, message = pcall(function() return t.x end)
+    local t = setmetatable({}, {__add = fail})
+    local _, message = pcall(function() return t + 1 end)
     return message:find(":1: m") ~= nil
     """,
     "xpcall" => ~S"""

@@ -177,6 +177,10 @@ defmodule Lua.VM.Executor do
 
   defp call_from_script(callee, args, state, _caller), do: call_function(callee, args, state)
 
+  # See `State.call_floor`: the line which ran a metamethod, where it is known.
+  defp script_caller(line, source) when is_integer(line) and line > 0 and is_binary(source), do: {line, source}
+  defp script_caller(_line, _source), do: :unknown
+
   defp call_at_floor(callee, args, %State{call_floor: floor} = state, caller) do
     {results, new_state} = charge_and_call(callee, args, %{state | call_floor: {State.frame_count(state), caller}})
     {results, %{new_state | call_floor: floor}}
@@ -3291,7 +3295,7 @@ defmodule Lua.VM.Executor do
 
   defp stamp_tally(state, instruction_count), do: State.stamp_tally(state, instruction_count)
 
-  defp do_frame_return(results, _callee_regs, state, frame, rest_frames, line, instruction_count) do
+  defp do_frame_return(results, _callee_regs, state, frame, rest_frames, _line, instruction_count) do
     %{
       rest: rest,
       cont: caller_cont,
@@ -3303,9 +3307,13 @@ defmodule Lua.VM.Executor do
       open_upvalues: saved_open_upvalues
     } = frame
 
+    # The caller goes on at the line of its call, which its stack entry holds;
+    # the line handed in is wherever the callee finished.
+    [{_source, line, _hint} | call_stack] = state.call_stack
+
     state = %{
       state
-      | call_stack: tl(state.call_stack),
+      | call_stack: call_stack,
         call_depth: state.call_depth - 1,
         open_upvalues: saved_open_upvalues
     }
@@ -3746,7 +3754,7 @@ defmodule Lua.VM.Executor do
   defp get_metatable(_value, _state), do: nil
 
   defp index_value({:tref, _} = tref, key, state, line, source, _name_hint) do
-    table_index(tref, key, state)
+    table_index(tref, key, state, 0, line, source)
   rescue
     e in [RuntimeError, TypeError] -> reraise Position.operator(e, line, source), __STACKTRACE__
   end
@@ -3767,7 +3775,7 @@ defmodule Lua.VM.Executor do
             index_value(idx_tbl, key, state, line, source, name_hint)
 
           func when is_tuple(func) ->
-            {results, state} = call_from_script(func, [value, key], state)
+            {results, state} = call_from_script(func, [value, key], state, script_caller(line, source))
             {List.first(results), state}
 
           other ->
@@ -3798,7 +3806,7 @@ defmodule Lua.VM.Executor do
         raise_index_type_error(value, line, source, nil, state)
 
       {:tref, _} = index_table ->
-        table_index(index_table, key, state, depth)
+        table_index(index_table, key, state, depth, line, source)
 
       func when is_tuple(func) ->
         {results, state} = call_from_script(func, [value, key], state)
@@ -3899,12 +3907,13 @@ defmodule Lua.VM.Executor do
   """
   @spec table_index({:tref, non_neg_integer()}, term(), State.t()) :: {term(), State.t()}
   def table_index({:tref, _} = tref, key, state) do
-    table_index(tref, key, state, 0)
+    table_index(tref, key, state, 0, nil, nil)
   end
 
   def table_index(value, key, state), do: index_through(value, key, state, 0, nil, nil)
 
-  defp table_index({:tref, id}, key, state, depth) do
+  # `line` and `source` are where the script indexed, nil for a library's read.
+  defp table_index({:tref, id}, key, state, depth, line, source) do
     state = charge_hops(state, depth)
 
     if depth >= @metamethod_chain_limit do
@@ -3927,10 +3936,10 @@ defmodule Lua.VM.Executor do
                 {nil, state}
 
               {:tref, _} = index_table ->
-                table_index(index_table, key, state, depth + 1)
+                table_index(index_table, key, state, depth + 1, line, source)
 
               func when is_tuple(func) ->
-                {results, state} = call_from_script(func, [{:tref, id}, key], state)
+                {results, state} = call_from_script(func, [{:tref, id}, key], state, script_caller(line, source))
                 {List.first(results), state}
 
               other ->
@@ -3966,7 +3975,7 @@ defmodule Lua.VM.Executor do
 
   # `table_newindex/4` for a write made by an instruction.
   defp newindex_at(tref, key, value, state, line, source) do
-    table_newindex(tref, key, value, state)
+    table_newindex(tref, key, value, state, 0, line, source)
   rescue
     e in [RuntimeError, TypeError] -> reraise Position.operator(e, line, source), __STACKTRACE__
   end
@@ -3982,10 +3991,11 @@ defmodule Lua.VM.Executor do
   """
   @spec table_newindex({:tref, non_neg_integer()}, term(), term(), State.t()) :: State.t()
   def table_newindex({:tref, _} = tref, key, value, state) do
-    table_newindex(tref, key, value, state, 0)
+    table_newindex(tref, key, value, state, 0, nil, nil)
   end
 
-  defp table_newindex({:tref, id}, key, value, state, depth) do
+  # `line` and `source` are where the script wrote, nil for a library's write.
+  defp table_newindex({:tref, id}, key, value, state, depth, line, source) do
     state = charge_hops(state, depth)
 
     if depth >= @metamethod_chain_limit do
@@ -3994,10 +4004,10 @@ defmodule Lua.VM.Executor do
 
     table = table_value(state, id)
     # Only a raw store (no `__newindex` takes the write) rejects a nil or NaN key.
-    table_newindex_raw(table, id, key, value, state, depth)
+    table_newindex_raw(table, id, key, value, state, depth, line, source)
   end
 
-  defp table_newindex_raw(table, id, key, value, state, depth) do
+  defp table_newindex_raw(table, id, key, value, state, depth, line, source) do
     # Fast path: no metatable means no `__newindex` to consult and no need
     # to look up the key first to decide whether the metamethod applies.
     # This is the overwhelmingly common case for plain tables and benchmarks
@@ -4021,10 +4031,11 @@ defmodule Lua.VM.Executor do
               store_table(state, id, updated)
 
             {:tref, _} = newindex_table ->
-              table_newindex(newindex_table, key, value, state, depth + 1)
+              table_newindex(newindex_table, key, value, state, depth + 1, line, source)
 
             func when is_tuple(func) ->
-              {_results, state} = call_from_script(func, [{:tref, id}, key, value], state)
+              caller = script_caller(line, source)
+              {_results, state} = call_from_script(func, [{:tref, id}, key, value], state, caller)
               state
 
             other ->

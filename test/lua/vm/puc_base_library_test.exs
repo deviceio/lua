@@ -103,8 +103,6 @@ defmodule Lua.VM.PucBaseLibraryTest do
     end
 
     for {name, script} <- [
-          {"__index", "return t.x"},
-          {"__newindex", "t.x = 1"},
           {"__add", "return t + 1"},
           {"__eq", "return t == setmetatable({}, getmetatable(t))"},
           {"__lt", "return t < t"},
@@ -121,6 +119,18 @@ defmodule Lua.VM.PucBaseLibraryTest do
                  #{unquote(script)}
                end))
                """) == ["t.lua:1: m"]
+      end
+    end
+
+    for {name, script} <- [{"__index", "return t.x"}, {"__newindex", "t.x = 1"}] do
+      test "a level past #{name} names the line which indexed" do
+        assert run("""
+               local function fail() error("m", 2) end
+               local t = setmetatable({}, {__index = fail, __newindex = fail})
+               return select(2, pcall(function()
+                 #{unquote(script)}
+               end))
+               """) == ["t.lua:4: m"]
       end
     end
 
