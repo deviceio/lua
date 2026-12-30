@@ -139,13 +139,16 @@ defmodule Lua.FragmentReviewFindingsTest do
 
   test "a duplicate label says where it is" do
     label = Fragment.parse!("::a::", file: "rule.lua")
-    assert {:error, %{file: "rule.lua", line: 1}} = Fragment.compile(Fragment.join([label, label]))
+    assert {:error, %{file: "rule.lua", line: 1}} = Fragment.compile([label, label])
   end
 
-  test "the `do` which scope/1 adds maps to what it wraps" do
-    {:ok, program} =
-      Fragment.compile(Fragment.join([~LUA[x = #{1}], Fragment.scope(~LUA[y = #{2}])]))
+  test "a `do` around a hole has the template's own origin" do
+    assigns = ~LUA[y = #{2}]
 
-    assert Lua.Program.origin(program, 2) == Lua.Program.origin(program, 3)
+    {:ok, program} =
+      Fragment.compile([~LUA[x = #{1}], ~LUA[do #{assigns} end]])
+
+    assert Lua.Program.origin(program, 2) == Lua.Program.origin(program, 1)
+    assert Lua.Program.origin(program, 3).line < Lua.Program.origin(program, 2).line
   end
 end

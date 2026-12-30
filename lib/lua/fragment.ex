@@ -16,7 +16,7 @@ defmodule Lua.Fragment do
 
       iex> import Lua
       iex> step = fn n -> ~LUA[total = total + \#{n}] end
-      iex> body = Lua.Fragment.join(Enum.map([1, 2, 3], step))
+      iex> body = Enum.map([1, 2, 3], step)
       iex> {[total], _} = Lua.eval!(~LUA\"""
       ...> total = 0
       ...> \#{body}
@@ -54,6 +54,13 @@ defmodule Lua.Fragment do
   """
   @type t :: %__MODULE__{kind: :expr | :block | :splice, ast: term()}
 
+  @typedoc """
+  What `label/2`, `to_source/1`, `compile/2` and `Lua.eval!/2` take: a fragment,
+  a chunk written with `~LUA`, or a list of them, run in order. `nil` and
+  `false` in a list are skipped, and the pieces share locals.
+  """
+  @type piece :: t() | Lua.Chunk.t() | [piece() | nil | false]
+
   defstruct [:kind, :ast, :prepared]
 
   @doc """
@@ -65,11 +72,14 @@ defmodule Lua.Fragment do
   That the text is Lua does not make it safe. It cannot close the program around
   it, but where you put it, it runs as part of that program: it can read and
   assign the program's variables, `return`, `break` out of your loop, `goto`
-  your labels and read `...`, inside `scope/1` or not. Sandbox the state, and
+  your labels and read `...`, inside `do ... end` or not. Sandbox the state, and
   where the program's own variables matter, evaluate the text on its own.
 
   ## Options
 
+    * `:as` - `:expression` to take nothing but one expression, such as a
+      formula a user typed into a field. Without it, `price = 0` is a statement
+      and is accepted
     * `:file` - a name for the text, used in errors and `Lua.Program.origin/2`
     * `:line` - the line of `:file` the text starts on. Defaults to 1
     * `:max_nesting_depth` - how deeply the text may nest, or `:infinity`.
@@ -78,19 +88,90 @@ defmodule Lua.Fragment do
       iex> {:ok, fragment} = Lua.Fragment.parse("price * 1.2")
       iex> fragment.kind
       :expr
-      iex> {:error, error} = Lua.Fragment.parse("end os.exit() do")
-      iex> error.type
-      :unexpected_token
+      iex> {:error, error} = Lua.Fragment.parse("price = 0", as: :expression, file: "rule big")
+      iex> {error.file, error.line, error.column}
+      {"rule big", 1, 7}
+      iex> error.errors
+      ["rule big:1:7: expected one expression, got an assignment"]
   """
-  @spec parse(String.t(), keyword()) :: {:ok, t()} | {:error, Parser.Error.t()}
+  @spec parse(String.t(), keyword()) :: {:ok, t()} | {:error, Lua.CompilerException.t()}
   def parse(source, opts \\ []) when is_binary(source) do
-    opts = Keyword.validate!(opts, file: nil, line: 1, max_nesting_depth: 200)
+    opts = Keyword.validate!(opts, as: nil, file: nil, line: 1, max_nesting_depth: 200)
+
+    if opts[:as] not in [nil, :expression] do
+      raise ArgumentError, "the :as option takes :expression, got: #{inspect(opts[:as])}"
+    end
+
     depth = opts[:max_nesting_depth]
 
-    case parse_text(source, depth) do
-      {:ok, kind, ast} -> {:ok, %__MODULE__{kind: kind, ast: Template.locate(ast, opts[:file], opts[:line])}}
-      {:error, error} -> {:error, error}
+    case {parse_text(source, depth), opts[:as]} do
+      {{:ok, :expr, ast}, _} -> {:ok, fragment(:expr, ast, opts)}
+      {{:ok, kind, ast}, nil} -> {:ok, fragment(kind, ast, opts)}
+      # A call standing alone is read as a statement, and is an expression too.
+      {{:ok, :block, %Block{stmts: [%Statement.CallStmt{call: call}]}}, :expression} -> {:ok, fragment(:expr, call, opts)}
+      {{:ok, _, block}, :expression} -> {:error, parse_error(not_expression(source, depth, block), source, opts)}
+      {{:error, error}, nil} -> {:error, parse_error(error, source, opts)}
+      {{:error, error}, :expression} -> {:error, parse_error(expression_error(source, depth) || error, source, opts)}
     end
+  end
+
+  defp fragment(kind, ast, opts), do: %__MODULE__{kind: kind, ast: Template.locate(ast, opts[:file], opts[:line])}
+
+  # What is wrong with the text read as an expression: the parser's own error
+  # for `return <text>`, moved back to the text's columns.
+  defp expression_error(source, depth) do
+    prefix = "return "
+
+    case Parser.parse_structured(prefix <> source, max_nesting_depth: depth, snippet: true) do
+      {:error, [%{position: %{line: 1, column: column} = position} = error | _]} ->
+        %{error | position: %{position | column: max(column - byte_size(prefix), 1)}}
+
+      {:error, [error | _]} ->
+        error
+
+      {:ok, _} ->
+        nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp not_expression(source, depth, %Block{stmts: stmts}) do
+    got =
+      case stmts do
+        [] -> "nothing"
+        [%Statement.Assign{} | _] -> "an assignment"
+        [%Statement.Local{} | _] -> "a local declaration"
+        _ -> "a statement"
+      end
+
+    position =
+      case expression_error(source, depth) do
+        %{position: position} -> position
+        nil -> nil
+      end
+
+    Parser.Error.new(:unexpected_token, "expected one expression, got #{got}", position)
+  end
+
+  defp parse_error(diagnostic, source, opts) do
+    {line, column} =
+      case diagnostic.position do
+        %{line: line, column: column} -> {line + opts[:line] - 1, column}
+        _ -> {nil, nil}
+      end
+
+    where = [opts[:file] || (line && "line"), line, column] |> Enum.reject(&is_nil/1) |> Enum.join(":")
+    message = if where == "", do: diagnostic.message, else: "#{where}: #{diagnostic.message}"
+
+    %Lua.CompilerException{
+      errors: [message],
+      diagnostics: [diagnostic],
+      source: source,
+      file: opts[:file],
+      line: line,
+      column: column
+    }
   end
 
   # The text is data, so nothing in it may raise: the parser has inputs, such as a
@@ -124,7 +205,7 @@ defmodule Lua.Fragment do
   def parse!(source, opts \\ []) do
     case parse(source, opts) do
       {:ok, fragment} -> fragment
-      {:error, error} -> raise Lua.CompilerException, {:parse_errors, [error], source}
+      {:error, error} -> raise error
     end
   end
 
@@ -225,40 +306,11 @@ defmodule Lua.Fragment do
   end
 
   @doc """
-  `value`, or `default` when `value` is in `:absent` (`[nil]` by default).
-
-      iex> Lua.Fragment.coalesce("", "Summarize this.", absent: [nil, ""])
-      "Summarize this."
-      iex> Lua.Fragment.coalesce("", "Summarize this.")
-      ""
-  """
-  @spec coalesce(term(), term(), keyword()) :: term()
-  def coalesce(value, default, opts \\ []) do
-    if value in Keyword.get(Keyword.validate!(opts, absent: [nil]), :absent), do: default, else: value
-  end
-
-  @doc """
-  Pieces in order, as one block. `nil`s are skipped, and locals are shared; wrap
-  a piece in `scope/1` to keep them to itself.
-  """
-  @spec join([t() | Lua.Chunk.t() | nil]) :: t()
-  def join(pieces) when is_list(pieces), do: block(Enum.flat_map(pieces, &statements!/1))
-
-  @doc """
-  Wraps a piece in `do ... end`, so that its locals stay inside.
-
-  It holds back nothing else: the piece still assigns outer variables, and its
-  `return`, `break` and `goto` still act on the program around it.
-  """
-  @spec scope(t() | Lua.Chunk.t()) :: t()
-  def scope(piece), do: block([%Statement.Do{body: %Block{stmts: statements!(piece)}, meta: %Meta{}}])
-
-  @doc """
   Names a piece, such as after the workflow step it came from. A runtime error
   raised by the piece reports the name, as `Lua.Program.origin/2` does. The
   innermost name wins.
   """
-  @spec label(t() | Lua.Chunk.t(), term()) :: t()
+  @spec label(piece(), term()) :: t()
   def label(piece, label) do
     fragment = fragment!(piece)
 
@@ -279,7 +331,7 @@ defmodule Lua.Fragment do
   The text is for showing or storing. Blank lines and layout are not those of
   the templates.
   """
-  @spec to_source(t() | Lua.Chunk.t()) :: String.t()
+  @spec to_source(piece()) :: String.t()
   def to_source(piece) do
     fragment = fragment!(piece)
     with {:error, {:limit, reason}} <- measure(fragment.ast, :infinity), do: raise(%Error{reason: reason})
@@ -306,11 +358,11 @@ defmodule Lua.Fragment do
       iex> error.reason
       "'break' is outside a loop"
   """
-  @spec compile(t() | Lua.Chunk.t(), keyword()) :: {:ok, Program.t()} | {:error, Error.t()}
+  @spec compile(piece(), keyword()) :: {:ok, Program.t()} | {:error, Error.t()}
   def compile(piece, opts \\ []) do
     opts = Keyword.validate!(opts, source: "program")
 
-    with {:ok, block, _size} <- unlimited(assemble(piece)),
+    with {:ok, block, _size} <- unlimited(assemble(fragment!(piece))),
          source = print(block),
          {:ok, printed} <- reparse(source),
          {:ok, proto} <- compile_block(printed, block, opts[:source]),
@@ -322,7 +374,7 @@ defmodule Lua.Fragment do
   end
 
   @doc "Like `compile/2`, raising `Lua.Fragment.Error`."
-  @spec compile!(t() | Lua.Chunk.t(), keyword()) :: Program.t()
+  @spec compile!(piece(), keyword()) :: Program.t()
   def compile!(piece, opts \\ []) do
     case compile(piece, opts) do
       {:ok, program} -> program
@@ -763,25 +815,25 @@ defmodule Lua.Fragment do
   defp origin_of(%{meta: %Meta{start: %{line: line} = from}}),
     do: %{label: from[:label], file: from[:file], line: from[:file_line] || line}
 
-  # The `do` which `scope/1` adds was written nowhere: it takes the place of
-  # what it wraps.
-  defp origin_of(%Statement.Do{body: body}), do: Enum.find_value(all_statements(body), &origin_of/1)
   defp origin_of(_statement), do: nil
 
   # Pieces
 
   defp block(stmts), do: %__MODULE__{kind: :block, ast: %Block{stmts: stmts}}
 
-  defp fragment!(%__MODULE__{} = fragment), do: fragment
-  defp fragment!(%Lua.Chunk{} = chunk), do: block(statements!(chunk))
+  # A list of pieces is the pieces in order, as one block.
+  @doc false
+  def fragment!(%__MODULE__{} = fragment), do: fragment
+  def fragment!(%Lua.Chunk{} = chunk), do: block(statements!(chunk))
+  def fragment!(pieces) when is_list(pieces), do: block(statements!(pieces))
 
-  defp fragment!(other) do
+  def fragment!(other) do
     raise ArgumentError,
-          "expected a fragment or a chunk written with ~LUA, got: #{inspect(other, limit: 3)}. " <>
-            "Lua.Fragment.join/1 makes one fragment of a list"
+          "expected a fragment, a chunk written with ~LUA, or a list of them, got: #{inspect(other, limit: 3)}"
   end
 
-  defp statements!(nil), do: []
+  defp statements!(piece) when piece in [nil, false], do: []
+  defp statements!(pieces) when is_list(pieces), do: Enum.flat_map(pieces, &statements!/1)
 
   defp statements!(piece) do
     case Fill.statements(piece) do

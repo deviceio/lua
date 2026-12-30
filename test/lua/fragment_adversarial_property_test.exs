@@ -409,8 +409,8 @@ defmodule Lua.FragmentAdversarialPropertyTest do
 
     tree(leaf, fn inner ->
       one_of([
-        inner |> list_of(max_length: 4) |> map(&Fragment.join/1),
-        map(inner, &Fragment.scope/1),
+        inner |> list_of(max_length: 4) |> map(fn pieces -> ~LUA"#{pieces}" end),
+        map(inner, fn piece -> ~LUA"do #{piece} end" end),
         map({inner, term()}, fn {piece, label} -> Fragment.label(piece, label) end),
         map(inner, fn piece ->
           v = Fragment.fresh("v")
@@ -486,7 +486,7 @@ defmodule Lua.FragmentAdversarialPropertyTest do
             max_runs: 3_000
           ) do
       assert match?({:ok, %Fragment{}}, Fragment.parse(text)) or
-               match?({:error, %Lua.Parser.Error{}}, Fragment.parse(text))
+               match?({:error, %Lua.CompilerException{}}, Fragment.parse(text))
     end
   end
 end

@@ -36,9 +36,7 @@ defmodule Lua.FragmentInspectTest do
       Fragment.label(~LUA[return #{%{x: 1}}], "two")
     ]
 
-    assert_raise ArgumentError, ~r/Lua.Fragment.join/, fn -> Fragment.compile!(steps) end
-
-    program = Fragment.compile!(Fragment.join(steps))
+    program = Fragment.compile!(steps)
 
     assert program.source =~ "local t = {\n  field1 = 1,\n"
     assert program.source =~ "}\n\nreturn {x = 1}\n"

@@ -13,12 +13,14 @@ defmodule Lua.FragmentWorkflowTest do
   @default_system "You sort support requests."
   @default_model "small"
 
+  defp present(value), do: if(value in [nil, ""], do: nil, else: value)
+
   defp render(inputs) do
     options =
       Fragment.options(
         [
           priority: priority(inputs[:priority]),
-          system: Fragment.coalesce(inputs[:system], @default_system, @blank),
+          system: present(inputs[:system]) || @default_system,
           model: inputs[:model] || @default_model
         ],
         @blank
@@ -51,7 +53,7 @@ defmodule Lua.FragmentWorkflowTest do
     fields =
       for {key, value} <- [
             priority: priority(inputs[:priority]),
-            system: Fragment.coalesce(inputs[:system], @default_system, @blank),
+            system: present(inputs[:system]) || @default_system,
             model: inputs[:model] || @default_model
           ],
           value not in [nil, ""] do
@@ -152,11 +154,11 @@ defmodule Lua.FragmentWorkflowTest do
         trace = trace .. seen
         """
 
-        step |> Fragment.scope() |> Fragment.label(name)
+        Fragment.label(~LUA"do #{step} end", name)
       end
 
     boom = Fragment.label(~LUA[error("stop " .. #{"here"})], :third)
-    program = Fragment.compile!(Fragment.join([~LUA[trace = ""]] ++ steps ++ [boom]))
+    program = Fragment.compile!([~LUA[trace = ""], steps, boom])
 
     error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(program) end
     assert [_, line] = Regex.run(~r/program:(\d+)/, Exception.message(error))

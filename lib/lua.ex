@@ -40,7 +40,7 @@ defmodule Lua do
   @type t :: %__MODULE__{}
 
   @typedoc "What `eval!/2` and `load_chunk!/2` run."
-  @type script :: String.t() | Lua.Chunk.t() | Lua.Fragment.t() | Lua.Program.t()
+  @type script :: String.t() | Lua.Chunk.t() | Lua.Fragment.piece() | Lua.Program.t()
 
   # Compiler.compile/1 currently always succeeds but the spec allows {:error, _}
   # for future-proofing. Suppress dialyzer warnings on those defensive branches.
@@ -1317,7 +1317,7 @@ defmodule Lua do
 
   def eval!(script, opts)
       when is_binary(script) or is_struct(script, Lua.Chunk) or is_struct(script, Lua.Fragment) or
-             is_struct(script, Lua.Program) do
+             is_struct(script, Lua.Program) or is_list(script) do
     eval!(new(), script, opts)
   end
 
@@ -1353,6 +1353,8 @@ defmodule Lua do
   end
 
   def eval!(%__MODULE__{} = lua, %Lua.Program{} = program, opts), do: eval!(lua, checked_chunk!(lua.state, program), opts)
+
+  def eval!(%__MODULE__{} = lua, pieces, opts) when is_list(pieces), do: eval!(lua, Lua.Fragment.fragment!(pieces), opts)
 
   # A fragment is compiled from its tree, so error lines are its templates' own.
   def eval!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment, opts) do
@@ -1433,7 +1435,10 @@ defmodule Lua do
           {:ok, [term()], t()} | {:error, Lua.RuntimeException.t() | Lua.CompilerException.t(), t()}
   def eval(%__MODULE__{} = lua, script, opts \\ [])
       when is_binary(script) or is_struct(script, Lua.Chunk) or is_struct(script, Lua.Fragment) or
-             is_struct(script, Lua.Program) do
+             is_struct(script, Lua.Program) or is_list(script) do
+    # A list of pieces is one fragment; a list of anything else raises here.
+    script = if is_list(script), do: Lua.Fragment.fragment!(script), else: script
+
     # Outside the rescues below: a bad option is the caller's mistake, not the script's.
     opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"), args: [])
     args = check_args!(opts[:args])
@@ -1729,6 +1734,8 @@ defmodule Lua do
   def parse_chunk(%Lua.Chunk{} = chunk), do: {:ok, chunk}
   def parse_chunk(%Lua.Program{chunk: chunk}), do: {:ok, chunk}
 
+  def parse_chunk(pieces) when is_list(pieces), do: parse_chunk(Lua.Fragment.fragment!(pieces))
+
   def parse_chunk(%Lua.Fragment{} = fragment) do
     {:ok, Lua.Fragment.to_chunk(fragment, nil, %{max_source_bytes: :infinity, max_nesting_depth: :infinity})}
   rescue
@@ -1783,6 +1790,8 @@ defmodule Lua do
   end
 
   def load_chunk!(%__MODULE__{} = lua, %Lua.Program{} = program), do: {checked_chunk!(lua.state, program), lua}
+
+  def load_chunk!(%__MODULE__{} = lua, pieces) when is_list(pieces), do: load_chunk!(lua, Lua.Fragment.fragment!(pieces))
 
   def load_chunk!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment) do
     {Lua.Fragment.to_chunk(fragment, nil, lua.state.cold), lua}

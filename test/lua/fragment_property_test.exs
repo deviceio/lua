@@ -132,7 +132,7 @@ defmodule Lua.FragmentPropertyTest do
     check all(string <- hostile_string()) do
       case Fragment.parse(string) do
         {:ok, %Fragment{}} -> :ok
-        {:error, %Lua.Parser.Error{}} -> :ok
+        {:error, %Lua.CompilerException{}} -> :ok
       end
     end
   end
@@ -159,7 +159,7 @@ defmodule Lua.FragmentPropertyTest do
 
   test "runtime text which nests too deeply is refused" do
     text = String.duplicate("(", 300) <> "1" <> String.duplicate(")", 300)
-    assert {:error, %{message: "too many C levels" <> _}} = Fragment.parse(text)
+    assert {:error, %{errors: ["line:1:201: too many C levels" <> _]}} = Fragment.parse(text)
     assert {:ok, _} = Fragment.parse(text, max_nesting_depth: :infinity)
   end
 

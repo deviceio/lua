@@ -384,7 +384,7 @@ defmodule Lua.Fragment.Fill do
     left = spend(hole, left)
 
     case value do
-      nil ->
+      none when none in [nil, false] ->
         {[], left}
 
       list when is_list(list) ->
@@ -398,8 +398,15 @@ defmodule Lua.Fragment.Fill do
 
       _ ->
         case statements(value) do
-          {:ok, stmts} -> {stmts, left}
-          :error -> fail(hole, value, "a hole on its own line takes statements: a fragment, a list of them, or nil")
+          {:ok, stmts} ->
+            {stmts, left}
+
+          :error ->
+            fail(
+              hole,
+              value,
+              "a hole on its own line takes statements: a fragment, a list of them, or nil or false for nothing"
+            )
         end
     end
   end

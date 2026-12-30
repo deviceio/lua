@@ -128,7 +128,7 @@ step = fn {name, amount} ->
   total = total + amount
   """
 
-  body |> Lua.Fragment.scope() |> Lua.Fragment.label(name)
+  Lua.Fragment.label(~LUA"do #{body} end", name)
 end
 
 steps = Enum.map([base: 100, bonus: 20], step)
@@ -142,15 +142,18 @@ return total
 {[120], _} = Lua.eval!(script)
 ```
 
-* Locals are shared between joined pieces. `Lua.Fragment.scope/1` keeps a
+* A list is a piece: a hole on its own line takes one, and so do
+  `Lua.eval!/2` and `Lua.Fragment.compile/2`. `nil` and `false` are nothing, so
+  `#{debug? && ~LUA|trace(x)|}` works.
+* Locals are shared between the pieces of a list. `~LUA"do #{piece} end"` keeps a
   piece's locals to itself. It is for tidiness, and contains nothing else.
 * `Lua.Fragment.fresh/1` is a name that cannot collide with any other.
-* `Lua.Fragment.options/2` is an options table that disappears when empty, and
-  `Lua.Fragment.coalesce/3` picks a default. Only `nil` counts as absent; pass
-  `absent: [nil, ""]` when blank strings should too.
+* `Lua.Fragment.options/2` is an options table that disappears when empty. Only
+  `nil` counts as absent; pass `absent: [nil, ""]` when blank strings should too.
 * `Lua.Fragment.parse/2` reads Lua that is only known at runtime, such as a
   formula a user typed, as one expression or block. It cannot close the program
-  around it. It is still that user's code: see "Names and text from users".
+  around it. With `as: :expression` it takes a formula and nothing else. It is
+  still that user's code: see "Names and text from users".
 
 ## Running, checking and printing
 
@@ -178,7 +181,7 @@ steps =
     Lua.Fragment.label(~LUA[if stop == #{name} then error("boom") end], name)
   end
 
-Lua.eval!(Lua.Fragment.join([~LUA[stop = "check"] | steps]))
+Lua.eval!([~LUA[stop = "check"] | steps])
 #=> ** (Lua.RuntimeException) Lua runtime error: boom (at program:6)
 #=>     written at lib/my_app/flow.ex:3, step "check"
 ```
@@ -215,7 +218,7 @@ you do mean one of the template's variables, say so with `Lua.Fragment.var/1`.
 
 `Lua.Fragment.parse/2` turns a user's text into Lua that runs as part of your
 program. It cannot break out of the hole it is put in, but it is not otherwise
-held back, inside `Lua.Fragment.scope/1` or not. It can read and assign the
+held back, inside `do ... end` or not. It can read and assign the
 program's locals and globals, `return` from the program, `break` out of your
 loop, `goto` a label you wrote, and read `...`. Put it only where that is
 acceptable. To run a user's formula without giving it your program, evaluate it

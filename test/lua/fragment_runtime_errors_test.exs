@@ -33,7 +33,7 @@ defmodule Lua.FragmentRuntimeErrorsTest do
   end
 
   test "one template run for several steps: the step is named, from the printed program" do
-    error = [~LUA"stop = 'check'" | steps()] |> Fragment.join() |> fail!()
+    error = fail!([~LUA"stop = 'check'" | steps()])
 
     assert %{source: "program", origin: %{label: "check"}} = error
     assert Exception.message(error) =~ ~s|at program:|
@@ -43,7 +43,7 @@ defmodule Lua.FragmentRuntimeErrorsTest do
   test "two files: each error names its own" do
     first = Fragment.parse!("local x = 1", file: "lib/first.ex")
     second = Fragment.parse!("\n\nerror('boom')", file: "lib/second.ex")
-    error = fail!(Fragment.join([first, second]))
+    error = fail!([first, second])
 
     assert error.source == "program"
     assert error.origin == %{file: "lib/second.ex", line: 3, label: nil}
@@ -61,14 +61,14 @@ defmodule Lua.FragmentRuntimeErrorsTest do
   end
 
   test "a compiled program says the same" do
-    program = [~LUA"stop = 'load'" | steps()] |> Fragment.join() |> Fragment.compile!(source: "flow")
+    program = Fragment.compile!([~LUA"stop = 'load'" | steps()], source: "flow")
 
     assert %{source: "flow", origin: %{label: "load"}} = fail!(program)
   end
 
   test "eval/3 says the same" do
     assert {:error, %{origin: %{label: "load"}}, _} =
-             Lua.eval(Lua.new(), Fragment.join([~LUA"stop = 'load'" | steps()]))
+             Lua.eval(Lua.new(), [~LUA"stop = 'load'" | steps()])
   end
 
   test "a loaded chunk keeps where its lines came from" do
