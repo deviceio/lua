@@ -76,7 +76,7 @@ defmodule Lua.VM.Stdlib.OsTest do
     test "os.date expands every directive and leaves the rest of the format alone" do
       # 946684800 is Saturday 2000-01-01 00:00:00 UTC.
       cases = [
-        {~S|"!%c"|, "Sat Jan 01 00:00:00 2000"},
+        {~S|"!%c"|, "Sat Jan  1 00:00:00 2000"},
         {~S|"!%A %a %B %b"|, "Saturday Sat January Jan"},
         {~S|"!%y %j %p %x %X"|, "00 001 AM 01/01/00 00:00:00"},
         {~S|"![%H:%M:%S]"|, "[00:00:00]"},

@@ -29,9 +29,11 @@ defmodule Lua.VM.Stdlib.DocExamples do
     print(hook) --> nil
     """,
     "debug.getinfo" => ~S"""
-    local function greet() end
+    local function greet(name)
+      return "hello " .. name
+    end
     local info = debug.getinfo(greet, "S")
-    print(info.what) --> Lua
+    print(info.what, info.linedefined, info.lastlinedefined) --> Lua 1 3
     """,
     "debug.getlocal" => ~S"""
     local x = 1
@@ -182,7 +184,9 @@ defmodule Lua.VM.Stdlib.DocExamples do
     print(io.read("n", "l", "l")) --> 42  apples
     """,
     "io.stderr" => ~S"""
-    io.stderr:write("warning: low disk\n") --> warning: low disk
+    -- Goes to the host's standard error, not to its standard output.
+    io.stderr:write("warning: low disk\n")
+    print(io.type(io.stderr)) --> file
     """,
     "io.stdin" => ~S"""
     print(io.type(io.stdin)) --> file
@@ -351,6 +355,7 @@ defmodule Lua.VM.Stdlib.DocExamples do
     """,
     "os.date" => ~S"""
     print(os.date("!%Y-%m-%d", 0)) --> 1970-01-01
+    print(os.date("!%e %B, day %j", 0)) -->  1 January, day 001
     print(os.date("!*t", 86400).day) --> 2
     """,
     "os.difftime" => ~S"""
@@ -381,9 +386,12 @@ defmodule Lua.VM.Stdlib.DocExamples do
     print(os.setlocale("en_US.UTF-8")) --> nil
     """,
     "os.time" => ~S"""
-    print(os.time() > 1700000000) --> true
     local first = os.time({year = 2024, month = 1, day = 1})
     print(os.time({year = 2024, month = 1, day = 2}) - first) --> 86400
+    -- A field out of range is carried over, and the table is put right.
+    local date = {year = 2024, month = 1, day = 32}
+    os.time(date)
+    print(date.month, date.day) --> 2 1
     """,
     "os.time_ms" => ~S"""
     local start = os.time_ms()
@@ -470,6 +478,7 @@ defmodule Lua.VM.Stdlib.DocExamples do
     """,
     "string.format" => ~S"""
     print(string.format("%s has %d items at %.2f", "cart", 3, 9.5)) --> cart has 3 items at 9.50
+    print(string.format("%05d %#x", 42, 255)) --> 00042 0xff
     """,
     "string.gmatch" => ~S"""
     for word in string.gmatch("one two", "%a+") do print(word) end

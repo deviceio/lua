@@ -322,8 +322,8 @@ defmodule Lua.Parser do
                  {:ok, params, rest5} <- parse_param_list(rest4),
                  {:ok, _, rest6} <- expect(rest5, :delimiter, :rparen),
                  {:ok, body, rest7} <- parse_block(rest6, levels),
-                 {:ok, _, rest8} <- expect(rest7, :keyword, :end) do
-              {:ok, %Statement.LocalFunc{name: name, params: params, body: body, meta: Meta.new(pos)}, rest8}
+                 {:ok, {_, _, end_pos}, rest8} <- expect(rest7, :keyword, :end) do
+              {:ok, %Statement.LocalFunc{name: name, params: params, body: body, meta: Meta.new(pos, end_pos)}, rest8}
             end
 
           {:error, reason} ->
@@ -522,14 +522,14 @@ defmodule Lua.Parser do
              {:ok, params, rest4} <- parse_param_list(rest3),
              {:ok, _, rest5} <- expect(rest4, :delimiter, :rparen),
              {:ok, body, rest6} <- parse_block(rest5, levels),
-             {:ok, _, rest7} <- expect(rest6, :keyword, :end) do
+             {:ok, {_, _, end_pos}, rest7} <- expect(rest6, :keyword, :end) do
           {:ok,
            %Statement.FuncDecl{
              name: name_parts,
              params: params,
              body: body,
              is_method: is_method,
-             meta: Meta.new(pos)
+             meta: Meta.new(pos, end_pos)
            }, rest7}
         end
 
@@ -1222,8 +1222,8 @@ defmodule Lua.Parser do
          {:ok, params, rest3} <- parse_param_list(rest2),
          {:ok, _, rest4} <- expect(rest3, :delimiter, :rparen),
          {:ok, body, rest5} <- parse_block(rest4, levels),
-         {:ok, _, rest6} <- expect(rest5, :keyword, :end) do
-      {:ok, %Expr.Function{params: params, body: body, meta: Meta.new(pos)}, rest6}
+         {:ok, {_, _, end_pos}, rest6} <- expect(rest5, :keyword, :end) do
+      {:ok, %Expr.Function{params: params, body: body, meta: Meta.new(pos, end_pos)}, rest6}
     end
   end
 

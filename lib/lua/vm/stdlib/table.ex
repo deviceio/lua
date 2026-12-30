@@ -61,7 +61,10 @@ defmodule Lua.VM.Stdlib.Table do
       {"table.remove", "list [, pos]", "Removes and returns the last element of a list, or the one at pos.",
        limits: "max_table_elements and the instruction budget"},
       {"table.sort", "list [, comp]", "Sorts a list in place, with comp as the less-than test if given.",
-       differs: "An inconsistent comp is not reported as \"invalid order function\".",
+       differs:
+         "A comp which is not a consistent order leaves the list in some order, where PUC Lua may raise" <>
+           " \"invalid order function\". PUC Lua notices only some such comps, to stop its quicksort leaving the" <>
+           " list; the merge sort used here always ends and stays inside it.",
        limits: "max_table_elements and the instruction budget"},
       {"table.unpack", "list [, i [, j]]", "Returns the elements i to j of a list as separate values.",
        limits: "max_table_elements"}

@@ -416,7 +416,7 @@ defmodule Lua.FilesTest do
           return io.type(io.stdout), io.type(io.open("in")), io.type(1), io.close(io.stdout)
         ])
 
-      assert output == "a1\nb\nc\n7\n"
+      assert output == "a1\nb\n7\n"
       assert contents(lua)["/out"] == "to a file"
     end
 
