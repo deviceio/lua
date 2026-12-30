@@ -35,12 +35,18 @@ defmodule ComposingGuideTest do
     [id: 7, key: "name", value: "Ada", piece: lua_snippet, name: "f"]
   end
 
-  for {title, blocks} <- @sections do
-    test "the examples under #{inspect(title)}" do
-      capture_io(fn ->
-        Enum.reduce(unquote(blocks), given(~LUA|print("piece")|), &run/2)
-      end)
-    end
+  # One test, in the guide's order: a section may call a module that an earlier
+  # one defines.
+  test "the examples run, section by section" do
+    capture_io(fn ->
+      for {title, blocks} <- @sections do
+        try do
+          Enum.reduce(blocks, given(~LUA|print("piece")|), &run/2)
+        rescue
+          error -> reraise "under #{inspect(title)}: " <> Exception.message(error), __STACKTRACE__
+        end
+      end
+    end)
   end
 
   # Runs a block, checking each `#=>` line against the code above it.
