@@ -167,11 +167,11 @@ defmodule Lua do
 
     The ceiling is not a cap on every string a script can hold. A string a script already
     has is never re-checked, and a string that is only a message may go past it by a
-    bounded amount: `error/2` with a string message prepends a `source:line: ` position
-    prefix (the length of the chunk name plus a few bytes) to a message that was itself
-    already within the ceiling, and `string.format` builds the one conversion piece it is
+    bounded amount: a message gains a `source:line: ` position prefix (the length of the
+    chunk name plus a few bytes) each time it is raised with a position, by `error`,
+    by `assert`, or as a caught error raised again, and `string.format` builds the one conversion piece it is
     working on (at most 99 bytes of padding, or one escaped `%q` argument) before it
-    refuses. Neither grows with the number of arguments or frames.
+    refuses. Neither grows with the number of arguments or frames in one raise.
 
     When running the VM inside a process capped with `:max_heap_size`, set this comfortably
     below the heap cap: the default ceiling permits strings large enough to trip a smaller

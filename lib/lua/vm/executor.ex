@@ -321,8 +321,9 @@ defmodule Lua.VM.Executor do
   defp call_resolving_call_metamethod({tag, _, _} = closure, args, state, _)
        when tag in [:lua_closure, :compiled_closure], do: call_at_floor(closure, args, state, :library)
 
-  # A native function reached from here was not called by Lua code, so what it
-  # raises names no line.
+  # What a native function raises here names no line, as no calling instruction
+  # is at hand. That covers a native used as a metamethod, although reference Lua
+  # does name a line for some of those.
   defp call_resolving_call_metamethod({:native_func, _} = native, args, state, _hops) do
     call_at_floor(native, args, state, :native)
   rescue

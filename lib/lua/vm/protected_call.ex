@@ -298,16 +298,19 @@ defmodule Lua.VM.ProtectedCall do
   defp carried_tally(_exception, _depth), do: 0
 
   # A string value takes the position of the error, as Lua 5.3 has it. Other
-  # values pass through as they are.
+  # values pass through as they are. This runs on every caught error, so the
+  # prefix is built without a copy of the exception.
   def error_value(%{position: {source, line}} = exception) do
-    case error_value(%{exception | position: nil}) do
-      value when is_binary(value) -> "#{source}:#{line}: #{value}"
+    case unplaced_value(exception) do
+      value when is_binary(value) -> <<source::binary, ?:, Integer.to_string(line)::binary, ": ", value::binary>>
       value -> value
     end
   end
 
-  def error_value(%{lua_value: {:encoded_reason, seen}}), do: seen
-  def error_value(%{lua_value: lv}) when not is_nil(lv), do: lv
-  def error_value(%{value: value}), do: value
-  def error_value(%ArgumentError{} = e), do: ArgumentError.raw_message(e)
+  def error_value(exception), do: unplaced_value(exception)
+
+  defp unplaced_value(%{lua_value: {:encoded_reason, seen}}), do: seen
+  defp unplaced_value(%{lua_value: lv}) when not is_nil(lv), do: lv
+  defp unplaced_value(%{value: value}), do: value
+  defp unplaced_value(%ArgumentError{} = e), do: ArgumentError.raw_message(e)
 end
