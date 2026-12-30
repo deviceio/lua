@@ -189,7 +189,7 @@ defmodule Lua.VM.Executor do
       stopped = ErrorLevel.stop(error, state.call_stack, caller_at(caller, line))
       :erlang.raise(:error, stopped, __STACKTRACE__)
 
-    :error, %{error_level: :first} = error when caller == :native ->
+    :error, %{lua_value: message} = error when caller == :native and is_binary(message) ->
       :erlang.raise(:error, ErrorLevel.direct(error, callee), __STACKTRACE__)
   end
 

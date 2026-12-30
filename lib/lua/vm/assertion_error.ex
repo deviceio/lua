@@ -21,9 +21,8 @@ defmodule Lua.VM.AssertionError do
   # (pcall/xpcall) can keep heap effects made before the error instead of
   # rolling back to their entry snapshot. It is out-of-band metadata: it never
   # participates in `message` and stays `nil` when no state was in scope.
-  # `:error_level`: see `Lua.VM.ErrorLevel`.
-  @derive {Inspect, except: [:state, :error_level]}
-  defexception [:value, :lua_value, :source, :call_stack, :line, :state, :error_level]
+  @derive {Inspect, except: [:state]}
+  defexception [:value, :lua_value, :source, :call_stack, :line, :state]
 
   @impl true
   def exception(opts) do
@@ -35,8 +34,7 @@ defmodule Lua.VM.AssertionError do
       source: Keyword.get(opts, :source) || auto_source,
       call_stack: Keyword.get(opts, :call_stack, []),
       line: Keyword.get(opts, :line) || auto_line,
-      state: Keyword.get(opts, :state),
-      error_level: Keyword.get(opts, :error_level)
+      state: Keyword.get(opts, :state)
     }
   end
 

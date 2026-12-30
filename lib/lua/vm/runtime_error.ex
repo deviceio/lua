@@ -46,8 +46,7 @@ defmodule Lua.VM.RuntimeError do
       source: Keyword.get(opts, :source) || auto_source,
       call_stack: Keyword.get(opts, :call_stack, []),
       line: Keyword.get(opts, :line) || auto_line,
-      state: Keyword.get(opts, :state),
-      error_level: Keyword.get(opts, :error_level)
+      state: Keyword.get(opts, :state)
     }
   end
 

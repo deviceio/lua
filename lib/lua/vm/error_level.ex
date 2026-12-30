@@ -12,8 +12,8 @@ defmodule Lua.VM.ErrorLevel do
   #
   # Level 1 is the line which is running, so its prefix is right wherever the
   # error goes, with one exception: `error` or `assert` called by a library
-  # function (`pcall(error, "m")`) has no line. `:error_level` is then `:first`,
-  # which costs a raise nothing more, and `direct/2` takes the prefix off.
+  # function (`pcall(error, "m")`) has no line. The call which made that knows,
+  # and `direct/2` takes the prefix off, so a raise carries nothing for it.
   #
   # A higher level depends on the calls below. `error` words the message as if
   # none of them were such a call, keeps what it needs to word it again in
@@ -32,8 +32,8 @@ defmodule Lua.VM.ErrorLevel do
   alias Lua.VM.State
   alias Lua.VM.Stdlib
 
-  # The value `error` raises for `message`, and its `:error_level`: `nil` when
-  # the message is never given a position. `position` is the line which is
+  # The value `error` raises for `message`, and its `:error_level`: `nil` unless
+  # the position depends on the calls below. `position` is the line which is
   # running.
   def raised(message, level, position, %State{call_stack: stack}) when is_binary(message) and level > 1 do
     at = %{level: level, position: position, stack: stack, frames: length(stack)}
@@ -41,7 +41,7 @@ defmodule Lua.VM.ErrorLevel do
   end
 
   def raised(message, level, position, _state) when is_binary(message) and level != 0,
-    do: {with_position(message, position), :first}
+    do: {with_position(message, position), nil}
 
   def raised(message, _level, _position, _state), do: {message, nil}
 
@@ -73,10 +73,10 @@ defmodule Lua.VM.ErrorLevel do
 
   def stop(error, _floor, _caller), do: error
 
-  # Called with a `:first` exception which leaves a native function that a
-  # library function called.
-  def direct(error, callee) do
-    if Stdlib.positioned?(callee), do: %{error | lua_value: error.value, error_level: nil}, else: error
+  # Called with an exception which leaves a native function that a library
+  # function called.
+  def direct(%{value: value} = error, callee) do
+    if Stdlib.positioned?(callee), do: %{error | lua_value: value}, else: error
   end
 
   defp prefixed(message, at, floor, caller), do: with_position(message, position(at, floor, caller))

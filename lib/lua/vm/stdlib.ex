@@ -295,19 +295,18 @@ defmodule Lua.VM.Stdlib do
     {prefixed, at} = ErrorLevel.raised(message, level, {line, source}, state)
     state = charge_prefixed(state, message, prefixed)
 
-    raise RuntimeError,
-      value: message,
-      lua_value: prefixed,
-      error_level: at,
-      line: line,
-      source: source,
-      state: state
+    error = RuntimeError.exception(value: message, lua_value: prefixed, line: line, source: source, state: state)
+    raise with_error_level(error, at)
   end
 
   defp lua_error([], state) do
     {line, source} = Executor.current_position()
     raise RuntimeError, value: nil, line: line, source: source, state: state
   end
+
+  # A level of 2 or more walks the call frames: see `Lua.VM.ErrorLevel`.
+  defp with_error_level(error, nil), do: error
+  defp with_error_level(error, at), do: %{error | error_level: at}
 
   # Adding the prefix copies the message.
   defp charge_prefixed(state, message, message), do: state
@@ -328,13 +327,12 @@ defmodule Lua.VM.Stdlib do
         end
 
       {line, source} = Executor.current_position()
-      {prefixed, at} = ErrorLevel.raised(message, 1, {line, source}, state)
+      {prefixed, nil} = ErrorLevel.raised(message, 1, {line, source}, state)
       state = charge_prefixed(state, message, prefixed)
 
       raise AssertionError,
         value: message,
         lua_value: prefixed,
-        error_level: at,
         line: line,
         source: source,
         state: state
@@ -1294,12 +1292,11 @@ defmodule Lua.VM.Stdlib do
   # `luaL_error` does.
   defp raise_script_error(message, state) do
     {line, source} = Executor.current_position()
-    {prefixed, at} = ErrorLevel.raised(message, 1, {line, source}, state)
+    {prefixed, nil} = ErrorLevel.raised(message, 1, {line, source}, state)
 
     raise RuntimeError,
       value: message,
       lua_value: prefixed,
-      error_level: at,
       line: line,
       source: source,
       state: state
