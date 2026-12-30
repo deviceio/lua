@@ -6,9 +6,6 @@ defmodule Lua.FragmentPositionsTest do
 
   alias Lua.Fragment
 
-  @guide Path.expand("../../guides/composing-lua-programs.md", __DIR__)
-  @external_resource @guide
-
   defp values do
     [
       nil: nil,
@@ -96,20 +93,6 @@ defmodule Lua.FragmentPositionsTest do
       end)
 
     assert actual == @matrix
-  end
-
-  test "the guide shows the same table" do
-    columns = ~w(nil boolean number string list map expression `var` path call statements splice)
-
-    rows =
-      for line <- String.split(@matrix, "\n", trim: true) do
-        {name, cells} = String.split_at(line, -13)
-        shown = cells |> String.graphemes() |> Enum.take(12) |> Enum.map(&if &1 == "+", do: "yes", else: " ")
-        "| `#{String.trim_trailing(name)}` | #{Enum.join(shown, " | ")} |"
-      end
-
-    table = Enum.join(["| Hole | #{Enum.join(columns, " | ")} |", String.duplicate("|---", 13) <> "|" | rows], "\n")
-    assert File.read!(@guide) =~ table
   end
 
   test "names, paths and lists of names build the Lua they read as" do

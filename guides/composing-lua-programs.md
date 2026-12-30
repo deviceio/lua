@@ -41,19 +41,6 @@ return total
 
 All examples assume `import Lua`.
 
-## Choosing a delimiter
-
-A sigil ends at the first closing delimiter, and Elixir does not look inside
-`#{}` for it. `~LUA[return t[#{key}]]` ends at the first `]`, with a confusing
-error. Use:
-
-* `~LUA|...|` for one line, unless the Lua or a hole has a `|` in it, such as
-  `#{a || b}`;
-* `~LUA"""` ... `"""` for everything else.
-
-`&~LUA|print(#{&1})|` does not compile, because Elixir looks for `&1` before the
-sigil is expanded. Write `fn x -> ~LUA|print(#{x})| end`.
-
 ## Holes
 
 A hole can stand for:
@@ -81,6 +68,19 @@ Inside a Lua long string (`[[...]]`) there is no way to write exactly one
 backslash before `#{`: `[[\#{]]` is the text `#{`, and `[[\\#{]]` is a backslash
 followed by a hole. Use a quoted string for that text.
 
+## Choosing a delimiter
+
+A sigil ends at the first closing delimiter, and Elixir does not look inside
+`#{}` for it. `~LUA[return t[#{key}]]` ends at the first `]`, with a confusing
+error. Use:
+
+* `~LUA|...|` for one line, unless the Lua or a hole has a `|` in it, such as
+  `#{a || b}`;
+* `~LUA"""` ... `"""` for everything else.
+
+`&~LUA|print(#{&1})|` does not compile, because Elixir looks for `&1` before the
+sigil is expanded. Write `fn x -> ~LUA|print(#{x})| end`.
+
 ## Names, paths and lists of names
 
 A string in a name position is one name. A path to something inside a table is
@@ -107,34 +107,20 @@ keys = ["first", "second"]
 
 ## Which values go where
 
-Every hole either takes a value or raises `Lua.Fragment.Error` saying why. A
-pid, function, reference or tuple is refused everywhere.
+Where Lua takes a value, any value works. Where it takes a name, give a string or
+`Lua.Fragment.var/1`. On its own line, give statements. Where it takes a list,
+give `Lua.Fragment.splice/1` or a list of names.
 
-| Hole | nil | boolean | number | string | list | map | expression | `var` | path | call | statements | splice |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `return #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
-| `f(#{})` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
-| `{#{}}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
-| `{k = #{}}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   |   |
-| `{#{} = 1}` |   |   |   | yes |   |   |   |   |   |   |   |   |
-| `{[#{}] = 1}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   |   |
-| `#{} on its own line` | yes |   |   |   |   |   |   |   |   | yes | yes |   |
-| `local #{} = 1` |   |   |   | yes | yes |   |   | yes |   |   |   | yes |
-| `local a, b = #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
-| `#{} = 1` |   |   |   | yes | yes |   |   | yes | yes |   |   | yes |
-| `a, b = #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
-| `#{}()` |   |   |   |   |   |   | yes | yes | yes | yes |   |   |
-| `t.#{}` |   |   |   | yes |   |   |   | yes |   |   |   |   |
-| `t:#{}()` |   |   |   | yes |   |   |   | yes |   |   |   |   |
-| `function(#{})` |   |   |   | yes | yes |   |   | yes |   |   |   | yes |
-| `function #{}()` |   |   |   | yes |   |   |   | yes |   |   |   |   |
-| `for #{} in x` |   |   |   | yes | yes |   |   | yes |   |   |   | yes |
-| `for k in #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
-| `for #{} = 1, 2` |   |   |   | yes |   |   |   | yes |   |   |   |   |
-| `goto #{}` |   |   |   | yes |   |   |   | yes |   |   |   |   |
+The exceptions:
 
-A name position takes only a string that is a Lua name; reserved words are
-refused.
+* `#{f}()` calls what `var/1` or a fragment names, and refuses a string.
+* A record key, `{#{key} = 1}`, is a string or atom and nothing else.
+* `{k = #{v}}` and `{[#{k}] = 1}` have room for one value, so they refuse a splice.
+* `#{x} = 1` also takes a path, `var(["config", "limit"])`.
+
+A name has to be a Lua name, and reserved words are refused. A pid, function,
+reference or tuple is refused everywhere. A hole given what it cannot take raises
+`Lua.Fragment.Error`, which says why.
 
 ## Values
 
@@ -364,36 +350,28 @@ Or run it, against a state holding stand-ins for your functions.
 
 ## What runs when
 
-| Step | When | Cost |
-|---|---|---|
-| parse the template | your module compiles | nothing at run time |
-| compile a template whose holes are all values | your module compiles | nothing at run time |
-| fill it | the line runs | putting the values in |
-| compile any other filled template | each time it is run | grows with the size of the program |
+A template of statements is compiled with your module when its holes are all
+values, except where a hole is a key, as in `t[#{key}]`, or a boolean or table
+meets an operator, as in `x == #{flag}`. Every other template is compiled each
+time it runs.
 
-A template is compiled with your module when every hole is in a value position
-and is given a value: `nil`, a boolean, a number, a string, an atom, or a list,
-map or struct of these. A table is still a new table every time the line that
-holds it runs, as `{...}` is in Lua.
+A template compiled with your module is called prepared. Running it writes the
+values in, which costs no compiling. A label, or a list holding one template,
+leaves it prepared. To check:
 
-Some things cannot be put in after compiling, so a template using one is
-compiled when it is run:
+```elixir
+Lua.Fragment.prepared?(~LUA|return #{id}|)
+#=> true
 
-| In a hole | Why |
-|---|---|
-| a fragment or chunk, alone or inside a list or map | it is code |
-| a `{:splice, ...}` of statements | it is code |
-| a variable name, function name or assignment target | the compiler decides what each name refers to |
-| a key: `t[#{key}]`, `{[#{key}] = 1}` | a constant key is part of the instruction, and is named in errors |
-| a table or boolean that is compared or calculated with, as in `x == #{v}` | the compiler puts the constant inside that instruction, and there is none for a table or boolean |
+Lua.Fragment.prepared?(~LUA|return player[#{key}]|)
+#=> false
+```
 
-So is every template given a label or a `source:`, one run in a state with
-`:max_source_bytes`, and one whose values nest deeper than the state's
-`:max_nesting_depth` allows. The result is the same either way; only the time
-differs.
-
-For a sense of scale, these are medians of one run on one busy machine, for a
-five line script with one call into Elixir:
+`inspect/1` shows the same, as `#Lua.Fragment<return 7, compiled>`. To hold a
+template to it, give it the `p` modifier, as in `~LUA|return #{id}|p`, and your
+build fails if its shape means it is compiled when run. A state whose
+`:max_source_bytes` or `:max_nesting_depth` the program comes near compiles it
+all the same, to hold it to the limit.
 
 | | time |
 |---|---|
@@ -487,6 +465,18 @@ writes, but do not rely on that: put a user's word in a key, which is data,
 or give the variable a name that cannot collide with `Lua.Fragment.fresh/1`. When
 you do mean one of the template's variables, say so with `Lua.Fragment.var/1`.
 
+That check covers one template. Across a list of templates a name from a value
+can still take over a local of another:
+
+```elixir
+name = "total"
+Lua.eval!([~LUA|local total = 5|, ~LUA|local #{name} = 1|, ~LUA|return total|]) |> elem(0)
+#=> [1]
+```
+
+`Lua.Fragment.fresh/1` makes a new name each time it is called, so call it in a
+function. It cannot be kept in a module attribute.
+
 `Lua.Fragment.parse/2` turns a user's text into Lua that runs as part of your
 program. It cannot break out of the hole it is put in, but it is not otherwise
 held back, inside `do ... end` or not. It can read and assign the program's
@@ -512,10 +502,10 @@ It names the hole, the way to the value, and the file, line and column:
 
 ```text
 cannot put #PID<0.331.0> in a Lua template: a pid has no Lua form
-    hole:  \#{options}   at options.pid
+    hole:  #{options}   at options.pid
     in:    lib/my_app/steps.ex:12:15
 
-  12 │ ask("why?", \#{options})
+  12 │ ask("why?", #{options})
                    ^^^^^^^^^^
 ```
 
