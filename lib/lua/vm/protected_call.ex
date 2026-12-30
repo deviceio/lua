@@ -32,7 +32,10 @@ defmodule Lua.VM.ProtectedCall do
   @unplaced_value_message "error value was raised without the Lua state it belongs to; " <>
                             "to pass a value of this state to pcall, return {:error, value, lua}"
 
-  # How many `:original` links `tally/2`, `raised_after/3` and
+  @failed_call_message "it was made by a call that failed. To hand it on, make that call with " <>
+                         "Lua.call_function/3 and return the state it gives you"
+
+  # How many `:original` links `tally/2`, `raised_after/3`, `map_references/3` and
   # `forget_inner_states/2` follow. The library records the count and the state
   # on each wrapper it builds, so they only have to see past wrappers a host
   # built by hand, and a fixed bound keeps unwinding linear in the callback depth.
@@ -60,7 +63,9 @@ defmodule Lua.VM.ProtectedCall do
 
   defp raised_value(%Lua.RuntimeException{original: %Lua.RuntimeException{} = inner}), do: raised_value(inner)
   defp raised_value(%Lua.RuntimeException{kind: nil}), do: :message
-  defp raised_value(%Lua.RuntimeException{value: value}), do: {:ok, value}
+  # Only an exception that kept its state gets this far with a reference, so
+  # the state the script goes on with holds it.
+  defp raised_value(%Lua.RuntimeException{value: value}), do: {:ok, restored(value)}
 
   defp reference?({tag, _}) when tag in [:tref, :udref, :native_func], do: true
   defp reference?({tag, _, _}) when tag in [:lua_closure, :compiled_closure], do: true
@@ -85,6 +90,12 @@ defmodule Lua.VM.ProtectedCall do
   # A protected call hands a script or a host the error value along with the
   # state it continues with. A host can raise a reference out of a state it then
   # drops, and the id would go to the next table made, so say so instead.
+  def resolvable({:tref, id}, _state) when id < 0,
+    do: "error value is a table that is not in this Lua state: " <> @failed_call_message
+
+  def resolvable({:udref, id}, _state) when id < 0,
+    do: "error value is userdata that is not in this Lua state: " <> @failed_call_message
+
   def resolvable({:tref, id} = value, %State{tables: tables}) do
     if is_map_key(tables, id), do: value, else: "error value is a table that is not in this Lua state"
   end
@@ -94,6 +105,29 @@ defmodule Lua.VM.ProtectedCall do
   end
 
   def resolvable(value, _state), do: value
+
+  # `Lua.call_function!/3` and `Lua.eval!/2` raise without the state of the run
+  # that failed, so a table or userdata that run made is in no state the caller
+  # holds. Its id is still free there, and the caller's state would give it to
+  # the next thing it makes. Ids below zero are never given out: under one, the
+  # reference names nothing wherever it is taken. `restore/1` and
+  # `caught_value/1` undo this where the failed run's state is carried on.
+  def hold_back(exception, %State{next_id: next_id}),
+    do: map_references(exception, &held_back(&1, next_id), @original_depth)
+
+  # For a caller that is handed the state along with the exception.
+  def restore(exception), do: map_references(exception, &restored/1, @original_depth)
+
+  defp held_back({tag, id}, next_id) when tag in [:tref, :udref] and id >= next_id, do: {tag, -id - 1}
+  defp held_back(value, _next_id), do: value
+
+  defp restored({tag, id}) when tag in [:tref, :udref] and id < 0, do: {tag, -id - 1}
+  defp restored(value), do: value
+
+  defp map_references(%_{original: original} = exception, fun, depth) when is_exception(original) and depth > 0,
+    do: replace_references(%{exception | original: map_references(original, fun, depth - 1)}, fun)
+
+  defp map_references(exception, fun, _depth), do: replace_references(exception, fun)
 
   # Whether an exception already carries an instruction count. The key is not a
   # field of any exception struct, so this asks through `:maps`: the type checker
@@ -165,22 +199,22 @@ defmodule Lua.VM.ProtectedCall do
   # depth. `message` takes the place of an error value that was a reference.
   def disown(exception, message \\ @unplaced_value_message) do
     exception
-    |> replace_references(message)
+    |> replace_references(&own_value(&1, message))
     |> forget_state()
     |> disown_original(message)
     |> Map.put(:__lua_disowned__, true)
   end
 
-  defp replace_references(%module{} = exception, message) when module == Lua.RuntimeException or module in @vm_errors do
+  defp replace_references(%module{} = exception, fun) when module == Lua.RuntimeException or module in @vm_errors do
     exception
-    |> Map.replace_lazy(:value, &own_value(&1, message))
+    |> Map.replace_lazy(:value, fun)
     |> Map.replace_lazy(:lua_value, fn
-      {:encoded_reason, seen} -> {:encoded_reason, own_value(seen, message)}
-      value -> own_value(value, message)
+      {:encoded_reason, seen} -> {:encoded_reason, fun.(seen)}
+      value -> fun.(value)
     end)
   end
 
-  defp replace_references(exception, _message), do: exception
+  defp replace_references(exception, _fun), do: exception
 
   defp own_value(value, message), do: if(reference?(value), do: message, else: value)
 

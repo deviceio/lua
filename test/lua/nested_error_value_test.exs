@@ -29,6 +29,9 @@ defmodule Lua.NestedErrorValueTest do
     end
   end
 
+  @dead_table "error value is a table that is not in this Lua state: it was made by a call that failed. " <>
+                "To hand it on, make that call with Lua.call_function/3 and return the state it gives you"
+
   @modes [off: [], auto: [gc: :auto, gc_minor_after: 1, gc_major_pause: 100]]
 
   defp lua(opts, callback) do
@@ -557,13 +560,129 @@ defmodule Lua.NestedErrorValueTest do
           # `bare_original` raises it with no state at all.
           expected =
             if callback == stale_state,
-              do: "error value is a table that is not in this Lua state",
+              do: @dead_table,
               else: @refused
 
           assert message == expected
           assert {:error, exception, _} = Lua.call_function(lua, [:inner], [])
           assert exception.value == expected
         end
+      end
+
+      test "a rescued reference handed back with the old state never names another value", %{opts: opts} do
+        # Each makes a table first, or after, so that the id of the raised table
+        # is taken by something else in the state the value goes back with.
+        rescued = fn hand_back ->
+          fn args, lua ->
+            try do
+              call_g(args, lua)
+            rescue
+              e in Lua.RuntimeException -> hand_back.(e.value, lua)
+            end
+          end
+        end
+
+        as_reason = rescued.(fn value, lua -> {:error, value, lua} end)
+
+        after_encoding =
+          rescued.(fn value, lua ->
+            {_table, lua} = Lua.encode!(lua, %{host: "mine"})
+            {_table, lua} = Lua.encode!(lua, %{host: "also mine"})
+            {:error, value, lua}
+          end)
+
+        for callback <- [as_reason, after_encoding] do
+          assert {[false, message], _} = Lua.eval!(lua(opts, callback), "return pcall(cb)")
+          assert message == @dead_table
+        end
+
+        returned = rescued.(fn value, lua -> {[nil, value], lua} end)
+
+        script = """
+        local _, value = cb()
+        local mine = {code = 'mine'}
+        local ok, message = pcall(function() return value.code end)
+        return rawequal(value, mine), ok, message
+        """
+
+        assert {[false, false, message], _} = Lua.eval!(lua(opts, returned), script)
+        assert message =~ "cannot use a table that is not in this Lua state"
+        assert message =~ "Lua.call_function/3"
+      end
+
+      test "the host cannot decode a rescued reference as another table", %{opts: opts} do
+        for nested <- [&call_g([], &1), &Lua.eval!(&1, "error({code = 'raised'})")] do
+          callback = fn _, lua ->
+            try do
+              nested.(lua)
+            rescue
+              e in Lua.RuntimeException ->
+                {_, lua} = Lua.eval!(lua, "return {code = 'other'}", decode: false)
+
+                assert_raise Lua.RuntimeException, ~r/not in this Lua state/, fn ->
+                  Lua.decode!(lua, e.value)
+                end
+
+                ["refused"]
+            end
+          end
+
+          assert {["refused"], _} = Lua.eval!(lua(opts, callback), "return cb()")
+        end
+      end
+
+      test "userdata made by the failed call is refused too", %{opts: opts} do
+        callback = fn _, lua ->
+          try do
+            Lua.eval!(lua, "error(make())")
+          rescue
+            e in Lua.RuntimeException -> {:error, e.value, lua}
+          end
+        end
+
+        lua = opts |> lua(callback) |> Lua.set!([:make], fn _, lua -> {[{:userdata, :secret}], lua} end)
+
+        assert {[false, message], _} = Lua.eval!(lua, "return pcall(cb)")
+        assert message =~ "userdata that is not in this Lua state: it was made by a call that failed"
+      end
+
+      test "a held back reference stored by a script survives a collection", %{opts: opts} do
+        callback = fn _, lua ->
+          try do
+            call_g([], lua)
+          rescue
+            e in Lua.RuntimeException -> {[nil, e.value], lua}
+          end
+        end
+
+        {_, lua} = Lua.eval!(lua(opts, callback), "local _, value = cb() keep = {value}")
+
+        assert {["table"], _} = lua |> Lua.gc() |> Lua.eval!("return type(keep[1])")
+      end
+
+      test "a rescued reference to a table the state does hold stays usable", %{opts: opts} do
+        callback = fn [table], lua ->
+          try do
+            Lua.call_function!(lua, [:error], [table])
+          rescue
+            e in Lua.RuntimeException -> {:error, e.value, lua}
+          end
+        end
+
+        script = "local mine = {} local ok, e = pcall(cb, mine) return ok, rawequal(e, mine)"
+
+        assert {[false, true], _} = Lua.eval!(lua(opts, callback), script)
+      end
+
+      test "a nested error let through two evaluations keeps its table", %{opts: opts} do
+        # The middle evaluation holds the table, the outer callback does not.
+        middle = fn _, lua ->
+          lua
+          |> Lua.set!([:inner], fn [t], lua -> Lua.call_function!(lua, [:error], [t]) end)
+          |> Lua.eval!("inner({code = 'deep'})")
+        end
+
+        assert {[false, "deep"], _} = Lua.eval!(lua(opts, middle), "local ok, e = pcall(cb) return ok, e.code")
       end
 
       test "an exception kept from an earlier call does not roll the state back", %{opts: opts} do

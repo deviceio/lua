@@ -261,12 +261,23 @@ defmodule Lua do
     `instruction budget exceeded`, as for any other.
 
     To rescue the error and hand its value on yourself, use `call_function/3`, which
-    returns the state the value belongs to. A table, function or userdata in an error value
-    from `call_function!/3` belongs to no state the host function holds, on its own or
-    inside another value such as `{[nil, e.value], lua}`. Handing it back with that state
-    is not reliably rejected: the next one made, by the script or by the host, can take the
-    same id, and the script then sees that unrelated value as the error. The host function
-    does not have to create anything for this to happen.
+    returns the state the value belongs to. `call_function!/3` and `eval!/2` return no state
+    when they raise, so a table or userdata that the failed call made is in no state the
+    host function holds. In the exception's `:value` it is a reference that names nothing,
+    and never names anything made later. Handed back with your state, on its own or inside
+    another value, it cannot be read: a script that uses it gets an error, `Lua.decode!/2`
+    raises, and as the reason in `{:error, reason, lua}` it becomes a message that says so.
+
+        iex> lua = Lua.set!(Lua.new(), [:handle], fn _, lua ->
+        ...>   try do
+        ...>     Lua.eval!(lua, "error({code = 403})")
+        ...>   rescue
+        ...>     e in Lua.RuntimeException -> {:error, e.value, lua}
+        ...>   end
+        ...> end)
+        iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(handle)")
+        iex> message =~ "it was made by a call that failed"
+        true
 
     The `%Lua{}` handed to a host function belongs to the running evaluation. To run more Lua
     later, use the state an evaluation returned. A state kept from inside a callback and
@@ -1041,7 +1052,7 @@ defmodule Lua do
     state = do_set_nested(state, keys, wrapped)
     %{lua | state: state}
   rescue
-    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
+    e in [RuntimeError] -> reraise raised_error(e, lua), __STACKTRACE__
   end
 
   def set!(%__MODULE__{} = lua, keys, value) do
@@ -1059,7 +1070,7 @@ defmodule Lua do
     state = do_set_nested(state, keys, encoded)
     %{lua | state: state}
   rescue
-    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
+    e in [RuntimeError] -> reraise raised_error(e, lua), __STACKTRACE__
   end
 
   # Sets a value at a nested key path, auto-allocating intermediate tables
@@ -1146,7 +1157,7 @@ defmodule Lua do
       value
     end
   rescue
-    e in [RuntimeError] -> reraise wrap_error(e, lua), __STACKTRACE__
+    e in [RuntimeError] -> reraise raised_error(e, lua), __STACKTRACE__
   end
 
   defp do_get_nested(state, [key]) do
@@ -1244,16 +1255,16 @@ defmodule Lua do
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise wrap_error(e, lua), __STACKTRACE__
+      reraise raised_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise raised_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise raised_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
@@ -1273,16 +1284,16 @@ defmodule Lua do
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
     e in [InternalError] ->
-      reraise wrap_error(e, lua), __STACKTRACE__
+      reraise raised_error(e, lua), __STACKTRACE__
 
     # Pass the VM exception itself (not just its message) so the
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise raised_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise raised_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   @doc """
@@ -1482,6 +1493,11 @@ defmodule Lua do
     ProtectedCall.carry_over(wrapper, exception, state)
   end
 
+  # What `eval!/3` and `call_function!/3` raise. They hand back no state, so a
+  # reference the failed run made is held back from the caller's.
+  defp raised_error(exception, %__MODULE__{state: state} = lua),
+    do: exception |> wrap_error(lua) |> ProtectedCall.hold_back(state)
+
   # Takes the VM state off an exception on its way out of a call on `state`. A
   # call made from inside a running evaluation is not the last stop, so it leaves
   # the rest of a wrapped chain to the outermost call.
@@ -1493,11 +1509,17 @@ defmodule Lua do
   # writes of this one. The host can keep the exception and raise it anywhere,
   # so the state goes where only `ProtectedCall.leave_callback/3` adopts it.
   defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: %State{running: true} = state}) do
-    ProtectedCall.carry_over(ProtectedCall.strip_outer_state(exception), exception, state)
+    wrapper = exception |> ProtectedCall.strip_outer_state() |> ProtectedCall.hold_back(state)
+    ProtectedCall.carry_over(wrapper, exception, state)
   end
 
   # An exception that is already host-facing keeps its type, but not the VM
   # state the executor put on it.
+  defp pass_through(%Lua.RuntimeException{} = exception, %__MODULE__{state: state}) do
+    wrapper = exception |> ProtectedCall.strip_state() |> ProtectedCall.hold_back(state)
+    ProtectedCall.carry_over(wrapper, exception, state)
+  end
+
   defp pass_through(exception, %__MODULE__{state: state}) do
     ProtectedCall.carry_over(ProtectedCall.strip_state(exception), exception, state)
   end
@@ -1727,7 +1749,9 @@ defmodule Lua do
        when module in [Lua.RuntimeException, Lua.CompilerException] do
     # A host function that raises this again must not lose the instruction tally.
     error = ProtectedCall.carry_over(strip_for(e, lua.state), e, lua.state)
-    finish_error(lua, error, ProtectedCall.unwind(new_state, e))
+    # One raised by `call_function!/3` or `eval!/2` and let through: the state
+    # returned here holds what its references name.
+    finish_error(lua, ProtectedCall.restore(error), ProtectedCall.unwind(new_state, e))
   end
 
   defp finish_call(%__MODULE__{} = lua, {:error, e, new_state}) when is_exception(e) do
@@ -1925,7 +1949,7 @@ defmodule Lua do
   def call_function!(%__MODULE__{state: %State{cold: %{files: nil}}} = lua, func, args) do
     case resolve_and_call(lua, func, args) do
       {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(lua, new_state, func, args, ret)}}
-      {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
+      {:error, e, _new_state} when is_exception(e) -> raise raised_error(e, lua)
       {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
   end
@@ -1943,7 +1967,7 @@ defmodule Lua do
 
       {:error, e, new_state} when is_exception(e) ->
         keep_saved(ProtectedCall.unwind(new_state, e))
-        raise wrap_error(e, lua)
+        raise raised_error(e, lua)
 
       {:error, reason, new_state} ->
         keep_saved(new_state)

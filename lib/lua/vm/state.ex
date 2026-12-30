@@ -628,7 +628,8 @@ defmodule Lua.VM.State do
     raise RuntimeError,
       value:
         "cannot use #{what} not in this Lua state: a collection frees what the script cannot reach " <>
-          "(to keep a value held outside the state, store it in a global or pass it in Lua.gc/2's :keep)",
+          "(to keep a value held outside the state, store it in a global or pass it in Lua.gc/2's :keep). " <>
+          "One made by a call that raised is in no state you hold: use Lua.call_function/3, which returns it",
       state: state
   end
 
