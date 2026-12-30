@@ -53,7 +53,10 @@ defmodule Lua.Compiler.Prototype do
             lines: {0, 0},
             varargs: [],
             bytecode: nil,
-            goto_targets: %{}
+            goto_targets: %{},
+            # For a program put together from templates, which template and step
+            # wrote each line of its text.
+            origins: nil
 
   @doc """
   Creates a new prototype with the given options.

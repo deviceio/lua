@@ -76,4 +76,55 @@ defmodule Lua.FragmentRuntimeErrorsTest do
 
     assert %{origin: %{label: "only"}} = assert_raise(Lua.RuntimeException, fn -> Lua.eval!(lua, chunk) end)
   end
+
+  test "a function the program defined says where it was written when the host calls it" do
+    line = __ENV__.line + 1
+    piece = Fragment.label(~LUA[function fail() error(#{"boom"}) end], "define")
+    {_, lua} = Lua.eval!(Lua.new(), piece)
+
+    error = assert_raise(Lua.RuntimeException, fn -> Lua.call_function!(lua, :fail, []) end)
+    assert %{label: "define", line: ^line} = error.origin
+    assert Exception.message(error) =~ ~s(step "define")
+
+    assert {:error, %{origin: %{label: "define", line: ^line}}, _} = Lua.call_function(lua, [:fail], [])
+  end
+
+  test "a line deep inside a nested function keeps its origin" do
+    line = __ENV__.line + 2
+
+    piece = ~LUA"""
+    function outer(flag)
+      return function()
+        if flag then
+          error(#{"deep"})
+        end
+      end
+    end
+
+    inner = outer(true)
+    """
+
+    {_, lua} = Lua.eval!(Lua.new(), piece)
+
+    assert {:error, %{origin: %{line: at}}, _} = Lua.call_function(lua, :inner, [])
+    assert at in line..(line + 7)
+  end
+
+  test "a script's own function with the same source name is not given an origin" do
+    {_, lua} = Lua.eval!(Lua.new(), "function fail() error('no') end")
+
+    assert {:error, %{origin: nil}, _} = Lua.call_function(lua, :fail, [])
+  end
+
+  test "parse_chunk/1 takes every kind of script" do
+    piece = ~LUA[return #{1}]
+    program = Fragment.compile!(piece)
+
+    for script <- [piece, program, program.chunk, "return 1"] do
+      assert {:ok, %Lua.Chunk{}} = Lua.parse_chunk(script)
+    end
+
+    assert {:error, %Lua.CompilerException{} = error} = Lua.parse_chunk(Fragment.parse!("1 + 1"))
+    assert Exception.message(error) =~ "start it with return"
+  end
 end

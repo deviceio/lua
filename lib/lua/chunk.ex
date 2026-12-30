@@ -10,7 +10,5 @@ defmodule Lua.Chunk do
   # earlier release compiled has no such key.
   # `:ast` is the syntax tree of a chunk written with `~LUA`, so that
   # `Lua.Fragment` can put it into a larger program.
-  # `:origins` is kept for a program put together from templates: which template,
-  # and which step, wrote each line of it.
-  defstruct [:prototype, :ast, :origins, format: 2]
+  defstruct [:prototype, :ast, format: 2]
 end

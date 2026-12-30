@@ -137,8 +137,9 @@ steps, or your own `source:`) it counts the lines of the program's text, which
 `Lua.Fragment.compile/2` returns. In both cases `error.origin` has your file and
 line.
 
-A function the program defined, called later with `Lua.call_function/3`, reports
-`error.source` and `error.line` without an origin.
+A function the program defined keeps its origin when the host calls it later
+with `Lua.call_function/3` or `Lua.call_function!/3`. When another script calls
+it, the error has `error.source` and `error.line` without an origin.
 
 ## Names and text from users
 

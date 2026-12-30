@@ -8,6 +8,7 @@ defmodule Lua do
 
   import Lua.VM.Special, only: [is_special: 1]
 
+  alias Lua.Fragment.Error
   alias Lua.Fragment.Template
   alias Lua.Sandbox
   alias Lua.Util
@@ -1546,7 +1547,7 @@ defmodule Lua do
   defp eval_chunk(state, %Lua.Fragment{} = fragment, source) do
     Lua.Fragment.to_chunk(fragment, source, state.cold)
   rescue
-    error in [Lua.Fragment.Error] -> reraise Lua.CompilerException, Exception.message(error), __STACKTRACE__
+    error in [Error] -> reraise Lua.CompilerException, Exception.message(error), __STACKTRACE__
   end
 
   # A program's text is often built from data, so it is measured against the
@@ -1588,6 +1589,13 @@ defmodule Lua do
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
+
+    wrapper =
+      case exception do
+        %{__lua_origin__: origin} -> %{wrapper | origin: origin}
+        _ -> wrapper
+      end
+
     ProtectedCall.carry_over(wrapper, exception, state)
   end
 
@@ -1661,6 +1669,12 @@ defmodule Lua do
 
       iex> {:ok, %Lua.Chunk{}} = Lua.parse_chunk("local foo = 1")
 
+  It takes every `t:script/0`. A fragment of statements is assembled and
+  compiled, and a program or chunk is compiled already:
+
+      iex> import Lua
+      iex> {:ok, %Lua.Chunk{}} = Lua.parse_chunk(~LUA[return \#{1}])
+
   Errors found during parsing are returned as a `Lua.CompilerException`. Call
   `Exception.message/1` to render them, or read the formatted list off its
   `:errors` field:
@@ -1671,8 +1685,17 @@ defmodule Lua do
       true
 
   """
-  @spec parse_chunk(String.t()) :: {:ok, Lua.Chunk.t()} | {:error, Lua.CompilerException.t()}
-  def parse_chunk(code), do: parse_chunk(code, [])
+  @spec parse_chunk(script()) :: {:ok, Lua.Chunk.t()} | {:error, Lua.CompilerException.t()}
+  def parse_chunk(code) when is_binary(code), do: parse_chunk(code, [])
+  def parse_chunk(%Lua.Chunk{} = chunk), do: {:ok, chunk}
+  def parse_chunk(%Lua.Program{chunk: chunk}), do: {:ok, chunk}
+
+  def parse_chunk(%Lua.Fragment{} = fragment) do
+    {:ok, Lua.Fragment.to_chunk(fragment, nil, %{max_source_bytes: :infinity, max_nesting_depth: :infinity})}
+  rescue
+    e in [Lua.CompilerException] -> {:error, e}
+    e in [Error] -> {:error, Lua.CompilerException.exception(Exception.message(e))}
+  end
 
   defp parse_chunk(code, parse_opts) do
     case Lua.Parser.parse_structured(code, parse_opts) do
@@ -3242,14 +3265,25 @@ defmodule Lua do
   # made from inside a callback are usually Lua values already.
   defp encode_and_call(function, args, %__MODULE__{state: state, measured: hint}) do
     if Util.list_encoded?(args) do
-      charge_and_call(function, args, state)
+      function |> charge_and_call(args, state) |> place_error(function)
     else
       case encode_arguments(args, state, hint) do
-        {:ok, args, state} -> charge_and_call(function, args, state)
+        {:ok, args, state} -> function |> charge_and_call(args, state) |> place_error(function)
         {:error, exception} -> {:error, exception, state}
       end
     end
   end
+
+  # A function of a program put together from templates knows where its lines
+  # were written, which the error it raised does not.
+  defp place_error({:error, exception, state} = result, {_kind, proto, _upvalues}) do
+    case Lua.Fragment.origin_at(proto, exception) do
+      nil -> result
+      origin -> {:error, Map.put(exception, :__lua_origin__, origin), state}
+    end
+  end
+
+  defp place_error(result, _function), do: result
 
   defp encode_arguments(args, state, hint) do
     {args, state} = encode_measured(args, state, &wrap_callback(&1, &2, hint, :anonymous, []))

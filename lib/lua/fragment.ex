@@ -281,7 +281,7 @@ defmodule Lua.Fragment do
          {:ok, proto} <- compile_block(printed, block, opts[:source]),
          {:ok, %{depth: depth}} <- measure(printed, :infinity) do
       origins = origins(block, printed)
-      chunk = %Lua.Chunk{prototype: proto, origins: origins}
+      chunk = %Lua.Chunk{prototype: with_origins(proto, origins)}
       {:ok, %Program{source: source, chunk: chunk, origins: origins, depth: depth}}
     end
   end
@@ -315,7 +315,7 @@ defmodule Lua.Fragment do
          {:ok, text, tree} <- tree_to_compile(block, lines, near_limit? or max_bytes != :infinity),
          _ = text && check_text!(text, size.depth, limits),
          {:ok, proto} <- compile_block(tree, block, name) do
-      %Lua.Chunk{prototype: proto, origins: origins(block, tree)}
+      %Lua.Chunk{prototype: with_origins(proto, origins(block, tree))}
     else
       {:error, {:limit, reason}} -> raise Lua.CompilerException, reason
       {:error, error} -> raise error
@@ -435,18 +435,54 @@ defmodule Lua.Fragment do
 
   # Adds where the failing line was written to a runtime error of a program.
   @doc false
-  def locate_error(%Lua.RuntimeException{line: line, source: source, origin: nil} = error, %Lua.Chunk{} = chunk)
-      when is_integer(line) do
-    with [_ | _] = origins <- Map.get(chunk, :origins),
-         ^source <- chunk.prototype.source,
-         %{} = origin <- Program.find_origin(origins, line) do
-      %{error | origin: origin}
-    else
-      _ -> error
+  def locate_error(%Lua.RuntimeException{origin: nil} = error, %Lua.Chunk{prototype: proto}) do
+    case origin_at(proto, error) do
+      nil -> error
+      origin -> %{error | origin: origin}
     end
   end
 
   def locate_error(error, _chunk), do: error
+
+  # Where the line an error names was written, when the error is from `proto`'s
+  # text. A prototype compiled by an earlier release has no `:origins` key.
+  @doc false
+  def origin_at(%{source: source} = proto, %{source: source, line: line}) when is_integer(line) do
+    case Map.get(proto, :origins) do
+      [_ | _] = origins -> Program.find_origin(origins, line)
+      _ -> nil
+    end
+  end
+
+  def origin_at(_proto, _error), do: nil
+
+  # Every function of the program keeps the part of the table that covers its
+  # own lines, so that one the host calls later can still say where it failed.
+  # The whole table in each would be copied once per function whenever the state
+  # goes to another process.
+  defp with_origins(proto, origins) do
+    %{proto | origins: origins, prototypes: Enum.map(proto.prototypes, &with_origins(&1, covering(origins, &1)))}
+  end
+
+  defp covering(origins, %{lines: {first, last}} = proto) do
+    last = last_line(proto, last)
+    {before, rest} = Enum.split_while(origins, fn {line, _} -> line < first end)
+    Enum.take(before, -1) ++ Enum.take_while(rest, fn {line, _} -> line <= last end)
+  end
+
+  # `:lines` only counts a body's own statements, not those of the blocks and
+  # functions inside them.
+  defp last_line(%{instructions: instructions, prototypes: prototypes}, last) do
+    Enum.reduce(prototypes, last_instruction_line(instructions, last), &last_line/2)
+  end
+
+  defp last_instruction_line({:source_line, line, _file}, last), do: max(line, last)
+  defp last_instruction_line(list, last) when is_list(list), do: Enum.reduce(list, last, &last_instruction_line/2)
+
+  defp last_instruction_line(tuple, last) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> last_instruction_line(last)
+
+  defp last_instruction_line(_other, last), do: last
 
   # Assembly
 

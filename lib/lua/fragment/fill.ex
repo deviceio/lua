@@ -448,7 +448,11 @@ defmodule Lua.Fragment.Fill do
         {%Expr.Table{fields: fields}, left}
 
       tuple when is_tuple(tuple) ->
-        fail(hole, value, "a tuple has no Lua form. Use a list, or a map for a table with string keys")
+        fail(
+          hole,
+          value,
+          "a tuple has no Lua form. Use a list, or a map, such as `Map.new(pairs)`, for a table with string keys"
+        )
 
       _ ->
         fail(hole, value, "#{kind(value)} has no Lua form")

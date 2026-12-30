@@ -384,6 +384,7 @@ defmodule Lua.Parser.Error do
       :operator -> "operator '#{value}'"
       :delimiter -> "'#{value}'"
       :eof -> "end of input"
+      :hole -> "a hole"
       _ -> "#{type}"
     end
   end
