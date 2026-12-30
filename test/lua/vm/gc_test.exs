@@ -604,6 +604,27 @@ defmodule Lua.VM.GCTest do
   end
 
   describe "from inside a callback" do
+    test "a running state is refused when nothing says what the script holds" do
+      test = self()
+
+      lua =
+        Lua.set!(Lua.new(), [:look], fn _args, lua ->
+          send(test, {:running, lua.state})
+          {[], lua}
+        end)
+
+      Lua.eval!(lua, "look()")
+      assert_received {:running, state}
+
+      # The state alone, without the `%Lua{}` the callback was handed, does not
+      # say which objects are the script's, so collecting it could free them.
+      for mode <- [:auto, :minor, :major] do
+        assert_raise ArgumentError, ~r/must not be called while Lua code is running/, fn ->
+          GC.collect(state, [], mode)
+        end
+      end
+    end
+
     setup do
       collect = fn _args, lua -> {[], Lua.gc(lua, mode: :major)} end
 
