@@ -70,7 +70,39 @@ defmodule Lua.VM.Executor do
   def current_position do
     case Process.get(@position_key) do
       nil -> {nil, nil}
+      {line, source, :library} -> {line, source}
       pos -> pos
+    end
+  end
+
+  # The position of the script's own call of the running native function, for
+  # the text `error` and `assert` put before a message. A native function that a
+  # library function calls (`pcall(error, "x")`) was called by no line of the
+  # script, so it has none, though `current_position/0` still places the error
+  # for the host.
+  @doc false
+  @spec script_position() :: {nil | integer(), nil | binary()}
+  def script_position do
+    case Process.get(@position_key) do
+      {line, source} -> {line, source}
+      _ -> {nil, nil}
+    end
+  end
+
+  # Marks the published position as not the callee's caller while `fun` runs.
+  defp from_library(fun) do
+    case Process.get(@position_key) do
+      {line, source} = position ->
+        Process.put(@position_key, {line, source, :library})
+
+        try do
+          fun.()
+        after
+          Process.put(@position_key, position)
+        end
+
+      _ ->
+        fun.()
     end
   end
 
@@ -286,14 +318,17 @@ defmodule Lua.VM.Executor do
     {results, %{new_state | call_depth: depth}}
   end
 
-  defp call_resolving_call_metamethod({:lua_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
-
-  defp call_resolving_call_metamethod({:compiled_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
+  # A function called from here gets no call frame, so a level of `error` must
+  # not count past it into the frames below: see `State.call_floor`. The stacks
+  # are only stored, never compared, which would walk them.
+  defp call_resolving_call_metamethod({tag, _, _} = closure, args, %State{call_floor: floor} = state, _)
+       when tag in [:lua_closure, :compiled_closure] do
+    {results, new_state} = charge_and_call(closure, args, %{state | call_floor: state.call_stack})
+    {results, %{new_state | call_floor: floor}}
+  end
 
   defp call_resolving_call_metamethod({:native_func, _} = native, args, state, _hops),
-    do: charge_and_call(native, args, state)
+    do: from_library(fn -> charge_and_call(native, args, state) end)
 
   defp call_resolving_call_metamethod(_callee, _args, state, hops) when hops >= @metamethod_chain_limit,
     do: raise_call_chain_too_long(state)
@@ -3846,6 +3881,8 @@ defmodule Lua.VM.Executor do
   def table_index({:tref, _} = tref, key, state) do
     table_index(tref, key, state, 0)
   end
+
+  def table_index(value, key, state), do: index_through(value, key, state, 0, nil, nil)
 
   defp table_index({:tref, id}, key, state, depth) do
     state = charge_hops(state, depth)

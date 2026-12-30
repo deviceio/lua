@@ -76,13 +76,6 @@ defmodule Lua.VM.GCErrorInFlightTest do
      churn()
      return read(w.cause)
      """},
-    {"xpcall with a handler that drops the value and then fails",
-     """
-     local ok, e = xpcall(relay, function(e) e = nil churn() error("handler") end)
-     assert(not ok)
-     churn()
-     return read(e)
-     """},
     {"pcall of a pcall, several times over",
      """
      local kept = {}

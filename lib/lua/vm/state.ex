@@ -78,6 +78,11 @@ defmodule Lua.VM.State do
               loading: %{}
             },
             call_stack: [],
+            # The `call_stack` as it was when a library function or a
+            # metamethod last called into Lua. The frames at and below it are
+            # not the running function's callers as a script counts them, so a
+            # level of `error` stops there.
+            call_floor: [],
             # Call depth tracked as an O(1) counter that moves in lockstep
             # with `call_stack` — `length(call_stack)` would be O(depth) per
             # call — plus host calls into Lua, which push no frame (see
@@ -191,6 +196,7 @@ defmodule Lua.VM.State do
   @type t :: %__MODULE__{
           cold: cold(),
           call_stack: list(),
+          call_floor: list(),
           call_depth: non_neg_integer(),
           max_call_depth: pos_integer() | :infinity,
           max_string_bytes: pos_integer() | :infinity,
@@ -469,6 +475,15 @@ defmodule Lua.VM.State do
 
   defp kept_deadline(_entry, :passed), do: :passed
   defp kept_deadline(entry, _raised), do: entry
+
+  @doc false
+  # Runs `fun`, which returns `{result, state}`, for a library function that
+  # calls into Lua without `Executor.call_function/3`: see `call_floor`.
+  @spec above_floor(t(), (t() -> {term(), t()})) :: {term(), t()}
+  def above_floor(%__MODULE__{call_floor: floor, call_stack: stack} = state, fun) do
+    {result, state} = fun.(%{state | call_floor: stack})
+    {result, %{state | call_floor: floor}}
+  end
 
   @doc """
   Returns the `_G` table reference.

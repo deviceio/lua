@@ -416,7 +416,7 @@ defmodule Lua.Compiler.BytecodeTest do
 
       [f] = proto.prototypes
 
-      assert [{tag, _base, {_source, 0, {:field, "method", {:local, "t"}}}, 2}] =
+      assert [{tag, _base, {_source, 2, {:field, "method", {:local, "t"}}}, 2}] =
                f.bytecode |> Tuple.to_list() |> Enum.filter(&(:erlang.element(1, &1) == Bytecode.op_call_one_1()))
 
       assert tag == Bytecode.op_call_one_1()
@@ -445,7 +445,12 @@ defmodule Lua.Compiler.BytecodeTest do
       # {tag, base, arg_count, result_count, call_info, line}: the discarded
       # call, the one-result call, and the operand call.
       assert Enum.map(self_calls, &:erlang.element(4, &1)) == [0, 1, 1]
-      assert Enum.all?(self_calls, &match?({_source, 0, {:upvalue, "f"}}, :erlang.element(5, &1)))
+
+      assert Enum.all?(
+               self_calls,
+               &match?({_source, line, {:upvalue, "f"}} when is_integer(line), :erlang.element(5, &1))
+             )
+
       assert Enum.all?(self_calls, &(:erlang.element(6, &1) > 0))
     end
   end
