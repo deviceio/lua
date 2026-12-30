@@ -34,6 +34,35 @@ defmodule Lua.VM.PucFormatDateTest do
       assert run(~S[local t = {} return string.format("%s", t) == tostring(t)]) == [true]
     end
 
+    test "a __tostring which does not give a string is an error" do
+      assert [false, message] =
+               run(~S[return pcall(string.format, "%s", setmetatable({}, {__tostring = function() return {} end}))])
+
+      assert message =~ "'__tostring' must return a string"
+    end
+
+    test "conversions are checked in order, before a later __tostring runs" do
+      assert [message, false] =
+               run(~S"""
+               local ran = false
+               local t = setmetatable({}, {__tostring = function() ran = true error("no") end})
+               local _, message = pcall(string.format, "%d%s", {}, t)
+               return message, ran
+               """)
+
+      assert message =~ "bad argument #2"
+    end
+
+    test "a later error keeps what __tostring did" do
+      assert run(~S"""
+             local calls = 0
+             local t = setmetatable({}, {__tostring = function() calls = calls + 1 return "t" end})
+             local first = pcall(string.format, "%s%d", t, {})
+             local second = pcall(string.format, "%5s%s%d", t, t, "x")
+             return first, second, calls
+             """) == [false, false, 3]
+    end
+
     test "%c keeps the low byte, as C does" do
       assert run(~S[return string.format("%c%c%c", 65, 256 + 66, -189)]) == ["ABC"]
     end
@@ -65,6 +94,21 @@ defmodule Lua.VM.PucFormatDateTest do
              local time = os.time(t)
              return time, t.year, t.month, t.day, t.hour, t.min, t.sec, t.wday, t.yday, t.isdst
              """) == [1_612_227_610, 2021, 2, 2, 1, 0, 10, 3, 33, false]
+    end
+
+    test "a field error keeps what __index did" do
+      assert run(~S"""
+             local calls = 0
+             local function failing(value)
+               return setmetatable({year = 2000, month = 1}, {__index = function(_, key)
+                 if key == "day" then calls = calls + 1 return value end
+               end})
+             end
+             pcall(os.time, failing(nil))
+             pcall(os.time, failing(1.5))
+             pcall(os.time, failing(2^40))
+             return calls
+             """) == [3]
     end
 
     test "reads and writes the fields through metamethods" do

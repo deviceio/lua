@@ -35,6 +35,7 @@ defmodule Lua.VM.Stdlib.String do
   alias Lua.VM.Executor
   alias Lua.VM.FloatFormat
   alias Lua.VM.Limits
+  alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Args
   alias Lua.VM.Stdlib.Pattern
@@ -347,37 +348,35 @@ defmodule Lua.VM.Stdlib.String do
 
   defp render_charged_format(state, fmt, args, scanned) do
     {segments, state} = compiled_format(fmt, state)
-    {args, state} = stringify_string_arguments(segments, args, state)
     # `argn` is the 1-based position of the next value argument. The format
     # string is arg #1, so the first conversion consumes arg #2; PUC reports a
     # missing value against this index ("bad argument #2 ... (no value)").
-    result = render_format(segments, args, [], 2, 0, state.max_string_bytes)
-    {[result], charge_growth!(state, byte_size(result), scanned)}
+    rendered = render_format(segments, args, [], 2, 0, state.max_string_bytes)
+    finish_format(rendered, state, scanned)
   end
+
+  defp finish_format(result, state, scanned) when is_binary(result),
+    do: {[result], charge_growth!(state, byte_size(result), scanned)}
 
   # `%s` writes a table or a function as `tostring` does, `__tostring` and
-  # `__name` included. That can run Lua, so it is done before rendering. Only
-  # those values are tuples, so a call without one is not walked again.
-  defp stringify_string_arguments(segments, args, state) do
-    if Enum.any?(args, &is_tuple/1), do: stringify(segments, args, [], state), else: {args, state}
+  # `__name` included. That can run Lua, which the renderer cannot, so it stops
+  # at such a value and is resumed with the string. The conversions before it
+  # have been checked by then, and an error after it keeps what it did.
+  defp finish_format({:tostring, arg, segments, args, acc, argn, size}, state, scanned) do
+    {string, state} = format_string_of(arg, state)
+
+    keep_charge(state, fn state ->
+      rendered = render_format(segments, [string | args], acc, argn, size, state.max_string_bytes)
+      finish_format(rendered, state, scanned)
+    end)
   end
 
-  defp stringify([{:lit, _} | segments], args, acc, state), do: stringify(segments, args, acc, state)
-
-  defp stringify([segment | segments], [arg | args], acc, state) when is_tuple(arg) do
-    case segment do
-      {:bare, ?s} -> stringify_argument(segments, arg, args, acc, state)
-      {:spec, {_flags, _width, _precision, ?s}} -> stringify_argument(segments, arg, args, acc, state)
-      _ -> stringify(segments, args, [arg | acc], state)
+  defp format_string_of(arg, state) do
+    case Lua.VM.Stdlib.tostring_value(arg, state) do
+      {string, state} when is_binary(string) -> {string, state}
+      {number, state} when is_lua_number(number) -> {Value.to_string(number), state}
+      {_, state} -> raise RuntimeError, value: "'__tostring' must return a string", state: state
     end
-  end
-
-  defp stringify([_ | segments], [arg | args], acc, state), do: stringify(segments, args, [arg | acc], state)
-  defp stringify(_segments, args, acc, state), do: {:lists.reverse(acc, args), state}
-
-  defp stringify_argument(segments, arg, args, acc, state) do
-    {string, state} = Lua.VM.Stdlib.tostring_value(arg, state)
-    stringify(segments, args, [string | acc], state)
   end
 
   # Nothing is charged under `:infinity`, so the arguments are not walked.
@@ -474,6 +473,19 @@ defmodule Lua.VM.Stdlib.String do
     Limits.check_string_size!(size, max_bytes)
     render_format(rest, args, [acc, literal], argn, size, max_bytes)
   end
+
+  defp render_format([{:bare, ?s} | _] = segments, [arg | args], acc, argn, size, _max_bytes) when is_tuple(arg),
+    do: {:tostring, arg, segments, args, acc, argn, size}
+
+  defp render_format(
+         [{:spec, {_flags, _width, _precision, ?s}} | _] = segments,
+         [arg | args],
+         acc,
+         argn,
+         size,
+         _max_bytes
+       )
+       when is_tuple(arg), do: {:tostring, arg, segments, args, acc, argn, size}
 
   defp render_format([{:bare, c} | rest], [arg | remaining_args], acc, argn, size, max_bytes) do
     piece = convert_raw(c, arg, argn, nil, 0, nil)

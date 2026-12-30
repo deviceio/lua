@@ -232,22 +232,30 @@ defmodule Lua.VM.Stdlib.Os do
   @c_int_max 2_147_483_647
 
   defp date_field(tref, key, delta, default, state) do
-    case Executor.table_index(tref, key, state) do
-      {nil, _state} when default == :required ->
-        raise RuntimeError, value: "field '#{key}' missing in date table for 'os.time'"
+    # An `__index` metamethod may have run, so an error about what it gave
+    # takes the state after it to whatever traps the error.
+    {value, state} = Executor.table_index(tref, key, state)
 
-      {nil, state} ->
-        {default, state}
-
-      {value, state} ->
-        n = field_integer(value, key)
-
-        if n - delta < @c_int_min or n - delta > @c_int_max do
-          raise RuntimeError, value: "field '#{key}' is out-of-bound"
-        end
-
-        {n, state}
+    try do
+      {date_value(value, key, delta, default), state}
+    rescue
+      e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
     end
+  end
+
+  defp date_value(nil, key, _delta, :required),
+    do: raise(RuntimeError, value: "field '#{key}' missing in date table for 'os.time'")
+
+  defp date_value(nil, _key, _delta, default), do: default
+
+  defp date_value(value, key, delta, _default) do
+    n = field_integer(value, key)
+
+    if n - delta < @c_int_min or n - delta > @c_int_max do
+      raise RuntimeError, value: "field '#{key}' is out-of-bound"
+    end
+
+    n
   end
 
   defp field_integer(n, _key) when is_integer(n), do: n
