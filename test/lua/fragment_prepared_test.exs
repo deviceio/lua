@@ -220,4 +220,66 @@ defmodule Lua.FragmentPreparedTest do
     assert_raise Lua.CompilerException, fn -> Lua.eval!(Lua.new(max_nesting_depth: 2), fragment) end
     assert_raise Lua.CompilerException, fn -> Lua.eval!(Lua.new(max_source_bytes: 8), fragment) end
   end
+
+  test "a label, or a list of one piece, keeps a template prepared" do
+    a = 1
+
+    piece = ~LUA"""
+    local x = #{a}
+    error("no " .. x)
+    """
+
+    for wrapped <- [Fragment.label(piece, "check"), [piece], Fragment.label([piece], "check")] do
+      assert Fragment.prepared?(wrapped)
+    end
+
+    error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(Lua.new(), Fragment.label(piece, "check")) end
+    assert %{label: "check"} = error.origin
+
+    inner = piece |> Fragment.label("inner") |> Fragment.label("outer")
+    error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(Lua.new(), inner) end
+    assert %{label: "inner"} = error.origin
+
+    refute Fragment.prepared?([piece, piece])
+  end
+
+  test "a byte limit which the program is well within does not compile it again" do
+    name = String.duplicate("\n\0", 40)
+    piece = ~LUA|return f(#{name}, {#{name}, -1.5e300}, "x", "y")|
+    exact = byte_size(Fragment.to_source(piece))
+
+    for limit <- [exact - 1, exact, 100_000] do
+      limits = %{@unlimited | max_source_bytes: limit}
+
+      if limit < exact do
+        assert_raise Lua.CompilerException, fn -> Fragment.to_chunk(piece, nil, limits) end
+      else
+        assert %Lua.Chunk{} = Fragment.to_chunk(piece, nil, limits)
+      end
+    end
+  end
+
+  property "the bound on a prepared template's text is never under its length" do
+    check all(a <- value(), b <- value()) do
+      for fragment <- templates(a, b), Fragment.prepared?(fragment) do
+        length = byte_size(Fragment.to_source(fragment))
+
+        assert_raise Lua.CompilerException, fn ->
+          Fragment.to_chunk(fragment, nil, %{@unlimited | max_source_bytes: length - 1})
+        end
+      end
+    end
+  end
+
+  test "the p modifier takes a template which is compiled with its module" do
+    a = 1
+    assert Fragment.prepared?(~LUA|return #{a}|p)
+    assert %Lua.Chunk{} = ~LUA"return 1"p
+
+    for code <- [~S|return t.#{"a"}|, ~S|return t[#{1}]|, ~S|#{[]}|, ~S|break #{1}|] do
+      module = "defmodule NotPrepared do\n  import Lua\n  def run, do: ~LUA|#{code}|p\nend"
+
+      assert_raise Lua.CompilerException, fn -> Code.compile_string(module) end
+    end
+  end
 end

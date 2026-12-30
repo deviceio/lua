@@ -25,7 +25,8 @@ defmodule Lua.Fragment.Prepared do
           paths: [[term()]],
           proto: Prototype.t(),
           size: map(),
-          fixed: [non_neg_integer()]
+          fixed: [non_neg_integer()],
+          text_bytes: non_neg_integer()
         }
 
   # What can be prepared of a parsed template, or nil. `paths` leads to each
@@ -39,10 +40,27 @@ defmodule Lua.Fragment.Prepared do
          paths = found |> Enum.sort() |> Enum.map(&elem(&1, 1)),
          true <- Enum.map(Enum.sort(found), &elem(&1, 0)) == Enum.to_list(0..(holes - 1)),
          {:ok, proto, size} <- compile(kind, put_all(ast, paths, &%Expr.Number{value: {:lua_param, &1}})) do
-      %{paths: paths, proto: proto, size: size, fixed: proto |> folded([]) |> Enum.uniq()}
+      text = Fragment.to_source(%Fragment{kind: kind, ast: put_all(ast, paths, fn _ -> %Expr.Nil{} end)})
+
+      %{
+        paths: paths,
+        proto: proto,
+        size: size,
+        fixed: proto |> folded([]) |> Enum.uniq(),
+        text_bytes: byte_size(text)
+      }
     else
       _ -> nil
     end
+  end
+
+  # A label is only part of where each line came from, so a prepared template
+  # keeps what was compiled.
+  def label(%{proto: proto} = prepared, label), do: %{prepared | proto: relabel(proto, label)}
+
+  defp relabel(proto, label) do
+    origins = Enum.map(proto.origins, fn {line, origin} -> {line, %{origin | label: origin.label || label}} end)
+    %{proto | origins: origins, prototypes: Enum.map(proto.prototypes, &relabel(&1, label))}
   end
 
   # The filled template, as `Lua.Fragment.Fill.fill/2` would give it.

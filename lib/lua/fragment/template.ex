@@ -238,6 +238,18 @@ defmodule Lua.Fragment.Template do
     )
   end
 
+  # For the `p` modifier, on a template which cannot be compiled with its module.
+  def not_prepared!(site, hole) do
+    raise_at(
+      site,
+      hole.line,
+      hole_column(site.text, hole),
+      "the p modifier takes a template which is compiled with its module: statements which run by " <>
+        "themselves, with every hole where a value goes. A hole standing for a statement, a name, " <>
+        "a key or something called is compiled each time it runs"
+    )
+  end
+
   @spec misplaced!(term(), term(), term(), map()) :: no_return()
   defp misplaced!(scanned, hole, holes, site) do
     around =

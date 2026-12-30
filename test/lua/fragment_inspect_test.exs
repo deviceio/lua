@@ -6,7 +6,7 @@ defmodule Lua.FragmentInspectTest do
   alias Lua.Fragment
 
   test "a fragment shows its Lua on one line" do
-    assert inspect(~LUA[return 1 + #{2}]) == "#Lua.Fragment<return 1 + 2>"
+    assert inspect(~LUA[return 1 + #{2}]) == "#Lua.Fragment<return 1 + 2, compiled>"
     assert inspect(~LUA[1 + #{2}]) == "#Lua.Fragment<1 + 2>"
     assert inspect(Fragment.splice([1, "a"])) == ~S(#Lua.Fragment<splice: 1, "a">)
   end
@@ -14,7 +14,7 @@ defmodule Lua.FragmentInspectTest do
   test "a long fragment says how long it is and is cut short" do
     table = Map.new(1..100, &{"key#{&1}", &1})
 
-    assert inspect(~LUA[local t = #{table}]) == "#Lua.Fragment<statements, 102 lines: local t = { ...>"
+    assert inspect(~LUA[local t = #{table}]) == "#Lua.Fragment<statements, 102 lines: local t = { ..., compiled>"
     assert String.length(inspect(~LUA[return #{String.duplicate("x", 500)}])) < 100
   end
 

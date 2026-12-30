@@ -900,8 +900,14 @@ defmodule Lua do
   is a compile error unless it is a `Lua.Chunk` on its own, so a `break` outside
   a loop or a `goto` without its label is found when the module is compiled.
   Without `c`, such a template is a fragment for a larger program.
+
+  The `p` modifier asks for a prepared template, one compiled with the module so
+  that running it only writes the values in. It is a compile error where a hole
+  stands for a statement, a name, a key or something called, since that is
+  compiled each time it runs. What a hole is given can still take that path;
+  `Lua.Fragment.prepared?/1` tells.
   """
-  defmacro sigil_LUA({:<<>>, meta, [text]}, modifiers) when is_binary(text) and modifiers in [[], ~c"c"] do
+  defmacro sigil_LUA({:<<>>, meta, [text]}, modifiers) when is_binary(text) and modifiers in [[], ~c"c", ~c"p"] do
     # A heredoc's text starts on the line after the sigil.
     first_line = if meta[:indentation], do: __CALLER__.line + 1, else: __CALLER__.line
     file = Path.relative_to_cwd(__CALLER__.file)
@@ -930,6 +936,8 @@ defmodule Lua do
       # Where every hole takes a value, the template is compiled here, once.
       case Lua.Fragment.Prepared.build(template, length(holes)) do
         nil ->
+          if modifiers == ~c"p", do: Template.not_prepared!(site, hd(holes))
+
           quote do
             Lua.Fragment.Fill.fill(unquote(Macro.escape(template)), unquote(values))
           end
@@ -944,7 +952,7 @@ defmodule Lua do
 
   defmacro sigil_LUA(code, modifiers) do
     raise ArgumentError,
-          "~LUA takes a string literal and no modifier other than c, received: " <>
+          "~LUA takes a string literal and no modifier other than c or p, received: " <>
             "#{Macro.to_string(code)} with #{inspect(modifiers)}"
   end
 

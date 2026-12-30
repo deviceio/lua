@@ -324,8 +324,36 @@ defmodule Lua.Fragment do
         node
     end
 
-    %{fragment | ast: Fill.deep(fragment.ast, put), prepared: nil}
+    prepared =
+      with {prepared, values, measure} <- fragment.prepared do
+        {Prepared.label(prepared, label), values, measure}
+      end
+
+    %{fragment | ast: Fill.deep(fragment.ast, put), prepared: prepared}
   end
+
+  @doc """
+  Whether the piece is prepared: compiled with the module its template is in, so
+  that running it only writes its values in, without compiling.
+
+  A template is prepared when it is statements which run by themselves, every
+  hole is where a value goes, and every value is `nil`, a boolean, a number, a
+  string, an atom, or a list, map or struct of these. The `p` modifier of `~LUA`
+  fails the build for a template whose shape rules that out. `inspect/1` shows
+  `compiled` for a prepared piece.
+
+  A state with a `:max_source_bytes` or `:max_nesting_depth` which the program
+  comes near compiles it all the same, to hold it to the limit.
+
+      iex> Lua.Fragment.prepared?(~LUA"return \#{1} + 1")
+      true
+
+      iex> Lua.Fragment.prepared?(~LUA"return player.\#{"name"}")
+      false
+  """
+  @spec prepared?(piece()) :: boolean()
+  def prepared?(%__MODULE__{prepared: prepared}), do: prepared != nil
+  def prepared?(piece), do: match?(%__MODULE__{prepared: {_, _, _}}, fragment!(piece))
 
   @doc """
   The Lua text of a fragment.
@@ -404,7 +432,8 @@ defmodule Lua.Fragment do
       }) do
     depth = size.depth + extra_depth
 
-    if max_bytes == :infinity and size.nodes + extra_parts <= @max_nodes and
+    if (max_bytes == :infinity or text_bound(prepared, values, extra_depth, extra_parts) <= max_bytes) and
+         size.nodes + extra_parts <= @max_nodes and
          (max_depth == :infinity or (depth * 2 <= max_depth and size.blocks <= max_depth)) do
       %Lua.Chunk{prototype: Prepared.prototype(prepared, values)}
     else
@@ -428,6 +457,19 @@ defmodule Lua.Fragment do
       {:error, error} -> raise error
     end
   end
+
+  # No prepared program's text is longer than this: its template's, then each
+  # string at its most escaped, then for each part a line indented as deep as the
+  # program goes, with room for a number.
+  defp text_bound(%{size: size, text_bytes: text_bytes}, values, extra_depth, extra_parts) do
+    depth = size.depth + extra_depth
+    text_bytes + 6 * string_bytes(Tuple.to_list(values)) + (size.nodes + extra_parts) * (2 * depth + 40)
+  end
+
+  defp string_bytes(text) when is_binary(text), do: byte_size(text)
+  defp string_bytes([head | tail]), do: string_bytes(head) + string_bytes(tail)
+  defp string_bytes(tuple) when is_tuple(tuple), do: string_bytes(Tuple.to_list(tuple))
+  defp string_bytes(_other), do: 0
 
   # How large a program the tree of a fragment is.
   @doc false
@@ -896,6 +938,8 @@ defmodule Lua.Fragment do
   # A list of pieces is the pieces in order, as one block.
   @doc false
   def fragment!(%__MODULE__{} = fragment), do: fragment
+  # A list of one piece is that piece, so that it stays prepared.
+  def fragment!([%__MODULE__{kind: :block} = fragment]), do: fragment
   def fragment!(%Lua.Chunk{} = chunk), do: block(statements!(chunk))
   def fragment!(pieces) when is_list(pieces), do: block(statements!(pieces))
 
@@ -956,6 +1000,8 @@ defimpl Inspect, for: Lua.Fragment do
   def inspect(%{kind: kind} = fragment, _opts) do
     noun = if kind == :expr, do: "expression", else: "statements"
 
-    "#Lua.Fragment<#{Lua.Fragment.Preview.describe(fragment, noun)}>"
+    compiled = if fragment.prepared, do: ", compiled", else: ""
+
+    "#Lua.Fragment<#{Lua.Fragment.Preview.describe(fragment, noun)}#{compiled}>"
   end
 end
