@@ -369,7 +369,8 @@ Open any of them in Livebook, or read them rendered under **Examples** on
 - The [`~LUA` sigil and Mix tasks](https://github.com/deviceio/lua/blob/main/guides/mix_tasks.md)
   guide covers compile-time validation and tooling.
 - The [Security and sandboxing](guides/sandboxing.md) guide covers the sandbox,
-  allocation guards, recursion limits, and bounding CPU and memory.
+  allocation guards, recursion limits, bounding CPU and memory, and
+  [running one job under operating-system limits](guides/sandboxing.md#one-job-under-operating-system-limits).
 - The [`require` and third-party libraries](guides/require-and-libraries.md)
   guide covers modules on disk or in your own store, and using pure-Lua
   libraries.
