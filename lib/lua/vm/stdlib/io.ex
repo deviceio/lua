@@ -4,6 +4,8 @@ defmodule Lua.VM.Stdlib.Io do
   # `io` over the file system of a state, as in Lua 5.3 §6.8. It is installed
   # only for a sandbox built with `Lua.Sandbox.files/3`.
 
+  import Lua.VM.Special, only: [is_lua_number: 1]
+
   alias Lua.Sandbox
   alias Lua.VM.ArgumentError
   alias Lua.VM.Files
@@ -15,6 +17,10 @@ defmodule Lua.VM.Stdlib.Io do
   alias Lua.VM.Value
 
   @methods ~w(close flush lines read seek setvbuf write)
+
+  # What a Lua integer can hold.
+  @min_integer -0x8000000000000000
+  @max_integer 0x7FFFFFFFFFFFFFFF
 
   @doc false
   def docs do
@@ -194,16 +200,24 @@ defmodule Lua.VM.Stdlib.Io do
     end
 
     case integer(offset) do
-      {:ok, offset} ->
+      {:ok, offset} when offset >= @min_integer and offset <= @max_integer ->
         case Files.seek(state, id, whence, offset) do
           {:ok, position, state} -> {[position], state}
           {:error, kind, state} -> {Files.failure(kind), state}
         end
 
-      _not_an_integer ->
+      _ ->
+        if numeral?(offset) do
+          raise ArgumentError, function_name: "seek", arg_num: 2, details: "number has no integer representation"
+        end
+
         raise ArgumentError.type_error("seek", 2, "number", Value.type_name(offset))
     end
   end
+
+  defp numeral?(value) when is_lua_number(value), do: true
+  defp numeral?(value) when is_binary(value) and byte_size(value) <= 200, do: Value.parse_number(value) != nil
+  defp numeral?(_value), do: false
 
   defp close(state, {:udref, id} = file) do
     case Files.fetch(state, file) do
@@ -234,7 +248,7 @@ defmodule Lua.VM.Stdlib.Io do
     args
     |> Enum.with_index(1)
     |> Enum.reduce_while({[file], state}, fn {value, n}, {_, state} ->
-      if !(is_binary(value) or is_number(value)) do
+      if !(is_binary(value) or is_lua_number(value)) do
         raise %{ArgumentError.type_error("write", n, "string", Value.type_name(value)) | state: state}
       end
 

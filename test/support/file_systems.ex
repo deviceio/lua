@@ -142,3 +142,59 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
   defp wrap(fs, {:ok, value, files}), do: {:ok, value, %{fs | files: files}}
   defp wrap(_fs, error), do: error
 end
+
+defmodule Lua.TestStorage do
+  @moduledoc false
+
+  # A file system whose files are outside the Lua state, as a database or an
+  # object store is: what was written is there whatever becomes of the state.
+  defstruct [:store]
+
+  def new(files) do
+    {:ok, store} = Agent.start_link(fn -> {VFS.Memory.new(files), []} end)
+    %__MODULE__{store: store}
+  end
+
+  @doc "What is in a file now."
+  def read(%{store: store}, path) do
+    Agent.get(store, fn {files, _writes} ->
+      {:ok, data, _files} = VFS.read_file(files, path)
+      data
+    end)
+  end
+
+  @doc "Every write, as `{path, content}`, oldest first."
+  def writes(%{store: store}), do: Agent.get(store, fn {_files, writes} -> Enum.reverse(writes) end)
+end
+
+defimpl VFS.Mountable, for: Lua.TestStorage do
+  use VFS.Skeleton
+
+  alias VFS.Mountable
+
+  def exists?(fs, path), do: get(fs, &{elem(Mountable.exists?(&1, path), 0), fs})
+  def stat(fs, path), do: get(fs, &held(fs, Mountable.stat(&1, path)))
+  def readdir(fs, path), do: get(fs, &held(fs, Mountable.readdir(&1, path)))
+  def stream_read(fs, path, opts), do: get(fs, &held(fs, Mountable.stream_read(&1, path, opts)))
+  def mkdir(fs, path, opts), do: change(fs, nil, &Mountable.mkdir(&1, path, opts))
+  def rm(fs, path, opts), do: change(fs, nil, &Mountable.rm(&1, path, opts))
+
+  def write_file(fs, path, content, opts),
+    do: change(fs, {path, IO.iodata_to_binary(content)}, &Mountable.write_file(&1, path, content, opts))
+
+  def capabilities(_fs), do: MapSet.new([:read, :write, :mkdir])
+
+  defp get(%{store: store}, fun), do: Agent.get(store, fn {files, _writes} -> fun.(files) end)
+
+  defp held(fs, {:ok, value, _files}), do: {:ok, value, fs}
+  defp held(_fs, error), do: error
+
+  defp change(%{store: store} = fs, write, fun) do
+    Agent.get_and_update(store, fn {files, writes} ->
+      case fun.(files) do
+        {:ok, files} -> {{:ok, fs}, {files, if(write, do: [write | writes], else: writes)}}
+        error -> {error, {files, writes}}
+      end
+    end)
+  end
+end

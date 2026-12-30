@@ -544,7 +544,9 @@ defmodule Lua.SandboxTest do
     end
 
     assert Lua.new() |> Lua.sandbox([:string]) |> Sandbox.of() == Sandbox.default()
-    assert "require" |> Sandbox.allow() |> new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.allow("require")
+    # The file functions of `os` were blocked already, and the host has now named them too.
+    named = "require" |> Sandbox.allow() |> Sandbox.block(["os.remove", "os.rename", "os.tmpname"])
+    assert "require" |> Sandbox.allow() |> new() |> Lua.sandbox([:os]) |> Sandbox.of() == named
     assert Lua.new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.block(:os)
   end
 

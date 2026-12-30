@@ -105,6 +105,13 @@ defmodule Lua.FilesTest do
     end
   end
 
+  # A path can only be blocked where each step to it is a table.
+  defp has_loaded_io?(lua) do
+    match?({[true], _}, Lua.eval!(lua, "return package.loaded.io ~= nil"))
+  rescue
+    Lua.RuntimeException -> false
+  end
+
   describe "what a sandbox gets" do
     test "without files, io stays blocked" do
       assert_raise Lua.RuntimeException, ~r/sandboxed/, fn -> Lua.eval!(Lua.new(), ~S[io.open("a")]) end
@@ -124,6 +131,133 @@ defmodule Lua.FilesTest do
       assert_raise Lua.RuntimeException, ~r/io.open.*sandboxed/, fn ->
         Lua.eval!(Lua.new(sandbox: sandbox), ~S[io.open("a")])
       end
+    end
+
+    test "a function the host took away stays away when the files are given after" do
+      fs = VFS.Memory.new()
+
+      for take <- [&Sandbox.block/2, &Sandbox.remove/2], names <- ["io.open", :io] do
+        for sandbox <- [
+              Sandbox.default() |> take.(names) |> Sandbox.files(fs),
+              Sandbox.default() |> Sandbox.files(fs) |> take.(names),
+              Sandbox.default() |> take.(names) |> Sandbox.files(fs) |> Sandbox.files(fs),
+              Sandbox.trusted() |> take.(names) |> Sandbox.files(fs)
+            ] do
+          refute Sandbox.allowed?(sandbox, "io.open")
+
+          assert_raise Lua.RuntimeException, ~r/sandboxed|nil/, fn ->
+            Lua.eval!(Lua.new(sandbox: sandbox), ~S[io.open("a", "w")])
+          end
+
+          refute Sandbox.allowed?(Sandbox.of(Lua.new(sandbox: sandbox)), "io.open")
+
+          assert [sandbox: sandbox] |> Lua.new() |> Sandbox.of() |> Sandbox.files(fs) |> Sandbox.allowed?("io.open") ==
+                   false
+        end
+      end
+    end
+
+    test "a function the host takes away with Lua.sandbox/2 stays away when the files are given after" do
+      starts = [
+        fn -> Lua.new() end,
+        fn -> Lua.new(exclude: [[:io, :open]]) end,
+        fn -> Lua.new(sandboxed: []) end,
+        fn -> Lua.new(sandbox: Sandbox.default()) end,
+        fn -> Lua.new(sandbox: Sandbox.none()) end,
+        fn -> Lua.new(sandbox: Sandbox.only(:base)) end,
+        fn -> Lua.new(sandbox: Sandbox.trusted()) end
+      ]
+
+      paths = [[:io, :open], ["io", "open"], [:io], [:_G, :io, :open], [:package, :loaded, :io, :open]]
+
+      states =
+        for start <- starts, path <- paths, path != [:package, :loaded, :io, :open] or has_loaded_io?(start.()) do
+          {path, Lua.sandbox(start.(), path)}
+        end
+
+      given = [{:sandboxed, Lua.new(sandboxed: [[:io, :open]])}, {:with_defaults, Lua.new(sandboxed: [[:io], [:os]])}]
+
+      for {label, lua} <- states ++ given do
+        sandbox = lua |> Sandbox.of() |> Sandbox.files(%{})
+
+        refute Sandbox.allowed?(sandbox, "io.open"), inspect(label)
+
+        assert_raise Lua.RuntimeException, ~r/sandboxed|nil/, fn ->
+          Lua.eval!(Lua.new(sandbox: sandbox), ~S[io.open("a", "w")])
+        end
+      end
+    end
+
+    test "allow takes a block back, before the files are given or after" do
+      fs = VFS.Memory.new()
+
+      for sandbox <- [
+            "io.open" |> Sandbox.block() |> Sandbox.files(fs) |> Sandbox.allow("io.open"),
+            fs |> Sandbox.files() |> Sandbox.block("io.open") |> Sandbox.allow("io.open"),
+            :os |> Sandbox.block() |> Sandbox.allow(:os) |> Sandbox.files(fs),
+            :os |> Sandbox.remove() |> Sandbox.allow(:os) |> Sandbox.files(fs)
+          ] do
+        assert Sandbox.allowed?(sandbox, "io.open")
+        assert Sandbox.allowed?(sandbox, "os.remove")
+      end
+    end
+
+    test "what only the default or an empty sandbox closes, files opens" do
+      for start <- [Sandbox.default(), Sandbox.none(), Sandbox.only(:base)] do
+        assert start |> Sandbox.files(%{}) |> Sandbox.allowed?(["io.open", "os.remove"])
+      end
+    end
+
+    test "a sandbox says what the host took away" do
+      sandbox = Sandbox.block("io.open")
+
+      assert inspect(sandbox) == ~s|#Lua.Sandbox<default, block: ["io.open"]>|
+      refute sandbox == Sandbox.default()
+      assert Sandbox.of(Lua.new(sandbox: sandbox)) == sandbox
+      assert Sandbox.of(Lua.new()) == Sandbox.default()
+    end
+
+    test "Lua.sandbox/2 on a state with files is kept by its sandbox" do
+      lua = Lua.sandbox(new(), [:io, :open])
+      sandbox = lua |> Sandbox.of() |> Sandbox.files(%{})
+
+      refute Sandbox.allowed?(sandbox, "io.open")
+    end
+
+    test "io.write and file:write take every number" do
+      {_, lua} =
+        run(new(), ~S[io.open("n", "w"):write(1/0, " ", -1/0, " ", 0/0, " ", 1.0, " ", 7):close()])
+
+      assert contents(lua) == %{"/n" => "inf -inf nan 1.0 7"}
+
+      parent = self()
+      {_, _} = run(Lua.new(sandbox: Sandbox.files(%{}), stdout: &send(parent, &1)), ~S[io.write(1/0, 0/0)])
+      assert_received "inf"
+      assert_received "nan"
+    end
+
+    test "seek takes and gives Lua integers only" do
+      open = ~S[local f = io.open("/a")] <> "\n"
+
+      for offset <- ~w(2^70 -2^70 2^63 1/0 0/0 1.5 '1e30') do
+        assert_raise Lua.RuntimeException, ~r/seek.*number has no integer representation/s, fn ->
+          results(%{"/a" => "abc"}, open <> "return f:seek('set', #{offset})")
+        end
+      end
+
+      assert_raise Lua.RuntimeException, ~r/number expected/, fn ->
+        results(%{"/a" => "abc"}, open <> "return f:seek('set', {})")
+      end
+
+      max = 9_223_372_036_854_775_807
+      assert results(%{"/a" => "abc"}, open <> "return f:seek('set', math.maxinteger)") == [max]
+
+      for whence <- ~w(cur end) do
+        assert [nil, "Invalid argument", 22] =
+                 results(%{"/a" => "abc"}, open <> "f:read(1) return f:seek('#{whence}', math.maxinteger)")
+      end
+
+      assert [nil, "Invalid argument", 22] = results(%{"/a" => "abc"}, open <> "return f:seek('set', math.mininteger)")
     end
 
     test "the sandbox of a state rebuilds a state with the same files" do
