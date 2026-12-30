@@ -159,7 +159,7 @@ defmodule Lua.Parser do
   end
 
   defp parse_block_acc(tokens, stmts, levels) do
-    case peek(tokens) do
+    case List.first(tokens) do
       # Block terminators
       {:keyword, terminator, _} when terminator in [:end, :else, :elseif, :until] ->
         {:ok, Block.new(Enum.reverse(stmts)), tokens}
@@ -297,16 +297,46 @@ defmodule Lua.Parser do
         {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, rest}
 
       {:delimiter, :semicolon, _} ->
-        {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, drop_semicolon(rest, pos.line)}
+        with :ok <- expect_block_end(skip_semicolon(rest)) do
+          {:ok, %Statement.Return{values: [], meta: Meta.new(pos)}, drop_semicolon(rest, pos.line)}
+        end
 
       _ ->
         case parse_expr_list(rest, levels) do
           {:ok, exprs, rest2} ->
-            {:ok, %Statement.Return{values: exprs, meta: Meta.new(pos)}, rest2}
+            with :ok <- expect_block_end(skip_semicolon(rest2)) do
+              {:ok, %Statement.Return{values: exprs, meta: Meta.new(pos)}, rest2}
+            end
 
           {:error, reason} ->
             {:error, reason}
         end
+    end
+  end
+
+  # Per Lua 5.3 §9, `return [explist] [';']` closes its block: only the end of
+  # that block may follow it.
+  defp expect_block_end(tokens) do
+    case peek(tokens) do
+      {:keyword, terminator, _} when terminator in [:end, :else, :elseif, :until] ->
+        :ok
+
+      {:eof, _} ->
+        :ok
+
+      _ ->
+        unexpected_token_error(
+          tokens,
+          "Expected the block to end after 'return', got #{describe_token(peek(tokens))} " <>
+            "(a 'return' must be the last statement in its block)"
+        )
+    end
+  end
+
+  defp skip_semicolon(tokens) do
+    case peek(tokens) do
+      {:delimiter, :semicolon, _} -> tokens |> consume() |> elem(1)
+      _ -> tokens
     end
   end
 
@@ -624,11 +654,15 @@ defmodule Lua.Parser do
         case peek(rest) do
           {:operator, :assign, _} ->
             # It's an assignment
-            parse_assignment([expr], rest, levels)
+            with :ok <- reject_parenthesised_target(tokens) do
+              parse_assignment([expr], skip_comments(rest), levels)
+            end
 
           {:delimiter, :comma, _} ->
             # Multiple targets, must be assignment
-            parse_assignment_targets([expr], rest, levels)
+            with :ok <- reject_parenthesised_target(tokens) do
+              parse_assignment_targets([expr], skip_comments(rest), levels)
+            end
 
           _ ->
             # It's a call statement (or error if not a call)
@@ -665,13 +699,14 @@ defmodule Lua.Parser do
       {:ok, expr, rest2} ->
         # Every target after the first is a level, held until the values have
         # been read.
-        with {:ok, levels} <- enter(rest, levels) do
+        with :ok <- reject_parenthesised_target(rest),
+             {:ok, levels} <- enter(rest, levels) do
           case peek(rest2) do
             {:delimiter, :comma, _} ->
-              parse_assignment_targets([expr | targets], rest2, levels)
+              parse_assignment_targets([expr | targets], skip_comments(rest2), levels)
 
             {:operator, :assign, _} ->
-              parse_assignment(Enum.reverse(targets, [expr]), rest2, levels)
+              parse_assignment(Enum.reverse(targets, [expr]), skip_comments(rest2), levels)
 
             _ ->
               unexpected_token_error(rest2, "Expected '=' or ',' in assignment")
@@ -706,6 +741,29 @@ defmodule Lua.Parser do
         err
     end
   end
+
+  # `(a) = 1` is a syntax error although `a = 1` is not, and the AST keeps no
+  # trace of the parentheses. A target that is wrapped in them as a whole is one
+  # whose first `(` closes right before the `=` or `,` that follows the target,
+  # as opposed to `(a).b` or `(f())[1]`, where a suffix follows.
+  defp reject_parenthesised_target(tokens) do
+    with {:delimiter, :lparen, pos} <- peek(tokens),
+         {_, rest} = consume(tokens),
+         next when elem(next, 0) != :eof <- peek(after_closing_paren(rest, 0)),
+         true <- match?({:operator, :assign, _}, next) or match?({:delimiter, :comma, _}, next) do
+      {:error,
+       {:unexpected_token, :delimiter, pos,
+        "Cannot assign to a parenthesised expression (only a name, a field or an index can be assigned to)"}}
+    else
+      _ -> :ok
+    end
+  end
+
+  # The target has already parsed, so its parentheses are balanced.
+  defp after_closing_paren([{:delimiter, :rparen, _} | rest], 0), do: rest
+  defp after_closing_paren([{:delimiter, :rparen, _} | rest], depth), do: after_closing_paren(rest, depth - 1)
+  defp after_closing_paren([{:delimiter, :lparen, _} | rest], depth), do: after_closing_paren(rest, depth + 1)
+  defp after_closing_paren([_ | rest], depth), do: after_closing_paren(rest, depth)
 
   # Per Lua 5.3 §3.3.3, the lhs of an assignment must be a `var`:
   # Name | prefixexp '[' exp ']' | prefixexp '.' Name. Anything else
@@ -786,12 +844,9 @@ defmodule Lua.Parser do
 
   # Parse prefix expressions (primary expressions and unary operators)
   defp parse_prefix(tokens, levels) do
-    case peek(tokens) do
-      # Skip comments in expressions
-      {:comment, _, _, _} ->
-        {_, rest} = consume(tokens)
-        parse_prefix(rest, levels)
+    tokens = skip_comments(tokens)
 
+    case peek(tokens) do
       # Literals
       {:keyword, nil, pos} ->
         {_, rest} = consume(tokens)
@@ -885,7 +940,6 @@ defmodule Lua.Parser do
   # statements.
   defp suffixable_start?(tokens) do
     case peek(tokens) do
-      {:comment, _, _, _} -> suffixable_start?(tl(tokens))
       {:identifier, _, _} -> true
       {:delimiter, :lparen, _} -> true
       _ -> false
@@ -897,15 +951,20 @@ defmodule Lua.Parser do
   # Parse infix expressions (binary operators and postfix). `suffixable?`
   # says whether `left` is a prefix expression that postfix operators may
   # apply to.
-  defp parse_infix(left, tokens, min_prec, suffixable?, levels)
+  defp parse_infix(left, tokens, min_prec, suffixable?, levels) do
+    case peek(tokens) do
+      {:string, _, _} when not suffixable? ->
+        {:ok, left, tokens}
 
-  defp parse_infix(left, tokens, _min_prec, false = _suffixable?, _levels)
-       when is_list(tokens) and tokens != [] and
-              (elem(hd(tokens), 0) == :string or
-                 (elem(hd(tokens), 0) == :delimiter and elem(hd(tokens), 1) in @postfix_delimiters)),
-       do: {:ok, left, tokens}
+      {:delimiter, delimiter, _} when not suffixable? and delimiter in @postfix_delimiters ->
+        {:ok, left, tokens}
 
-  defp parse_infix(left, tokens, min_prec, _suffixable?, levels) do
+      _ ->
+        parse_operator(left, tokens, min_prec, levels)
+    end
+  end
+
+  defp parse_operator(left, tokens, min_prec, levels) do
     case peek(tokens) do
       {:keyword, op, pos} when op in [:and, :or] ->
         if Pratt.is_binary_op?(op) do
@@ -967,7 +1026,7 @@ defmodule Lua.Parser do
 
       # Postfix: function call
       {:delimiter, :lparen, _} ->
-        case parse_call_args(tokens, levels) do
+        case parse_call_args(skip_comments(tokens), levels) do
           {:ok, args, rest} ->
             new_left = %Expr.Call{func: left, args: args, meta: nil}
             parse_infix(new_left, rest, min_prec, true, levels)
@@ -985,7 +1044,7 @@ defmodule Lua.Parser do
 
       # Postfix: function call with table constructor (syntactic sugar)
       {:delimiter, :lbrace, _} ->
-        case parse_table(tokens, levels) do
+        case parse_table(skip_comments(tokens), levels) do
           {:ok, table, rest} ->
             new_left = %Expr.Call{func: left, args: [table], meta: nil}
             parse_infix(new_left, rest, min_prec, true, levels)
@@ -996,7 +1055,7 @@ defmodule Lua.Parser do
 
       # Postfix: indexing
       {:delimiter, :lbracket, _} ->
-        case parse_index(tokens, levels) do
+        case parse_index(skip_comments(tokens), levels) do
           {:ok, key, rest} ->
             new_left = %Expr.Index{table: left, key: key, meta: nil}
             parse_infix(new_left, rest, min_prec, true, levels)
@@ -1024,6 +1083,8 @@ defmodule Lua.Parser do
         case expect(rest, :identifier) do
           {:ok, {_, method, _}, rest2} ->
             # Method calls support syntactic sugar: obj:method"str" or obj:method{...}
+            rest2 = skip_comments(rest2)
+
             case rest2 do
               # Regular method call with parentheses
               [{:delimiter, :lparen, _} | _] ->
@@ -1054,7 +1115,7 @@ defmodule Lua.Parser do
                 end
 
               _ ->
-                {:error, "Expected '(', string, or table after method name"}
+                unexpected_token_error(rest2, "Expected '(', string, or table after method name")
             end
 
           {:error, reason} ->
@@ -1233,7 +1294,7 @@ defmodule Lua.Parser do
 
   defp parse_param_list_acc(tokens, acc) do
     case peek(tokens) do
-      {:delimiter, :rparen, _} ->
+      {:delimiter, :rparen, _} when acc == [] ->
         {:ok, Enum.reverse(acc), tokens}
 
       {:operator, :vararg, _} ->
@@ -1252,8 +1313,14 @@ defmodule Lua.Parser do
             {:ok, Enum.reverse([name | acc]), rest}
         end
 
-      _ ->
+      _ when acc == [] ->
         unexpected_token_error(tokens, "Expected parameter name or ')'")
+
+      _ ->
+        unexpected_token_error(
+          tokens,
+          "Expected parameter name or '...' after ',', got #{describe_token(peek(tokens))}"
+        )
     end
   end
 
@@ -1302,60 +1369,23 @@ defmodule Lua.Parser do
             {:ok, Enum.reverse([expr | acc]), rest}
         end
 
-      {:error, reason} ->
-        # Recover (treat the list as ended) ONLY when the failed sub-parse
-        # made no progress — i.e. the next token simply cannot begin an
-        # expression, so the caller's terminator check should produce the
-        # error. If the sub-parse *committed* (consumed input before
-        # failing), that deeper error is the real one and must propagate;
-        # swallowing it here surfaces a misleading "expected <terminator>"
-        # at the list boundary instead of pointing at the actual mistake.
-        cond do
-          acc == [] -> {:error, reason}
-          committed?(reason, tokens) -> {:error, reason}
-          true -> {:ok, Enum.reverse(acc), tokens}
+      {:error, reason} when acc == [] ->
+        {:error, reason}
+
+      # A comma promises another expression. Say so when the token after it
+      # cannot start one; an error from further in says more by itself.
+      {:error, {:unexpected_token, type, pos, "Expected expression"} = reason} ->
+        if pos == token_position(peek(tokens)) do
+          message = "Expected expression after ',', got #{describe_token(peek(tokens))}"
+          {:error, {:unexpected_token, type, pos, message}}
+        else
+          {:error, reason}
         end
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
-
-  # A sub-parse "committed" if it consumed input before failing. We detect
-  # this by comparing the error's byte offset against the offset of the
-  # token the sub-parse started on: an error positioned strictly past the
-  # start means tokens were consumed. A missing position falls back to "not
-  # committed", preserving the previous recovery behaviour.
-  #
-  # Some error shapes are always committed regardless of their reported
-  # position: `:unexpected_end` (EOF) means we ran out of input mid-list,
-  # and `:bare_expression` / `:invalid_assign_target` are statement-level
-  # errors only reachable through a `function() ... end` body — i.e. only
-  # after a full prefix expression has been consumed. None of these can ever
-  # represent a clean list terminator, so they propagate even when their
-  # position is absent (e.g. an invalid-assign target on a `meta: nil`
-  # postfix node, whose `target_position/1` is `nil`).
-  #
-  # `:unclosed_delimiter` joins them: an opened-but-unclosed delimiter has by
-  # construction consumed an opener and its content, so it can never be a clean
-  # list terminator. Gating it on position would make blame depend on whether
-  # the opener happens to be the argument's first token (`open_pos ==
-  # start_offset`) — the begins-a-non-first-argument case — versus opened
-  # mid-element. Always committing it blames the inner opener uniformly.
-  defp committed?({:too_many_levels, _pos}, _tokens), do: true
-  defp committed?({:unexpected_end, _message, _pos}, _tokens), do: true
-  defp committed?({:bare_expression, _pos, _expr_struct}, _tokens), do: true
-  defp committed?({:invalid_assign_target, _pos, _expr_struct}, _tokens), do: true
-  defp committed?({:unclosed_delimiter, _delimiter, _open_pos}, _tokens), do: true
-
-  defp committed?(reason, tokens) do
-    with %{byte_offset: error_offset} <- error_position(reason),
-         {_, _, %{byte_offset: start_offset}} <- peek(tokens) do
-      error_offset > start_offset
-    else
-      _ -> false
-    end
-  end
-
-  defp error_position({:unexpected_token, _type, pos, _message}), do: pos
-  defp error_position(_), do: nil
 
   defp parse_expr_list_until(tokens, terminator, delimiter, open_pos, levels) do
     tokens = skip_comments(tokens)
@@ -1386,6 +1416,11 @@ defmodule Lua.Parser do
                 {:error, reason}
             end
 
+          # Input that stops right after a comma, as in `f(1,`, leaves the
+          # opener unclosed like any other list that runs off the end.
+          {:error, {:unexpected_token, :eof, _, "Expected expression after ','" <> _}} ->
+            {:error, {:unclosed_delimiter, delimiter, open_pos}}
+
           {:error, reason} ->
             {:error, reason}
         end
@@ -1415,9 +1450,16 @@ defmodule Lua.Parser do
 
   # Token manipulation helpers
 
+  # Comments are whitespace to the grammar, wherever they fall, so `peek/1` and
+  # `consume/1` look past them. They stay in the stream until a token behind
+  # them is consumed, which leaves those around a statement for
+  # `Lua.Parser.Comments` to attach. A clause that matches on the head of the
+  # list has to be handed `skip_comments/1` of it.
+  defp peek([{:comment, _, _, _} | rest]), do: peek(rest)
   defp peek([token | _]), do: token
   defp peek([]), do: nil
 
+  defp consume([{:comment, _, _, _} | rest]), do: consume(rest)
   defp consume([token | rest]), do: {token, rest}
   defp consume([]), do: {nil, []}
 
@@ -1507,7 +1549,7 @@ defmodule Lua.Parser do
         {_, rest} = consume(tokens)
         {:ok, token, rest}
 
-      {type, value, pos} when type != nil and value != nil ->
+      {type, value, pos} when type != nil ->
         {:error,
          {:unexpected_token, type, pos,
           "Expected #{inspect(expected_type)}:#{inspect(expected_value)}, got #{inspect(type)}:#{inspect(value)}"}}
@@ -1522,6 +1564,52 @@ defmodule Lua.Parser do
         {:error, {:unexpected_end, "Expected #{inspect(expected_type)}:#{inspect(expected_value)}", nil}}
     end
   end
+
+  # How the operators and delimiters the lexer names are written.
+  @symbols %{
+    add: "+",
+    sub: "-",
+    mul: "*",
+    div: "/",
+    floordiv: "//",
+    mod: "%",
+    pow: "^",
+    len: "#",
+    band: "&",
+    bor: "|",
+    bxor: "~",
+    shl: "<<",
+    shr: ">>",
+    lt: "<",
+    gt: ">",
+    le: "<=",
+    ge: ">=",
+    eq: "==",
+    ne: "~=",
+    assign: "=",
+    concat: "..",
+    vararg: "...",
+    lparen: "(",
+    rparen: ")",
+    lbrace: "{",
+    rbrace: "}",
+    lbracket: "[",
+    rbracket: "]",
+    semicolon: ";",
+    comma: ",",
+    dot: ".",
+    colon: ":",
+    double_colon: "::"
+  }
+
+  # A token as a reader would name it.
+  defp describe_token({:eof, _}), do: "end of input"
+  defp describe_token({:string, _, _}), do: "a string"
+  defp describe_token({:number, _, _}), do: "a number"
+  defp describe_token({:identifier, name, _}), do: "'#{name}'"
+  defp describe_token({:keyword, word, _}), do: "'#{word}'"
+  defp describe_token({_, name, _}) when is_map_key(@symbols, name), do: "'#{@symbols[name]}'"
+  defp describe_token(_token), do: "an unexpected token"
 
   # Error conversion helpers
 
@@ -1666,17 +1754,53 @@ defmodule Lua.Parser do
     )
   end
 
-  defp convert_lexer_error({kind, pos}, _code) when kind in [:invalid_number, :invalid_hex_number] do
-    Error.new(:invalid_syntax, "Malformed number", pos,
+  defp convert_lexer_error({kind, pos}, code) when kind in [:invalid_number, :invalid_hex_number] do
+    Error.new(:invalid_syntax, "Malformed number near '#{numeral_at(code, pos.byte_offset)}'", pos,
       suggestion: """
       An exponent (e or p) needs at least one digit after it, and a
-      hexadecimal number at least one hex digit after 0x.
+      hexadecimal number at least one hex digit after 0x. A space is needed
+      between a number and a '..' or a word that follows it.
+      """
+    )
+  end
+
+  defp convert_lexer_error({:invalid_escape, pos}, code) do
+    escape = code |> escape_at(pos.byte_offset) |> escape_invalid("")
+
+    Error.new(:invalid_syntax, "Invalid escape sequence '#{escape}' in string", pos,
+      suggestion: """
+      Valid escapes are \\a \\b \\f \\n \\r \\t \\v \\\\ \\" \\' \\z, \\ddd, \\xXX and \\u{XXX} (at most 10FFFF).
+      Write \\\\ for a literal backslash.
       """
     )
   end
 
   defp convert_lexer_error(other, _code) do
     Error.new(:lexer_error, "Lexer error: #{inspect(other)}", nil)
+  end
+
+  # The whole malformed numeral, delimited the way PUC-Lua reads one.
+  defp numeral_at(code, offset) do
+    rest = binary_part(code, offset, byte_size(code) - offset)
+
+    pattern =
+      case rest do
+        <<"0", x, _::binary>> when x in [?x, ?X] -> ~r/\A0[xX](?:[pP][+-]?|[0-9a-fA-F.])*/
+        _ -> ~r/\A(?:[eE][+-]?|[0-9a-fA-F.])*/
+      end
+
+    [numeral] = Regex.run(pattern, rest)
+    numeral
+  end
+
+  # The bad escape as written, starting at its backslash.
+  defp escape_at(code, offset) do
+    case binary_part(code, offset, byte_size(code) - offset) do
+      <<"\\u{", rest::binary>> -> "\\u{" <> hd(Regex.run(~r/\A[0-9a-fA-F]*[^"'\r\n]?/, rest))
+      <<"\\x", rest::binary>> -> "\\x" <> hd(Regex.run(~r/\A[^"'\r\n]{0,2}/, rest))
+      <<"\\", char::utf8, _::binary>> -> <<?\\, char::utf8>>
+      <<"\\", byte, _::binary>> -> <<?\\, byte>>
+    end
   end
 
   # Quoted source text can hold any bytes, but a message has to be valid

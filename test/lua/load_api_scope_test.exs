@@ -72,7 +72,8 @@ defmodule Lua.LoadApiScopeTest do
       expected = "Lua runtime error: other.#{unquote(call)}() failed, "
 
       assert host_message(lua, "return other.#{unquote(call)}(#{unquote(args)})") =~ expected
-      assert pcall_message(lua, "return pcall(other.#{unquote(call)}, #{unquote(args)})") =~ expected
+      arguments = Enum.join(["other.#{unquote(call)}" | unquote(if args == "", do: [], else: [args])], ", ")
+      assert pcall_message(lua, "return pcall(#{arguments})") =~ expected
     end
   end
 
