@@ -461,15 +461,18 @@ defmodule Lua.VM.State do
        }), do: entry
 
   defp carried_cold(entry, raised) do
-    %{
-      entry
-      | rand_state: raised.rand_state,
-        sandbox: raised.sandbox,
-        sandbox_stubs: raised.sandbox_stubs,
-        files: raised.files,
-        apis: raised.apis
-    }
-    |> Map.put(:templated, Map.get(raised, :templated, %{}))
+    Map.put(
+      %{
+        entry
+        | rand_state: raised.rand_state,
+          sandbox: raised.sandbox,
+          sandbox_stubs: raised.sandbox_stubs,
+          files: raised.files,
+          apis: raised.apis
+      },
+      :templated,
+      Map.get(raised, :templated, %{})
+    )
   end
 
   defp kept_deadline(_entry, :passed), do: :passed

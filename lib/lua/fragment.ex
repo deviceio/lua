@@ -162,7 +162,7 @@ defmodule Lua.Fragment do
         _ -> {nil, nil}
       end
 
-    where = [opts[:file] || (line && "line"), line, column] |> Enum.reject(&is_nil/1) |> Enum.join(":")
+    where = [opts[:file], line, column] |> Enum.reject(&is_nil/1) |> Enum.join(":")
     message = if where == "", do: diagnostic.message, else: "#{where}: #{diagnostic.message}"
 
     %Lua.CompilerException{
@@ -302,7 +302,8 @@ defmodule Lua.Fragment do
 
     case for({key, value} <- fields, value not in absent, do: {key, value}) do
       [] -> splice([])
-      kept -> splice([Map.new(kept)])
+      # A keyword list stays one, so that the table has its order.
+      kept -> splice([if(Keyword.keyword?(kept), do: kept, else: Map.new(kept))])
     end
   end
 
@@ -903,19 +904,33 @@ defmodule Lua.Fragment do
           "expected a fragment, a chunk written with ~LUA, or a list of them, got: #{inspect(other, limit: 3)}"
   end
 
-  defp statements!(piece) when piece in [nil, false], do: []
-  defp statements!(pieces) when is_list(pieces), do: Enum.flat_map(pieces, &statements!/1)
+  defp statements!(piece, at \\ [])
 
-  defp statements!(piece) do
+  defp statements!(piece, _at) when piece in [nil, false], do: []
+
+  defp statements!(pieces, at) when is_list(pieces) do
+    pieces |> Enum.with_index(1) |> Enum.flat_map(fn {piece, i} -> statements!(piece, at ++ [i]) end)
+  end
+
+  defp statements!(piece, at) do
     case Fill.statements(piece) do
       {:ok, stmts} ->
         stmts
 
       :error ->
+        item = if at == [], do: "", else: "item #{Enum.join(at, ".")} of the list: "
+
         raise ArgumentError,
-              "expected a fragment made of statements, or a chunk written with ~LUA, got: #{inspect(piece, limit: 3)}"
+              "#{item}expected a fragment made of statements, or a chunk written with ~LUA, " <>
+                "got: #{inspect(piece, limit: 3)}#{not_a_piece(piece)}"
     end
   end
+
+  defp not_a_piece(text) when is_binary(text), do: ". Text is not a piece until Lua.Fragment.parse!/2 has read it"
+
+  defp not_a_piece(%Program{}), do: ". A compiled program cannot be a piece; use the fragment it was made from"
+
+  defp not_a_piece(_), do: ""
 
   defp name!(name) when is_binary(name) or (is_atom(name) and name not in [nil, true, false]) do
     string = to_string(name)

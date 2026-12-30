@@ -73,6 +73,9 @@ defmodule Lua.Fragment.Template do
     }
   end
 
+  @hole_hint "\n\n`\#{` starts a hole of Elixir. A table's length is written `# {...}`, " <>
+               "and the text `\#{` itself is written `\\\#{`."
+
   # No `}` after a `#{` closes it around Elixir. When the braces do pair up, the
   # code between them is at fault, and Elixir's own parser says how.
   @spec unclosed!(map(), non_neg_integer(), binary()) :: no_return()
@@ -83,11 +86,16 @@ defmodule Lua.Fragment.Template do
     at = String.length(List.last(lines)) + 1
 
     with {:ok, code} <- paired(rest, 0, 0) do
-      Code.string_to_quoted!(code,
-        line: site.first_line + line - 1,
-        column: site.column.(line, at) + 2,
-        file: site.file
-      )
+      try do
+        Code.string_to_quoted!(code,
+          line: site.first_line + line - 1,
+          column: site.column.(line, at) + 2,
+          file: site.file
+        )
+      rescue
+        error in [SyntaxError, TokenMissingError] ->
+          reraise %{error | description: error.description <> @hole_hint}, __STACKTRACE__
+      end
     end
 
     raise_at(
@@ -147,8 +155,40 @@ defmodule Lua.Fragment.Template do
          {:ok, kind, ast} <- Parser.parse_template(tokens) do
       {kind, ast}
     else
-      {:error, :misplaced, hole} -> misplaced!(scanned, hole, holes, site)
-      {:error, _} -> syntax_error!(scanned, holes, site)
+      error ->
+        commented_hole!(holes, site)
+
+        case error do
+          {:error, :misplaced, hole} -> misplaced!(scanned, hole, holes, site)
+          {:error, _} -> syntax_error!(scanned, holes, site)
+        end
+    end
+  end
+
+  # A `}` in an Elixir comment can end a hole, since what stands before it reads
+  # as Elixir. What follows is then read as Lua.
+  defp commented_hole!(holes, site) do
+    hole =
+      Enum.find(holes, fn %{code: code} ->
+        last = length(String.split(code, "\n"))
+        commented?(code, last)
+      end)
+
+    if hole do
+      raise_at(
+        site,
+        hole.line,
+        hole_column(site.text, hole),
+        "this hole ends at a `}` inside its Elixir comment, after `\#{#{hole.code}}`. " <>
+          "Take the brace or the comment out of the hole"
+      )
+    end
+  end
+
+  defp commented?(code, last) do
+    case Code.string_to_quoted_with_comments(code) do
+      {:ok, _, comments} -> Enum.any?(comments, &(&1.line == last))
+      _ -> false
     end
   end
 
@@ -250,8 +290,25 @@ defmodule Lua.Fragment.Template do
         do: "",
         else: prefix
 
-    example = "\#{\"#{prefix}\#{#{String.trim(hole.code)}}\"}"
-    "a hole cannot be part of a name. Build the whole name in Elixir: #{example}"
+    before = Enum.find(holes, &(&1.offset + &1.length == hole.offset))
+    following = Enum.find(holes, &(&1.offset == hole.offset + hole.length))
+
+    case {before, following} do
+      {nil, nil} ->
+        example = "\#{\"#{prefix}\#{#{String.trim(hole.code)}}\"}"
+        "a hole cannot be part of a name. Build the whole name in Elixir: #{example}"
+
+      {nil, following} ->
+        join_holes(hole, following)
+
+      {before, _} ->
+        join_holes(before, hole)
+    end
+  end
+
+  defp join_holes(left, right) do
+    joined = "\#{#{String.trim(left.code)} <> #{String.trim(right.code)}}"
+    "two holes side by side cannot make one name. Join them in Elixir: #{joined}"
   end
 
   # `a #{op} b`: a hole between two expressions.

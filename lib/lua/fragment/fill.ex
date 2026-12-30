@@ -146,7 +146,14 @@ defmodule Lua.Fragment.Fill do
 
   defp walk(%Statement.Return{} = node, env), do: %{node | values: exprs(node.values, env)}
   defp walk(%Expr.Table{} = node, env), do: %{node | fields: Enum.flat_map(node.fields, &field(&1, env))}
-  defp walk(%Expr.Property{} = node, env), do: %{node | table: walk(node.table, env), field: field_name(node.field, env)}
+
+  defp walk(%Expr.Property{} = node, env),
+    do: %{
+      node
+      | table: walk(node.table, env),
+        field: field_name(node.field, env, ". To index with any string, write t[\#{key}]")
+    }
+
   defp walk(%Expr.Function{} = node, env), do: %{node | params: params(node.params, env), body: walk(node.body, env)}
 
   defp walk(%Statement.LocalFunc{} = node, env),
@@ -434,6 +441,15 @@ defmodule Lua.Fragment.Fill do
   end
 
   defp param({:..., _, _}, _env), do: :vararg
+
+  defp param({:vararg, _, _} = hole, _env) do
+    fail(
+      hole,
+      :vararg,
+      "a function's variable arguments are written :..., and a parameter of this name is the string \"vararg\""
+    )
+  end
+
   defp param(hole, env), do: to_variable(hole, env)
 
   @spec misplaced_vararg(map()) :: no_return()
@@ -453,8 +469,9 @@ defmodule Lua.Fragment.Fill do
   defp name({:hole, i}, env), do: to_variable(hole(env, i), env)
   defp name(name, _env), do: name
 
-  defp field_name({:hole, i}, env), do: to_name(hole(env, i))
-  defp field_name(name, _env), do: name
+  defp field_name(name, env, hint \\ "")
+  defp field_name({:hole, i}, env, hint), do: to_name(hole(env, i), hint)
+  defp field_name(name, _env, _hint), do: name
 
   defp to_variable({value, _, _} = hole, env, hint \\ "") do
     name = to_name(hole, hint)
@@ -476,7 +493,7 @@ defmodule Lua.Fragment.Fill do
     end
   end
 
-  defp to_name({value, _, _} = hole, hint \\ "") do
+  defp to_name({value, _, _} = hole, hint) do
     case value do
       %Fragment{kind: :expr, ast: %Expr.Var{name: name}} ->
         name
@@ -558,13 +575,17 @@ defmodule Lua.Fragment.Fill do
       {:lua_closure, _, _} ->
         state_value(hole, value)
 
+      %Lua.Program{} ->
+        fail(hole, value, "a compiled program cannot be a piece. Use the fragment it was made from")
+
       %struct{} = data ->
         if !Lua.Encoder.impl_for(data) do
           fail(
             hole,
             value,
-            "#{inspect(struct)} has no Lua.Encoder implementation. Derive one above its defstruct, " <>
-              "naming the fields Lua may see:\n\n    @derive {Lua.Encoder, only: [...]}\n"
+            "#{inspect(struct)} has no Lua.Encoder implementation. If the struct is yours, derive one above " <>
+              "its defstruct, naming the fields Lua may see:\n\n    @derive {Lua.Encoder, only: [...]}\n\n" <>
+              "Otherwise convert it to a map or a list first, or write `defimpl Lua.Encoder, for: #{inspect(struct)}`"
           )
         end
 

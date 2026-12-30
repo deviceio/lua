@@ -1335,31 +1335,10 @@ defmodule Lua do
     eval!(lua, script, [])
   end
 
-  def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
-    opts = Keyword.validate!(opts, decode: true, source: "<eval>", args: [])
-
-    proto = compile_source!(state, script, opts[:source])
-    {proto, state} = with_args(lua, state, proto, check_args!(opts[:args]))
-    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
-
-    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
-  rescue
-    e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise pass_through(e, lua), __STACKTRACE__
-
-    # Library bug, not a Lua program error — keep the full Elixir
-    # stack so the failing internal call site is visible.
-    e in [InternalError] ->
-      reraise wrap_error(e, lua), __STACKTRACE__
-
-    # Pass the VM exception itself (not just its message) so the
-    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
-    # picks up `:line`, `:source`, and `:call_stack`.
-    e in [RuntimeError, TypeError, AssertionError] ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
-
-    e ->
-      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  def eval!(%__MODULE__{} = lua, script, opts) when is_binary(script) do
+    # Before the rescues: a bad option is the caller's mistake, not the script's.
+    check_args!(Keyword.get(opts, :args, []))
+    eval_source!(lua, script, opts)
   end
 
   def eval!(%__MODULE__{} = lua, %Lua.Program{} = program, opts), do: eval!(lua, checked_chunk!(lua.state, program), opts)
@@ -1372,33 +1351,9 @@ defmodule Lua do
     eval!(lua, Lua.Fragment.to_chunk(fragment, source, lua.state.cold), opts)
   end
 
-  def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
-    # `:source` is accepted for symmetry with the string clause but ignored: a
-    # chunk was already compiled with its source name baked into the prototype,
-    # and that name wins. Pass `:source` at `load_chunk!/2`/compile time to set it.
-    opts = Keyword.validate!(opts, decode: true, source: nil, args: [])
-    {proto, state} = with_args(lua, state, current_prototype(chunk), check_args!(opts[:args]))
-
-    {results, saved, wrapped} = run_prototype(Lua.Fragment.remember(state, proto), proto, opts[:decode])
-
-    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
-  rescue
-    e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise e |> pass_through(lua) |> Lua.Fragment.locate_error(chunk, [lua.state]), __STACKTRACE__
-
-    # Library bug, not a Lua program error — keep the full Elixir
-    # stack so the failing internal call site is visible.
-    e in [InternalError] ->
-      reraise wrap_error(e, lua), __STACKTRACE__
-
-    # Pass the VM exception itself (not just its message) so the
-    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
-    # picks up `:line`, `:source`, and `:call_stack`.
-    e in [RuntimeError, TypeError, AssertionError] ->
-      reraise locate_raised(e, lua, chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
-
-    e ->
-      reraise locate_raised(e, lua, chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
+  def eval!(%__MODULE__{} = lua, %Lua.Chunk{} = chunk, opts) do
+    check_args!(Keyword.get(opts, :args, []))
+    eval_compiled!(lua, chunk, opts)
   end
 
   @doc """
@@ -1466,6 +1421,62 @@ defmodule Lua do
           {:error, Lua.Fragment.locate_error(error, chunk, [lua.state]), lua}
         end
     end
+  end
+
+  defp eval_source!(%__MODULE__{state: state} = lua, script, opts) do
+    opts = Keyword.validate!(opts, decode: true, source: "<eval>", args: [])
+
+    proto = compile_source!(state, script, opts[:source])
+    {proto, state} = with_args(lua, state, proto, opts[:args])
+    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
+
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
+  rescue
+    e in [Lua.RuntimeException, Lua.CompilerException] ->
+      reraise pass_through(e, lua), __STACKTRACE__
+
+    # Library bug, not a Lua program error — keep the full Elixir
+    # stack so the failing internal call site is visible.
+    e in [InternalError] ->
+      reraise wrap_error(e, lua), __STACKTRACE__
+
+    # Pass the VM exception itself (not just its message) so the
+    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
+    # picks up `:line`, `:source`, and `:call_stack`.
+    e in [RuntimeError, TypeError, AssertionError] ->
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+
+    e ->
+      reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
+  end
+
+  defp eval_compiled!(%__MODULE__{state: state} = lua, chunk, opts) do
+    # `:source` is accepted for symmetry with the string clause but ignored: a
+    # chunk was already compiled with its source name baked into the prototype,
+    # and that name wins. Pass `:source` at `load_chunk!/2`/compile time to set it.
+    opts = Keyword.validate!(opts, decode: true, source: nil, args: [])
+    {proto, state} = with_args(lua, state, current_prototype(chunk), opts[:args])
+
+    {results, saved, wrapped} = run_prototype(Lua.Fragment.remember(state, proto), proto, opts[:decode])
+
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
+  rescue
+    e in [Lua.RuntimeException, Lua.CompilerException] ->
+      reraise e |> pass_through(lua) |> Lua.Fragment.locate_error(chunk, [lua.state]), __STACKTRACE__
+
+    # Library bug, not a Lua program error — keep the full Elixir
+    # stack so the failing internal call site is visible.
+    e in [InternalError] ->
+      reraise wrap_error(e, lua), __STACKTRACE__
+
+    # Pass the VM exception itself (not just its message) so the
+    # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
+    # picks up `:line`, `:source`, and `:call_stack`.
+    e in [RuntimeError, TypeError, AssertionError] ->
+      reraise locate_raised(e, lua, chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
+
+    e ->
+      reraise locate_raised(e, lua, chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   # The state the error was raised in has what this evaluation defined.
@@ -1607,7 +1618,11 @@ defmodule Lua do
   defp eval_chunk(state, %Lua.Fragment{} = fragment, source) do
     Lua.Fragment.to_chunk(fragment, source, state.cold)
   rescue
-    error in [Error] -> reraise Lua.CompilerException, Exception.message(error), __STACKTRACE__
+    error in [Error] -> reraise compile_error(error), __STACKTRACE__
+  end
+
+  defp compile_error(%Error{} = error) do
+    %Lua.CompilerException{errors: [Exception.message(error)], file: error.file, line: error.line}
   end
 
   # A program's text is often built from data, so it is measured against the
@@ -1756,7 +1771,7 @@ defmodule Lua do
     {:ok, Lua.Fragment.to_chunk(fragment, nil, %{max_source_bytes: :infinity, max_nesting_depth: :infinity})}
   rescue
     e in [Lua.CompilerException] -> {:error, e}
-    e in [Error] -> {:error, Lua.CompilerException.exception(Exception.message(e))}
+    e in [Error] -> {:error, compile_error(e)}
   end
 
   defp parse_chunk(code, parse_opts) do
@@ -3358,13 +3373,50 @@ defmodule Lua do
 
     _e in [ArgumentError, FunctionClauseError] ->
       # The arguments are host data, so the message leaves them out.
-      {:error, Lua.RuntimeException.exception(ArgumentError.exception("cannot encode the arguments into Lua values"))}
+      message = "cannot encode the arguments into Lua values" <> unencodable(args)
+      {:error, Lua.RuntimeException.exception(ArgumentError.exception(message))}
 
     # Anything else an encoder raises, for the caller to wrap like a failure of
     # the function.
     e ->
       {:error, e}
   end
+
+  # Which argument has no Lua form, and what kind of thing it is.
+  defp unencodable(args) do
+    args
+    |> Enum.with_index(1)
+    |> Enum.find_value("", fn {arg, i} ->
+      case no_lua_form(arg) do
+        nil -> nil
+        kind -> ": argument #{i} of :args #{if kind == arg_kind(arg), do: "is", else: "holds"} #{kind}" <> named_hint(arg)
+      end
+    end)
+  end
+
+  defp no_lua_form(value) do
+    cond do
+      Util.encoded?(value) or is_atom(value) or is_function(value) -> nil
+      is_struct(value) -> nil
+      is_map(value) -> Enum.find_value(value, fn {k, v} -> no_lua_form(k) || no_lua_form(v) end)
+      is_list(value) and not List.improper?(value) -> Enum.find_value(value, &list_item/1)
+      true -> arg_kind(value)
+    end
+  end
+
+  defp list_item({key, value}) when is_atom(key) or is_binary(key), do: no_lua_form(value)
+  defp list_item(value), do: no_lua_form(value)
+
+  defp arg_kind(value) when is_pid(value), do: "a pid, which has no Lua form"
+  defp arg_kind(value) when is_port(value), do: "a port, which has no Lua form"
+  defp arg_kind(value) when is_reference(value), do: "a reference, which has no Lua form"
+  defp arg_kind(value) when is_tuple(value), do: "a tuple, which has no Lua form"
+  defp arg_kind(value) when is_list(value), do: "an improper list, which has no Lua form"
+  defp arg_kind(_), do: "a value with no Lua form"
+
+  # `args: [total: 5]` is a list of one tuple, where a table was meant.
+  defp named_hint({key, _}) when is_atom(key), do: ". For a table with names, put a map in the list: args: [%{...}]"
+  defp named_hint(_), do: ""
 
   # A host exception like the one above, so `pcall` does not see the advice. The
   # message leaves the returned value out: a table-shaped value is the one most
