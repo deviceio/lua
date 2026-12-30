@@ -72,20 +72,21 @@ defmodule Lua.Lexer do
   # only strip when the first character is followed by something that clearly
   # isn't a length-operator expression: `!` (the canonical shebang) or a
   # whitespace character (the form `# ...` used by Lua's own main.lua test).
-  defp strip_shebang(<<"#!", _rest::binary>> = code), do: blank_first_line(code)
-  defp strip_shebang(<<"#", c, _rest::binary>> = code) when c in [?\s, ?\t], do: blank_first_line(code)
+  defp strip_shebang(<<"#!", rest::binary>>), do: strip_first_line(rest)
+  defp strip_shebang(<<"#", c, rest::binary>>) when c in [?\s, ?\t], do: strip_first_line(rest)
   defp strip_shebang(code), do: code
 
-  # The line is overwritten with spaces rather than removed, so line numbers and
-  # byte offsets still refer to the source as written.
-  defp blank_first_line(code) do
+  # `rest` is what follows the two bytes that mark the line. The line is
+  # overwritten with spaces rather than removed, so line numbers and byte offsets
+  # still refer to the source as written.
+  defp strip_first_line(rest) do
     length =
-      case :binary.match(code, ["\r", "\n"]) do
+      case :binary.match(rest, ["\r", "\n"]) do
         {at, 1} -> at
-        :nomatch -> byte_size(code)
+        :nomatch -> byte_size(rest)
       end
 
-    String.duplicate(" ", length) <> binary_part(code, length, byte_size(code) - length)
+    String.duplicate(" ", length + 2) <> binary_part(rest, length, byte_size(rest) - length)
   end
 
   # Build the public position map for the given cursor.
