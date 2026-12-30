@@ -97,8 +97,14 @@ defmodule DemoWeb.PageController do
 
   # Where a page goes that there was no place for. It holds nothing open.
   def full(conn, params) do
-    reason = if params["reason"] == "network", do: :too_many, else: :full
-    html(conn, DemoWeb.Plugs.Places.page(reason))
+    reason =
+      case params["reason"] do
+        "network" -> :too_many
+        "idle" -> :idle
+        _ -> :full
+      end
+
+    html(conn, DemoWeb.Plugs.Places.page(reason, DemoWeb.PagePlace.path(params["to"])))
   end
 
   def health(conn, _params) do

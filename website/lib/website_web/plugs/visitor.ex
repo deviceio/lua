@@ -7,7 +7,9 @@ defmodule DemoWeb.Plugs.Visitor do
   sets on every request it passes on, and nothing outside reaches this server
   but through it. Anywhere else a client could write that header itself, so it
   is read only where `:trust_fly_client_ip` is set, and the peer's address is
-  used otherwise.
+  used otherwise. Where the peer is Fly's proxy and not the visitor
+  (`:peer_is_visitor` is false), an address that cannot be read from the header
+  is not known.
   """
   @behaviour Plug
 
@@ -25,15 +27,29 @@ defmodule DemoWeb.Plugs.Visitor do
   def key(conn),
     do: :sha256 |> :crypto.hash(network(address(conn))) |> binary_part(0, 8) |> Base.encode16()
 
+  @doc """
+  The same hash, or `nil` when the request does not say whose it is. What is
+  limited per visitor is left to the site's limits then, since every visitor
+  would share one.
+  """
+  @spec client(Plug.Conn.t()) :: String.t() | nil
+  def client(conn) do
+    if from_proxy(conn) || Application.get_env(:website, :peer_is_visitor, true),
+      do: key(conn)
+  end
+
+  defp address(conn),
+    do: from_proxy(conn) || conn.remote_ip |> :inet.ntoa() |> to_string()
+
   # The last value is the one nearest this server, should there ever be two.
-  defp address(conn) do
+  defp from_proxy(conn) do
     with true <- Application.get_env(:website, :trust_fly_client_ip, false),
          [_ | _] = values <- get_req_header(conn, "fly-client-ip"),
          value = List.last(values),
          {:ok, _} <- :inet.parse_strict_address(String.to_charlist(value)) do
       value
     else
-      _ -> conn.remote_ip |> :inet.ntoa() |> to_string()
+      _ -> nil
     end
   end
 

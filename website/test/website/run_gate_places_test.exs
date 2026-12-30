@@ -1,6 +1,8 @@
 defmodule Website.RunGatePlacesTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Website.RunGate
 
   @limits %{
@@ -23,17 +25,40 @@ defmodule Website.RunGatePlacesTest do
       spawn(fn ->
         send(test, {:entered, self(), RunGate.enter(kind, key, gate, opts)})
 
-        receive do
-          :leave ->
-            RunGate.leave(kind, gate)
-            send(test, {:left, self()})
-            Process.sleep(:infinity)
-        end
+        obey(test, kind, gate)
       end)
 
     on_exit(fn -> Process.exit(pid, :kill) end)
     assert_receive {:entered, ^pid, result}
     {pid, result}
+  end
+
+  defp obey(test, kind, gate) do
+    receive do
+      :leave ->
+        RunGate.leave(kind, gate)
+        send(test, {:left, self()})
+
+      :touch ->
+        RunGate.touch(gate)
+        send(test, {:touched, self()})
+
+      message ->
+        send(test, {:told, self(), message})
+    end
+
+    obey(test, kind, gate)
+  end
+
+  defp touch(pid) do
+    send(pid, :touch)
+    assert_receive {:touched, ^pid}
+  end
+
+  # Room for four pages, and no limit of one visitor's in the way.
+  defp small(opts) do
+    limit = %{per_key: 10, total: 4}
+    gate([max_open: %{request: limit, socket: limit, page: limit}] ++ opts)
   end
 
   defp leave(pid) do
@@ -51,6 +76,97 @@ defmodule Website.RunGatePlacesTest do
 
     leave(first)
     assert RunGate.open(gate, :a).page == 1
+  end
+
+  test "one key's share does not apply until the machine is under pressure" do
+    limit = %{per_key: 2, total: 10}
+    gate = gate(max_open: %{request: limit, socket: limit, page: limit})
+
+    for _ <- 1..5, do: assert({_, :ok} = enter(gate, :page, :a))
+    assert {_, {:error, :too_many}} = enter(gate, :page, :a)
+    assert {_, :ok} = enter(gate, :socket, :a)
+  end
+
+  test "memory over half of the line is pressure" do
+    limit = %{per_key: 1, total: 100}
+    memory = :counters.new(1, [])
+
+    gate =
+      gate(
+        max_open: %{request: limit, socket: limit, page: limit},
+        open_bytes: 100,
+        memory: fn -> :counters.get(memory, 1) end
+      )
+
+    for _ <- 1..3, do: assert({_, :ok} = enter(gate, :page, :a))
+
+    :counters.put(memory, 1, 51)
+    assert {_, {:error, :too_many}} = enter(gate, :page, :a)
+  end
+
+  test "a visitor with no known address has no share of their own, and it is said once" do
+    gate = gate()
+
+    log =
+      capture_log(fn ->
+        assert {_, :ok} = enter(gate, :page, nil)
+        assert {_, :ok} = enter(gate, :page, nil)
+        assert {_, :ok} = enter(gate, :page, nil)
+        assert {_, {:error, :full}} = enter(gate, :page, nil)
+      end)
+
+    assert [_, _] = String.split(log, "address is not known")
+  end
+
+  test "a full site closes the longest unused page of the visitor holding the most" do
+    gate = small([])
+    {first, :ok} = enter(gate, :page, :a)
+    {second, :ok} = enter(gate, :page, :a)
+    {_, :ok} = enter(gate, :page, :a)
+    {_, :ok} = enter(gate, :page, :b)
+    Process.sleep(2)
+    touch(first)
+
+    assert {_, :ok} = enter(gate, :page, :c)
+
+    assert_receive {:told, ^second, {RunGate, :evicted}}
+    assert RunGate.open(gate, :a).page == 2
+    assert RunGate.open(gate).page == 4
+  end
+
+  test "pages in use by visitors holding as much as the newcomer are left alone" do
+    gate = small([])
+    for key <- [:a, :b, :c, :d], do: assert({_, :ok} = enter(gate, :page, key))
+
+    assert {_, {:error, :full}} = enter(gate, :page, :e)
+    refute_receive {:told, _, _}, 50
+  end
+
+  test "a page unused for long enough gives way to anyone" do
+    gate = small(idle_ms: 100)
+    [oldest | rest] = for key <- [:a, :b, :c, :d], do: elem(enter(gate, :page, key), 0)
+    Process.sleep(150)
+    Enum.each(rest, &touch/1)
+
+    assert {_, :ok} = enter(gate, :page, :e)
+    assert_receive {:told, ^oldest, {RunGate, :evicted}}
+    assert {_, {:error, :full}} = enter(gate, :page, :f)
+  end
+
+  test "a gate that does not answer holds nobody up" do
+    gate = gate()
+    :sys.suspend(gate)
+
+    log =
+      capture_log(fn ->
+        assert RunGate.enter(:page, :a, gate, timeout: 20) == :ok
+        assert RunGate.leave(:page, gate) == :ok
+      end)
+
+    assert log =~ "did not answer"
+
+    :sys.resume(gate)
+    assert RunGate.open(gate).page == 0
   end
 
   test "the site holds no more than its total, and each kind is counted apart" do

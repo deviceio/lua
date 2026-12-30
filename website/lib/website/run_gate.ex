@@ -29,12 +29,29 @@ defmodule Website.RunGate do
 
   What is only open, running nothing or waiting for a slot, holds memory too,
   so it is counted here as well, in three kinds: a `:request` being answered, a
-  `:socket` connected and a `:page` (a LiveView) alive. Each kind has a limit
-  for one visitor and one for the site, and nothing new is opened while the VM
-  is above `:open_bytes`. A place belongs to the process that entered it, and
-  is freed by `leave/2` or by that process ending.
+  `:socket` connected and a `:page` (a LiveView) alive. A place belongs to the
+  process that entered it, and is freed by `leave/2` or by that process ending.
+
+  Each kind has a limit for the site and one for a single visitor. An office,
+  a class or a mobile carrier is one visitor here, so the second applies only
+  once the machine is under pressure: half of the site's places of that kind
+  are taken, or the VM is over half of `:open_bytes`. Nothing new is opened
+  while the VM is above `:open_bytes` itself. A visitor whose address is not
+  known (`nil`) is held to the site's limits only.
+
+  When the site's places for pages or sockets are all taken, the one that has
+  sat longest unused, of the visitor holding the most, is closed to make room.
+  It must hold two or more places than the newcomer, or have been unused for
+  `:idle_ms`, so that two visitors do not close each other's pages in turn.
+
+  A gate that does not answer in time lets the newcomer in, uncounted.
   """
   use GenServer
+
+  require Logger
+
+  # How long to wait to be counted before going on without.
+  @enter_timeout_ms 500
 
   @defaults [
     name: __MODULE__,
@@ -57,9 +74,10 @@ defmodule Website.RunGate do
     # limits are many times what one person opens.
     max_open: %{
       request: %{per_key: 20, total: 150},
-      socket: %{per_key: 60, total: 1_200},
-      page: %{per_key: 50, total: 1_000}
-    }
+      socket: %{per_key: 60, total: 1_800},
+      page: %{per_key: 50, total: 1_500}
+    },
+    idle_ms: 60_000
   ]
 
   @type kind :: :request | :socket | :page
@@ -89,19 +107,37 @@ defmodule Website.RunGate do
   def release(gate \\ __MODULE__), do: GenServer.call(gate, :release)
 
   @doc """
-  Counts the calling process as one more `kind` held by `key`, until `leave/2`
-  or its end. Entering a kind twice counts once.
+  Counts the calling process as one `kind` for `key`, until `leave/2` or its
+  end. Entering twice counts once. `key` is `nil` when the visitor's address is
+  not known.
 
-  With `via: pid`, the key that `pid` entered its socket with counts, in place
-  of `key`: a page is held by the address its socket is connected from.
+  Returns `{:error, :too_many}` when `key` holds as many as one visitor may
+  while the machine is under pressure, and `{:error, :full}` when the site holds
+  as many as it can. Returns `:ok` when the gate does not answer.
+
+  Options:
+
+    * `:via` - the process of the socket that carries a `:page`; the page counts
+      for the socket's visitor, whatever `key` says
+    * `:timeout` - how long to wait for the answer, in milliseconds
   """
-  @spec enter(kind(), term(), GenServer.server(), keyword()) ::
-          :ok | {:error, :too_many | :full}
-  def enter(kind, key, gate \\ __MODULE__, opts \\ []),
-    do: GenServer.call(gate, {:enter, kind, key, opts[:via]})
+  @spec enter(kind(), term(), GenServer.server(), keyword()) :: :ok | {:error, :too_many | :full}
+  def enter(kind, key, gate \\ __MODULE__, opts \\ []) do
+    timeout = Keyword.get(opts, :timeout, @enter_timeout_ms)
+    GenServer.call(gate, {:enter, kind, key, opts[:via]}, timeout)
+  catch
+    :exit, _ ->
+      Logger.warning("RunGate did not answer; a #{kind} goes uncounted")
+      :ok
+  end
 
+  @doc "Gives back the calling process's place."
   @spec leave(kind(), GenServer.server()) :: :ok
-  def leave(kind, gate \\ __MODULE__), do: GenServer.call(gate, {:leave, kind})
+  def leave(kind, gate \\ __MODULE__), do: GenServer.cast(gate, {:leave, kind, self()})
+
+  @doc "Says that the calling process's page has just been used."
+  @spec touch(GenServer.server()) :: :ok
+  def touch(gate \\ __MODULE__), do: GenServer.cast(gate, {:touch, self()})
 
   @doc "How many of each kind are held, by `key` or by everyone."
   @spec open(GenServer.server(), term()) :: %{kind() => non_neg_integer()}
@@ -120,6 +156,7 @@ defmodule Website.RunGate do
     # `counts` is kept by kind, and by kind and key.
     {:ok,
      Map.merge(state, %{
+       warned?: false,
        holders: %{},
        waiting: [],
        served: %{},
@@ -170,33 +207,30 @@ defmodule Website.RunGate do
         _ -> key
       end
 
+    state = warn_unknown(state, key)
     limit = Map.fetch!(state.max_open, kind)
+    place = %{key: key, via: via, touched: now()}
 
     cond do
       Map.has_key?(state.places, {pid, kind}) ->
         {:reply, :ok, state}
 
-      count(state, kind, {:key, key}) >= limit.per_key ->
+      key != nil and count(state, kind, {:key, key}) >= limit.per_key and pressed?(state, kind) ->
         {:reply, {:error, :too_many}, state}
 
-      count(state, kind, :all) >= limit.total or state.memory.() > state.open_bytes ->
+      state.memory.() > state.open_bytes ->
         {:reply, {:error, :full}, state}
 
-      true ->
-        ref = Process.monitor(pid)
+      count(state, kind, :all) < limit.total ->
+        {:reply, :ok, occupy(state, {pid, kind}, place)}
 
-        {:reply, :ok,
-         %{
-           state
-           | places: Map.put(state.places, {pid, kind}, %{ref: ref, key: key}),
-             entered: Map.put(state.entered, ref, {pid, kind}),
-             counts: tally(state.counts, kind, key, 1)
-         }}
+      true ->
+        case evict(state, kind, key) do
+          {:ok, state} -> {:reply, :ok, occupy(state, {pid, kind}, place)}
+          :none -> {:reply, {:error, :full}, state}
+        end
     end
   end
-
-  def handle_call({:leave, kind}, {pid, _}, state),
-    do: {:reply, :ok, vacate(state, {pid, kind})}
 
   def handle_call({:open, key}, _from, state) do
     which = if key == :all, do: :all, else: {:key, key}
@@ -211,6 +245,28 @@ defmodule Website.RunGate do
       {holder, holders} ->
         Process.demonitor(holder.ref, [:flush])
         {:reply, :ok, grant(served(%{state | holders: holders}, holder.key))}
+    end
+  end
+
+  @impl true
+  def handle_cast({:leave, kind, pid}, state), do: {:noreply, vacate(state, {pid, kind})}
+
+  # A page's use is its socket's too.
+  def handle_cast({:touch, pid}, state) do
+    case state.places do
+      %{{^pid, :page} => page} ->
+        places =
+          Enum.reduce([{pid, :page}, {page.via, :socket}], state.places, fn place, places ->
+            case places do
+              %{^place => held} -> %{places | place => %{held | touched: now()}}
+              _ -> places
+            end
+          end)
+
+        {:noreply, %{state | places: places}}
+
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -256,6 +312,69 @@ defmodule Website.RunGate do
     {:noreply, grant(state)}
   end
 
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp warn_unknown(%{warned?: false} = state, nil) do
+    Logger.warning(
+      "The visitor's address is not known, so only the site's limits on open pages apply"
+    )
+
+    %{state | warned?: true}
+  end
+
+  defp warn_unknown(state, _key), do: state
+
+  # Whether the machine is busy enough for one visitor's limit to matter.
+  defp pressed?(state, kind) do
+    count(state, kind, :all) >= div(state.max_open[kind].total, 2) or
+      (is_integer(state.open_bytes) and state.memory.() > div(state.open_bytes, 2))
+  end
+
+  defp occupy(state, {pid, kind} = id, place) do
+    ref = Process.monitor(pid)
+
+    %{
+      state
+      | places: Map.put(state.places, id, Map.put(place, :ref, ref)),
+        entered: Map.put(state.entered, ref, id),
+        counts: tally(state.counts, kind, place.key, 1)
+    }
+  end
+
+  # Closes one page or socket to make room for one of `newcomer`'s. A request
+  # is being answered, and is left to finish.
+  defp evict(_state, :request, _newcomer), do: :none
+
+  defp evict(state, kind, newcomer) do
+    mine = if newcomer, do: count(state, kind, {:key, newcomer}), else: 0
+    idle_since = now() - state.idle_ms
+    carrying = MapSet.new(for {{_, :page}, page} <- state.places, do: page.via)
+
+    candidates =
+      for {{pid, ^kind}, place} <- state.places,
+          held = if(place.key, do: count(state, kind, {:key, place.key}), else: 1),
+          held >= mine + 2 or place.touched <= idle_since do
+        # The visitor holding the most first; of their sockets, one that
+        # carries no page; then the one unused the longest.
+        {{-held, MapSet.member?(carrying, pid), place.touched}, pid}
+      end
+
+    case candidates do
+      [] ->
+        :none
+
+      _ ->
+        {_, pid} = Enum.min(candidates)
+        send(pid, eviction(kind))
+        {:ok, vacate(state, {pid, kind})}
+    end
+  end
+
+  # A page is told and says so to its visitor. A socket is closed as
+  # `Phoenix.Socket` closes one that is told to disconnect.
+  defp eviction(:page), do: {__MODULE__, :evicted}
+  defp eviction(:socket), do: %Phoenix.Socket.Broadcast{event: "disconnect"}
+
   defp vacate(state, place) do
     case Map.pop(state.places, place) do
       {nil, _} ->
@@ -278,7 +397,9 @@ defmodule Website.RunGate do
 
   # A count of nothing is dropped, so that no record stays of a visitor gone.
   defp tally(counts, kind, key, by) do
-    Enum.reduce([{kind, :all}, {kind, {:key, key}}], counts, fn counter, counts ->
+    counters = if key, do: [{kind, :all}, {kind, {:key, key}}], else: [{kind, :all}]
+
+    Enum.reduce(counters, counts, fn counter, counts ->
       case Map.get(counts, counter, 0) + by do
         0 -> Map.delete(counts, counter)
         n -> Map.put(counts, counter, n)

@@ -1,13 +1,33 @@
 defmodule DemoWeb.Plugs.PlacesTest do
-  # Each test takes its own address, so that they do not share places.
-  use DemoWeb.ConnCase, async: true
+  # Each test takes its own address, so that they do not share places. Some
+  # change the one gate, so they do not run beside others.
+  use DemoWeb.ConnCase, async: false
 
+  import ExUnit.CaptureLog
   import Phoenix.LiveViewTest
 
   alias DemoWeb.Plugs.Visitor
   alias Website.RunGate
 
   defp from(address), do: put_req_header(build_conn(), "fly-client-ip", address)
+
+  # Changes the running gate for one test.
+  defp gate_with(change) do
+    before = :sys.get_state(RunGate)
+    :sys.replace_state(RunGate, change)
+
+    on_exit(fn ->
+      :sys.replace_state(RunGate, fn state ->
+        Map.merge(state, Map.take(before, [:memory, :open_bytes, :max_open, :idle_ms]))
+      end)
+    end)
+  end
+
+  # Puts the machine under the pressure at which one visitor's limit applies,
+  # short of the one at which nothing more is opened.
+  defp press do
+    gate_with(&%{&1 | open_bytes: 100, memory: fn -> 60 end})
+  end
 
   # Fills an address's places of one kind from processes that only hold them.
   defp fill(address, kind) do
@@ -37,12 +57,22 @@ defmodule DemoWeb.Plugs.PlacesTest do
     assert RunGate.open(RunGate, Visitor.key(conn)).request == 0
   end
 
+  test "a crowd behind one address is let in while the machine is idle" do
+    for kind <- [:request, :page], do: fill("198.51.100.30", kind)
+
+    assert get(from("198.51.100.30"), ~p"/about").status == 200
+    assert {:ok, _view, _html} = live(from("198.51.100.30"), ~p"/playground/hello")
+  end
+
   test "a request over the address's limit is refused, politely" do
+    press()
     fill("198.51.100.11", :request)
 
     conn = get(from("198.51.100.11"), ~p"/playground")
 
     assert html_response(conn, 429) =~ "Too many pages are open"
+    # It asks for the same address again by itself.
+    assert conn.resp_body =~ ~r/<meta http-equiv="refresh" content="\d+">/
     assert get_resp_header(conn, "retry-after") == ["10"]
     assert get_resp_header(conn, "connection") == ["close"]
     assert from("198.51.100.12") |> get(~p"/about") |> html_response(200)
@@ -62,17 +92,84 @@ defmodule DemoWeb.Plugs.PlacesTest do
     refute DemoWeb.Plugs.Places.call(conn, & &1).halted
   end
 
-  test "a live page over the address's limit is sent to the page that says why" do
+  test "a live page over the address's limit is sent away and brought back" do
+    press()
     fill("198.51.100.14", :page)
 
     for path <- [~p"/playground/hello", ~p"/tour", ~p"/memory", ~p"/reference/opcodes"] do
-      assert {:error, {:redirect, %{to: "/full?reason=network"}}} =
-               live(from("198.51.100.14"), path)
+      conn = put_connect_params(from("198.51.100.14"), %{"path" => path})
+      to = "/full?" <> URI.encode_query(reason: "network", to: path)
+
+      assert {:error, {:redirect, %{to: ^to}}} = live(conn, path)
     end
 
-    conn = get(from("198.51.100.14"), "/full?reason=network")
+    conn = get(from("198.51.100.14"), "/full?reason=network&to=%2Fplayground%2Fhello")
     assert html_response(conn, 200) =~ "Too many pages are open"
+    assert conn.resp_body =~ ~r/content="\d+;url=\/playground\/hello"/
     refute conn.resp_body =~ "<script"
+  end
+
+  test "the page that says why takes no place and leads only to this site" do
+    press()
+    fill("198.51.100.31", :request)
+
+    for to <- ["https://example.com/", "//example.com", "/\\example.com", "/a\"><b>"] do
+      conn = get(from("198.51.100.31"), "/full?" <> URI.encode_query(reason: "full", to: to))
+
+      assert html_response(conn, 200) =~ ~r/content="\d+;url=\/"/
+      refute conn.resp_body =~ "example.com"
+    end
+  end
+
+  test "a page closed to make room says so and waits to be asked" do
+    {:ok, view, _html} = live(from("198.51.100.32"), ~p"/playground/hello")
+
+    send(view.pid, {RunGate, :evicted})
+
+    assert_redirect(view, "/full?reason=idle&to=%2Fplayground%2Fhello")
+    conn = get(from("198.51.100.32"), "/full?reason=idle&to=%2Fplayground%2Fhello")
+    assert html_response(conn, 200) =~ "This page was closed"
+    refute conn.resp_body =~ "http-equiv=\"refresh\""
+  end
+
+  test "without a trusted address nobody is held to one visitor's limit" do
+    press()
+    Application.put_env(:website, :trust_fly_client_ip, false)
+    Application.put_env(:website, :peer_is_visitor, false)
+
+    on_exit(fn ->
+      Application.put_env(:website, :trust_fly_client_ip, true)
+      Application.delete_env(:website, :peer_is_visitor)
+    end)
+
+    assert Visitor.client(from("198.51.100.33")) == nil
+
+    for _ <- 1..(RunGate.limits().max_open.request.per_key + 1) do
+      pid =
+        spawn(fn ->
+          :ok = RunGate.enter(:request, Visitor.client(build_conn()))
+          Process.sleep(:infinity)
+        end)
+
+      on_exit(fn -> Process.exit(pid, :kill) end)
+    end
+
+    assert get(build_conn(), ~p"/about").status == 200
+  end
+
+  test "a gate that does not answer lets visitors in" do
+    :sys.suspend(RunGate)
+    on_exit(fn -> :sys.resume(RunGate) end)
+
+    log =
+      capture_log(fn ->
+        started = System.monotonic_time(:millisecond)
+        assert get(from("198.51.100.34"), ~p"/about").status == 200
+        assert System.monotonic_time(:millisecond) - started < 2_000
+        assert get(from("198.51.100.34"), ~p"/health").status == 200
+      end)
+
+    assert log =~ "RunGate did not answer"
   end
 
   test "an open live page holds a place" do
@@ -193,7 +290,22 @@ defmodule DemoWeb.Plugs.PlacesTest do
       held(key, 0)
     end
 
+    test "a socket that has sat unused is closed to make room", %{port: port} do
+      gate_with(&put_in(%{&1 | idle_ms: 0}.max_open.socket.total, 1))
+
+      key = Visitor.key(from("198.51.100.35"))
+      {first, "101"} = upgrade(port, "198.51.100.35")
+      held(key, 1)
+
+      {_second, "101"} = upgrade(port, "198.51.100.36")
+
+      # A close frame.
+      assert {:ok, <<0x88, _::binary>>} = :gen_tcp.recv(first, 0, 2_000)
+      held(key, 0)
+    end
+
     test "a socket over the address's limit is refused", %{port: port} do
+      press()
       fill("198.51.100.21", :socket)
 
       assert {_, "429"} = upgrade(port, "198.51.100.21")

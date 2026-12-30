@@ -659,7 +659,8 @@ const hooks = {...colocatedHooks, LuaEditor, ShareSnippet, CopyButton, BytecodeH
 
 const csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute("content")
 const liveSocket = new LiveSocket("/live", Socket, {
-  params: {_csrf_token: csrfToken},
+  // The path lets the server bring back a page it had no room for.
+  params: () => ({_csrf_token: csrfToken, path: window.location.pathname + window.location.search}),
   hooks: hooks,
 })
 

@@ -7,10 +7,12 @@ defmodule DemoWeb.Plugs.Places do
   its place: the process that answered the upgrade is the one that then serves
   the socket, and the place ends with it.
 
-  The health check and static files take no place, and neither does the code
-  reloader that development pages stay connected to. An endpoint takes this with
-  `@before_compile`, because a plug declared in an endpoint runs after its
-  sockets have been dispatched.
+  The health check, the page that says why there was no place and static files
+  take no place, and neither does the code reloader that development pages stay
+  connected to. An endpoint takes this with `@before_compile`, because a plug
+  declared in an endpoint runs after its sockets have been dispatched. It goes
+  before `DemoWeb.Plugs.BodyLimit`, which then runs first: a body has arrived
+  before its request takes a place, so a slow sender holds none.
   """
 
   import Plug.Conn
@@ -27,7 +29,7 @@ defmodule DemoWeb.Plugs.Places do
   end
 
   defp kind(%{path_info: []}), do: :request
-  defp kind(%{path_info: ["health"]}), do: nil
+  defp kind(%{path_info: [page]}) when page in ["health", "full"], do: nil
   defp kind(%{path_info: ["live", "websocket"]}), do: :socket
   defp kind(%{path_info: ["phoenix", "live_reload" | _]}), do: nil
 
@@ -35,7 +37,7 @@ defmodule DemoWeb.Plugs.Places do
     do: if(first in DemoWeb.static_paths(), do: nil, else: :request)
 
   defp within(conn, kind, next) do
-    case RunGate.enter(kind, Visitor.key(conn)) do
+    case RunGate.enter(kind, Visitor.client(conn)) do
       :ok -> hold(conn, kind, next)
       {:error, reason} -> refuse(conn, reason)
     end
@@ -58,15 +60,24 @@ defmodule DemoWeb.Plugs.Places do
       conn
   end
 
-  @doc "The page that says why there was no place."
-  @spec page(:too_many | :full) :: String.t()
-  def page(reason) do
+  @doc """
+  The page that says why there was no place. It tries again by itself, at
+  `back` if given and else at its own address, after a wait that differs from
+  one visitor to the next so that they do not all return together. A page that
+  was closed for sitting unused waits to be asked, since returning by itself
+  would close somebody else's.
+  """
+  @spec page(:too_many | :full | :idle, String.t() | nil) :: String.t()
+  def page(reason, back \\ nil) do
+    href = back && Plug.HTML.html_escape(back)
+
     """
     <!DOCTYPE html>
     <html lang="en">
     <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    #{refresh(reason, href)}
     <title>#{title(reason)}</title>
     <style>
     body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; line-height: 1.5 }
@@ -76,22 +87,35 @@ defmodule DemoWeb.Plugs.Places do
     <body>
     <h1>#{title(reason)}</h1>
     <p>#{advice(reason)}</p>
-    <p><a href="/">Back to the start</a></p>
+    <p>#{if href, do: ~s(<a href="#{href}">Go back to the page</a> &middot; )}<a href="/">Back to the start</a></p>
     </body>
     </html>
     """
   end
 
+  defp refresh(:idle, _href), do: ""
+
+  defp refresh(_reason, href) do
+    url = if href, do: ";url=#{href}"
+    ~s(<meta http-equiv="refresh" content="#{7 + :rand.uniform(8)}#{url}">)
+  end
+
   defp title(:too_many), do: "Too many pages are open"
   defp title(:full), do: "The site is busy"
+  defp title(:idle), do: "This page was closed"
 
   defp advice(:too_many),
     do:
-      "Your network has as many pages of this site open as one network may. " <>
-        "Close one, then go back or reload."
+      "The site is busy, and your network already has as many pages of it open as one " <>
+        "network may at such a time. This page will try again by itself."
 
   defp advice(:full),
-    do: "The site has as many pages open as it can hold. Try again in a minute."
+    do: "The site has as many pages open as it can hold. This page will try again by itself."
+
+  defp advice(:idle),
+    do:
+      "The site was full and this page had not been used for a while, so it was closed " <>
+        "to make room."
 
   defp refuse(conn, reason) do
     conn =
