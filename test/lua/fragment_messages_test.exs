@@ -108,4 +108,11 @@ defmodule Lua.FragmentMessagesTest do
     fragment = Lua.Fragment.options([zeta: 1, alpha: 2, mid: nil], [])
     assert Lua.Fragment.to_source(~LUA"return #{fragment}") =~ ~r/zeta.*alpha/s
   end
+
+  test "the formatted report of a parse error names the file" do
+    {:error, error} = Lua.Fragment.parse("x = = 2", file: "rule 4")
+
+    assert Exception.message(error) =~ "rule 4:1:5: "
+    assert Lua.format_exception(error) =~ "rule 4:1:5"
+  end
 end

@@ -81,12 +81,12 @@ defmodule Lua.CompilerException do
   structured diagnostics are present (lexer/compiler errors).
   """
   @spec format(t()) :: String.t()
-  def format(%__MODULE__{diagnostics: [_ | _] = diagnostics, source: source}) do
+  def format(%__MODULE__{diagnostics: [_ | _] = diagnostics, source: source} = exception) do
     rendered = Enum.map_join(diagnostics, "\n", &Error.format(&1, source))
 
     """
     Failed to compile Lua!
-
+    #{location(exception)}
     #{rendered}
     """
   end
@@ -106,6 +106,12 @@ defmodule Lua.CompilerException do
   end
 
   def to_map(%__MODULE__{}), do: []
+
+  # The diagnostics count lines in the text alone, so the file is said first.
+  defp location(%__MODULE__{file: nil}), do: ""
+
+  defp location(%__MODULE__{file: file, line: line, column: column}),
+    do: "\n" <> Enum.map_join(Enum.reject([file, line, column], &is_nil/1), ":", &to_string/1)
 
   defp clean_message(%Error{message: message}) when is_binary(message), do: String.trim(message)
   defp clean_message(%Error{}), do: ""
