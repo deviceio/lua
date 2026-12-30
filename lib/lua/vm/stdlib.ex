@@ -290,6 +290,7 @@ defmodule Lua.VM.Stdlib do
   defp lua_error([message | rest], state) do
     {line, source} = Executor.current_position()
     level = Args.opt_integer([message | rest], 2, "error", 1)
+    state = Limits.charge!(state, frames_walked(level, state))
     {prefix_line, prefix_source} = level_position(Executor.script_position(), {line, source}, level, state)
     prefixed = position_prefixed(message, level, prefix_line, prefix_source)
     state = charge_prefixed(state, message, prefixed)
@@ -307,6 +308,13 @@ defmodule Lua.VM.Stdlib do
     raise RuntimeError, value: nil, line: line, source: source, state: state
   end
 
+  # The frame of a level above 2 is reached by walking the ones above it.
+  # Whether there is such a frame is known without walking.
+  defp frames_walked(level, %{call_floor: floor} = state) do
+    skipped = level - 2
+    if skipped > 0 and skipped < State.frame_count(state) - floor, do: skipped, else: 0
+  end
+
   # Where the function at `level` is running: 1 is the caller of `error`, 2 is
   # that function's caller, and so on (Lua 5.3 §6.1). A level that reaches a
   # library function, a metamethod or the host has no position.
@@ -317,11 +325,11 @@ defmodule Lua.VM.Stdlib do
 
   defp level_position(position, _caller, level, _state) when level < 2, do: position
 
-  defp level_position(_position, _caller, level, %{call_stack: stack, call_floor: floor}) do
-    frames = Enum.drop(stack, level - 2)
+  defp level_position(_position, _caller, level, %{call_stack: stack, call_floor: floor} = state) do
+    skipped = level - 2
 
-    if length(frames) > length(floor) do
-      [frame | _] = frames
+    if skipped < State.frame_count(state) - floor do
+      [frame | _] = Enum.drop(stack, skipped)
       {Executor.frame_line(frame), Executor.frame_source(frame)}
     else
       {nil, nil}
@@ -555,13 +563,17 @@ defmodule Lua.VM.Stdlib do
 
       metamethod ->
         {results, state} = Executor.call_function(metamethod, [tref], state)
-        {Enum.take(results ++ [nil, nil, nil], 3), state}
+        {first_three(results), state}
     end
   end
 
   defp lua_pairs([], _state), do: raise(ArgumentError.value_expected("pairs", 1))
 
   defp lua_pairs([v | _], _state), do: raise(ArgumentError.type_error("pairs", 1, "table", Value.type_name(v)))
+
+  # Without copying the results, of which there may be many.
+  defp first_three([a, b, c | _]), do: [a, b, c]
+  defp first_three(results), do: Enum.take(results ++ [nil, nil, nil], 3)
 
   # ipairs(v) — returns iterator function, v, 0. As in PUC-Lua any value is
   # taken, and one that cannot be indexed raises when the iterator reads it.
@@ -715,7 +727,7 @@ defmodule Lua.VM.Stdlib do
         # own `(nil, message)`, and before anything is joined.
         case Limits.check_source_size(size, state.cold.max_source_bytes) do
           :ok ->
-            Limits.check_string_size!(size, state.max_string_bytes)
+            Limits.check_string_size!(size, state.max_string_bytes, state)
 
             if text?,
               do: collect_reader_chunks(reader, floor, state, text?, [piece | acc], size),
@@ -1219,7 +1231,7 @@ defmodule Lua.VM.Stdlib do
   defp named_string(value, name, state) when is_binary(name) do
     [_type, address] = :binary.split(Value.to_string(value), ": ")
     size = byte_size(name) + 2 + byte_size(address)
-    Limits.check_string_size!(size, state.max_string_bytes)
+    Limits.check_string_size!(size, state.max_string_bytes, state)
     state = Limits.charge!(state, size)
     {"#{name}: #{address}", state}
   end

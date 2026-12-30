@@ -201,10 +201,10 @@ defmodule Lua.VM.Executor do
       )
       when tag in [:lua_closure, :compiled_closure], do: enter_closure(closure, args, state, floor)
 
-  def call_callback({tag, _, _} = closure, args, %State{call_depth: depth} = state, floor)
+  def call_callback({tag, _, _} = closure, args, %State{call_depth: depth, host_depth: host} = state, floor)
       when tag in [:lua_closure, :compiled_closure] do
     {results, new_state} = enter_closure(closure, args, State.charge_call!(state), floor)
-    {results, %{new_state | call_depth: depth}}
+    {results, %{new_state | call_depth: depth, host_depth: host}}
   end
 
   def call_callback(callee, args, state, _floor), do: call_function(callee, args, state)
@@ -313,17 +313,16 @@ defmodule Lua.VM.Executor do
          %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
        ), do: call_function_uncharged(function, args, state)
 
-  defp charge_and_call(function, args, %State{call_depth: depth} = state) do
+  defp charge_and_call(function, args, %State{call_depth: depth, host_depth: host} = state) do
     {results, new_state} = call_function_uncharged(function, args, State.charge_call!(state))
-    {results, %{new_state | call_depth: depth}}
+    {results, %{new_state | call_depth: depth, host_depth: host}}
   end
 
   # A function called from here gets no call frame, so a level of `error` must
-  # not count past it into the frames below: see `State.call_floor`. The stacks
-  # are only stored, never compared, which would walk them.
+  # not count past it into the frames below: see `State.call_floor`.
   defp call_resolving_call_metamethod({tag, _, _} = closure, args, %State{call_floor: floor} = state, _)
        when tag in [:lua_closure, :compiled_closure] do
-    {results, new_state} = charge_and_call(closure, args, %{state | call_floor: state.call_stack})
+    {results, new_state} = charge_and_call(closure, args, %{state | call_floor: State.frame_count(state)})
     {results, %{new_state | call_floor: floor}}
   end
 
@@ -3566,8 +3565,9 @@ defmodule Lua.VM.Executor do
     do: charge_and_call(closure, args, state)
 
   defp call_value({:native_func, _} = native, args, proto, %State{call_depth: depth} = state, line, hops) when hops > 0 do
+    %{host_depth: host} = state
     {results, new_state} = call_value(native, args, proto, State.charge_call!(state), line, 0)
-    {results, %{new_state | call_depth: depth}}
+    {results, %{new_state | call_depth: depth, host_depth: host}}
   end
 
   defp call_value({:native_func, fun}, args, proto, state, line, _hops) do

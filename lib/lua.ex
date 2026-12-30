@@ -1893,7 +1893,7 @@ defmodule Lua do
 
     try do
       {results, new_state} = Executor.call_function_uncharged(function, args, State.charge_call!(entry))
-      {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
+      {:ok, results, %{new_state | call_depth: entry.call_depth, host_depth: entry.host_depth, running: running}}
     rescue
       e -> {:error, e, %{recover_state(e, entry) | running: running}}
     end
