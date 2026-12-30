@@ -399,13 +399,13 @@ five line script with one call into Elixir:
 |---|---|
 | a compiled program, run with `args:` | 2 μs |
 | a template of values, filled and run | 5 μs |
+| a template with a table in a hole, filled and run | 5 μs |
 | the same Lua pasted into a string and run | 16 μs |
-| a template with a table in a hole, filled and run | 25 μs |
 
 So, for a program which runs often:
 
-* Keep the values that change in holes, and tables that do not change in the
-  state, with `Lua.set!/3`.
+* Keep the values that change in holes, and large tables that do not change in
+  the state, with `Lua.set!/3`, so that they are not built for every run.
 * Compile a composed program once, with `Lua.load_chunk!/2` or
   `Lua.Fragment.compile/2`, keep the result, and pass what changes as `args:`.
 * A chunk or program can be kept in a module attribute or `:persistent_term`,
