@@ -196,10 +196,10 @@ defmodule Lua.VM.LimitsTest do
       end
     end
 
-    test "string.format refuses a width on %q before measuring it" do
+    test "string.format ignores width for %q when checking the ceiling" do
+      # %q never pads, so a wide field on a short string stays under the ceiling.
       tiny = Lua.new(max_string_bytes: 10)
-
-      assert pcall_error(tiny, ~s|return string.format("%99q", "x")|) =~ "cannot have modifiers"
+      assert {["\"x\""], _} = Lua.eval!(tiny, ~s|return string.format("%99q", "x")|)
     end
 
     test "string.pack honors a lowered ceiling", %{small: small} do

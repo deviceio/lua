@@ -133,6 +133,24 @@ defmodule Lua.VM.Stdlib do
   @doc false
   # A value as `tostring` writes it, for the library functions which write one
   # the same way (`luaL_tolstring`).
+  # What `__tostring` returns is given back as it is, for the caller to check.
+  def tostring_value({:tref, id} = value, state) do
+    case State.fetch_table!(state, id).metatable do
+      {:tref, mt_id} ->
+        case Map.get(State.fetch_table!(state, mt_id).data, "__tostring") do
+          nil ->
+            value_to_string_with_mt(value, state)
+
+          metamethod ->
+            {results, state} = Executor.call_function(metamethod, [value], state)
+            {List.first(results), state}
+        end
+
+      _ ->
+        value_to_string_with_mt(value, state)
+    end
+  end
+
   def tostring_value(value, state), do: value_to_string_with_mt(value, state)
 
   defp lua_tostring([value | _], state) do

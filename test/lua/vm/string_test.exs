@@ -357,16 +357,14 @@ defmodule Lua.VM.StringTest do
       %{state: Stdlib.install(State.new())}
     end
 
-    # The result is a Lua literal whose exact bytes the reader parses back, so
-    # it takes no width, flags or precision.
-    test "%q takes no modifiers", %{state: state} do
-      for spec <- ["%5q", "%-q", "%.2q"] do
-        code = ~s{return select(2, pcall(string.format, "#{spec}", "x"))}
-        assert {:ok, ast} = Parser.parse(code)
-        assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
-        assert {:ok, [message], _state} = VM.execute(proto, state)
-        assert message == "bad argument to 'string.format' (specifier '%q' cannot have modifiers)"
-      end
+    # A field width must not pad %q: the result is a Lua literal whose exact
+    # bytes the reader parses back, so leading spaces would corrupt it. Unlike
+    # %s, "%5q" yields the bare quoted literal with no padding.
+    test "field width does not pad the %q literal", %{state: state} do
+      code = ~s{return string.format("%5q", "x") .. "|" .. string.format("%5s", "x")}
+      assert {:ok, ast} = Parser.parse(code)
+      assert {:ok, proto} = Compiler.compile(ast, source: "test.lua")
+      assert {:ok, [~s{"x"|    x}], _state} = VM.execute(proto, state)
     end
 
     test "control bytes use decimal escapes, padded only before a digit", %{state: state} do

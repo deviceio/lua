@@ -53,6 +53,32 @@ defmodule Lua.VM.PucFormatDateTest do
       assert message =~ "bad argument #2"
     end
 
+    test "a __tostring which returns nil or nothing is an error" do
+      for body <- ["return nil", ""] do
+        code = """
+        local t = setmetatable({}, {__tostring = function() #{body} end})
+        return pcall(string.format, "%s", t)
+        """
+
+        assert [false, message] = run(code)
+        assert message =~ "'__tostring' must return a string"
+      end
+    end
+
+    test "a spec which cannot be read is refused after the conversions before it" do
+      code = """
+      local calls = 0
+      local t = setmetatable({}, {__tostring = function() calls = calls + 1 return "t" end})
+      local _, long = pcall(string.format, "%s %100d", t, 1)
+      local _, missing = pcall(string.format, "%s %100d", t)
+      return calls, long, missing
+      """
+
+      assert [2, long, missing] = run(code)
+      assert long =~ "width or precision too long"
+      assert missing =~ "no value"
+    end
+
     test "a later error keeps what __tostring did" do
       assert run(~S"""
              local calls = 0
@@ -152,6 +178,19 @@ defmodule Lua.VM.PucFormatDateTest do
       """
 
       assert run(code) == ["Lua", "<eval>", "<eval>", 2, 4, 2, 1, true]
+    end
+
+    test "shortens a long chunk name" do
+      short = fn name ->
+        {:ok, ast} = Lua.Parser.parse("return debug.getinfo(1).short_src")
+        {:ok, proto} = Lua.Compiler.compile(ast, source: name)
+        {:ok, [short], _} = Lua.VM.execute(proto, Lua.VM.Stdlib.install(Lua.VM.State.new()))
+        short
+      end
+
+      assert short.("=" <> String.duplicate("a", 70)) == String.duplicate("a", 59)
+      assert short.("@" <> String.duplicate("d", 70) <> ".lua") == "..." <> String.duplicate("d", 52) <> ".lua"
+      assert short.("@" <> String.duplicate("e", 59)) == String.duplicate("e", 59)
     end
 
     test "tells the main chunk and a library function apart" do

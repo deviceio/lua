@@ -263,7 +263,13 @@ defmodule Lua.VM.Stdlib.Debug do
 
   # A source as PUC-Lua's `short_src` writes it: without the `=` or `@` which
   # says what kind of name it is, and quoted when it is the chunk's own text.
-  defp short_source(<<kind, name::binary>>) when kind in [?=, ?@], do: name
+  # A long name keeps its start after `=`, and its end after `@`, where a file's
+  # own name is.
+  @short_source_bytes 59
+
+  defp short_source("=" <> name), do: binary_part(name, 0, min(byte_size(name), @short_source_bytes))
+  defp short_source("@" <> name) when byte_size(name) <= @short_source_bytes, do: name
+  defp short_source("@" <> name), do: "..." <> binary_part(name, byte_size(name), -(@short_source_bytes - 3))
   defp short_source(source), do: source
 
   # The `"n"` fields describe how the function at `level` was reached, recovered

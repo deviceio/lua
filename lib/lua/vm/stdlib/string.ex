@@ -442,9 +442,20 @@ defmodule Lua.VM.Stdlib.String do
     compile_format(rest, [{:bare, c} | acc])
   end
 
+  # A spec which cannot be read ends the template. It is refused when rendering
+  # reaches it, so that the conversions before it are checked and run first.
   defp compile_directive(rest, acc) do
-    {spec, rest2} = parse_format_spec(rest)
-    compile_format(rest2, [{:spec, spec} | acc])
+    case read_format_spec(rest) do
+      {:ok, spec, rest2} -> compile_format(rest2, [{:spec, spec} | acc])
+      {:invalid, _details} = invalid -> :lists.reverse([invalid | acc])
+    end
+  end
+
+  defp read_format_spec(str) do
+    {spec, rest} = parse_format_spec(str)
+    {:ok, spec, rest}
+  rescue
+    error in ArgumentError -> {:invalid, error.details}
   end
 
   defp prepend_literal(acc, ""), do: acc
@@ -483,6 +494,11 @@ defmodule Lua.VM.Stdlib.String do
          _max_bytes
        )
        when is_tuple(arg), do: {:tostring, arg, segments, args, acc, argn, size}
+
+  # A missing argument is reported first, by the last clause.
+  defp render_format([{:invalid, details} | _], [_ | _], _acc, _argn, _size, _max_bytes) do
+    raise ArgumentError, function_name: "string.format", details: details
+  end
 
   defp render_format([{:bare, c} | rest], [arg | remaining_args], acc, argn, size, max_bytes) do
     piece = convert_raw(c, arg, argn, nil, 0, nil)
@@ -607,11 +623,11 @@ defmodule Lua.VM.Stdlib.String do
   #
   # %q emits a self-describing Lua literal whose exact byte sequence the reader
   # must parse back to the original value. C printf field-width padding would
-  # corrupt that literal, so %q never threads through the width/sign machinery
-  # (PUC-Lua likewise refuses to apply modifiers to %q). Every other conversion
-  # takes the padding pipeline below.
-  defp apply_format_spec({_flags, _width, _precision, ?q}, _arg, _argn) do
-    raise ArgumentError, function_name: "string.format", details: "specifier '%q' cannot have modifiers"
+  # corrupt that literal, so %q ignores flags, width and precision, as PUC-Lua
+  # 5.3 does, and never threads through the width/sign machinery. Every other
+  # conversion takes the padding pipeline below.
+  defp apply_format_spec({_flags, _width, _precision, ?q}, arg, argn) do
+    format_quoted(arg, argn)
   end
 
   defp apply_format_spec({flags, width, precision, specifier}, arg, argn) do
@@ -671,7 +687,7 @@ defmodule Lua.VM.Stdlib.String do
       ?A -> format_spec_hexfloat(arg, precision, flags, :upper)
       ?c -> format_char(arg)
       ?s -> format_spec_string(arg, precision, flags, width)
-      # Reached by a bare %q; one with modifiers is refused before this.
+      # Reached by a bare %q; one with modifiers is answered before this.
       ?q -> format_quoted(arg, argn)
       _ -> raise ArgumentError, function_name: "string.format", details: "invalid option '%#{<<specifier>>}'"
     end
