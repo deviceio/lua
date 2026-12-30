@@ -2426,7 +2426,9 @@ defmodule Lua do
       true
 
   It only counts. What the failed call wrote to the state is not kept; use
-  `call_function/3`, which returns that state, for this. An `exit` or a `throw`
+  `call_function/3`, which returns that state, for this. The state it returns
+  already holds the count, so charging that state with the error as well counts
+  the same instructions twice. An `exit` or a `throw`
   that left the nested call is not an exception, so there is nothing to charge.
   While a budget is set, the stack trace of such a `throw` starts with an extra
   entry, `Lua.VM.ProtectedCall."instructions spent"`, which carries the count
