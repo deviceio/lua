@@ -59,6 +59,31 @@ defmodule Lua.HostCallbackUnwindTest do
     end)
   end
 
+  # Callbacks that alternate between the raising and the non-raising call, with a
+  # table as the error: one holds its reference back and the other restores it.
+  defp alternating_reductions(depth) do
+    reductions(fn ->
+      lua =
+        Lua.set!(lua(), [:soft], fn [callback], state ->
+          case Lua.call_function(state, callback, []) do
+            {:ok, results, state} -> {results, state}
+            {:error, error, _state} -> raise error
+          end
+        end)
+
+      code = """
+      function f(n)
+        if n == 0 then error({}) end
+        local call = n % 2 == 0 and host or soft
+        call(function() f(n - 1) end)
+      end
+      f(#{depth})
+      """
+
+      assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, code) end
+    end)
+  end
+
   defp message_reductions(depth) do
     error = raised(depth)
     reductions(fn -> Exception.message(error) end)
@@ -81,6 +106,13 @@ defmodule Lua.HostCallbackUnwindTest do
   test "unwinding through call_function/3 and a re-wrap takes work in proportion to the depth" do
     shallow = rewrap_reductions(500)
     deep = rewrap_reductions(4000)
+
+    assert deep < shallow * 20
+  end
+
+  test "unwinding through both kinds of call takes work in proportion to the depth" do
+    shallow = alternating_reductions(500)
+    deep = alternating_reductions(4000)
 
     assert deep < shallow * 20
   end

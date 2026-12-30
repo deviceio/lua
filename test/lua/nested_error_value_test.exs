@@ -789,6 +789,32 @@ defmodule Lua.NestedErrorValueTest do
         end
       end
 
+      test "a host function in a deep chain resolves what call_function and eval return", %{opts: opts} do
+        probe = fn [inner], lua ->
+          {:error, returned, after_call} = Lua.call_function(lua, inner, [])
+          {:error, evaluated, after_eval} = Lua.eval(lua, "error({code = 9})")
+
+          {[
+             Lua.decode!(after_call, raised_value(returned)) == [{"code", 9}],
+             Lua.decode!(after_eval, raised_value(evaluated)) == [{"code", 9}]
+           ], lua}
+        end
+
+        lua = opts |> Lua.new() |> Lua.set!([:relay], &relay/2) |> Lua.set!([:probe], probe)
+
+        {_, lua} =
+          Lua.eval!(lua, """
+          function down(n)
+            if n == 0 then error({code = 9}) end
+            relay(function() down(n - 1) end)
+          end
+          """)
+
+        for depth <- [1, 5, 6, 20] do
+          assert {[true, true], _} = Lua.eval!(lua, "return probe(function() down(#{depth}) end)")
+        end
+      end
+
       test "raising a rescued reference again never names another table", %{opts: opts} do
         callback = fn _, lua ->
           try do
