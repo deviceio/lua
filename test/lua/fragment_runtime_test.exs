@@ -73,8 +73,12 @@ defmodule Lua.FragmentRuntimeTest do
     test "refuses a value nested too deep to compile" do
       deep = Enum.reduce(1..200, 1, fn _, inner -> [inner] end)
       deeper = [deep]
+      within = Enum.reduce(1..150, 1, fn _, inner -> [inner] end)
 
-      assert {[_], _} = Lua.eval!(~LUA"return #{deep}")
+      assert {[_], _} = Lua.eval!(~LUA"return #{within}")
+
+      # the same levels its text would take
+      assert_raise Lua.CompilerException, ~r/too many C levels/, fn -> Lua.eval!(~LUA"return #{deep}") end
 
       error = assert_raise Error, fn -> ~LUA"return #{deeper}" end
       assert error.reason == "it is nested more than 200 tables deep"
@@ -100,7 +104,8 @@ defmodule Lua.FragmentRuntimeTest do
         """)
 
       error = assert_raise Lua.RuntimeException, fn -> Lua.call_function!(lua, [:fail], []) end
-      assert Exception.message(error) =~ Path.basename(__ENV__.file) <> ":#{__ENV__.line - 4}"
+      # no file of the host is in what a script can see
+      assert Exception.message(error) =~ "bad (at template:1)"
     end
 
     test "says what to do with a fragment given as a value" do

@@ -9,6 +9,7 @@ defmodule Lua.Fragment.Fill do
   alias Lua.AST.Statement
   alias Lua.Fragment
   alias Lua.Lexer
+  alias Lua.VM.Limits
 
   @min_integer -0x8000000000000000
   @max_integer 0x7FFFFFFFFFFFFFFF
@@ -19,9 +20,34 @@ defmodule Lua.Fragment.Fill do
 
   # `holes` is a list of `{value, position}`, indexed like the template's holes.
   def fill(%{kind: kind, ast: ast, file: file}, holes) do
-    env = %{holes: List.to_tuple(holes), file: file}
+    env = %{holes: List.to_tuple(holes), file: file, written: written(ast)}
     %Fragment{kind: kind, ast: walk(ast, env)}
   end
+
+  # The variable names the template writes itself. A name hole filled with a
+  # string may not be one of them: the string is data, and must not come to mean
+  # a local of the template.
+  defp written(ast) do
+    collect(ast, MapSet.new())
+  end
+
+  defp collect(%_{} = node, acc) do
+    acc = Enum.reduce(variables(node), acc, fn name, acc -> if is_binary(name), do: MapSet.put(acc, name), else: acc end)
+    node |> Map.from_struct() |> Map.delete(:meta) |> Map.values() |> collect(acc)
+  end
+
+  defp collect([head | tail], acc), do: collect(tail, collect(head, acc))
+  defp collect(tuple, acc) when is_tuple(tuple), do: collect(Tuple.to_list(tuple), acc)
+  defp collect(_, acc), do: acc
+
+  defp variables(%Expr.Var{name: name}), do: [name]
+  defp variables(%Expr.Function{params: params}), do: params
+  defp variables(%Statement.Local{names: names}), do: names
+  defp variables(%Statement.LocalFunc{name: name, params: params}), do: [name | params]
+  defp variables(%Statement.FuncDecl{name: [name | _], params: params}), do: [name | params]
+  defp variables(%Statement.ForNum{var: var}), do: [var]
+  defp variables(%Statement.ForIn{vars: vars}), do: vars
+  defp variables(_), do: []
 
   # Applies `fun` to every syntax tree node, children first.
   def deep(%_{} = node, fun) do
@@ -66,7 +92,15 @@ defmodule Lua.Fragment.Fill do
 
   # Walking the template
 
-  defp walk(%Expr.Var{name: {:hole, i}}, env), do: expr(hole(env, i))
+  defp walk(%Expr.Var{name: {:hole, i}}, env), do: value(hole(env, i))
+
+  # `(#{x})`: the parentheses stay only where they change something.
+  defp walk(%Expr.Paren{inner: %Expr.Var{name: {:hole, _}} = inner} = node, env) do
+    case walk(inner, env) do
+      %kind{} = filled when kind in [Expr.Call, Expr.MethodCall, Expr.Vararg] -> %{node | inner: filled}
+      filled -> filled
+    end
+  end
 
   defp walk(%Expr.String{value: {:hole, i}} = node, env) do
     {value, _, _} = hole = hole(env, i)
@@ -95,18 +129,20 @@ defmodule Lua.Fragment.Fill do
   defp walk(%Expr.Call{} = node, env), do: %{node | func: walk(node.func, env), args: exprs(node.args, env)}
 
   defp walk(%Expr.MethodCall{} = node, env),
-    do: %{node | object: walk(node.object, env), method: name(node.method, env), args: exprs(node.args, env)}
+    do: %{node | object: walk(node.object, env), method: field_name(node.method, env), args: exprs(node.args, env)}
 
   defp walk(%Statement.Return{} = node, env), do: %{node | values: exprs(node.values, env)}
   defp walk(%Expr.Table{} = node, env), do: %{node | fields: Enum.flat_map(node.fields, &field(&1, env))}
-  defp walk(%Expr.Property{} = node, env), do: %{node | table: walk(node.table, env), field: name(node.field, env)}
+  defp walk(%Expr.Property{} = node, env), do: %{node | table: walk(node.table, env), field: field_name(node.field, env)}
   defp walk(%Expr.Function{} = node, env), do: %{node | params: params(node.params, env), body: walk(node.body, env)}
 
   defp walk(%Statement.LocalFunc{} = node, env),
     do: %{node | name: name(node.name, env), params: params(node.params, env), body: walk(node.body, env)}
 
   defp walk(%Statement.FuncDecl{} = node, env) do
-    %{node | name: Enum.map(node.name, &name(&1, env)), params: params(node.params, env), body: walk(node.body, env)}
+    [first | fields] = node.name
+    names = [name(first, env) | Enum.map(fields, &field_name(&1, env))]
+    %{node | name: names, params: params(node.params, env), body: walk(node.body, env)}
   end
 
   defp walk(%Statement.Local{} = node, env),
@@ -122,8 +158,8 @@ defmodule Lua.Fragment.Fill do
     generic(node, env, [:vars])
   end
 
-  defp walk(%Statement.Goto{} = node, env), do: %{node | label: name(node.label, env)}
-  defp walk(%Statement.Label{} = node, env), do: %{node | name: name(node.name, env)}
+  defp walk(%Statement.Goto{} = node, env), do: %{node | label: field_name(node.label, env)}
+  defp walk(%Statement.Label{} = node, env), do: %{node | name: field_name(node.name, env)}
 
   defp walk(%Statement.Assign{} = node, env) do
     targets = walk(node.targets, env)
@@ -133,7 +169,8 @@ defmodule Lua.Fragment.Fill do
         %{node | targets: targets, values: walk(node.values, env)}
 
       # The template parsed, so a target that cannot be assigned to is a hole.
-      {%Expr.Var{name: {:hole, i}}, _} ->
+      {target, _} ->
+        i = target_hole(target)
         {value, _, _} = hole = hole(env, i)
         fail(hole, value, "only a name, a field or an index can be assigned to")
     end
@@ -143,6 +180,9 @@ defmodule Lua.Fragment.Fill do
   defp walk(list, env) when is_list(list), do: Enum.map(list, &walk(&1, env))
   defp walk(tuple, env) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> walk(env) |> List.to_tuple()
   defp walk(other, _env), do: other
+
+  defp target_hole(%Expr.Var{name: {:hole, i}}), do: i
+  defp target_hole(%Expr.Paren{inner: inner}), do: target_hole(inner)
 
   defp assignable?(%kind{}), do: kind in [Expr.Var, Expr.Property, Expr.Index]
 
@@ -166,13 +206,15 @@ defmodule Lua.Fragment.Fill do
       %Expr.Var{name: {:hole, i}} ->
         case hole(env, i) do
           {%Fragment{kind: :splice}, _, _} = hole ->
-            Enum.map(splice_fields(hole), fn
+            hole
+            |> splice_fields()
+            |> Enum.map(fn
               {:list, expr} -> expr
               _ -> fail(hole, elem(hole, 0), "named fields only go inside a table")
             end)
 
           hole ->
-            [expr(hole)]
+            [value(hole)]
         end
 
       node ->
@@ -183,28 +225,41 @@ defmodule Lua.Fragment.Fill do
   defp field({:list, %Expr.Var{name: {:hole, i}}}, env) do
     case hole(env, i) do
       {%Fragment{kind: :splice}, _, _} = hole -> splice_fields(hole)
-      hole -> [{:list, expr(hole)}]
+      hole -> [{:list, value(hole)}]
     end
   end
 
   defp field({:list, expr}, env), do: [{:list, walk(expr, env)}]
   defp field({:record, key, value}, env), do: [{:record, walk(key, env), walk(value, env)}]
 
-  defp splice_fields({%Fragment{kind: :splice, ast: items}, info, path}) do
+  # A value can hold one list many times over, and so stand for far more than the
+  # memory it takes. `left` counts down the values written for one hole.
+  defp value(hole), do: hole |> expr(Limits.max_element_count()) |> elem(0)
+
+  defp splice_fields(hole), do: hole |> splice_fields(Limits.max_element_count()) |> elem(0)
+
+  defp splice_fields({%Fragment{kind: :splice, ast: items}, info, path} = hole, left) do
     case items do
       map when is_map(map) and not is_struct(map) ->
-        record_fields(Enum.sort(map), info, path)
+        record_fields(Enum.sort(map), info, path, spend(hole, left))
 
       list when is_list(list) ->
         if list != [] and Keyword.keyword?(list) do
-          record_fields(list, info, path)
+          record_fields(list, info, path, spend(hole, left))
         else
-          list
-          |> Enum.with_index(1)
-          |> Enum.flat_map(fn
-            {%Fragment{kind: :splice} = inner, i} -> splice_fields({inner, info, [i | path]})
-            {value, i} -> [{:list, expr({value, info, [i | path]})}]
-          end)
+          {fields, left} =
+            list
+            |> Enum.with_index(1)
+            |> Enum.map_reduce(spend(hole, left), fn
+              {%Fragment{kind: :splice} = inner, i}, left ->
+                splice_fields({inner, info, [i | path]}, left)
+
+              {value, i}, left ->
+                {expr, left} = expr({value, info, [i | path]}, left)
+                {[{:list, expr}], left}
+            end)
+
+          {Enum.concat(fields), left}
         end
 
       other ->
@@ -212,24 +267,34 @@ defmodule Lua.Fragment.Fill do
     end
   end
 
-  defp stmts({value, _, _} = hole) do
+  defp stmts(hole), do: hole |> stmts(Limits.max_element_count()) |> elem(0)
+
+  defp stmts({value, _, _} = hole, left) do
+    left = spend(hole, left)
+
     case value do
       nil ->
-        []
+        {[], left}
 
       list when is_list(list) ->
-        list |> Enum.with_index(1) |> Enum.flat_map(fn {item, i} -> stmts(push(hole, item, i)) end)
+        {stmts, left} =
+          list |> Enum.with_index(1) |> Enum.map_reduce(left, fn {item, i}, left -> stmts(push(hole, item, i), left) end)
+
+        {Enum.concat(stmts), left}
 
       %Fragment{kind: :splice, ast: items} when is_list(items) ->
-        stmts(put_elem(hole, 0, items))
+        stmts(put_elem(hole, 0, items), left)
 
       _ ->
         case statements(value) do
-          {:ok, stmts} -> stmts
+          {:ok, stmts} -> {stmts, left}
           :error -> fail(hole, value, "a hole on its own line takes statements: a fragment, a list of them, or nil")
         end
     end
   end
+
+  defp spend(hole, 0), do: fail(hole, elem(hole, 0), "it stands for more than #{Limits.max_element_count()} values")
+  defp spend(_hole, left), do: left - 1
 
   defp params(params, env) do
     Enum.flat_map(params, fn
@@ -239,10 +304,10 @@ defmodule Lua.Fragment.Fill do
       {:hole, i} ->
         case hole(env, i) do
           {%Fragment{kind: :splice, ast: names}, info, path} when is_list(names) ->
-            Enum.map(names, &to_name({&1, info, path}))
+            Enum.map(names, &to_variable({&1, info, path}, env))
 
           hole ->
-            [to_name(hole)]
+            [to_variable(hole, env)]
         end
 
       name ->
@@ -250,8 +315,32 @@ defmodule Lua.Fragment.Fill do
     end)
   end
 
-  defp name({:hole, i}, env), do: to_name(hole(env, i))
+  # A name that is a variable, and one that is only a field, method or label.
+  defp name({:hole, i}, env), do: to_variable(hole(env, i), env)
   defp name(name, _env), do: name
+
+  defp field_name({:hole, i}, env), do: to_name(hole(env, i))
+  defp field_name(name, _env), do: name
+
+  defp to_variable({value, _, _} = hole, env) do
+    name = to_name(hole)
+
+    cond do
+      name == "_ENV" ->
+        fail(hole, value, "_ENV holds the globals, and a value may not take it over")
+
+      match?(%Fragment{}, value) or not MapSet.member?(env.written, name) ->
+        name
+
+      true ->
+        fail(
+          hole,
+          value,
+          "the template already uses the name #{inspect(name)}, which a value may not take over. " <>
+            "Pass Lua.Fragment.var/1 if that is meant"
+        )
+    end
+  end
 
   defp to_name({value, _, _} = hole) do
     case value do
@@ -269,17 +358,22 @@ defmodule Lua.Fragment.Fill do
 
   # Values
 
-  defp expr({value, info, path} = hole) do
+  defp expr({value, info, path} = hole, left) do
+    left = spend(hole, left)
+
     case value do
+      %Fragment{kind: :expr, ast: %Expr.Var{name: "_ENV"}} ->
+        fail(hole, value, "_ENV holds the globals, and a value may not take it over")
+
       %Fragment{kind: :expr, ast: ast} ->
-        ast
+        {ast, left}
 
       %Fragment{kind: :block, ast: %Block{stmts: [%Statement.CallStmt{call: call}]}} ->
-        call
+        {call, left}
 
       %Lua.Chunk{} ->
         case statements(value) do
-          {:ok, [%Statement.CallStmt{call: call}]} -> call
+          {:ok, [%Statement.CallStmt{call: call}]} -> {call, left}
           _ -> fail(hole, value, "statements cannot stand where a value goes")
         end
 
@@ -290,32 +384,32 @@ defmodule Lua.Fragment.Fill do
         fail(hole, value, "a splice needs an argument, table or return list")
 
       nil ->
-        %Expr.Nil{}
+        {%Expr.Nil{}, left}
 
       boolean when is_boolean(boolean) ->
-        %Expr.Bool{value: boolean}
+        {%Expr.Bool{value: boolean}, left}
 
       integer when is_integer(integer) and integer >= @min_integer and integer <= @max_integer ->
-        %Expr.Number{value: integer}
+        {%Expr.Number{value: integer}, left}
 
       integer when is_integer(integer) ->
         fail(hole, value, "the integer does not fit in 64 bits")
 
       float when is_float(float) ->
-        %Expr.Number{value: float}
+        {%Expr.Number{value: float}, left}
 
       special when special in [:inf, :neg_inf, :nan] ->
-        %Expr.Number{value: special}
+        {%Expr.Number{value: special}, left}
 
       string when is_binary(string) ->
-        %Expr.String{value: string}
+        {%Expr.String{value: string}, left}
 
       atom when is_atom(atom) ->
-        %Expr.String{value: Atom.to_string(atom)}
+        {%Expr.String{value: Atom.to_string(atom)}, left}
 
       list when is_list(list) ->
         check_depth(hole)
-        table(list, info, path, hole)
+        table(list, info, path, hole, left)
 
       %display{}
       when display in [Lua.VM.Display.Table, Lua.VM.Display.Userdata, Lua.VM.Display.Closure, Lua.VM.Display.NativeFunc] ->
@@ -337,15 +431,21 @@ defmodule Lua.Fragment.Fill do
           )
         end
 
+        info = Map.update(info, :expanded, 1, &(&1 + 1))
+
+        if info.expanded > Limits.max_encoder_depth() do
+          fail(hole, value, "its Lua.Encoder expands more than #{Limits.max_encoder_depth()} structs")
+        end
+
         case Lua.Encoder.to_lua(data) do
           {:userdata, _} -> fail(hole, value, "userdata has no Lua source form")
-          %^struct{} -> fail(hole, value, "its Lua.Encoder implementation returns another #{inspect(struct)}")
-          encoded -> expr({encoded, info, path})
+          encoded -> expr({encoded, info, path}, left)
         end
 
       map when is_map(map) ->
         check_depth(hole)
-        %Expr.Table{fields: record_fields(Enum.sort(map), info, path)}
+        {fields, left} = record_fields(Enum.sort(map), info, path, left)
+        {%Expr.Table{fields: fields}, left}
 
       tuple when is_tuple(tuple) ->
         fail(hole, value, "a tuple has no Lua form. Use a list, or a map for a table with string keys")
@@ -364,35 +464,51 @@ defmodule Lua.Fragment.Fill do
     if length(path) >= @max_depth, do: fail(hole, value, "it is nested more than #{@max_depth} tables deep")
   end
 
-  defp table(list, info, path, hole) do
+  defp table(list, info, path, hole, left) do
     cond do
       List.improper?(list) ->
         fail(hole, list, "an improper list has no Lua form")
 
       list != [] and Keyword.keyword?(list) ->
-        %Expr.Table{fields: record_fields(list, info, path)}
+        {fields, left} = record_fields(list, info, path, left)
+        {%Expr.Table{fields: fields}, left}
 
       true ->
-        fields = list |> Enum.with_index(1) |> Enum.map(fn {value, i} -> {:list, expr({value, info, [i | path]})} end)
-        %Expr.Table{fields: fields}
+        {fields, left} =
+          list
+          |> Enum.with_index(1)
+          |> Enum.map_reduce(left, fn {value, i}, left ->
+            {expr, left} = expr({value, info, [i | path]}, left)
+            {{:list, expr}, left}
+          end)
+
+        {%Expr.Table{fields: fields}, left}
     end
   end
 
-  # A field whose value is nil does not exist in a Lua table, so it is left out.
-  defp record_fields(pairs, info, path) do
-    for {key, value} <- pairs, value != nil do
+  # The keys and values `Lua.encode!/2` would give: of two pairs naming one key
+  # the later wins, and a field whose value is nil does not exist.
+  defp record_fields(pairs, info, path, left) do
+    pairs
+    |> Enum.map(fn {key, value} -> {lua_key(key, info, path), value} end)
+    |> Enum.reverse()
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.reverse()
+    |> Enum.reject(fn {_, value} -> value == nil end)
+    |> Enum.map_reduce(left, fn {key, value}, left ->
       here = [key | path]
-
-      key_value =
-        case key do
-          key when is_boolean(key) or is_binary(key) or is_number(key) -> key
-          key when is_atom(key) and key not in [nil, :nan] -> Atom.to_string(key)
-          _ -> fail({key, info, here}, key, "a table key must be a string, atom, number or boolean")
-        end
-
-      {:record, expr({key_value, info, here}), expr({value, info, here})}
-    end
+      {key, left} = expr({key, info, here}, left)
+      {value, left} = expr({value, info, here}, left)
+      {{:record, key, value}, left}
+    end)
   end
+
+  defp lua_key(key, _info, _path) when is_boolean(key) or is_binary(key) or is_number(key), do: key
+  defp lua_key(key, _info, _path) when key in [:inf, :neg_inf], do: key
+  defp lua_key(key, _info, _path) when is_atom(key) and key != :nan, do: Atom.to_string(key)
+
+  defp lua_key(key, info, path),
+    do: fail({key, info, [key | path]}, key, "a table key must be a string, atom, number or boolean")
 
   defp push({_, info, path}, value, key), do: {value, info, [key | path]}
 

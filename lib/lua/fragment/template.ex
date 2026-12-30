@@ -142,7 +142,7 @@ defmodule Lua.Fragment.Template do
   # `site` says where the sigil is written, for errors: `%{text, file,
   # first_line, column}`.
   def parse!(scanned, holes, site) do
-    with {:ok, tokens} <- Lexer.tokenize(scanned),
+    with {:ok, tokens} <- Lexer.tokenize_snippet(scanned),
          {:ok, tokens} <- place(tokens, holes),
          {:ok, kind, ast} <- Parser.parse_template(tokens) do
       {kind, ast}
@@ -174,7 +174,7 @@ defmodule Lua.Fragment.Template do
   @spec misplaced!(term(), term(), term(), map()) :: no_return()
   defp misplaced!(scanned, hole, holes, site) do
     around =
-      case Lexer.tokenize(scanned) do
+      case Lexer.tokenize_snippet(scanned) do
         {:ok, tokens} ->
           tokens
           |> Enum.filter(&(tuple_size(&1) >= 3 and token_offset(&1) <= hole.offset))
@@ -363,11 +363,13 @@ defmodule Lua.Fragment.Template do
     end
   end
 
-  # Records where each node was written: the file, and the line in that file.
+  # Records where each node was written: the file, and the line in that file as
+  # `:file_line`. `:line` stays the line of the template's own text, which is all
+  # a script may see.
   def locate(ast, file, first_line) do
     Fill.deep(ast, fn
       %{meta: %Meta{start: %{line: line} = start} = meta} = node ->
-        %{node | meta: %{meta | start: Map.merge(start, %{line: line + first_line - 1, file: file})}}
+        %{node | meta: %{meta | start: Map.merge(start, %{file_line: line + first_line - 1, file: file})}}
 
       node ->
         node

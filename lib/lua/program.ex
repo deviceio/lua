@@ -15,10 +15,13 @@ defmodule Lua.Program do
   @type t :: %__MODULE__{
           source: String.t(),
           chunk: Lua.Chunk.t(),
-          origins: [{pos_integer(), origin()}]
+          origins: [{pos_integer(), origin()}],
+          depth: pos_integer() | nil
         }
 
-  defstruct [:source, :chunk, origins: []]
+  # `:depth` is how deep the source's tree goes, which spares a state with
+  # `:max_nesting_depth` from parsing the text of a shallow program again.
+  defstruct [:source, :chunk, :depth, origins: []]
 
   @doc """
   Where line `line` of the program's source was written, or `nil`.

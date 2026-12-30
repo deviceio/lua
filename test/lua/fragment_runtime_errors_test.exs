@@ -14,22 +14,22 @@ defmodule Lua.FragmentRuntimeErrorsTest do
     end
   end
 
-  test "one file: the line is the file's, and the short name is what Lua sees" do
+  test "one template: a script sees its own lines, the host also gets the file's" do
     line = __ENV__.line + 1
     piece = ~LUA[error(#{"boom"})]
     error = fail!(piece)
 
-    assert %{source: "fragment_runtime_errors_test.exs", line: ^line} = error
+    assert %{source: "template", line: 1} = error
     assert error.origin == %{file: Path.relative_to_cwd(__ENV__.file), line: line, label: nil}
     assert Exception.message(error) =~ "written at test/lua/fragment_runtime_errors_test.exs:#{line}"
   end
 
-  test "pcall sees the short name only" do
+  test "pcall does not see the host's file" do
     {[message], _} = Lua.eval!(~LUA[local ok, e = pcall(error, #{"boom"}); return e])
     refute message =~ "test/lua"
 
     {[message], _} = Lua.eval!(~LUA[local ok, e = pcall(function() error(#{"boom"}) end); return e])
-    assert message == "fragment_runtime_errors_test.exs:#{__ENV__.line - 1}: boom"
+    assert message == "template:1: boom"
   end
 
   test "one template run for several steps: the step is named, from the printed program" do

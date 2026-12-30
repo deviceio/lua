@@ -77,7 +77,12 @@ defmodule Lua.Fragment.Error do
   defp path(_), do: ""
 
   defp segment(key, acc) when is_integer(key), do: "#{acc}[#{key}]"
-  defp segment(key, acc) when is_atom(key) or is_binary(key), do: "#{acc}.#{key}"
+
+  # A key is data, and the message is text.
+  defp segment(key, acc) when is_atom(key) or is_binary(key) do
+    if String.valid?(to_string(key)), do: "#{acc}.#{key}", else: "#{acc}[#{inspect(key)}]"
+  end
+
   defp segment(key, acc), do: "#{acc}[#{inspect(key)}]"
 
   defp location(%{line: nil}), do: nil

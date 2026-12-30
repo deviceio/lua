@@ -24,7 +24,7 @@ defmodule Lua.Parser do
   counting what PUC-Lua counts against its `LUAI_MAXCCALLS` (statements,
   subexpressions and further assignment targets). The default is `:infinity`.
   """
-  @type parse_option :: {:max_nesting_depth, pos_integer() | :infinity}
+  @type parse_option :: {:max_nesting_depth, pos_integer() | :infinity} | {:snippet, boolean()}
 
   @doc """
   Parses Lua source code into an AST.
@@ -82,7 +82,9 @@ defmodule Lua.Parser do
   # both on this helper stops the display and structured paths from drifting.
   @spec parse_to_error(String.t(), [parse_option()]) :: {:ok, Chunk.t()} | {:error, Error.t()}
   defp parse_to_error(code, opts) do
-    case Lexer.tokenize(code) do
+    lexed = if opts[:snippet], do: Lexer.tokenize_snippet(code), else: Lexer.tokenize(code)
+
+    case lexed do
       {:ok, tokens} ->
         case parse_chunk(tokens, opts) do
           {:ok, chunk} -> {:ok, chunk}
@@ -117,7 +119,7 @@ defmodule Lua.Parser do
   Node ids are not stamped here; `Lua.Compiler.compile/2` stamps every chunk
   it compiles, including chunks built without the parser. See `Lua.AST.Ids`.
   """
-  @spec parse_chunk([token()], [parse_option()]) :: {:ok, Chunk.t()} | {:error, term()}
+  @spec parse_chunk([token() | tuple()], [parse_option()]) :: {:ok, Chunk.t()} | {:error, term()}
   def parse_chunk(tokens, opts \\ []) do
     limit = Keyword.get(opts, :max_nesting_depth, :infinity)
     # A count that starts below zero never reaches it, so it is unlimited.
@@ -644,10 +646,30 @@ defmodule Lua.Parser do
   end
 
   defp parse_assign_or_call(tokens, levels) do
-    # This is the most complex case - we need to parse a potential lvalue or call
-    # Start by parsing an expression (which could be a variable, call, property access, etc.)
-    starting_pos = token_position(peek(tokens))
+    case own_line_hole(tokens) do
+      {:ok, statement, rest} -> {:ok, statement, rest}
+      :error -> parse_assign_or_call(tokens, token_position(peek(tokens)), levels)
+    end
+  end
 
+  # A template's hole which starts a statement ends it when the "(" comes on a
+  # later line: what fills the hole is statements, which the "(" cannot call.
+  defp own_line_hole([{:hole, index, %{line: line} = pos} | rest]) do
+    case Enum.drop_while(rest, &match?({:comment, _, _, _}, &1)) do
+      [{:delimiter, :lparen, %{line: next}} | _] when next > line ->
+        hole = %Expr.Var{name: {:hole, index}, meta: Meta.new(pos)}
+        {:ok, %Statement.CallStmt{call: hole, meta: Meta.new(pos)}, rest}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp own_line_hole(_tokens), do: :error
+
+  # The most complex case: parse an expression (a variable, call, property
+  # access and so on) and see whether an assignment follows.
+  defp parse_assign_or_call(tokens, starting_pos, levels) do
     case parse_operand(tokens, 0, levels) do
       {:ok, expr, rest} ->
         case peek(rest) do
@@ -1126,6 +1148,8 @@ defmodule Lua.Parser do
     end
   end
 
+  # A hole may be filled with a call, which the parentheses must cut to one value.
+  defp wrap_paren(%Expr.Var{name: {:hole, _}} = inner, pos), do: %Expr.Paren{inner: inner, meta: Meta.new(pos)}
   defp wrap_paren(%Expr.Call{} = inner, pos), do: %Expr.Paren{inner: inner, meta: Meta.new(pos)}
 
   defp wrap_paren(%Expr.MethodCall{} = inner, pos), do: %Expr.Paren{inner: inner, meta: Meta.new(pos)}

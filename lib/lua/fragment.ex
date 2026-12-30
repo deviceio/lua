@@ -44,6 +44,9 @@ defmodule Lua.Fragment do
   alias Lua.Program
   alias Lua.VM.Limits
 
+  # The parts of syntax tree one program may have.
+  @max_nodes 5_000_000
+
   @typedoc """
   A piece of a program. `:kind` says where it can go: `:expr` where a value
   goes, `:block` where statements go, `:splice` in a list.
@@ -56,8 +59,13 @@ defmodule Lua.Fragment do
   Parses Lua text that is only known at runtime, on its own: it can be a block
   of statements or one expression, and it cannot close the program around it.
 
-  Holes are not read: `\#{` in this text is plain Lua. That the text is Lua does
-  not make it safe to run; run untrusted programs in a sandbox as before.
+  Holes are not read: `\#{` in this text is plain Lua.
+
+  That the text is Lua does not make it safe. It cannot close the program around
+  it, but where you put it, it runs as part of that program: it can read and
+  assign the program's variables, `return`, `break` out of your loop, `goto`
+  your labels and read `...`, inside `scope/1` or not. Sandbox the state, and
+  where the program's own variables matter, evaluate the text on its own.
 
   ## Options
 
@@ -78,23 +86,37 @@ defmodule Lua.Fragment do
     opts = Keyword.validate!(opts, file: nil, line: 1, max_nesting_depth: 200)
     depth = opts[:max_nesting_depth]
 
+    case parse_text(source, depth) do
+      {:ok, kind, ast} -> {:ok, %__MODULE__{kind: kind, ast: Template.locate(ast, opts[:file], opts[:line])}}
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  # The text is data, so nothing in it may raise: the parser has inputs, such as a
+  # comment inside some statements, on which it does.
+  defp parse_text(source, depth) do
     result =
-      case Lexer.tokenize(source) do
+      case Lexer.tokenize_snippet(source) do
         {:ok, tokens} -> Parser.parse_template(tokens, depth)
         {:error, _} -> nil
       end
 
     case result do
-      {:ok, kind, ast} ->
-        {:ok, %__MODULE__{kind: kind, ast: Template.locate(ast, opts[:file], opts[:line])}}
+      {:ok, _, _} ->
+        result
 
       _ ->
-        case Parser.parse_structured(source, max_nesting_depth: depth) do
+        # A block's error says more than the one for "not an expression either".
+        case Parser.parse_structured(source, max_nesting_depth: depth, snippet: true) do
           {:error, [error | _]} -> {:error, error}
-          {:ok, _} -> result
+          {:ok, _} -> result || unparsed()
         end
     end
+  rescue
+    _ -> unparsed()
   end
+
+  defp unparsed, do: {:error, Parser.Error.new(:unexpected_token, "The text could not be parsed")}
 
   @doc "Like `parse/2`, raising `Lua.CompilerException` for text that is not Lua."
   @spec parse!(String.t(), keyword()) :: t()
@@ -187,7 +209,12 @@ defmodule Lua.Fragment do
   @spec join([t() | Lua.Chunk.t() | nil]) :: t()
   def join(pieces) when is_list(pieces), do: block(Enum.flat_map(pieces, &statements!/1))
 
-  @doc "Wraps a piece in `do ... end`, so that its locals stay inside."
+  @doc """
+  Wraps a piece in `do ... end`, so that its locals stay inside.
+
+  It holds back nothing else: the piece still assigns outer variables, and its
+  `return`, `break` and `goto` still act on the program around it.
+  """
   @spec scope(t() | Lua.Chunk.t()) :: t()
   def scope(piece), do: block([%Statement.Do{body: %Block{stmts: statements!(piece)}, meta: %Meta{}}])
 
@@ -219,7 +246,10 @@ defmodule Lua.Fragment do
   """
   @spec to_source(t() | Lua.Chunk.t()) :: String.t()
   def to_source(piece) do
-    case fragment!(piece) do
+    fragment = fragment!(piece)
+    with {:error, {:limit, reason}} <- measure(fragment.ast, :infinity), do: raise(%Error{reason: reason})
+
+    case fragment do
       %{kind: :expr, ast: ast} -> [ast] |> wrap_expr() |> resolve() |> print_expr()
       %{kind: :block, ast: block} -> print(resolve(block))
       %{kind: :splice} -> raise ArgumentError, "a splice has no text of its own"
@@ -245,12 +275,14 @@ defmodule Lua.Fragment do
   def compile(piece, opts \\ []) do
     opts = Keyword.validate!(opts, source: "program")
 
-    with {:ok, block} <- assemble(piece),
+    with {:ok, block, _size} <- unlimited(assemble(piece)),
          source = print(block),
          {:ok, printed} <- reparse(source),
-         {:ok, proto} <- compile_block(printed, block, opts[:source]) do
+         {:ok, proto} <- compile_block(printed, block, opts[:source]),
+         {:ok, %{depth: depth}} <- measure(printed, :infinity) do
       origins = origins(block, printed)
-      {:ok, %Program{source: source, chunk: %Lua.Chunk{prototype: proto, origins: origins}, origins: origins}}
+      chunk = %Lua.Chunk{prototype: proto, origins: origins}
+      {:ok, %Program{source: source, chunk: chunk, origins: origins, depth: depth}}
     end
   end
 
@@ -263,69 +295,141 @@ defmodule Lua.Fragment do
     end
   end
 
-  # For `eval!`. A program from one file is compiled straight from its tree, so
-  # that an error's line is that file's own. When a line number could mean two
-  # places, or the caller names the text, the printed program is compiled
+  # For `eval!`. A program from one template is compiled straight from its tree,
+  # so that an error's line is that template's own. When a line number could mean
+  # two places, or the caller names the text, the printed program is compiled
   # instead, and an error names a line of that text. Either way the chunk keeps
-  # where each line came from.
+  # where each line came from. A script sees the chunk's name, which is never a
+  # path of the host.
   #
-  # A state's `:max_source_bytes` is measured on the program's text, which is
-  # only printed when there is a limit or it is compiled.
+  # `limits` are the state's: the program meets the ones its text would, and the
+  # text is only printed when that takes it, or when it is compiled.
   @doc false
-  def to_chunk(piece, source \\ nil, max_source_bytes \\ :infinity) do
-    with {:ok, block} <- assemble(piece),
+  def to_chunk(piece, source, limits) do
+    %{max_source_bytes: max_bytes, max_nesting_depth: max_depth} = limits
+
+    with {:ok, block, size} <- assemble(piece, max_bytes),
+         :ok <- check_blocks(size, max_depth),
          {name, lines} = own_lines(block, source),
-         {:ok, text, tree} <- tree_to_compile(block, lines, max_source_bytes),
+         near_limit? = max_depth != :infinity and size.depth * 2 > max_depth,
+         {:ok, text, tree} <- tree_to_compile(block, lines, near_limit? or max_bytes != :infinity),
+         _ = text && check_text!(text, size.depth, limits),
          {:ok, proto} <- compile_block(tree, block, name) do
-      if text, do: check_size!(text, max_source_bytes)
       %Lua.Chunk{prototype: proto, origins: origins(block, tree)}
     else
+      {:error, {:limit, reason}} -> raise Lua.CompilerException, reason
       {:error, error} -> raise error
     end
   end
+
+  defp unlimited({:error, {:limit, reason}}), do: {:error, %Error{reason: reason}}
+  defp unlimited(result), do: result
 
   # `{source name, :templates | :printed}`: whose line numbers an error can use.
   defp own_lines(_block, source) when is_binary(source), do: {source, :printed}
 
   defp own_lines(block, nil) do
     starts =
-      for %{meta: %Meta{start: %{line: line} = start}} <- all_statements(block), do: {start[:file], line, start[:label]}
+      for %{meta: %Meta{start: %{line: line} = start}} <- all_statements(block),
+          do: {start[:file], (start[:file_line] || line) - line, line, start[:label]}
 
-    case starts |> Enum.map(&elem(&1, 0)) |> Enum.uniq() do
-      [file] ->
-        lines = Enum.map(starts, &elem(&1, 1))
+    lines = Enum.map(starts, &elem(&1, 2))
+    templates = Enum.uniq_by(starts, fn {file, offset, _, _} -> {file, offset} end)
 
-        one_step_a_line? =
-          starts |> Enum.uniq_by(&{elem(&1, 1), elem(&1, 2)}) |> length() == lines |> Enum.uniq() |> length()
+    one_step_a_line? =
+      starts |> Enum.uniq_by(fn {_, _, line, label} -> {line, label} end) |> length() == lines |> Enum.uniq() |> length()
 
-        # Without a file, pieces parsed apart all start at line 1.
-        if one_step_a_line? and (file != nil or lines == Enum.sort(lines)),
-          do: {if(file, do: Path.basename(file), else: "template"), :templates},
-          else: {"program", :printed}
-
+    case templates do
       [] ->
         {"template", :templates}
+
+      # Without a file, pieces parsed apart all start at line 1.
+      [{file, _, _, _}] ->
+        if one_step_a_line? and (file != nil or lines == Enum.sort(lines)),
+          do: {"template", :templates},
+          else: {"program", :printed}
 
       _ ->
         {"program", :printed}
     end
   end
 
-  defp tree_to_compile(block, :templates, :infinity), do: {:ok, nil, block}
-  defp tree_to_compile(block, :templates, _max), do: {:ok, print(block), block}
+  defp tree_to_compile(block, :templates, false), do: {:ok, nil, block}
+  defp tree_to_compile(block, :templates, true), do: {:ok, print(block), block}
 
-  defp tree_to_compile(block, :printed, max) do
+  defp tree_to_compile(block, :printed, _limited?) do
     text = print(block)
-    check_size!(text, max)
-
-    with {:ok, printed} <- reparse(text), do: {:ok, nil, printed}
+    with {:ok, printed} <- reparse(text), do: {:ok, text, printed}
   end
 
-  defp check_size!(text, max) do
-    with {:error, message} <- Limits.check_source_size(byte_size(text), max) do
+  defp check_text!(text, depth, limits) do
+    with {:error, message} <- Limits.check_source_size(byte_size(text), limits.max_source_bytes) do
       raise Lua.CompilerException, message
     end
+
+    check_nesting!(text, depth, limits.max_nesting_depth)
   end
+
+  # Holds a program's text to a state's `:max_nesting_depth`, by parsing it where
+  # its tree is deep enough for that to be in question.
+  @doc false
+  def check_nesting!(_text, _depth, :infinity), do: :ok
+  def check_nesting!(_text, depth, limit) when is_integer(depth) and depth * 2 <= limit, do: :ok
+
+  def check_nesting!(text, _depth, limit) do
+    case Parser.parse_structured(text, max_nesting_depth: limit) do
+      {:ok, _} -> :ok
+      {:error, errors} -> raise Lua.CompilerException, {:parse_errors, errors, text}
+    end
+  end
+
+  # Each block inside another takes a level at least, so this needs no text. It
+  # comes before printing, which indents every line by its blocks.
+  defp check_blocks(_size, :infinity), do: :ok
+  defp check_blocks(%{blocks: blocks}, limit) when blocks <= limit, do: :ok
+
+  defp check_blocks(%{blocks: blocks}, limit) do
+    raise Lua.CompilerException, "chunk has too many syntax levels (limit is #{limit}, blocks nest #{blocks} deep)"
+  end
+
+  # A fragment can hold one piece many times over, and so stand for far more than
+  # the memory it takes. Counts it, and stops where it is past what a program may
+  # be, so that nothing after walks it without end.
+  defp measure(ast, max_bytes) do
+    {:ok, measure(ast, {0, 0}, %{nodes: 0, bytes: 0, depth: 0, blocks: 0}, max_bytes)}
+  catch
+    {:too_big, reason} -> {:error, {:limit, reason}}
+  end
+
+  defp measure(%kind{} = node, {depth, blocks}, size, max) do
+    {depth, blocks} = {depth + 1, if(kind == Block, do: blocks + 1, else: blocks)}
+    size = %{size | nodes: size.nodes + 1, depth: max(size.depth, depth), blocks: max(size.blocks, blocks)}
+
+    cond do
+      size.nodes > @max_nodes ->
+        throw({:too_big, "the program has more than #{@max_nodes} parts"})
+
+      # No text is shorter than a quarter of its parts.
+      max != :infinity and size.nodes > 4 * max + 16 ->
+        throw({:too_big, "source exceeds max_source_bytes (#{max} bytes)"})
+
+      true ->
+        node |> Map.from_struct() |> Map.delete(:meta) |> Map.values() |> measure({depth, blocks}, size, max)
+    end
+  end
+
+  defp measure([head | tail], at, size, max), do: measure(tail, at, measure(head, at, size, max), max)
+  defp measure(tuple, at, size, max) when is_tuple(tuple), do: measure(Tuple.to_list(tuple), at, size, max)
+
+  defp measure(text, _at, size, max) when is_binary(text) do
+    size = %{size | bytes: size.bytes + byte_size(text)}
+
+    if max != :infinity and size.bytes > max,
+      do: throw({:too_big, "source exceeds max_source_bytes (#{max} bytes)"}),
+      else: size
+  end
+
+  defp measure(_other, _at, size, _max), do: size
 
   # Errors
 
@@ -346,19 +450,19 @@ defmodule Lua.Fragment do
 
   # Assembly
 
-  defp assemble(piece) do
+  defp assemble(piece, max_bytes \\ :infinity) do
     case fragment!(piece) do
       %{kind: :block, ast: block} ->
-        block = resolve(block)
-
-        with :ok <- check_tree(block),
+        with {:ok, size} <- measure(block, max_bytes),
+             block = resolve(block),
+             :ok <- check_tree(block),
              :ok <- check_context(block) do
-          {:ok, block}
+          {:ok, block, size}
         end
 
       %{kind: kind} = fragment ->
         case Fill.statements(fragment) do
-          {:ok, stmts} -> assemble(block(stmts))
+          {:ok, stmts} -> assemble(block(stmts), max_bytes)
           :error -> {:error, %Error{reason: "a program is made of statements, and this fragment is #{article(kind)}"}}
         end
     end
@@ -508,20 +612,29 @@ defmodule Lua.Fragment do
     end
   end
 
-  # A goto error names a label; report the first goto to it.
+  # A label error names the label: report the second definition of one defined
+  # twice, or the first `goto` to one that cannot be reached.
   defp locate_goto(block, message) do
-    with [_, label] <- Regex.run(~r/'([^']+)'/, to_string(message)),
-         %Statement.Goto{} = goto <- Enum.find(all_statements(block), &match?(%Statement.Goto{label: ^label}, &1)) do
-      at(goto)
+    message = to_string(message)
+
+    with [_, label] <- Regex.run(~r/'([^']+)'/, message),
+         statement when statement != nil <- named(all_statements(block), label, message =~ "already defined") do
+      at(statement)
     else
       _ -> %Error{}
     end
   end
 
+  defp named(statements, label, true) do
+    statements |> Enum.filter(&match?(%Statement.Label{name: ^label}, &1)) |> Enum.at(1)
+  end
+
+  defp named(statements, label, false), do: Enum.find(statements, &match?(%Statement.Goto{label: ^label}, &1))
+
   defp at(%{meta: %Meta{start: start}}), do: at_position(start)
   defp at(_), do: %Error{}
 
-  defp at_position(%{line: line} = pos), do: %Error{line: line, file: pos[:file], label: pos[:label]}
+  defp at_position(%{line: line} = pos), do: %Error{line: pos[:file_line] || line, file: pos[:file], label: pos[:label]}
   defp at_position(_), do: %Error{}
 
   # All statements, in the order they are written.
@@ -550,7 +663,7 @@ defmodule Lua.Fragment do
     origins =
       for {%{meta: %Meta{start: %{line: line} = from}}, %{meta: %Meta{start: %{line: at}}}} <-
             Enum.zip(all_statements(original), all_statements(printed)) do
-        {at, %{label: from[:label], file: from[:file], line: line}}
+        {at, %{label: from[:label], file: from[:file], line: from[:file_line] || line}}
       end
 
     Enum.sort_by(origins, &elem(&1, 0))

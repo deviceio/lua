@@ -932,7 +932,8 @@ defmodule Lua do
             "#{Macro.to_string(code)} with #{inspect(modifiers)}"
   end
 
-  # A template without holes: a chunk, or a fragment when it is one expression.
+  # A template without holes: a chunk, or a fragment when it is one expression or
+  # a piece that only a program around it completes, such as a loop's `break`.
   # From a line and column of a sigil's text to the column of the Elixir file.
   # A heredoc's lines are indented; other sigils start after `~LUA` and the
   # delimiter, and their later lines at the start of the file's.
@@ -946,17 +947,25 @@ defmodule Lua do
   defp constant_template(text, site) do
     %{file: file, first_line: first_line} = site
 
-    case Lua.Parser.parse(text) do
+    case Lua.Parser.parse_structured(text, snippet: true) do
       {:ok, ast} ->
-        %Lua.Chunk{
-          prototype: Lua.Compiler.compile!(ast, source: "<eval>"),
-          ast: Template.locate(ast.block, file, first_line)
-        }
+        block = Template.locate(ast.block, file, first_line)
+
+        case Lua.Compiler.compile(ast, source: "<eval>") do
+          {:ok, prototype} ->
+            %Lua.Chunk{prototype: prototype, ast: block}
+
+          {:error, message} ->
+            # a `goto` to a label that the program around it will have
+            if to_string(message) =~ "no visible label",
+              do: %Lua.Fragment{kind: :block, ast: block},
+              else: raise(Lua.CompilerException, to_string(message))
+        end
 
       {:error, _} ->
-        with {:ok, tokens} <- Lua.Lexer.tokenize(text),
-             {:ok, :expr, ast} <- Lua.Parser.parse_template(tokens) do
-          %Lua.Fragment{kind: :expr, ast: Template.locate(ast, file, first_line)}
+        with {:ok, tokens} <- Lua.Lexer.tokenize_snippet(text),
+             {:ok, kind, ast} <- Lua.Parser.parse_template(tokens) do
+          %Lua.Fragment{kind: kind, ast: Template.locate(ast, file, first_line)}
         else
           _ -> Template.syntax_error!(text, [], site)
         end
@@ -1328,7 +1337,7 @@ defmodule Lua do
   # A fragment is compiled from its tree, so error lines are its templates' own.
   def eval!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment, opts) do
     {source, opts} = Keyword.pop(opts, :source)
-    eval!(lua, Lua.Fragment.to_chunk(fragment, source, lua.state.cold.max_source_bytes), opts)
+    eval!(lua, Lua.Fragment.to_chunk(fragment, source, lua.state.cold), opts)
   end
 
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
@@ -1535,18 +1544,19 @@ defmodule Lua do
   defp eval_chunk(state, %Lua.Program{} = program, _source), do: checked_chunk!(state, program)
 
   defp eval_chunk(state, %Lua.Fragment{} = fragment, source) do
-    Lua.Fragment.to_chunk(fragment, source, state.cold.max_source_bytes)
+    Lua.Fragment.to_chunk(fragment, source, state.cold)
   rescue
     error in [Lua.Fragment.Error] -> reraise Lua.CompilerException, Exception.message(error), __STACKTRACE__
   end
 
   # A program's text is often built from data, so it is measured against the
   # state that runs it.
-  defp checked_chunk!(%State{} = state, %Lua.Program{source: source, chunk: chunk}) do
+  defp checked_chunk!(%State{} = state, %Lua.Program{source: source, chunk: chunk, depth: depth}) do
     with {:error, msg} <- Limits.check_source_size(byte_size(source), state.cold.max_source_bytes) do
       raise Lua.CompilerException, msg
     end
 
+    Lua.Fragment.check_nesting!(source, depth, state.cold.max_nesting_depth)
     chunk
   end
 
@@ -1713,7 +1723,7 @@ defmodule Lua do
   def load_chunk!(%__MODULE__{} = lua, %Lua.Program{} = program), do: {checked_chunk!(lua.state, program), lua}
 
   def load_chunk!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment) do
-    {Lua.Fragment.to_chunk(fragment, nil, lua.state.cold.max_source_bytes), lua}
+    {Lua.Fragment.to_chunk(fragment, nil, lua.state.cold), lua}
   end
 
   @doc """

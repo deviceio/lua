@@ -26,8 +26,8 @@ A hole can stand for:
 | Position | Example | Takes |
 |---|---|---|
 | a value | `total + #{n}`, `f(#{x})`, `{a = #{x}}` | any value below, or a fragment |
-| a name | `local #{x} = 1`, `t.#{key}`, `function #{f}()` | a Lua name, as a string or atom |
-| a record key | `{#{key} = 1}` | a Lua name |
+| a name | `local #{x} = 1`, `t.#{key}`, `function #{f}()` | a Lua name, as a string or atom (see "Names and text from users") |
+| a record key | `{#{key} = 1}` | any string or atom |
 | statements | `#{steps}` on its own line | a fragment, a list of them, or `nil` |
 | part of a list | `f(a, #{rest})`, `function(#{params})` | `Lua.Fragment.splice/1` |
 
@@ -82,14 +82,14 @@ return total
 ```
 
 * Locals are shared between joined pieces. `Lua.Fragment.scope/1` keeps a
-  piece's locals to itself.
+  piece's locals to itself. It is for tidiness, and contains nothing else.
 * `Lua.Fragment.fresh/1` is a name that cannot collide with any other.
 * `Lua.Fragment.options/2` is an options table that disappears when empty, and
   `Lua.Fragment.coalesce/3` picks a default. Only `nil` counts as absent; pass
   `absent: [nil, ""]` when blank strings should too.
 * `Lua.Fragment.parse/2` reads Lua that is only known at runtime, such as a
   formula a user typed, as one expression or block. It cannot close the program
-  around it. It is still that user's code, so sandbox it.
+  around it. It is still that user's code: see "Names and text from users".
 
 ## Running, checking and printing
 
@@ -124,15 +124,46 @@ Lua.eval!(Lua.Fragment.join([~LUA[stop = "check"] | steps]))
 
 The same is in `error.origin`, as `%{file: ..., line: ..., label: ...}`.
 
-The line in `error.line` is a line of your Elixir file when the templates are all
-in one file and each line stands for one step, and `error.source` is then the
-file's name without its directory, which is also all that `pcall` shows the Lua
-code. Otherwise (several files, one template run for several steps, or a name of
-your own given with `source:`) the lines are those of the program's text, which
-`Lua.Fragment.compile/2` returns, and `error.source` is `"program"` or your name.
+Lua code never sees a file of yours. Through `pcall` and `debug` the program is
+called `"template"`, `"program"` or the name you gave with `source:`, and that is
+`error.source` too. When the templates are all in one file and each line stands
+for one step, the name is `"template"` and `error.line` counts the lines of the
+template that failed. Otherwise (several files, one template run for several
+steps, or your own `source:`) it counts the lines of the program's text, which
+`Lua.Fragment.compile/2` returns. In both cases `error.origin` has your file and
+line.
 
 A function the program defined, called later with `Lua.call_function/3`, reports
 `error.source` and `error.line` without an origin.
+
+## Names and text from users
+
+A name is code. `local #{field} = #{value}` with a `field` that came from a form
+lets the sender choose which of your variables is replaced. A string or atom is
+refused as a variable name when it is `_ENV` or a name the template itself
+writes, but do not rely on that: put a user's word in a key, which is data,
+
+```elixir
+~LUA"fields.#{key} = #{value}"
+~LUA"local fields = {[#{key}] = #{value}}"
+```
+
+or give the variable a name that cannot collide with `Lua.Fragment.fresh/1`. When
+you do mean one of the template's variables, say so with `Lua.Fragment.var/1`.
+
+`Lua.Fragment.parse/2` turns a user's text into Lua that runs as part of your
+program. It cannot break out of the hole it is put in, but it is not otherwise
+held back, inside `Lua.Fragment.scope/1` or not. It can read and assign the
+program's locals and globals, `return` from the program, `break` out of your
+loop, `goto` a label you wrote, and read `...`. Put it only where that is
+acceptable. To run a user's formula without giving it your program, evaluate it
+on its own and hand it what it needs:
+
+```elixir
+formula = Lua.Fragment.parse!("price * 1.2")
+lua = Lua.set!(Lua.new(), [:price], 10)
+{[total], _} = Lua.eval!(lua, formula)
+```
 
 ## When a value cannot be used
 
@@ -153,8 +184,9 @@ Tables may nest 200 deep, as parsed Lua may.
 ## With the options of a state
 
 A filled template runs like any other program: `:stdout`, `:sandbox`, the files
-and the limits of the state apply to it. `:max_source_bytes` is measured on the
-program's text.
+and the limits of the state apply to it. `:max_source_bytes` and
+`:max_nesting_depth` are measured on the program's text, as for a script given as
+a string, so a value that nests deeply takes its levels too.
 
 ## With Styler
 
