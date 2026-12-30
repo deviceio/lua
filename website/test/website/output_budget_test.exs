@@ -267,6 +267,24 @@ defmodule Website.OutputBudgetTest do
       refute_received {:DOWN, _, :process, ^pid, _}
     end
 
+    test "does not count what a run that failed freed" do
+      pid = session(auto?: true, minor_after: 50)
+      make = "for i = 1, 1000 do local t = {} end"
+      good = run(pid, make)
+
+      assert good.freed > 0
+
+      for _ <- 1..2 do
+        failed = run(pid, make <> " error('boom')")
+        assert failed.error =~ "boom"
+        assert failed.events != []
+        assert failed.freed == good.freed
+      end
+
+      empty = run(pid, "")
+      assert List.last(empty.history).without == List.last(good.history).without
+    end
+
     test "keeps printed lines however often it collected" do
       pid = session(auto?: true, minor_after: 50)
       view = run(pid, "for i = 1, 20000 do local t = {} end print('hello')")

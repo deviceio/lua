@@ -312,9 +312,10 @@ defmodule Website.GcSession do
             run_times(state, source, left - 1, deadline)
 
           {:error, message} ->
-            # A run that failed may have collected before it did.
-            {_events, state} = take_events(state)
-            {state, message}
+            # A run that failed may have collected before it did. Its events are
+            # shown, but its state is thrown away, so what it freed is not counted.
+            {_events, taken} = take_events(state)
+            {%{taken | freed: state.freed}, message}
         end
 
       _ ->
