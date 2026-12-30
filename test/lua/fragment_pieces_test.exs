@@ -61,4 +61,25 @@ defmodule Lua.FragmentPiecesTest do
     assert Exception.message(error) =~ "rule big:7:"
     assert Lua.format_exception(error) =~ "price *"
   end
+
+  test "comments inside a table stay with their fields when holes add or take fields" do
+    none = Fragment.splice([])
+    two = Fragment.splice([1, 2])
+
+    template = ~LUA"""
+    return {
+      -- head
+      #{none}, -- gone
+      #{two}, -- two
+    }
+    """
+
+    assert Fragment.to_source(template) == "return {\n  -- head\n  -- gone\n  1,\n  2  -- two\n}\n"
+  end
+
+  test "an else which holes left empty is left out" do
+    nothing = Fragment.splice([])
+
+    assert Fragment.to_source(~LUA"if x then y() else #{nothing} end") == "if x then\n  y()\nend\n"
+  end
 end

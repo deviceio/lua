@@ -129,6 +129,14 @@ defmodule Lua.Fragment.Fill do
     %{block | stmts: stmts}
   end
 
+  # An `else` which only holes were in, and which they left empty, is left out.
+  defp walk(%Statement.If{else_block: %Block{stmts: [_ | _]}} = node, env) do
+    case generic(node, env, []) do
+      %{else_block: %Block{stmts: []}} = filled -> %{filled | else_block: nil}
+      filled -> filled
+    end
+  end
+
   # A value there would be called as it stands, which only fails once the
   # program runs.
   defp walk(%Expr.Call{} = node, env) do
@@ -145,7 +153,11 @@ defmodule Lua.Fragment.Fill do
     do: %{node | object: walk(node.object, env), method: field_name(node.method, env), args: exprs(node.args, env)}
 
   defp walk(%Statement.Return{} = node, env), do: %{node | values: exprs(node.values, env)}
-  defp walk(%Expr.Table{} = node, env), do: %{node | fields: Enum.flat_map(node.fields, &field(&1, env))}
+
+  defp walk(%Expr.Table{} = node, env) do
+    filled = Enum.map(node.fields, &field(&1, env))
+    %{node | fields: Enum.concat(filled), meta: recomment(node.meta, filled)}
+  end
 
   defp walk(%Expr.Property{} = node, env),
     do: %{
@@ -352,6 +364,28 @@ defmodule Lua.Fragment.Fill do
 
   defp field({:list, expr}, env), do: [{:list, walk(expr, env)}]
   defp field({:record, key, value}, env), do: [{:record, walk(key, env), walk(value, env)}]
+
+  # A hole may stand for no field or several. The comments before a field stay
+  # before the first of them, and those after it after the last.
+  defp recomment(%{metadata: %{field_comments: comments} = metadata} = meta, filled) do
+    {comments, left} =
+      comments
+      |> Enum.zip(filled)
+      |> Enum.flat_map_reduce([], fn
+        {%{before: before, after: trailing}, []}, carried ->
+          {[], carried ++ before ++ trailing}
+
+        {%{before: before, after: trailing}, fields}, carried ->
+          entries = Enum.map(fields, fn _ -> %{before: [], after: []} end)
+          entries = List.update_at(entries, 0, &%{&1 | before: carried ++ before})
+          {List.update_at(entries, -1, &%{&1 | after: trailing}), []}
+      end)
+
+    dangling = left ++ metadata.dangling_comments
+    %{meta | metadata: %{metadata | field_comments: comments, dangling_comments: dangling}}
+  end
+
+  defp recomment(meta, _filled), do: meta
 
   # A value can hold one list many times over, and so stand for far more than the
   # memory it takes. `left` counts down the values written for one hole.

@@ -1161,10 +1161,10 @@ defmodule Lua.Parser do
   # Parse table constructor: { fields }
   defp parse_table([{:delimiter, :lbrace, pos} | rest], levels) do
     case parse_table_fields(rest, [], pos, levels) do
-      {:ok, fields, rest2} ->
+      {:ok, entries, dangling, rest2} ->
         case expect_closing(rest2, :rbrace, :lbrace, pos) do
           {:ok, rest3} ->
-            {:ok, %Expr.Table{fields: Enum.reverse(fields), meta: Meta.new(pos)}, rest3}
+            {:ok, table(Enum.reverse(entries), dangling, pos), rest3}
 
           {:error, reason} ->
             {:error, reason}
@@ -1175,15 +1175,16 @@ defmodule Lua.Parser do
     end
   end
 
-  defp parse_table_fields(tokens, acc, open_pos, levels) do
-    # Skip leading comments (and any orphaned trailing comments from a
-    # previous field) before deciding whether we've hit the terminator
-    # or another field.
-    tokens = skip_comments(tokens)
+  # `acc` holds each field with the comments before and after it, and `after_at`
+  # is the position of the separator just read.
+  defp parse_table_fields(tokens, acc, open_pos, levels, after_at \\ nil) do
+    {trailing, tokens} = same_line_comments(tokens, after_at, [])
+    acc = trail(acc, trailing)
+    {comments, tokens} = Comments.collect_leading_comments(tokens)
 
     case peek(tokens) do
       {:delimiter, :rbrace, _} ->
-        {:ok, acc, tokens}
+        {:ok, acc, comments, tokens}
 
       # The constructor ran off the end of input before a closing '}'.
       # Point at the opening brace (like '(' and '[') rather than emitting
@@ -1194,21 +1195,18 @@ defmodule Lua.Parser do
       _ ->
         case parse_table_field(tokens, levels) do
           {:ok, field, rest} ->
-            # Trailing comments can sit between a field and its separator
-            # (or the closing brace). Skip them before the punctuation peek.
-            rest = skip_comments(rest)
+            # Comments can sit between a field and its separator (or the
+            # closing brace).
+            {between, rest} = Comments.collect_leading_comments(rest)
+            acc = [{field, comments, between} | acc]
 
             case peek(rest) do
-              {:delimiter, :comma, _} ->
+              {:delimiter, separator, pos} when separator in [:comma, :semicolon] ->
                 {_, rest2} = consume(rest)
-                parse_table_fields(rest2, [field | acc], open_pos, levels)
-
-              {:delimiter, :semicolon, _} ->
-                {_, rest2} = consume(rest)
-                parse_table_fields(rest2, [field | acc], open_pos, levels)
+                parse_table_fields(rest2, acc, open_pos, levels, pos)
 
               {:delimiter, :rbrace, _} ->
-                {:ok, [field | acc], rest}
+                {:ok, acc, [], rest}
 
               # Field parsed cleanly but the stream ended before a separator
               # or '}'. Genuinely unclosed — blame the opening brace.
@@ -1223,6 +1221,32 @@ defmodule Lua.Parser do
             {:error, reason}
         end
     end
+  end
+
+  defp same_line_comments(tokens, pos, acc) do
+    case Comments.check_trailing_comment(tokens, pos) do
+      {nil, tokens} -> {Enum.reverse(acc), tokens}
+      {comment, rest} -> same_line_comments(rest, pos, [comment | acc])
+    end
+  end
+
+  defp trail(acc, []), do: acc
+  defp trail([{field, before, trailing} | acc], comments), do: [{field, before, trailing ++ comments} | acc]
+
+  # The comments are kept beside the fields, one entry for each, so that printed
+  # code keeps them. A table without any has neither key.
+  defp table(entries, dangling, pos) do
+    fields = Enum.map(entries, &elem(&1, 0))
+
+    metadata =
+      if dangling == [] and Enum.all?(entries, &match?({_, [], []}, &1)) do
+        %{}
+      else
+        comments = Enum.map(entries, fn {_, before, trailing} -> %{before: before, after: trailing} end)
+        %{field_comments: comments, dangling_comments: dangling}
+      end
+
+    %Expr.Table{fields: fields, meta: Meta.new(pos, nil, metadata)}
   end
 
   defp parse_table_field(tokens, levels) do

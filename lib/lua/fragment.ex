@@ -945,7 +945,10 @@ defimpl Inspect, for: Lua.Fragment do
     items = if is_list(items), do: Enum.take(items, 6), else: [items]
 
     shown =
-      Enum.map_join(items, ", ", &Kernel.inspect(&1, limit: 5, printable_limit: 40, custom_options: opts.custom_options))
+      Enum.map_join(items, ", ", fn
+        %Lua.Fragment{} -> "a fragment"
+        item -> Kernel.inspect(item, limit: 5, printable_limit: 40, custom_options: opts.custom_options)
+      end)
 
     "#Lua.Fragment<splice: #{shown}>"
   end

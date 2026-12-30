@@ -37,7 +37,8 @@ defmodule Lua.AST.PrettyPrinter do
 
   @min_integer -0x8000_0000_0000_0000
 
-  # A table longer than this is written with a field to a line.
+  # A table or a call longer than this is written with a field or an argument to
+  # a line.
   @width 80
 
   @statements [
@@ -121,8 +122,10 @@ defmodule Lua.AST.PrettyPrinter do
     end
   end
 
-  defp do_print(%Expr.Table{fields: fields}, level, indent_size) do
-    if fields == [] do
+  defp do_print(%Expr.Table{fields: fields, meta: meta}, level, indent_size) do
+    comments = meta && meta.metadata[:field_comments]
+
+    if fields == [] and is_nil(comments) do
       "{}"
     else
       field_strs =
@@ -136,22 +139,20 @@ defmodule Lua.AST.PrettyPrinter do
             "#{key_str} = #{value_str}"
         end)
 
-      print_fields(field_strs, level, indent_size)
+      if comments do
+        print_commented_fields(Enum.zip(field_strs, comments), meta.metadata.dangling_comments, level, indent_size)
+      else
+        print_fields(field_strs, level, indent_size)
+      end
     end
   end
 
   defp do_print(%Expr.Call{func: func, args: args}, level, indent_size) do
-    func_str = print_prefix(func, level, indent_size)
-    args_str = Enum.map_join(args, ", ", &do_print(&1, level, indent_size))
-
-    "#{func_str}(#{args_str})"
+    print_call(print_prefix(func, level, indent_size), args, level, indent_size)
   end
 
   defp do_print(%Expr.MethodCall{object: obj, method: method, args: args}, level, indent_size) do
-    obj_str = print_prefix(obj, level, indent_size)
-    args_str = Enum.map_join(args, ", ", &do_print(&1, level, indent_size))
-
-    "#{obj_str}:#{method}(#{args_str})"
+    print_call("#{print_prefix(obj, level, indent_size)}:#{method}", args, level, indent_size)
   end
 
   defp do_print(%Expr.Index{table: table, key: key}, level, indent_size) do
@@ -353,13 +354,61 @@ defmodule Lua.AST.PrettyPrinter do
     end
   end
 
+  defp print_commented_fields(fields, dangling, level, indent_size) do
+    inner = indent(level + 1, indent_size)
+    position = if indent_size == :inline, do: :inline, else: :end_of_line
+    own_lines = fn comments -> Enum.map(comments, &(inner <> format_comment(&1, position))) end
+    last = length(fields) - 1
+
+    lines =
+      fields
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {{field, %{before: before, after: trailing}}, i} ->
+        separator = if i == last, do: "", else: ","
+        own_lines.(before) ++ [inner <> field <> separator <> print_trailing(trailing, position)]
+      end)
+
+    "{" <>
+      nl(indent_size) <>
+      Enum.join(lines ++ own_lines.(dangling), nl(indent_size)) <>
+      nl(indent_size) <> indent(level, indent_size) <> "}"
+  end
+
+  # Only the last comment on a line can be one which runs to the end of it.
+  defp print_trailing([], _position), do: ""
+
+  defp print_trailing(comments, position) do
+    {before, [last]} = Enum.split(comments, -1)
+    "  " <> Enum.map_join(before, &(format_comment(&1, :inline) <> " ")) <> format_comment(last, position)
+  end
+
+  # A call with several arguments which do not fit on a line has one to a line.
+  # One holding a function or a wrapped table already reads as several lines.
+  defp print_call(prefix, args, level, indent_size) do
+    printed = Enum.map(args, &do_print(&1, level, indent_size))
+    one_line = "#{prefix}(#{Enum.join(printed, ", ")})"
+
+    if is_integer(indent_size) and indent_size > 0 and match?([_, _ | _], printed) and
+         not String.contains?(one_line, "\n") and level * indent_size + String.length(one_line) > @width do
+      inner = indent(level + 1, indent_size)
+
+      "#{prefix}(\n" <>
+        Enum.map_join(args, ",\n", &(inner <> do_print(&1, level + 1, indent_size))) <>
+        "\n" <> indent(level, indent_size) <> ")"
+    else
+      one_line
+    end
+  end
+
   defp indent(_level, :inline), do: ""
   defp indent(level, indent_size), do: String.duplicate(" ", level * indent_size)
 
   defp nl(:inline), do: " "
   defp nl(_indent_size), do: "\n"
 
-  defp print_block_body(%Block{stmts: []}, _level, indent_size), do: nl(indent_size)
+  # On one line, the space keeps the words around an empty block apart.
+  defp print_block_body(%Block{stmts: []}, _level, :inline), do: " "
+  defp print_block_body(%Block{stmts: []}, _level, _indent_size), do: ""
 
   defp print_block_body(%Block{stmts: [first | rest]}, level, indent_size) do
     {following, _last} =
