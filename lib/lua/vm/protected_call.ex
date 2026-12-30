@@ -105,8 +105,9 @@ defmodule Lua.VM.ProtectedCall do
   # native call site outside it only knows the count and the heap from before
   # the callback. Both travel on the wrapper. The state is behind a function so
   # that a host which logs the wrapper does not print the heap.
-  def carry_over(wrapper, cause, %State{running: true}) do
-    wrapper = Map.put(wrapper, :__lua_tally__, tally(cause))
+  def carry_over(wrapper, cause, %State{running: true, instruction_count: before}) do
+    count = tally(cause)
+    wrapper = put_marks(wrapper, %{__lua_tally__: count, __lua_spent__: max(count - before, 0)}, @original_depth)
 
     case raised_state(cause) do
       nil -> wrapper
@@ -115,6 +116,47 @@ defmodule Lua.VM.ProtectedCall do
   end
 
   def carry_over(wrapper, _cause, _state), do: wrapper
+
+  # A `throw` holds no state, so the count goes on its stack trace, for a
+  # `deflua` function that turns the throw into an error of its own.
+  @spent :"instructions spent"
+
+  def mark_throw(:throw, stacktrace, %State{max_instructions: max, instruction_count: count}) when max != :infinity,
+    do: [{__MODULE__, @spent, [max(count, thrown_count(stacktrace))], []} | stacktrace]
+
+  def mark_throw(_kind, stacktrace, _state), do: stacktrace
+
+  def thrown_count(stacktrace),
+    do:
+      Enum.reduce(stacktrace, 0, fn
+        {__MODULE__, @spent, [count], _}, most -> max(count, most)
+        _, most -> most
+      end)
+
+  def put_count(exception, count), do: put_marks(exception, %{__lua_tally__: count}, @original_depth)
+
+  # For `Lua.charge/2`: `state` with what the failed call spent added to it. An
+  # exception from a call that did not record it holds only the running total,
+  # and then the larger total is kept.
+  def charge(%State{instruction_count: count} = state, exception) do
+    case spent(exception, @original_depth) do
+      nil -> %{state | instruction_count: max(count, tally(exception))}
+      spent -> %{state | instruction_count: count + spent}
+    end
+  end
+
+  defp spent(%{__lua_spent__: spent}, _depth), do: spent
+
+  defp spent(%{original: original}, depth) when is_exception(original) and depth > 0, do: spent(original, depth - 1)
+
+  defp spent(_exception, _depth), do: nil
+
+  # A host function can raise what the wrapper holds in `:original` without the
+  # wrapper around it, so each of those carries the count too.
+  defp put_marks(%{original: %_{} = original} = exception, marks, depth) when depth > 0 and is_exception(original),
+    do: Map.merge(%{exception | original: put_marks(original, marks, depth - 1)}, marks)
+
+  defp put_marks(exception, marks, _depth), do: Map.merge(exception, marks)
 
   # The wrapper's state is the latest, and one is enough: copying the exception
   # to another process would repeat the heap for each one left underneath.
@@ -242,13 +284,13 @@ defmodule Lua.VM.ProtectedCall do
   # What `carry_over/3` already recorded stays, so a host function that raises a
   # new exception around this one does not lose it.
   def strip_outer_state(%{} = exception),
-    do: Map.merge(strip(exception, :outer), Map.take(exception, [:__lua_tally__, :__lua_nested__]))
+    do: Map.merge(strip(exception, :outer), Map.take(exception, [:__lua_tally__, :__lua_spent__, :__lua_nested__]))
 
   def strip_outer_state(term), do: strip(term, :outer)
 
   defp strip(%_{} = exception, depth) do
     exception
-    |> Map.drop([:__lua_state__, :__lua_tally__, :__lua_nested__])
+    |> Map.drop([:__lua_state__, :__lua_tally__, :__lua_spent__, :__lua_nested__])
     |> forget_disowned(depth)
     |> clear_state()
     |> strip_original(depth)

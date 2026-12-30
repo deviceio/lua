@@ -6,6 +6,16 @@ defmodule Lua.NestedEvalBudgetTest do
   """
   use ExUnit.Case, async: true
 
+  defmodule Callbacks do
+    @moduledoc false
+    use Lua.API, scope: "api"
+
+    deflua run(f), state do
+      Lua.call_function!(state, f, [])
+      []
+    end
+  end
+
   @inner "local n = 0 while n < 300 do n = n + 1 end"
 
   defp new_lua(opts) do
@@ -69,6 +79,116 @@ defmodule Lua.NestedEvalBudgetTest do
 
       assert {[false, _], lua} = run(lua, ~s[return pcall(host_eval, "while true do end")])
       assert {_, _} = run(lua, "local n = 0 for i = 1, 200 do n = n + 1 end")
+    end
+  end
+
+  describe "the count of a failed nested evaluation" do
+    for {name, how} <- [{"reraise", :reraise}, {"raise", :raise}] do
+      test "stays charged when the host function uses #{name} on the error's :original" do
+        lua =
+          Lua.set!(new_lua(max_instructions: 1000), [:host], fn [code], lua ->
+            try do
+              Lua.eval!(lua, code)
+              {[], lua}
+            rescue
+              e in Lua.RuntimeException ->
+                case unquote(how) do
+                  :reraise -> reraise e.original, __STACKTRACE__
+                  :raise -> raise e.original
+                end
+            end
+          end)
+
+        script = ~s[for i = 1, 100 do pcall(host, "for j = 1, 300 do end error('x')") end]
+
+        assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn -> run(lua, script) end
+      end
+    end
+
+    for how <- [:outer, :original] do
+      test "is kept by Lua.charge/2 given the rescued error's #{how} form" do
+        lua =
+          Lua.set!(new_lua(max_instructions: 1000), [:host], fn [code], lua ->
+            try do
+              Lua.eval!(lua, code)
+              {[], lua}
+            rescue
+              e in Lua.RuntimeException ->
+                error = if unquote(how) == :outer, do: e, else: e.original
+                {[], Lua.charge(lua, error)}
+            end
+          end)
+
+        script = ~s[for i = 1, 100 do host("for j = 1, 300 do end error('x')") end]
+
+        assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn -> run(lua, script) end
+      end
+    end
+
+    test "adds the work of each failed call made from the same state" do
+      host = fn [], lua ->
+        errors =
+          for _ <- 1..10 do
+            try do
+              Lua.eval!(lua, "for j = 1, 300 do end error('x')")
+            rescue
+              e in Lua.RuntimeException -> e
+            end
+          end
+
+        {[], Enum.reduce(errors, lua, &Lua.charge(&2, &1))}
+      end
+
+      lua = Lua.set!(new_lua(max_instructions: 1000), [:host], host)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        run(lua, "host() for i = 1, 10 do end")
+      end
+    end
+
+    test "adds to the work of a call that succeeded after the failed one" do
+      host = fn [], lua ->
+        error =
+          try do
+            Lua.eval!(lua, "for j = 1, 600 do end error('x')")
+          rescue
+            e in Lua.RuntimeException -> e
+          end
+
+        {_, lua} = Lua.eval!(lua, "for j = 1, 600 do end")
+        {[], Lua.charge(lua, error)}
+      end
+
+      lua = Lua.set!(new_lua(max_instructions: 1000), [:host], host)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        run(lua, "host() for i = 1, 10 do end")
+      end
+    end
+
+    test "charges nothing for an unrelated exception" do
+      lua = new_lua(max_instructions: 1000)
+      assert Lua.charge(lua, %RuntimeError{}) == lua
+    end
+
+    test "is kept when a deflua function turns a throw into an error" do
+      lua =
+        [max_instructions: 1000]
+        |> new_lua()
+        |> Lua.load_api(__MODULE__.Callbacks)
+        |> Lua.set!([:stop], fn _ -> throw(:stop) end)
+
+      script = "local function work() for j = 1, 300 do end stop() end for i = 1, 100 do pcall(api.run, work) end"
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn -> run(lua, script) end
+    end
+
+    test "is not left on the exception the caller gets" do
+      lua = Lua.set!(new_lua([]), [:host], fn _, lua -> Lua.eval!(lua, "error('x')") end)
+      error = assert_raise Lua.RuntimeException, fn -> run(lua, "host()") end
+
+      refute Map.has_key?(error, :__lua_tally__)
+      refute Map.has_key?(error.original, :__lua_tally__)
     end
   end
 

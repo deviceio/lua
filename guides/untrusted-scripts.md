@@ -878,8 +878,10 @@ or the limits weaken:
 * If you rescue an error from `Lua.call_function!/3` and raise your own, keep
   the rescued one: `reraise/2`, or `raise Lua.RuntimeException, error`. A new
   exception built from a message drops the instructions of the failed call, and
-  so does returning after a rescue
+  so does returning after a rescue unless you return `Lua.charge(lua, error)`
   ([issue 494](https://github.com/deviceio/lua/issues/494)).
+* Do not catch an `exit` or a `throw` out of a nested call and carry on. It has
+  no count to keep.
 * Do not hand the `:value` of a rescued error back to the script with the state
   you had. A table in it can turn into an unrelated table
   ([issue 513](https://github.com/deviceio/lua/issues/513)). Use

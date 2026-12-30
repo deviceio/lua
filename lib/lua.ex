@@ -248,9 +248,14 @@ defmodule Lua do
     made travel on the error. They are kept when the host function lets the error through,
     or raises an exception that keeps the rescued one: `reraise/2`,
     `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
-    field. An exception built from nothing but a message does not keep it, and the
-    instructions and changes of the failed call are dropped. So are they when the host
-    function rescues the error and returns.
+    field. Raising the rescued exception's own `:original` keeps the instructions. An
+    exception built from nothing but a message does not keep it, and the instructions and
+    changes of the failed call are dropped. So are they when the host function rescues the
+    error and returns: return `charge/2`'s result to keep the instructions.
+
+    The library cannot count work whose returned state and error are both thrown away, since
+    the count lives only in those two. That includes an `exit` or `throw` out of a nested
+    call that the host function catches. The deadline is not affected.
 
     What the script's `pcall` gets depends on which exception leaves the host function.
     With `reraise/2` or `raise Lua.RuntimeException, e` it is the error value as the failed
@@ -2390,6 +2395,50 @@ defmodule Lua do
   end
 
   @doc """
+  Keeps the instructions of a failed nested call charged, for a host function
+  that rescues the error and returns.
+
+  It adds what the failed call spent to the count in `lua`. `lua` is the state
+  the failed call was given, or any state that came after it, and `error` is the
+  exception rescued from `call_function!/3` or `eval!/3`. Call it once for each
+  error: charging one twice counts its work twice.
+
+  An exception that the host built itself, for example from the message of the
+  rescued one, holds no count, and `lua` comes back unchanged.
+
+  Return the result, or pass it to the next nested call:
+
+      iex> lua = Lua.new(max_instructions: 1000)
+      iex> lua = Lua.set!(lua, [:try_it], fn [code], lua ->
+      ...>   try do
+      ...>     {_, lua} = Lua.eval!(lua, code)
+      ...>     {[true], lua}
+      ...>   rescue
+      ...>     error in Lua.RuntimeException -> {[false], Lua.charge(lua, error)}
+      ...>   end
+      ...> end)
+      iex> script = "for i = 1, 100 do try_it('for j = 1, 300 do end error(1)') end"
+      iex> try do
+      ...>   Lua.eval!(lua, script)
+      ...> rescue
+      ...>   error -> Exception.message(error) =~ "instruction budget exceeded"
+      ...> end
+      true
+
+  It only counts. What the failed call wrote to the state is not kept; use
+  `call_function/3`, which returns that state, for this. The state it returns
+  already holds the count, so charging that state with the error as well counts
+  the same instructions twice. An `exit` or a `throw`
+  that left the nested call is not an exception, so there is nothing to charge.
+  While a budget is set, the stack trace of such a `throw` starts with an extra
+  entry, `Lua.VM.ProtectedCall."instructions spent"`, which carries the count
+  and is not a call. Code that groups errors by their first entry should skip it.
+  """
+  @spec charge(t(), Exception.t()) :: t()
+  def charge(%__MODULE__{state: state} = lua, error) when is_exception(error),
+    do: %{lua | state: ProtectedCall.charge(state, error)}
+
+  @doc """
   Returns the milliseconds left before the deadline, or `:infinity` if none is set.
 
   It returns `0` once the time is up and never a negative number.
@@ -2839,7 +2888,23 @@ defmodule Lua do
       reraise relabel(e, __STACKTRACE__, module, function_name, scope), __STACKTRACE__
   catch
     thrown_value ->
-      {:error, "Value thrown during function '#{function_name}' execution: #{inspect(thrown_value)}"}
+      refuse_thrown(
+        {:error, "Value thrown during function '#{function_name}' execution: #{inspect(thrown_value)}"},
+        ProtectedCall.thrown_count(__STACKTRACE__),
+        scope,
+        function_name,
+        lua
+      )
+  end
+
+  # The value is refused by whoever called this function. When Lua ran before the
+  # throw, refuse it here, so that the error carries what that run spent.
+  defp refuse_thrown(value, 0, _scope, _function_name, _lua), do: value
+
+  defp refuse_thrown(value, count, scope, function_name, lua) do
+    encode_returns([value], lua.state, lua.measured, function_name, scope)
+  rescue
+    e -> reraise ProtectedCall.put_count(e, count), __STACKTRACE__
   end
 
   # `runtime_exception!/1` only knows the module's own scope. An error raised in
@@ -2910,7 +2975,7 @@ defmodule Lua do
              e = name_host_function(e, scope, function_name, named?)
              reraise ProtectedCall.disown(e), __STACKTRACE__
          catch
-           kind, reason -> Files.carry(kind, reason, __STACKTRACE__, state)
+           kind, reason -> Files.carry(kind, reason, ProtectedCall.mark_throw(kind, __STACKTRACE__, state), state)
          end
        end}
 
@@ -2973,6 +3038,7 @@ defmodule Lua do
          catch
            kind, reason ->
              stacktrace = Files.hand_out(__STACKTRACE__, state, callback_mark)
+             stacktrace = ProtectedCall.mark_throw(kind, stacktrace, state)
              Files.carry(kind, reason, stacktrace, state)
          end
        end}

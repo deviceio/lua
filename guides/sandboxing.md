@@ -480,7 +480,28 @@ end)
 ```
 
 A host function that rescues the error and returns drops the count too, because
-the state it returns never ran that work.
+the state it returns never ran that work. Keep it with `Lua.charge/2`:
+
+```elixir
+Lua.set!(lua, [:attempt], fn [f], state ->
+  try do
+    {_results, state} = Lua.call_function!(state, f, [])
+    {[true], state}
+  rescue
+    error in Lua.RuntimeException -> {[false], Lua.charge(state, error)}
+  end
+end)
+```
+
+It adds what the failed call spent to the state you give it, so call it once for
+each error.
+
+The count lives only in the state a nested call returns and in the error it
+raises. A host function that throws both away leaves the library nothing to
+count, and a script that can make it do so can run past `:max_instructions`.
+This includes catching an `exit` or a `throw` out of a nested call and carrying
+on. So let those through, and for errors return the new state, raise the error on,
+or call `Lua.charge/2`. The deadline is measured by the clock and still applies.
 
 To run more Lua later, use the state an evaluation returned. A state kept from
 inside a callback and evaluated later continues from the instruction tally and
