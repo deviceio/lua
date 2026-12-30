@@ -1907,7 +1907,13 @@ defmodule Lua do
   # A call made while Lua is running gets no call frame: see `Lua.VM.ErrorLevel`.
   # `state` is the one the host called with.
   defp leave_host_call(exception, %State{running: false}), do: exception
-  defp leave_host_call(exception, state), do: ErrorLevel.stop(exception, state.call_stack, :library)
+
+  defp leave_host_call(exception, state) do
+    ErrorLevel.stop(exception, state.call_stack, :library)
+  rescue
+    # Adding the prefix is charged, and may spend the budget.
+    spent -> spent
+  end
 
   # This is a protected-call boundary like pcall: trapping the error
   # unwinds control state, but heap effects the callee made before raising

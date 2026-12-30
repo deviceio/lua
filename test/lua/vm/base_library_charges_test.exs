@@ -80,6 +80,31 @@ defmodule Lua.VM.BaseLibraryChargesTest do
     end
   end
 
+  test "a budget spent adding a position is returned to a host callback" do
+    test = self()
+
+    lua =
+      [sandboxed: [], max_instructions: 100]
+      |> Lua.new()
+      |> Lua.set!(["run"], fn [function, message], lua ->
+        send(test, Lua.call_function(lua, function, [message]))
+        []
+      end)
+
+    script = "return function(message) run(function(m) error(m, 3) end, message) end"
+    {[outer], lua} = Lua.eval!(lua, script, decode: false)
+    Lua.call_function(lua, outer, [String.duplicate("x", 2_000)])
+
+    assert_received {:error, %Lua.RuntimeException{value: "instruction budget exceeded"}, _}
+  end
+
+  test "load refuses a chunk before it looks at the mode" do
+    script = "local m = string.rep('b', 100000) return pcall(load, {}, nil, m)"
+    lua = Lua.new(sandboxed: [], max_instructions: 8_000)
+
+    assert {[false, "bad argument #1 to 'load'" <> _], _} = Lua.eval!(lua, script)
+  end
+
   test "a level of error finds the same frame whatever the limits are" do
     script = """
     local out = {}

@@ -631,12 +631,22 @@ defmodule Lua.VM.Stdlib do
     mode = Args.opt_string(args, 3, "load", nil)
 
     mode = mode || "bt"
+    # An argument error does not carry the state back, so the chunk is checked
+    # before the mode is charged for.
+    check_chunk(args)
     # The mode is a string of the script's, and may be a long one.
     state = Limits.charge!(state, byte_size(mode))
     options = %{chunkname: chunkname, mode: mode, text?: String.contains?(mode, "t"), env: load_env_arg(args, state)}
 
     load_chunk(args, options, state)
   end
+
+  # A number is a string chunk, as for any string argument.
+  defp check_chunk([chunk | _]) when is_binary(chunk) or is_lua_number(chunk), do: :ok
+  defp check_chunk([{tag, _, _} | _]) when tag in [:lua_closure, :compiled_closure], do: :ok
+  defp check_chunk([{:native_func, _} | _]), do: :ok
+  defp check_chunk([other | _]), do: Args.type_error!(other, 1, "load", "function")
+  defp check_chunk([]), do: Args.type_error!(:no_value, 1, "load", "function")
 
   defp load_chunk([chunk | _], options, state) when is_binary(chunk) do
     compile_loaded_chunk(chunk, options.chunkname || chunk, options, state)
@@ -650,13 +660,9 @@ defmodule Lua.VM.Stdlib do
     load_from_reader(reader, options, state)
   end
 
-  # A number is a string chunk, as for any string argument.
   defp load_chunk([chunk | rest], options, state) when is_lua_number(chunk) do
     load_chunk([Value.to_string(chunk) | rest], options, state)
   end
-
-  defp load_chunk([other | _], _options, _state), do: Args.type_error!(other, 1, "load", "function")
-  defp load_chunk([], _options, _state), do: Args.type_error!(:no_value, 1, "load", "function")
 
   # Calls the reader function in a loop, accumulating string pieces until
   # it signals end-of-chunk (nil or ""). Bails out with `(nil, error_msg)`
