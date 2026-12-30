@@ -624,6 +624,7 @@ defmodule Lua.VM.State do
 
   # An id below zero was held back from a failed call. Any other was freed.
   # The message must say nothing about what the heap holds: a host logs it.
+  @spec dangling!(t(), String.t(), integer()) :: no_return()
   defp dangling!(state, what, id) when id < 0 do
     raise RuntimeError,
       value:
@@ -634,6 +635,7 @@ defmodule Lua.VM.State do
 
   defp dangling!(state, what, _id), do: collected!(state, what)
 
+  @spec collected!(t(), String.t()) :: no_return()
   defp collected!(state, what) do
     raise RuntimeError,
       value:
