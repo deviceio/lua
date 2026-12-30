@@ -1,8 +1,11 @@
-defmodule Lua.VM.Defaults do
+defmodule Lua.VM.Sandboxing do
   @moduledoc false
-  # What `Lua.new/1` starts from: the standard library, and the paths it closes
-  # when it is given no `:sandboxed`.
+  # What `Lua.new/1` starts from, the paths it closes when it is given no
+  # `:sandboxed`, and the function put in place of a closed one. They share a
+  # module because, where code can be reloaded, each state made checks the code
+  # of every module its template came from.
 
+  alias Lua.Util
   alias Lua.VM.Bootstrap
   alias Lua.VM.State
   alias Lua.VM.Stdlib
@@ -58,4 +61,23 @@ defmodule Lua.VM.Defaults do
   def base_state do
     Bootstrap.fetch({__MODULE__, :base_state}, fn -> Stdlib.install(State.new()) end)
   end
+
+  # The function `Lua.sandbox/2` puts in place of the one it closes. `Lua.docs/1`
+  # knows it by this module, so a state keeps no list of what it closed: such a
+  # list repeats every one of these closures when the state is copied to another
+  # process.
+  def stub(path) do
+    fn args ->
+      raise Lua.RuntimeException, "#{Util.format_function(path, Enum.count(args))} is sandboxed"
+    end
+  end
+
+  # Whether a value in a state is a stub. The state holds it inside the closure
+  # which calls a host function.
+  def stub?({:native_func, wrapper}) do
+    {:env, env} = Function.info(wrapper, :env)
+    Enum.any?(env, &(is_function(&1) and Function.info(&1, :module) == {:module, __MODULE__}))
+  end
+
+  def stub?(_value), do: false
 end

@@ -50,9 +50,9 @@ defmodule Lua.VM.Bootstrap do
   # has to erase. Fixed at compile time on purpose: the store stays a known,
   # bounded size, and `reset/0` needs no bookkeeping that a concurrent cold
   # start could lose.
-  alias Lua.VM.Defaults
+  alias Lua.VM.Sandboxing
 
-  @memoized_keys [{Lua, :new_lua}, {Lua, :default_lua}, {Defaults, :base_state}]
+  @memoized_keys [{Lua, :new_lua}, {Lua, :default_lua}, {Sandboxing, :base_state}]
 
   # Earlier builds tracked the keys here at runtime. Erased by `reset/0` so a
   # release upgraded from one of those builds does not keep the entry forever.
@@ -133,7 +133,15 @@ defmodule Lua.VM.Bootstrap do
     # captured closure inside it: struct layouts, table splitting, and default
     # limits are baked into the stored term at build time, so reloading any of
     # these must invalidate the template even though no fun in it points there.
-    @template_modules [__MODULE__, Lua, Defaults, Lua.VM.Limits, Lua.VM.State, Lua.VM.Stdlib, Lua.VM.Table]
+    @template_modules [
+      __MODULE__,
+      Lua,
+      Sandboxing,
+      Lua.VM.Limits,
+      Lua.VM.State,
+      Lua.VM.Stdlib,
+      Lua.VM.Table
+    ]
 
     @spec fingerprint(term()) :: fingerprint()
     defp fingerprint(term) do

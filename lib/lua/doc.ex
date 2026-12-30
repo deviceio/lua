@@ -37,7 +37,7 @@ defmodule Lua.Doc do
       otherwise
   """
 
-  alias Lua.VM.Defaults
+  alias Lua.VM.Sandboxing
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Docs
   alias Lua.VM.Stdlib.Io
@@ -202,7 +202,7 @@ defmodule Lua.Doc do
   def listed(state) do
     host = loaded(state)
     hidden = hidden(state)
-    base = Defaults.base_state()
+    base = Sandboxing.base_state()
 
     stdlib =
       for {name, entry} <- Docs.entries(), not Map.has_key?(host, name), not MapSet.member?(hidden, name) do
@@ -294,7 +294,7 @@ defmodule Lua.Doc do
   defp lookup_builtin(state, name) do
     case Docs.entries() do
       %{^name => entry} ->
-        if not hidden?(state, name), do: builtin(state, Defaults.base_state(), name, entry)
+        if not hidden?(state, name), do: builtin(state, Sandboxing.base_state(), name, entry)
 
       _ ->
         nil
@@ -363,13 +363,8 @@ defmodule Lua.Doc do
   end
 
   # Whether the name, or the library it is in, holds what `Lua.sandbox/2` put.
-  defp stubbed?(%{cold: %{sandbox_stubs: []}}, _path), do: false
-
-  defp stubbed?(%{cold: %{sandbox_stubs: stubs}} = state, path) do
-    Enum.any?(1..length(path), fn size ->
-      value = value_at(state, Enum.take(path, size))
-      value != nil and Enum.any?(stubs, &(&1 === value))
-    end)
+  defp stubbed?(state, path) do
+    Enum.any?(1..length(path), fn size -> Sandboxing.stub?(value_at(state, Enum.take(path, size))) end)
   end
 
   # What a name of the standard library is when it holds something else. Only a
@@ -421,7 +416,7 @@ defmodule Lua.Doc do
   def compatibility(name, %{source: :stdlib, compatibility: compatibility}) do
     path = String.split(name, ".")
 
-    if Enum.any?(Defaults.names(), &List.starts_with?(path, &1)) do
+    if Enum.any?(Sandboxing.names(), &List.starts_with?(path, &1)) do
       Map.put(compatibility, :default_sandbox, :blocked)
     else
       compatibility

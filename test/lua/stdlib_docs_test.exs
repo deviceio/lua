@@ -403,6 +403,18 @@ defmodule Lua.StdlibDocsTest do
       assert %{status: :sandboxed} = docs(Lua.sandbox(Lua.new(), [:math]))["math.floor"]
     end
 
+    test "knows a closed function after the state is sent to another process" do
+      lua = Lua.sandbox(Lua.new(), [:string, :len])
+
+      assert %{status: :sandboxed} = Task.await(Task.async(fn -> docs(lua)["string.len"] end))
+    end
+
+    test "a function the host puts where a closed one was is not called closed" do
+      lua = Lua.set!(Lua.new(), [:os, :getenv], fn _args -> raise Lua.RuntimeException, "os.getenv(_) is sandboxed" end)
+
+      refute docs(lua)["os.getenv"].status == :sandboxed
+    end
+
     test "says a removed name is removed" do
       {_, lua} = Lua.eval!(Lua.new(), "string.len = nil")
 

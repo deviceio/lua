@@ -12,7 +12,6 @@ defmodule Lua do
   alias Lua.Util
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
-  alias Lua.VM.Defaults
   alias Lua.VM.Display
   alias Lua.VM.Executor
   alias Lua.VM.Files
@@ -22,6 +21,7 @@ defmodule Lua do
   alias Lua.VM.Limits
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
+  alias Lua.VM.Sandboxing
   alias Lua.VM.State
   alias Lua.VM.Table
   alias Lua.VM.TypeError
@@ -50,7 +50,7 @@ defmodule Lua do
   # script and the library functions under it hold is older.
   defstruct [:state, debug: false, gc_auto?: false, measured: nil, floor: nil]
 
-  @default_sandbox Defaults.paths()
+  @default_sandbox Sandboxing.paths()
 
   defimpl Inspect do
     def inspect(_lua, _opts) do
@@ -616,7 +616,7 @@ defmodule Lua do
   # value at each excluded path and do not build the others again. A path the
   # library has nothing at, such as `io.popen`, has no value to put back.
   defp template(@default_sandbox, exclude) do
-    base = Defaults.base_state()
+    base = Sandboxing.base_state()
 
     restored =
       for path <- @default_sandbox, path in exclude do
@@ -635,7 +635,9 @@ defmodule Lua do
           {put_global(lua, keys, value), List.delete(blocked, path)}
         end)
 
-      unnamed(%{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {:trusted, blocked}}}})
+      # One write, as `unnamed/1` would leave it: each copies the whole record.
+      sandbox = {{:defaults, length(blocked)}, blocked}
+      %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: sandbox}}}
     end
   end
 
@@ -650,7 +652,7 @@ defmodule Lua do
   end
 
   defp sandbox_all(sandboxed, exclude) do
-    lua = %__MODULE__{state: Defaults.base_state()}
+    lua = %__MODULE__{state: Sandboxing.base_state()}
 
     sandboxed
     |> Enum.reject(fn path -> path in exclude end)
@@ -670,7 +672,7 @@ defmodule Lua do
     lua =
       cond do
         sandbox.functions == default.functions -> template(@default_sandbox, [])
-        sandbox.functions == Sandbox.trusted().functions -> %__MODULE__{state: Defaults.base_state()}
+        sandbox.functions == Sandbox.trusted().functions -> %__MODULE__{state: Sandboxing.base_state()}
         true -> apply_changes(template(@default_sandbox, []), own_changes(default, sandbox))
       end
 
@@ -701,7 +703,7 @@ defmodule Lua do
 
   # Starts from the default template, so a sandbox costs what it changes.
   defp apply_changes(lua, changes) do
-    base = Defaults.base_state()
+    base = Sandboxing.base_state()
 
     Enum.reduce(changes, lua, fn
       {path, :allow}, lua -> put_global(lua, path, get_global(base, path))
@@ -857,22 +859,12 @@ defmodule Lua do
   @spec sandbox(t(), [atom() | String.t()]) :: t()
   def sandbox(lua, path) do
     before = lua.state
-
-    lua =
-      set!(lua, path, fn args ->
-        raise Lua.RuntimeException,
-              "#{Util.format_function(path, Enum.count(args))} is sandboxed"
-      end)
-
+    lua = set!(lua, path, Sandboxing.stub(path))
     lua = block_docs(lua, before, path)
-
-    # Kept so that the docs can tell this stand-in from a function a host set.
-    stub = Lua.Doc.value_at(lua.state, Enum.map(List.wrap(path), &to_string/1))
 
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
     {started_as, paths} = lua.state.cold.sandbox
-    cold = lua.state.cold
-    cold = %{cold | sandbox: {started_as, [path | paths]}, sandbox_stubs: [stub | cold.sandbox_stubs]}
+    cold = %{lua.state.cold | sandbox: {started_as, [path | paths]}}
     %{lua | state: %{lua.state | cold: cold}}
   end
 
