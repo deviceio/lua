@@ -438,7 +438,7 @@ defmodule Lua.API do
 
         code
         when is_binary(code) or is_struct(code, Lua.Chunk) or is_struct(code, Lua.Fragment) or
-               is_struct(code, Lua.Program) ->
+               is_struct(code, Lua.Program) or is_list(code) ->
           {_, lua} = Lua.eval!(lua, code)
           lua
 

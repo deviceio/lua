@@ -151,4 +151,29 @@ defmodule Lua.FragmentReviewFindingsTest do
     assert Lua.Program.origin(program, 2) == Lua.Program.origin(program, 1)
     assert Lua.Program.origin(program, 3).line < Lua.Program.origin(program, 2).line
   end
+
+  test "names a splice assigns to count toward the nesting limit, as in the text" do
+    names = for i <- 1..30, do: "a#{i}"
+    lua = Lua.new(max_nesting_depth: 20)
+    fragment = ~LUA"#{names} = 1"
+
+    assert_raise Lua.CompilerException, ~r/too many C levels/, fn -> Lua.eval!(lua, fragment) end
+  end
+
+  test "an install callback may return a list of pieces" do
+    defmodule Pieces do
+      @moduledoc false
+      use Lua.API, scope: "pieces"
+
+      @impl Lua.API
+      def install(_lua, _scope, _data) do
+        import Lua
+
+        [~LUA|first = 1|, ~LUA|second = first + 1|]
+      end
+    end
+
+    lua = Lua.load_api(Lua.new(), Pieces)
+    assert {[2], _} = Lua.eval!(lua, "return second")
+  end
 end

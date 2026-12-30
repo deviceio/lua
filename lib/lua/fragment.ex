@@ -514,7 +514,7 @@ defmodule Lua.Fragment do
   end
 
   defp measure(%kind{} = node, {depth, blocks}, size, max) do
-    {depth, blocks} = {depth + 1, if(kind == Block, do: blocks + 1, else: blocks)}
+    {depth, blocks} = {depth + levels(node), if(kind == Block, do: blocks + 1, else: blocks)}
     size = %{size | nodes: size.nodes + 1, depth: max(size.depth, depth), blocks: max(size.blocks, blocks)}
 
     cond do
@@ -542,6 +542,11 @@ defmodule Lua.Fragment do
   end
 
   defp measure(_other, _at, size, _max), do: size
+
+  # The parser holds a level for every assignment target after the first while it
+  # reads what follows, and a splice can put any number of them there.
+  defp levels(%Statement.Assign{targets: targets}), do: length(targets)
+  defp levels(_node), do: 1
 
   # Errors
 

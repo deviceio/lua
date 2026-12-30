@@ -466,8 +466,11 @@ steps, or your own `source:`) it counts the lines of the program's text, which
 line.
 
 A function the program defined keeps its origin when the host calls it later
-with `Lua.call_function/3` or `Lua.call_function!/3`. When another script calls
-it, the error has `error.source` and `error.line` without an origin.
+with `Lua.call_function/3` or `Lua.call_function!/3`. When a different program
+calls it, `error.origin` is not reliable: two programs both called `"template"`
+or `"program"` cannot be told apart, so the origin can point into the caller.
+Compile a program of shared functions with a `source:` of its own to rule that
+out; its errors then have `error.source` and `error.line`.
 
 ## Names and text from users
 
