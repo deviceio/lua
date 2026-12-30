@@ -182,13 +182,9 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
           "while a do return end -- why",
           "repeat until a --[[\ntwo lines ]]",
           "do return; end",
-          "return;\nf()",
-          "do return ; (f)() end",
-          "do return --[[ a ]] ; f() end",
           "return -- a\n;",
           "--[=x\nreturn 1",
-          "do f() --[[ a ]] end",
-          "do return ; --[[ a ]] f() end"
+          "do f() --[[ a ]] end"
         ] do
       test "round-trips #{inspect(source)}" do
         assert_source_round_trip(unquote(source))
@@ -239,8 +235,7 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
           "do return; -- why\nend",
           "do return ; --[[ why ]] end",
           "do return -- why\n; end",
-          "do return --[[ before ]] ; -- why\nend",
-          "do return; -- why\nf() end"
+          "do return --[[ before ]] ; -- why\nend"
         ] do
       test "keeps the comment on a bare return in #{inspect(source)}" do
         {:ok, %Chunk{block: %Block{stmts: [%Statement.Do{body: %Block{stmts: [return | _]}}]}}} =
@@ -414,7 +409,15 @@ defmodule Lua.AST.PrettyPrinterRoundTripTest do
   end
 
   defp block(depth, varargs?) do
-    map(list_of(statement(depth, varargs?), max_length: 3), &%Block{stmts: &1})
+    map(list_of(statement(depth, varargs?), max_length: 3), &%Block{stmts: return_last(&1)})
+  end
+
+  # Nothing may follow a `return` in its block.
+  defp return_last(stmts) do
+    case Enum.split_while(stmts, &(not match?(%Statement.Return{}, &1))) do
+      {before, [return | _]} -> before ++ [return]
+      {all, []} -> all
+    end
   end
 
   defp comment do

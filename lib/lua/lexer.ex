@@ -72,15 +72,20 @@ defmodule Lua.Lexer do
   # only strip when the first character is followed by something that clearly
   # isn't a length-operator expression: `!` (the canonical shebang) or a
   # whitespace character (the form `# ...` used by Lua's own main.lua test).
-  defp strip_shebang(<<"#!", rest::binary>>), do: strip_first_line(rest)
-  defp strip_shebang(<<"#", c, rest::binary>>) when c in [?\s, ?\t], do: strip_first_line(rest)
+  defp strip_shebang(<<"#!", _rest::binary>> = code), do: blank_first_line(code)
+  defp strip_shebang(<<"#", c, _rest::binary>> = code) when c in [?\s, ?\t], do: blank_first_line(code)
   defp strip_shebang(code), do: code
 
-  defp strip_first_line(rest) do
-    case String.split(rest, ~r/\r\n|\r|\n/, parts: 2) do
-      [_first_line, remaining] -> remaining
-      [_only_line] -> ""
-    end
+  # The line is overwritten with spaces rather than removed, so line numbers and
+  # byte offsets still refer to the source as written.
+  defp blank_first_line(code) do
+    length =
+      case :binary.match(code, ["\r", "\n"]) do
+        {at, 1} -> at
+        :nomatch -> byte_size(code)
+      end
+
+    String.duplicate(" ", length) <> binary_part(code, length, byte_size(code) - length)
   end
 
   # Build the public position map for the given cursor.
@@ -474,7 +479,7 @@ defmodule Lua.Lexer do
   # \u{XXX} unicode escape (UTF-8 encoded codepoint)
   defp scan_string(<<?\\, ?u, ?{, rest::binary>>, acc, src, line, line_start, offset, chunk, chunks, start_pos, quote) do
     case scan_unicode_escape(rest, 0, 0) do
-      {:ok, codepoint, inner_len, after_brace} when codepoint <= 0x7FFFFFFF ->
+      {:ok, codepoint, inner_len, after_brace} when codepoint <= 0x10FFFF ->
         chunks = [encode_lua_utf8(codepoint) | flush_chunk(src, chunk, offset, chunks)]
         # consumed: `\u{` plus the digits and the closing `}`
         offset = offset + 3 + inner_len
@@ -517,16 +522,14 @@ defmodule Lua.Lexer do
   end
 
   defp scan_string(<<?\\, esc, rest::binary>>, acc, src, line, line_start, offset, chunk, chunks, start_pos, quote) do
-    # Escape sequence
+    # One-character escape sequence; anything else is an error, as in §3.1.
     case escape_char(esc) do
       {:ok, char} ->
         chunks = [<<char>> | flush_chunk(src, chunk, offset, chunks)]
         scan_string(rest, acc, src, line, line_start, offset + 2, offset + 2, chunks, start_pos, quote)
 
       :error ->
-        # Invalid escape, but continue scanning — the backslash and the
-        # following byte are kept verbatim, so the span needs no rewriting.
-        scan_string(rest, acc, src, line, line_start, offset + 2, chunk, chunks, start_pos, quote)
+        {:error, {:invalid_escape, position(line, line_start, offset)}}
     end
   end
 
@@ -812,7 +815,7 @@ defmodule Lua.Lexer do
     scan_int_digits(rest, acc, src, line, line_start, offset + 1, token_start)
   end
 
-  # ".." is the concat operator, not a decimal point: 0..5 → 0 .. 5
+  # ".." does not continue the digits here; `emit_number/7` rejects `0..5`.
   defp scan_int_digits(<<"..", _rest::binary>> = bin, acc, src, line, line_start, offset, token_start) do
     emit_number(bin, acc, src, line, line_start, offset, token_start)
   end
@@ -885,6 +888,14 @@ defmodule Lua.Lexer do
 
   defp scan_exponent_digits(bin, acc, src, line, line_start, offset, token_start) do
     emit_number(bin, acc, src, line, line_start, offset, token_start)
+  end
+
+  # A numeral may not run into a hex digit or a dot: PUC-Lua reads `3and`,
+  # `0..5` and `1.2.3` as one malformed number, not as two tokens.
+  defp emit_number(<<c, _rest::binary>>, _acc, src, line, line_start, _offset, token_start)
+       when c in ?0..?9 or c in ?a..?f or c in ?A..?F or c == ?. do
+    numeral = binary_part(src, token_start, byte_size(src) - token_start)
+    {:error, {malformed_number_kind(numeral), position(line, line_start, token_start)}}
   end
 
   defp emit_number(bin, acc, src, line, line_start, offset, token_start) do

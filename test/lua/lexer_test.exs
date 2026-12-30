@@ -861,12 +861,8 @@ defmodule Lua.LexerTest do
                Lexer.tokenize("> =")
     end
 
-    test "handles unknown escape sequences in strings" do
-      # Unknown alpha-escapes (not part of the Lua 5.3 escape set and not a
-      # numeric escape) are kept verbatim. Per the reference, only escapes
-      # that look numeric (\\xXX, \\u{...}, \\ddd) but are malformed are
-      # parse-time errors — see the dedicated tests below.
-      assert {:ok, [{:string, "\\q", _}, {:eof, _}]} = Lexer.tokenize(~s("\\q"))
+    test "rejects unknown escape sequences in strings" do
+      assert {:error, {:invalid_escape, _}} = Lexer.tokenize(~s("\\q"))
     end
 
     test "decimal escape \\ddd produces the corresponding byte" do
@@ -1015,10 +1011,9 @@ defmodule Lua.LexerTest do
       assert {:ok, [{:string, "test", _}, {:eof, _}]} = Lexer.tokenize("[[test]]")
     end
 
-    test "number followed by concat operator" do
-      # Test the path where we have ".." after a number
-      assert {:ok, [{:number, 5, _}, {:operator, :concat, _}, {:eof, _}]} =
-               Lexer.tokenize("5..")
+    test "a number run into the concat operator is malformed" do
+      assert {:error, {:invalid_number, _}} = Lexer.tokenize("5..")
+      assert {:ok, [{:number, 5, _}, {:operator, :concat, _}, {:eof, _}]} = Lexer.tokenize("5 ..")
     end
 
     test "uppercase E in scientific notation for integer" do

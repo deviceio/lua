@@ -344,10 +344,7 @@ defmodule Lua.AST.PrettyPrinter do
   defp print_block_body(%Block{stmts: []}, _level, indent_size), do: nl(indent_size)
 
   defp print_block_body(%Block{stmts: [first | rest]}, level, indent_size) do
-    {following, _last} =
-      Enum.map_reduce(rest, first, fn stmt, previous ->
-        {print_following_stmt(stmt, previous, level, indent_size), stmt}
-      end)
+    following = Enum.map(rest, &print_following_stmt(&1, level, indent_size))
 
     Enum.join([do_print(first, level, indent_size) | following], nl(indent_size)) <> nl(indent_size)
   end
@@ -356,27 +353,24 @@ defmodule Lua.AST.PrettyPrinter do
   #
   #   * one that opens with "(" would be a call on the expression ending the
   #     statement before it;
-  #   * anything after a bare `return` would be read as the returned value;
   #   * on one line, a leading comment would become the trailing comment of the
   #     statement before it.
   #
   # The ";" goes ahead of any leading comments, which the parser drops if a ";"
   # follows them.
-  defp print_following_stmt(stmt, previous, level, indent_size) do
+  defp print_following_stmt(stmt, level, indent_size) do
     printed = do_print(stmt, level, indent_size)
 
-    if needs_separator?(stmt, previous, indent_size) do
+    if needs_separator?(stmt, indent_size) do
       "#{indent(level, indent_size)};#{nl(indent_size)}#{printed}"
     else
       printed
     end
   end
 
-  defp needs_separator?(_stmt, %Statement.Return{values: []}, _indent_size), do: true
+  defp needs_separator?(stmt, :inline), do: opens_with_paren?(stmt) or leading_comments(stmt.meta) != []
 
-  defp needs_separator?(stmt, _previous, :inline), do: opens_with_paren?(stmt) or leading_comments(stmt.meta) != []
-
-  defp needs_separator?(stmt, _previous, _indent_size), do: opens_with_paren?(stmt)
+  defp needs_separator?(stmt, _indent_size), do: opens_with_paren?(stmt)
 
   defp opens_with_paren?(%Statement.CallStmt{call: call}), do: opens_with_paren?(call)
   defp opens_with_paren?(%Statement.Assign{targets: [target | _]}), do: opens_with_paren?(target)
