@@ -510,6 +510,30 @@ defmodule Lua.StdlibDocsTest do
 
       assert docs(lua)["string.len"].examples == []
     end
+
+    # `state_for/1` opens everything for a name a new state does not have, so an
+    # example which needs that must say so.
+    test "an example a new state cannot run says what the host has to allow" do
+      new_state = Lua.new(sandbox: Lua.Sandbox.files(%{}))
+
+      needing =
+        for doc <- Lua.docs(Lua.new()), doc.source == :stdlib, doc.status != :sandboxed, example <- doc.examples do
+          try do
+            ExUnit.CaptureIO.with_io(:stderr, fn ->
+              ExUnit.CaptureIO.capture_io(fn -> Lua.eval!(new_state, example) end)
+            end)
+
+            nil
+          rescue
+            error in Lua.RuntimeException ->
+              assert Exception.message(error) =~ "is sandboxed", "#{doc.name}: #{Exception.message(error)}"
+              assert example =~ "the\n-- host allows it", doc.name
+              doc.name
+          end
+        end
+
+      assert Enum.reject(needing, &is_nil/1) == ["dofile", "loadfile"]
+    end
   end
 
   # The default state where it can call the name, and one that allows it otherwise.

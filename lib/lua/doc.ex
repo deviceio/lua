@@ -37,6 +37,7 @@ defmodule Lua.Doc do
       otherwise
   """
 
+  alias Lua.VM.Defaults
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Docs
   alias Lua.VM.Stdlib.Io
@@ -201,7 +202,7 @@ defmodule Lua.Doc do
   def listed(state) do
     host = loaded(state)
     hidden = hidden(state)
-    base = Lua.base_state()
+    base = Defaults.base_state()
 
     stdlib =
       for {name, entry} <- Docs.entries(), not Map.has_key?(host, name), not MapSet.member?(hidden, name) do
@@ -293,7 +294,7 @@ defmodule Lua.Doc do
   defp lookup_builtin(state, name) do
     case Docs.entries() do
       %{^name => entry} ->
-        if not hidden?(state, name), do: builtin(state, Lua.base_state(), name, entry)
+        if not hidden?(state, name), do: builtin(state, Defaults.base_state(), name, entry)
 
       _ ->
         nil
@@ -420,7 +421,7 @@ defmodule Lua.Doc do
   def compatibility(name, %{source: :stdlib, compatibility: compatibility}) do
     path = String.split(name, ".")
 
-    if Enum.any?(Lua.default_sandbox_names(), &List.starts_with?(path, &1)) do
+    if Enum.any?(Defaults.names(), &List.starts_with?(path, &1)) do
       Map.put(compatibility, :default_sandbox, :blocked)
     else
       compatibility

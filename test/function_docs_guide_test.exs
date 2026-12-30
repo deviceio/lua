@@ -3,11 +3,12 @@ defmodule FunctionDocsGuideTest do
 
   @guide Path.expand("../guides/function-docs.md", __DIR__)
   @external_resource @guide
-  # A block ends at a fence in the first column: the `lua` examples in a `@doc`
-  # are indented.
-  @blocks ~r/^```elixir\n(.*?)\n^```$/ms
+  # A block ends at a fence in the first column as long as the one which opened
+  # it: the `lua` examples in a `@doc` are indented. A block which holds such a
+  # fence is opened with four backticks.
+  @blocks ~r/^(`{3,4})elixir\n(.*?)\n^\1$/ms
           |> Regex.scan(File.read!(@guide), capture: :all_but_first)
-          |> Enum.map(&hd/1)
+          |> Enum.map(fn [_fence, code] -> code end)
 
   # The API is a module, so it is defined once for the whole file.
   @blocks

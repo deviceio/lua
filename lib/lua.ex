@@ -12,6 +12,7 @@ defmodule Lua do
   alias Lua.Util
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
+  alias Lua.VM.Defaults
   alias Lua.VM.Display
   alias Lua.VM.Executor
   alias Lua.VM.Files
@@ -22,7 +23,6 @@ defmodule Lua do
   alias Lua.VM.ProtectedCall
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
-  alias Lua.VM.Stdlib.Debug
   alias Lua.VM.Table
   alias Lua.VM.TypeError
   alias Lua.VM.Value
@@ -50,49 +50,7 @@ defmodule Lua do
   # script and the library functions under it hold is older.
   defstruct [:state, debug: false, gc_auto?: false, measured: nil, floor: nil]
 
-  @default_sandbox [
-    [:io, :stdin],
-    [:io, :stdout],
-    [:io, :stderr],
-    [:io, :read],
-    [:io, :write],
-    [:io, :open],
-    [:io, :close],
-    [:io, :lines],
-    [:io, :popen],
-    [:io, :tmpfile],
-    [:io, :output],
-    [:io, :input],
-    [:io, :flush],
-    [:io, :type],
-    [:file],
-    [:os, :execute],
-    [:os, :exit],
-    [:os, :getenv],
-    [:os, :remove],
-    [:os, :rename],
-    [:os, :tmpname],
-    [:package],
-    [:load],
-    [:loadfile],
-    [:require],
-    [:dofile],
-    [:loadstring]
-  ]
-
-  # All of `debug` but these is sandboxed, so that a function added to the
-  # library is closed to scripts unless it is listed here.
-  @allowed_debug ["getinfo", "traceback"]
-
-  @sandboxed_debug for name <- Enum.sort(Debug.function_names()),
-                       name not in @allowed_debug,
-                       do: [:debug, String.to_atom(name)]
-
-  @default_sandbox @default_sandbox ++ @sandboxed_debug
-
-  # For `Lua.Sandbox.of/1`.
-  @doc false
-  def default_sandbox_paths, do: @default_sandbox
+  @default_sandbox Defaults.paths()
 
   defimpl Inspect do
     def inspect(_lua, _opts) do
@@ -658,7 +616,7 @@ defmodule Lua do
   # value at each excluded path and do not build the others again. A path the
   # library has nothing at, such as `io.popen`, has no value to put back.
   defp template(@default_sandbox, exclude) do
-    base = base_state()
+    base = Defaults.base_state()
 
     restored =
       for path <- @default_sandbox, path in exclude do
@@ -692,7 +650,7 @@ defmodule Lua do
   end
 
   defp sandbox_all(sandboxed, exclude) do
-    lua = %__MODULE__{state: base_state()}
+    lua = %__MODULE__{state: Defaults.base_state()}
 
     sandboxed
     |> Enum.reject(fn path -> path in exclude end)
@@ -712,7 +670,7 @@ defmodule Lua do
     lua =
       cond do
         sandbox.functions == default.functions -> template(@default_sandbox, [])
-        sandbox.functions == Sandbox.trusted().functions -> %__MODULE__{state: base_state()}
+        sandbox.functions == Sandbox.trusted().functions -> %__MODULE__{state: Defaults.base_state()}
         true -> apply_changes(template(@default_sandbox, []), own_changes(default, sandbox))
       end
 
@@ -743,7 +701,7 @@ defmodule Lua do
 
   # Starts from the default template, so a sandbox costs what it changes.
   defp apply_changes(lua, changes) do
-    base = base_state()
+    base = Defaults.base_state()
 
     Enum.reduce(changes, lua, fn
       {path, :allow}, lua -> put_global(lua, path, get_global(base, path))
@@ -776,19 +734,6 @@ defmodule Lua do
     {:tref, _id} = table = State.get_global(lua.state, library)
     state = State.update_table(lua.state, table, &Table.put(&1, name, value))
     %{lua | state: state}
-  end
-
-  # The paths `new/1` closes when it is given no `:sandboxed`, as `Lua.docs/1`
-  # names them. Made once.
-  @default_sandbox_names Enum.map(@default_sandbox, fn path -> Enum.map(path, &Atom.to_string/1) end)
-
-  @doc false
-  def default_sandbox_names, do: @default_sandbox_names
-
-  @doc false
-  # The standard library with nothing closed, as `Lua.new/1` starts from it.
-  def base_state do
-    Bootstrap.fetch({__MODULE__, :base_state}, fn -> Lua.VM.Stdlib.install(State.new()) end)
   end
 
   defp validate_max_call_depth!(:infinity), do: :infinity
