@@ -227,7 +227,58 @@ defmodule Lua.ErrorPositionsTest do
     end
   end
 
+  describe "an error inside a native function that a metamethod calls" do
+    for event <- ["__index", "__newindex"], body <- ["rawset({}, nil, 1)", "table.sort({1, 'a'})"] do
+      test "#{body} in #{event} is not placed at the outer operation" do
+        script = """
+        local t = setmetatable({}, {#{unquote(event)} = function()
+          #{unquote(body)}
+        end})
+        return select(2, pcall(function()
+          #{if unquote(event) == "__index", do: "local x = t.x", else: "t.x = 1"}
+        end))
+        """
+
+        assert {[value], _} = Lua.eval!(new_lua(), script)
+        refute value =~ "<eval>"
+      end
+    end
+
+    test "a native function as __index names no line" do
+      script = """
+      local t = setmetatable({}, {__index = rawset})
+      return select(2, pcall(function()
+        local x = t.x
+      end))
+      """
+
+      assert {[value], _} = Lua.eval!(new_lua(), script)
+      refute value =~ "<eval>"
+    end
+  end
+
+  test "the copy a position makes of a caught assert message counts against the budget" do
+    script = """
+    local message = string.rep('a', 16000)
+    for i = 1, 100 do pcall(function() assert(false, message) end) end
+    """
+
+    lua = Lua.new(max_instructions: 100_000)
+    assert_raise Lua.RuntimeException, ~r/instruction budget/, fn -> Lua.eval!(lua, script) end
+  end
+
   describe "error with a level" do
+    test "pcall calling error itself counts from the line calling pcall" do
+      script = """
+      local function f() return select(2, pcall(error, 'b', 3)) end
+      local one = select(2, pcall(error, 'a', 1))
+      local two = select(2, pcall(error, 'a', 2))
+      return one, two, f()
+      """
+
+      assert {["a", "<eval>:3: a", "<eval>:4: b"], _} = Lua.eval!(new_lua(), script)
+    end
+
     test "level 2 names the line of the caller" do
       script = """
       local function check()

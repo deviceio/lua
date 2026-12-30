@@ -281,6 +281,7 @@ defmodule Lua.VM.Stdlib do
   # `level` points at. The prefixed value is `:lua_value`; `:value` stays as
   # the script gave it, and `:line` and `:source` are the call to `error`,
   # which is what the host's message names.
+  @spec lua_error(list(), State.t()) :: no_return()
   defp lua_error([], state), do: lua_error([nil], state)
 
   defp lua_error([message | rest], state) do
@@ -310,15 +311,23 @@ defmodule Lua.VM.Stdlib do
 
   defp prefix_position(message, _level, _line, _source, _state), do: message
 
-  defp error_position(_level, _line, _source, %{protected_stack: :error}), do: nil
+  # `pcall(error, ...)`: level 1 is `pcall` itself, level 2 the line calling it,
+  # and the levels above that are the frames since the protected call around it.
+  defp error_position(level, line, source, %{protected_stack: {:error, _}}) when level == 2, do: Position.at(line, source)
+  defp error_position(level, _line, _source, %{protected_stack: {:error, _}}) when level < 2, do: nil
+
+  defp error_position(level, _line, _source, %{call_stack: call_stack, protected_stack: {:error, outer}}) do
+    frame_position(outer_frame(call_stack, outer, level - 3))
+  end
+
   defp error_position(level, line, source, _state) when level < 2, do: Position.at(line, source)
 
   defp error_position(level, _line, _source, %{call_stack: call_stack, protected_stack: protected}) do
-    case outer_frame(call_stack, protected, level - 2) do
-      {source, line, _name_hint} -> Position.at(line, source)
-      nil -> nil
-    end
+    frame_position(outer_frame(call_stack, protected, level - 2))
   end
+
+  defp frame_position({source, line, _name_hint}), do: Position.at(line, source)
+  defp frame_position(nil), do: nil
 
   # The frame `skip` below the top, never one that was on the stack before the
   # innermost protected call: its function was called by `pcall`, not by Lua.
@@ -388,20 +397,23 @@ defmodule Lua.VM.Stdlib do
 
   # A failed call leaves the caller's state, the one before this mark, for
   # `ProtectedCall.unwind/2` to build on, so only success has to restore it.
-  # `:error` marks `pcall(error, ...)`, where no line of Lua calls `error`.
+  # `{:error, outer}` marks `pcall(error, ...)`, where no line of Lua calls `error`.
   defp call_protected(func, args, %{protected_stack: outer} = state) do
-    mark = if func == {:native_func, &lua_error/2}, do: :error, else: state.call_stack
+    mark = if func == {:native_func, &lua_error/2}, do: {:error, outer}, else: state.call_stack
     {results, state} = Executor.call_function(func, args, %{state | protected_stack: mark})
     {results, %{state | protected_stack: outer}}
   end
 
   # A type or argument error builds its message from names the script chose,
-  # anew at every raise, so a long one a script catches is charged. A message
-  # from `error()` is the script's own string. A charge that spends the rest of
+  # anew at every raise, and a position prefix copies the message it goes on,
+  # so a long one a script catches is charged. A message from `error()` was
+  # charged when it was raised. A charge that spends the rest of
   # the budget is caught here, so that error is the one the protected call
   # returns rather than one that escapes it.
-  defp charge_message(state, %module{}, message) when module in [TypeError, ArgumentError] and byte_size(message) > 256 do
-    {message, Limits.charge!(state, byte_size(message))}
+  defp charge_message(state, exception, message) when is_binary(message) and byte_size(message) > 256 do
+    if new_copy?(exception),
+      do: {message, Limits.charge!(state, byte_size(message))},
+      else: {message, state}
   rescue
     exception ->
       state = ProtectedCall.unwind(state, exception)
@@ -409,6 +421,10 @@ defmodule Lua.VM.Stdlib do
   end
 
   defp charge_message(state, _exception, message), do: {message, state}
+
+  defp new_copy?(%module{}) when module in [TypeError, ArgumentError], do: true
+  defp new_copy?(%{position: {_source, _line}}), do: true
+  defp new_copy?(_exception), do: false
 
   # If the handler itself fails, return the original error — keeping any
   # heap effects the handler made before its own error.

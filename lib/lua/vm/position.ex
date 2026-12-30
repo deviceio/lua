@@ -24,9 +24,13 @@ defmodule Lua.VM.Position do
   def at(line, source) when is_integer(line) and line > 0 and is_binary(source), do: {source, line}
   def at(_line, _source), do: nil
 
-  @doc "Gives an error waiting for a calling line the line `line` of `source`."
+  @doc """
+  Places what a native function raised: the line calling it goes to an error
+  waiting for one, and an operator that failed inside it gets none.
+  """
   @spec place(Exception.t(), term(), term()) :: Exception.t()
   def place(%{position: :caller} = error, line, source), do: %{error | position: at(line, source) || :caller}
+  def place(%{position: :operator} = error, _line, _source), do: %{error | position: nil}
   def place(error, _line, _source), do: error
 
   @doc "Places an error raised by the operation of the instruction at `line` of `source`."
@@ -42,6 +46,6 @@ defmodule Lua.VM.Position do
 
   @doc "Leaves an error bare if it reached no Lua code on its way out of a native function."
   @spec bare(Exception.t()) :: Exception.t()
-  def bare(%{position: :caller} = error), do: %{error | position: nil}
+  def bare(%{position: waiting} = error) when waiting in [:caller, :operator], do: %{error | position: nil}
   def bare(error), do: error
 end
