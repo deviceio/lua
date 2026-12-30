@@ -116,7 +116,7 @@ defmodule DemoWeb.RunExampleTest do
   end
 
   test "takes no body larger than a run can need", %{conn: conn} do
-    limit = DemoWeb.Plugs.BodyLimit.run_max_bytes()
+    limit = DemoWeb.Router.run_max_body_bytes()
 
     # The longest a source within the limit can be written, and one character more.
     longest = String.duplicate(<<1>>, ClientInput.max_source_bytes() + 1)
@@ -136,6 +136,25 @@ defmodule DemoWeb.RunExampleTest do
 
       assert refused.status == 413, path
     end
+  end
+
+  # Straight to the router, with no parser ahead of it, as in an endpoint that
+  # has none of its own.
+  test "declares its body's size on its route and parses it there" do
+    path = ["reference", "stdlib", "run"]
+
+    assert %{max_body_bytes: bytes} =
+             Phoenix.Router.route_info(DemoWeb.Router, "POST", path, "localhost")
+
+    assert bytes == DemoWeb.Router.run_max_body_bytes()
+
+    conn =
+      build_conn(:post, "/reference/stdlib/run", ~s({"name":"print","source":"return 1"}))
+      |> put_req_header("content-type", "application/json")
+      |> init_test_session(%{})
+      |> DemoWeb.Router.call(DemoWeb.Router.init([]))
+
+    assert %{"status" => "ok", "returns" => ["1"]} = json_response(conn, 200)
   end
 
   test "renders nothing of the page's body for a request", %{conn: conn} do
