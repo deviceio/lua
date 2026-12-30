@@ -126,7 +126,17 @@ defmodule Lua.Fragment.Fill do
     %{block | stmts: stmts}
   end
 
-  defp walk(%Expr.Call{} = node, env), do: %{node | func: walk(node.func, env), args: exprs(node.args, env)}
+  # A value there would be called as it stands, which only fails once the
+  # program runs.
+  defp walk(%Expr.Call{} = node, env) do
+    with i when is_integer(i) <- target_hole(node.func),
+         {value, _, _} = hole = hole(env, i),
+         false <- match?(%kind{} when kind in [Fragment, Lua.Chunk], value) do
+      fail(hole, value, not_callable(value))
+    else
+      _ -> %{node | func: walk(node.func, env), args: exprs(node.args, env)}
+    end
+  end
 
   defp walk(%Expr.MethodCall{} = node, env),
     do: %{node | object: walk(node.object, env), method: field_name(node.method, env), args: exprs(node.args, env)}
@@ -146,7 +156,7 @@ defmodule Lua.Fragment.Fill do
   end
 
   defp walk(%Statement.Local{} = node, env),
-    do: %{node | names: Enum.map(node.names, &name(&1, env)), values: walk(node.values, env)}
+    do: %{node | names: names(node.names, env), values: node.values && exprs(node.values, env)}
 
   defp walk(%Statement.ForNum{} = node, env) do
     node = %{node | var: name(node.var, env)}
@@ -154,26 +164,26 @@ defmodule Lua.Fragment.Fill do
   end
 
   defp walk(%Statement.ForIn{} = node, env) do
-    node = %{node | vars: Enum.map(node.vars, &name(&1, env))}
-    generic(node, env, [:vars])
+    node = %{
+      node
+      | vars: names(node.vars, env),
+        iterators: some(node, exprs(node.iterators, env), env, "value to loop over")
+    }
+
+    %{node | body: walk(node.body, env)}
   end
 
   defp walk(%Statement.Goto{} = node, env), do: %{node | label: field_name(node.label, env)}
   defp walk(%Statement.Label{} = node, env), do: %{node | name: field_name(node.name, env)}
 
   defp walk(%Statement.Assign{} = node, env) do
-    targets = walk(node.targets, env)
+    targets = Enum.flat_map(node.targets, &targets(&1, env))
 
-    case Enum.find(Enum.zip(node.targets, targets), fn {_, target} -> not assignable?(target) end) do
-      nil ->
-        %{node | targets: targets, values: walk(node.values, env)}
-
-      # The template parsed, so a target that cannot be assigned to is a hole.
-      {target, _} ->
-        i = target_hole(target)
-        {value, _, _} = hole = hole(env, i)
-        fail(hole, value, "only a name, a field or an index can be assigned to")
-    end
+    %{
+      node
+      | targets: some(node, targets, env, "name to assign to"),
+        values: some(node, exprs(node.values, env), env, "value to assign")
+    }
   end
 
   defp walk(%_{} = node, env), do: generic(node, env, [])
@@ -183,6 +193,107 @@ defmodule Lua.Fragment.Fill do
 
   defp target_hole(%Expr.Var{name: {:hole, i}}), do: i
   defp target_hole(%Expr.Paren{inner: inner}), do: target_hole(inner)
+  defp target_hole(_), do: nil
+
+  defp string?(value), do: is_binary(value) or (is_atom(value) and value not in [nil, true, false])
+
+  defp not_callable(value) do
+    if string?(value) do
+      name = to_string(value)
+      "this would call the string #{inspect(name)}. For the function of that name, use #{var_call(name)}"
+    else
+      "only a function can be called here. Name one with Lua.Fragment.var/1"
+    end
+  end
+
+  defp var_call(name) do
+    case String.split(name, ".") do
+      [_] -> "Lua.Fragment.var(#{inspect(name)})"
+      path -> "Lua.Fragment.var(#{inspect(path)})"
+    end
+  end
+
+  # What may be assigned to: a string is the variable of that name, and a list
+  # of names is several of them.
+  defp targets(%Expr.Var{name: {:hole, i}} = node, env) do
+    env
+    |> hole(i)
+    |> each_name()
+    |> Enum.map(fn {value, _, _} = hole ->
+      if string?(value) do
+        %{node | name: to_variable(hole, env, path_hint(value))}
+      else
+        target = value(hole)
+        if assignable?(target), do: target, else: not_assignable(hole)
+      end
+    end)
+  end
+
+  # The template parsed, so a target that cannot be assigned to is a hole.
+  defp targets(node, env) do
+    target = walk(node, env)
+    if assignable?(target), do: [target], else: not_assignable(hole(env, target_hole(node)))
+  end
+
+  @spec not_assignable(term()) :: no_return()
+  defp not_assignable({value, _, _} = hole), do: fail(hole, value, "only a name, a field or an index can be assigned to")
+
+  defp path_hint(value) do
+    name = to_string(value)
+
+    if String.contains?(name, ".") and Enum.all?(String.split(name, "."), &Lexer.name?/1),
+      do: ". For a path, pass #{var_call(name)}",
+      else: ""
+  end
+
+  defp names(names, env) do
+    Enum.flat_map(names, fn
+      {:hole, i} ->
+        {value, _, _} = hole = hole(env, i)
+
+        case each_name(hole) do
+          [] -> fail(hole, value, "there must be at least one name here")
+          holes -> Enum.map(holes, &to_variable(&1, env))
+        end
+
+      name ->
+        [name]
+    end)
+  end
+
+  # One hole where names go may hold several, as a list or a splice.
+  defp each_name({value, _, _} = hole) do
+    case value do
+      %Fragment{kind: :splice, ast: items} when is_list(items) -> numbered(hole, items)
+      items when is_list(items) -> numbered(hole, items)
+      _ -> [hole]
+    end
+  end
+
+  defp numbered(hole, items) do
+    if List.improper?(items), do: fail(hole, items, "an improper list has no Lua form")
+
+    items |> Enum.with_index(1) |> Enum.map(fn {item, i} -> push(hole, item, i) end)
+  end
+
+  # `nodes` is empty only when the holes in the list were.
+  defp some(_node, [_ | _] = nodes, _env, _what), do: nodes
+
+  defp some(node, [], env, what) do
+    {value, _, _} = hole = hole(env, first_hole(node))
+    fail(hole, value, "there must be at least one #{what}")
+  end
+
+  defp first_hole(node) do
+    {:ok, i} = find_hole(node)
+    i
+  end
+
+  defp find_hole({:hole, i}), do: {:ok, i}
+  defp find_hole(%_{} = node), do: node |> Map.from_struct() |> Map.delete(:meta) |> Map.values() |> find_hole()
+  defp find_hole(tuple) when is_tuple(tuple), do: find_hole(Tuple.to_list(tuple))
+  defp find_hole([head | tail]), do: with(:none <- find_hole(head), do: find_hole(tail))
+  defp find_hole(_), do: :none
 
   defp assignable?(%kind{}), do: kind in [Expr.Var, Expr.Property, Expr.Index]
 
@@ -297,23 +408,36 @@ defmodule Lua.Fragment.Fill do
   defp spend(_hole, left), do: left - 1
 
   defp params(params, env) do
-    Enum.flat_map(params, fn
-      :vararg ->
-        [:vararg]
+    params =
+      Enum.flat_map(params, fn
+        {:hole, i} ->
+          env |> hole(i) |> each_name() |> Enum.map(&param(&1, env))
 
-      {:hole, i} ->
-        case hole(env, i) do
-          {%Fragment{kind: :splice, ast: names}, info, path} when is_list(names) ->
-            Enum.map(names, &to_variable({&1, info, path}, env))
+        name ->
+          [name]
+      end)
 
-          hole ->
-            [to_variable(hole, env)]
-        end
-
-      name ->
-        [name]
-    end)
+    case Enum.drop_while(params, &(&1 != :vararg)) do
+      [:vararg, _ | _] -> misplaced_vararg(env)
+      _ -> params
+    end
   end
+
+  defp param({:..., _, _}, _env), do: :vararg
+  defp param(hole, env), do: to_variable(hole, env)
+
+  @spec misplaced_vararg(map()) :: no_return()
+  defp misplaced_vararg(env) do
+    holes = Tuple.to_list(env.holes)
+    i = Enum.find_index(holes, fn {value, _} -> vararg?(value) end) || 0
+    {value, _, _} = hole = hole(env, i)
+    fail(hole, value, ":... must be the last parameter")
+  end
+
+  defp vararg?(:...), do: true
+  defp vararg?(%Fragment{kind: :splice, ast: items}), do: vararg?(items)
+  defp vararg?(items) when is_list(items), do: :... in items
+  defp vararg?(_), do: false
 
   # A name that is a variable, and one that is only a field, method or label.
   defp name({:hole, i}, env), do: to_variable(hole(env, i), env)
@@ -322,8 +446,8 @@ defmodule Lua.Fragment.Fill do
   defp field_name({:hole, i}, env), do: to_name(hole(env, i))
   defp field_name(name, _env), do: name
 
-  defp to_variable({value, _, _} = hole, env) do
-    name = to_name(hole)
+  defp to_variable({value, _, _} = hole, env, hint \\ "") do
+    name = to_name(hole, hint)
 
     cond do
       name == "_ENV" ->
@@ -342,14 +466,17 @@ defmodule Lua.Fragment.Fill do
     end
   end
 
-  defp to_name({value, _, _} = hole) do
+  defp to_name({value, _, _} = hole, hint \\ "") do
     case value do
       %Fragment{kind: :expr, ast: %Expr.Var{name: name}} ->
         name
 
       name when is_binary(name) or (is_atom(name) and name not in [nil, true, false]) ->
         string = to_string(name)
-        if Lexer.name?(string), do: string, else: fail(hole, value, "it is not a Lua name")
+        if Lexer.name?(string), do: string, else: fail(hole, value, "it is not a Lua name" <> hint)
+
+      %Fragment{kind: :expr, ast: %kind{}} when kind in [Expr.Property, Expr.Index] ->
+        fail(hole, value, "only a single name goes here, not a path")
 
       _ ->
         fail(hole, value, "a name hole takes a string, an atom or Lua.Fragment.var/1")

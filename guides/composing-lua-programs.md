@@ -26,7 +26,9 @@ A hole can stand for:
 | Position | Example | Takes |
 |---|---|---|
 | a value | `total + #{n}`, `f(#{x})`, `{a = #{x}}` | any value below, or a fragment |
-| a name | `local #{x} = 1`, `t.#{key}`, `function #{f}()` | a Lua name, as a string or atom (see "Names and text from users") |
+| a name | `local #{x} = 1`, `#{x} = 1`, `t.#{key}`, `function #{f}()` | a Lua name, as a string or atom (see "Names and text from users") |
+| several names | `local #{names} = f()`, `for #{names} in pairs(t)` | a name, or a list of them |
+| a function to call | `#{f}(x)` | `Lua.Fragment.var/1` |
 | a record key | `{#{key} = 1}` | any string or atom |
 | statements | `#{steps}` on its own line | a fragment, a list of them, or `nil` |
 | part of a list | `f(a, #{rest})`, `function(#{params})` | `Lua.Fragment.splice/1` |
@@ -43,6 +45,61 @@ length operator applied to a table constructor. Write that as `# {...}`.
 Inside a Lua long string (`[[...]]`) there is no way to write exactly one
 backslash before `#{`: `[[\#{]]` is the text `#{`, and `[[\\#{]]` is a backslash
 followed by a hole. Use a quoted string for that text.
+
+## Names, paths and lists of names
+
+A string in a name position is one name. A path to something inside a table is
+`Lua.Fragment.var/1` with a list, so that a dot in a value never splits it:
+
+```elixir
+function = Lua.Fragment.var(["http", "get"])
+Lua.Fragment.to_source(~LUA[return #{function}("/status")])
+#=> "return http.get(\"/status\")\n"
+```
+
+A string where a function is called is refused, because `#{name}()` with
+`name = "total"` would otherwise call the string. Write
+`#{Lua.Fragment.var(name)}()`.
+
+A list of names makes several targets or variables, and `:...` at the end of a
+list of parameters makes the function take any number of arguments:
+
+```elixir
+keys = ["first", "second"]
+~LUA"local #{keys} = 1, 2"
+~LUA|return function(#{["n", :...]}) return ... end|
+```
+
+## Which values go where
+
+Every hole either takes a value or raises `Lua.Fragment.Error` saying why. A
+pid, function, reference or tuple is refused everywhere.
+
+| Hole | nil | boolean | number | string | list | map | expression | `var` | path | call | statements | splice |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `return #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
+| `f(#{})` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
+| `{#{}}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
+| `{k = #{}}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   |   |
+| `{#{} = 1}` |   |   |   | yes |   |   |   |   |   |   |   |   |
+| `{[#{}] = 1}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   |   |
+| `#{} on its own line` | yes |   |   |   |   |   |   |   |   | yes | yes |   |
+| `local #{} = 1` |   |   |   | yes | yes |   |   | yes |   |   |   | yes |
+| `local a, b = #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
+| `#{} = 1` |   |   |   | yes | yes |   |   | yes | yes |   |   | yes |
+| `a, b = #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
+| `#{}()` |   |   |   |   |   |   | yes | yes | yes | yes |   |   |
+| `t.#{}` |   |   |   | yes |   |   |   | yes |   |   |   |   |
+| `t:#{}()` |   |   |   | yes |   |   |   | yes |   |   |   |   |
+| `function(#{})` |   |   |   | yes | yes |   |   | yes |   |   |   | yes |
+| `function #{}()` |   |   |   | yes |   |   |   | yes |   |   |   |   |
+| `for #{} in x` |   |   |   | yes | yes |   |   | yes |   |   |   | yes |
+| `for k in #{}` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |   | yes |
+| `for #{} = 1, 2` |   |   |   | yes |   |   |   | yes |   |   |   |   |
+| `goto #{}` |   |   |   | yes |   |   |   | yes |   |   |   |   |
+
+A name position takes only a string that is a Lua name; reserved words are
+refused.
 
 ## Values
 

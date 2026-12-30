@@ -131,14 +131,48 @@ defmodule Lua.Fragment do
   The variable called `name`. In a name position, such as `local \#{x} = 1`, it
   stands for the name itself.
 
+  A list is a path, such as `http.get`. A part of it which is not a Lua name
+  becomes an index, so a part chosen by a user is safe:
+
+      iex> Lua.Fragment.to_source(Lua.Fragment.var([:http, :get]))
+      "http.get"
+      iex> Lua.Fragment.to_source(Lua.Fragment.var(["row", "unit price"]))
+      "row[\\"unit price\\"]"
+
       iex> import Lua
       iex> x = Lua.Fragment.var("width")
       iex> {[area], _} = Lua.eval!(~LUA[local \#{x} = 3; return \#{x} * \#{x}])
       iex> area
       9
   """
-  @spec var(String.t() | atom()) :: t()
+  @spec var(String.t() | atom() | [String.t() | atom() | integer(), ...]) :: t()
+  def var([root | keys]),
+    do: %__MODULE__{kind: :expr, ast: Enum.reduce(keys, %Expr.Var{name: name!(root)}, &member(&2, &1))}
+
+  def var(name) when is_binary(name) do
+    path = String.split(name, ".")
+
+    if match?([_, _ | _], path) and Enum.all?(path, &Lexer.name?/1) do
+      raise ArgumentError, "#{inspect(name)} is not a Lua name. For a path, pass a list: #{inspect(path)}"
+    end
+
+    %__MODULE__{kind: :expr, ast: %Expr.Var{name: name!(name)}}
+  end
+
   def var(name), do: %__MODULE__{kind: :expr, ast: %Expr.Var{name: name!(name)}}
+
+  # A part of a path which is not a name is an index, so that any string is safe.
+  defp member(table, key) when is_integer(key), do: %Expr.Index{table: table, key: %Expr.Number{value: key}}
+
+  defp member(table, key) when is_binary(key) or (is_atom(key) and key not in [nil, true, false]) do
+    key = to_string(key)
+
+    if Lexer.name?(key),
+      do: %Expr.Property{table: table, field: key},
+      else: %Expr.Index{table: table, key: %Expr.String{value: key}}
+  end
+
+  defp member(_table, key), do: raise(ArgumentError, "a path takes names, strings and integers, got: #{inspect(key)}")
 
   @doc """
   A variable whose name nothing else in the program uses. The name is chosen
