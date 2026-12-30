@@ -213,6 +213,7 @@ defmodule Lua.Fragment.Template do
 
   # What the compiler says about a template that parses, at the `goto` it means
   # when it is about one.
+  @spec compile_error!(map(), String.t()) :: no_return()
   def compile_error!(site, message) do
     {line, at} =
       with [_, label] <- Regex.run(~r/no visible label '(\w+)'/, message),
@@ -228,6 +229,7 @@ defmodule Lua.Fragment.Template do
 
   # For the `c` modifier, which checks a whole program: a hole would leave part
   # of it unchecked until it runs.
+  @spec hole_in_program!(map(), map()) :: no_return()
   def hole_in_program!(site, hole) do
     raise_at(
       site,
@@ -239,6 +241,7 @@ defmodule Lua.Fragment.Template do
   end
 
   # For the `p` modifier, on a template which cannot be compiled with its module.
+  @spec not_prepared!(map(), map()) :: no_return()
   def not_prepared!(site, hole) do
     raise_at(
       site,
