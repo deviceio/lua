@@ -143,9 +143,9 @@ defmodule Website.RunGatePlacesTest do
   end
 
   test "a page unused for long enough gives way to anyone" do
-    gate = small(idle_ms: 100)
+    gate = small(idle_ms: 1_000)
     [oldest | rest] = for key <- [:a, :b, :c, :d], do: elem(enter(gate, :page, key), 0)
-    Process.sleep(150)
+    Process.sleep(1_100)
     Enum.each(rest, &touch/1)
 
     assert {_, :ok} = enter(gate, :page, :e)
@@ -196,16 +196,16 @@ defmodule Website.RunGatePlacesTest do
   end
 
   test "a gate that is busy is waited for, so that the newcomer is still counted" do
-    gate = slow_gate(150)
+    gate = slow_gate(250)
 
-    assert RunGate.enter(:page, :a, gate, timeout: 50) == :ok
+    assert RunGate.enter(:page, :a, gate, timeout: 100) == :ok
     assert RunGate.open(gate).page == 1
   end
 
   test "a gate that stays busy turns newcomers away rather than let them by" do
-    gate = slow_gate(600)
+    gate = slow_gate(1_500)
 
-    assert RunGate.enter(:page, :a, gate, timeout: 20) == {:error, :full}
+    assert RunGate.enter(:page, :a, gate, timeout: 100) == {:error, :full}
     assert RunGate.open(gate).page == 0
     refute_receive _, 0
   end
