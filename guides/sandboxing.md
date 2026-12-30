@@ -734,5 +734,184 @@ What this does not promise:
 * **Effects outside the worker.** What your functions did before a kill stays
   done.
 
-If a script must not be able to take your application down, run scripts on a
-separate BEAM node, under a container or systemd limit on memory and CPU.
+If a script must not be able to take your application down, run it in a BEAM of
+its own, as in the next section.
+
+## One job under operating-system limits
+
+Everything above runs inside your application's own BEAM. The heap limit is a
+limit on one Erlang process, checked when the VM collects, so a single large
+library call passes it first: with a limit of 200 MB, `string.reverse` of a
+60 MB string reached 1.1 GB before the process was killed. It does not add up
+several jobs either. If the operating system runs out of memory and kills the
+BEAM, your application goes with it.
+
+To stop that, give a job a BEAM of its own, in its own operating system process,
+and limit that process. `:peer`, which comes with Erlang, starts one and talks
+to it over the process's input and output, with no network involved. This needs
+OTP 27 or newer and a Unix, and `LuaJob` has to be a module compiled into your
+project, so that the new node can load it from disk.
+
+```elixir
+defmodule LuaJob do
+  # What one reply may weigh, in bytes.
+  @max_reply_bytes 1024 * 1024
+
+  # Runs in the job's own BEAM, which runs nothing else. The script gets a
+  # process to itself, so that the heap limit kills that one and leaves this
+  # one to say so.
+  def run(source, options) do
+    {pid, ref} = spawn_monitor(fn -> exit({:done, eval(source, options)}) end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {:done, reply}} -> reply
+      {:DOWN, ^ref, :process, ^pid, :killed} -> {:error, :out_of_memory}
+      {:DOWN, ^ref, :process, ^pid, _} -> {:error, :job_died}
+    end
+  end
+
+  defp eval(source, options) do
+    lua = Lua.set!(Lua.new(options), [:print], fn _ -> [] end)
+    {results, _lua} = Lua.eval!(lua, source)
+
+    if :erlang.external_size(results) <= @max_reply_bytes,
+      do: {:ok, results},
+      else: {:error, :reply_too_large}
+  rescue
+    error in [Lua.CompilerException, Lua.RuntimeException] ->
+      {:error, :binary.copy(binary_slice(Exception.message(error), 0, 1_000))}
+  end
+end
+
+defmodule JobNode do
+  # CPU seconds for the job's operating system process, its start included.
+  @cpu_seconds 10
+  # Time to start the node, and then to run the script.
+  @boot_ms 30_000
+  @timeout_ms 5_000
+  # The most one Erlang process in the job's node may hold.
+  @heap_bytes 200 * 1024 * 1024
+  # Linux only: the address space of the whole OS process. The BEAM reserves
+  # a lot it never uses, so this is far above the memory it takes.
+  @address_space_kb 4 * 1024 * 1024
+
+  def run(source, options \\ []) do
+    # A process of its own owns the node, so that a node which dies takes
+    # only that process with it.
+    {owner, ref} = spawn_monitor(fn -> exit({:job, job(source, options)}) end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^owner, {:job, reply}} -> reply
+      {:DOWN, ^ref, :process, ^owner, _} -> {:error, :job_died}
+    end
+  end
+
+  defp job(source, options) do
+    words = div(@heap_bytes, :erlang.system_info(:wordsize))
+
+    {:ok, node, _name} =
+      :peer.start_link(%{
+        # Talks over the node's input and output: no network, no cookie.
+        connection: :standard_io,
+        exec: exec(),
+        args:
+          [~c"+S", ~c"1:1", ~c"+hmax", Integer.to_charlist(words), ~c"+hmaxib", ~c"true"] ++
+            [~c"-pa" | :code.get_path()],
+        env: [{~c"ERL_CRASH_DUMP_SECONDS", ~c"0"}],
+        wait_boot: @boot_ms
+      })
+
+    try do
+      {:ok, _} = :peer.call(node, :application, :ensure_all_started, [:elixir], @boot_ms)
+      :peer.call(node, LuaJob, :run, [source, options], @timeout_ms)
+    catch
+      :exit, {:timeout, _} -> {:error, :timeout}
+    after
+      :peer.stop(node)
+    end
+  end
+
+  # The shell sets the limits of the operating system, then becomes `erl`.
+  defp exec do
+    limits =
+      case :os.type() do
+        {:unix, :linux} -> "ulimit -t #{@cpu_seconds} && ulimit -v #{@address_space_kb}"
+        {:unix, _} -> "ulimit -t #{@cpu_seconds}"
+      end
+
+    erl = String.to_charlist(System.find_executable("erl"))
+    {~c"/bin/sh", [~c"-c", String.to_charlist(limits <> ~s( && exec "$0" "$@")), erl]}
+  end
+end
+```
+
+```elixir
+[
+  JobNode.run("return 1 + 1"),
+  JobNode.run("while true do end", max_instructions: 1_000_000),
+  JobNode.run("local t = {} while true do t[#t + 1] = string.rep('x', 100000) .. #t end")
+]
+#=> [
+#=>   {:ok, [2]},
+#=>   {:error, "Lua runtime error: instruction budget exceeded"},
+#=>   {:error, :out_of_memory}
+#=> ]
+```
+
+### What stops what
+
+| A script which | is stopped by | and you get |
+| --- | --- | --- |
+| loops, with an instruction budget | the VM | `{:error, "... budget exceeded"}` |
+| loops, without one | `@timeout_ms`, in your application | `{:error, :timeout}` |
+| fills memory | `+hmax`, in the job's node | `{:error, :out_of_memory}` |
+| is still running when your application cannot kill it | `ulimit -t`, the operating system | `{:error, :job_died}` |
+| takes more memory than the system allows | the operating system | `{:error, :job_died}` |
+
+`ulimit -t` counts seconds of CPU for the whole operating system process,
+starting the node included. It is there in case your application cannot kill
+the job itself, and with these numbers the clock comes first.
+
+### Memory, system by system
+
+`+hmax` works the same everywhere and has the same gap as in your own
+application: it is checked late. The difference is what a late check costs. A
+job which takes too much takes it from its own operating system process, which
+you can limit:
+
+* **Linux, `ulimit -v`.** This limits address space, which is not the same as
+  memory: the BEAM reserves much more than it uses. With the 4 GB above and the
+  heap limit taken away, a growing script died at about 1.6 GB of memory. With
+  1 GB the node does not start at all. Treat it as a coarse ceiling.
+* **Linux, a cgroup.** A container's memory limit (`docker run --memory`) or
+  systemd's `MemoryMax=` counts memory itself. With the application and its job
+  in one container limited to 1 GB, the kernel killed the job's node, and the
+  application got `{:error, :job_died}`. The limit covers everything in the
+  group, and the kernel chooses what to kill, usually the largest. To be sure
+  it is never your application, give the jobs a group of their own.
+* **macOS.** `ulimit -v` is refused ("Invalid argument"), so this recipe sets no
+  operating system limit on memory there.
+
+A container's CPU limit (`--cpus`) sets how fast a job runs, not how long: an
+endless loop under it still ends only when something above stops it.
+
+### What this does not give you
+
+* **A security boundary.** The job's node runs as the same user as your
+  application, sees the same files, and inherits its environment variables. The
+  sandbox is what keeps a script away from them. This recipe separates memory
+  and CPU, and nothing else.
+* **A limit on the number of jobs.** Ten jobs may use ten times as much. Decide
+  how many run at once, for example with a `Task.Supervisor` and
+  `:max_children`.
+* **Speed.** Every job starts a node. A trivial one took from under half a
+  second to five seconds on a busy machine. It suits work someone can wait for,
+  not every request.
+* **Your functions.** The job's node has your compiled code but none of your
+  running application: no repository, no processes, no configuration. Give a
+  script its data as values, and act on what it returns.
+
+The recipe was run on macOS, and on Linux (arm64) in a container. It has not
+been tried in a release, where you have to check that there is an `erl`
+executable to start and that `:code.get_path/0` leads to your modules. A systemd
+unit and a separate cgroup for the jobs were not tried either.
