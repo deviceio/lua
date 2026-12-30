@@ -18,20 +18,14 @@ defmodule DemoWeb.Plugs.BodyLimit do
   In that pipeline the parser comes before `:protect_from_forgery`, which looks
   for the token among the parsed parameters.
 
-  The long-poll fallback carries the same messages as the socket, so it has
-  the same limit. An endpoint takes this with `@before_compile`, because a
-  plug declared in an endpoint runs after its sockets have been dispatched.
+  An endpoint takes this with `@before_compile`, because a plug declared in an
+  endpoint runs after its sockets have been dispatched.
   """
 
   import Plug.Conn
 
-  @max_bytes 262_144
-
   # Development tools that read their own bodies.
   @dev_prefixes if Mix.env() == :dev, do: ["dev", "tidewave"], else: []
-
-  @doc "The largest message a browser may send, over either transport."
-  def max_bytes, do: @max_bytes
 
   def init(opts), do: opts
 
@@ -66,11 +60,8 @@ defmodule DemoWeb.Plugs.BodyLimit do
     end
   end
 
-  # The long-poll transport is a socket, which the router does not know.
-  defp limit(%{method: "POST", path_info: ["live", "longpoll"]}, _router), do: @max_bytes
-
   if @dev_prefixes != [] do
-    defp limit(%{path_info: [prefix | _]}, _router) when prefix in @dev_prefixes, do: @max_bytes
+    defp limit(%{path_info: [prefix | _]}, _router) when prefix in @dev_prefixes, do: 262_144
   end
 
   defp limit(conn, router) do

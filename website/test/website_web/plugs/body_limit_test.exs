@@ -88,7 +88,9 @@ defmodule DemoWeb.Plugs.BodyLimitTest do
           {"GET", "/about"},
           {"GET", "/playground"},
           {"DELETE", "/health"},
-          {"POST", "/live/websocket"}
+          {"POST", "/live/websocket"},
+          {"GET", "/live/longpoll"},
+          {"POST", "/live/longpoll"}
         ] do
       test "#{method} #{path} refuses a JSON body without reading it", %{socket: socket} do
         :ok =
@@ -105,6 +107,31 @@ defmodule DemoWeb.Plugs.BodyLimitTest do
         assert response =~ "HTTP/1.1 413"
         assert response =~ "connection: close"
       end
+    end
+
+    test "there is no long-poll transport to open a session on", %{socket: socket} do
+      :ok =
+        :gen_tcp.send(socket, "GET /live/longpoll?vsn=2.0.0 HTTP/1.1\r\nhost: localhost\r\n\r\n")
+
+      assert {:ok, response} = :gen_tcp.recv(socket, 0, 2_000)
+      assert response =~ "HTTP/1.1 404"
+      refute response =~ "token"
+    end
+
+    test "the LiveView socket takes a websocket", %{socket: socket} do
+      :ok =
+        :gen_tcp.send(socket, """
+        GET /live/websocket?vsn=2.0.0 HTTP/1.1\r
+        host: localhost\r
+        upgrade: websocket\r
+        connection: Upgrade\r
+        sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r
+        sec-websocket-version: 13\r
+        \r
+        """)
+
+      assert {:ok, response} = :gen_tcp.recv(socket, 0, 2_000)
+      assert response =~ "HTTP/1.1 101"
     end
 
     test "a request without a body keeps the connection", %{socket: socket} do

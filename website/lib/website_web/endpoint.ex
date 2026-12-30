@@ -13,9 +13,11 @@ defmodule DemoWeb.Endpoint do
     same_site: "Lax"
   ]
 
+  # Websocket only. Nothing limits how many long-poll sessions one client may
+  # open, and each is a process the server holds, so that transport is off.
   socket "/live", Phoenix.LiveView.Socket,
     websocket: [connect_info: [session: @session_options]],
-    longpoll: [connect_info: [session: @session_options]]
+    longpoll: false
 
   # Serve at "/" the static files from "priv/static" directory.
   #
