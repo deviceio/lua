@@ -493,6 +493,9 @@ Lua.set!(lua, [:attempt], fn [f], state ->
 end)
 ```
 
+It adds what the failed call spent to the state you give it, so call it once for
+each error.
+
 The count lives only in the state a nested call returns and in the error it
 raises. A host function that throws both away leaves the library nothing to
 count, and a script that can make it do so can run past `:max_instructions`.

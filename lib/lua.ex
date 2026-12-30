@@ -2398,8 +2398,15 @@ defmodule Lua do
   Keeps the instructions of a failed nested call charged, for a host function
   that rescues the error and returns.
 
-  `lua` is the `%Lua{}` the host function was handed and `error` is the exception
-  it rescued from `call_function!/3` or `eval!/3` on it. Return the result:
+  It adds what the failed call spent to the count in `lua`. `lua` is the state
+  the failed call was given, or any state that came after it, and `error` is the
+  exception rescued from `call_function!/3` or `eval!/3`. Call it once for each
+  error: charging one twice counts its work twice.
+
+  An exception that the host built itself, for example from the message of the
+  rescued one, holds no count, and `lua` comes back unchanged.
+
+  Return the result, or pass it to the next nested call:
 
       iex> lua = Lua.new(max_instructions: 1000)
       iex> lua = Lua.set!(lua, [:try_it], fn [code], lua ->
@@ -2420,7 +2427,10 @@ defmodule Lua do
 
   It only counts. What the failed call wrote to the state is not kept; use
   `call_function/3`, which returns that state, for this. An `exit` or a `throw`
-  that left the nested call carries no count, so there is nothing to charge.
+  that left the nested call is not an exception, so there is nothing to charge.
+  While a budget is set, the stack trace of such a `throw` starts with an extra
+  entry, `Lua.VM.ProtectedCall."instructions spent"`, which carries the count
+  and is not a call. Code that groups errors by their first entry should skip it.
   """
   @spec charge(t(), Exception.t()) :: t()
   def charge(%__MODULE__{state: state} = lua, error) when is_exception(error),

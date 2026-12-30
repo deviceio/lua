@@ -125,6 +125,47 @@ defmodule Lua.NestedEvalBudgetTest do
       end
     end
 
+    test "adds the work of each failed call made from the same state" do
+      host = fn [], lua ->
+        errors =
+          for _ <- 1..10 do
+            try do
+              Lua.eval!(lua, "for j = 1, 300 do end error('x')")
+            rescue
+              e in Lua.RuntimeException -> e
+            end
+          end
+
+        {[], Enum.reduce(errors, lua, &Lua.charge(&2, &1))}
+      end
+
+      lua = Lua.set!(new_lua(max_instructions: 1000), [:host], host)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        run(lua, "host() for i = 1, 10 do end")
+      end
+    end
+
+    test "adds to the work of a call that succeeded after the failed one" do
+      host = fn [], lua ->
+        error =
+          try do
+            Lua.eval!(lua, "for j = 1, 600 do end error('x')")
+          rescue
+            e in Lua.RuntimeException -> e
+          end
+
+        {_, lua} = Lua.eval!(lua, "for j = 1, 600 do end")
+        {[], Lua.charge(lua, error)}
+      end
+
+      lua = Lua.set!(new_lua(max_instructions: 1000), [:host], host)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        run(lua, "host() for i = 1, 10 do end")
+      end
+    end
+
     test "charges nothing for an unrelated exception" do
       lua = new_lua(max_instructions: 1000)
       assert Lua.charge(lua, %RuntimeError{}) == lua
