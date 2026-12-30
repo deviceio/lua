@@ -407,4 +407,53 @@ defmodule Lua.ErrorPositionsTest do
       end
     end
   end
+
+  # The tables above, crossed with each other and run through `lua` as well, so
+  # that the expected lines are the reference's and not only ours.
+  describe "every kind of error in every context, against reference Lua" do
+    @describetag :differential
+    @describetag :tmp_dir
+
+    # Where the reference differs: a library function it writes in C names no
+    # line (`table.sort`, `next`, `rawset`, `table.insert`, `table.unpack`), and
+    # `ipairs(nil)` and `pairs(1)` do not raise there at all.
+    @reference_differs [
+      :table_sort,
+      :next,
+      :rawset,
+      :newindex_metamethod_in_insert,
+      :table_unpack,
+      :ipairs,
+      :pairs
+    ]
+
+    for {context, _} <- @contexts do
+      test "raised in #{context}", %{tmp_dir: dir} do
+        wrapper = @contexts[unquote(context)]
+
+        cases =
+          for {name, {snippet, :string}} <- @kinds, name not in @reference_differs do
+            {name, wrap(wrapper, snippet), line_of(wrapper, snippet)}
+          end
+
+        driver =
+          Enum.map_join(cases, fn {name, program, _} ->
+            "print('#{name}', select(2, pcall(load([==[\n#{program}]==], '=case'))))\n"
+          end)
+
+        path = Path.join(dir, "driver.lua")
+        File.write!(path, driver)
+
+        {output, 0} = System.cmd("lua", [path])
+
+        wrong =
+          for {name, _, line} <- cases,
+              not String.contains?(output, "#{name}\tcase:#{line}: ") do
+            {name, line, Regex.run(~r/^#{name}\t.*$/m, output)}
+          end
+
+        assert wrong == []
+      end
+    end
+  end
 end
