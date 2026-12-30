@@ -97,14 +97,14 @@ defmodule DemoWeb.PageController do
 
   # Where a page goes that there was no place for. It holds nothing open.
   def full(conn, params) do
-    reason =
-      case params["reason"] do
-        "network" -> :too_many
-        "idle" -> :idle
-        _ -> :full
-      end
+    reason = if params["reason"] == "idle", do: :idle, else: :full
+    back = DemoWeb.PagePlace.path(params["to"])
 
-    html(conn, DemoWeb.Plugs.Places.page(reason, DemoWeb.PagePlace.path(params["to"])))
+    if reason == :idle and Website.RunGate.room?() do
+      redirect(conn, to: back)
+    else
+      html(conn, DemoWeb.Plugs.Places.page(reason, back))
+    end
   end
 
   def health(conn, _params) do

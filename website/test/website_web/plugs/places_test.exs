@@ -58,7 +58,7 @@ defmodule DemoWeb.Plugs.PlacesTest do
   end
 
   test "a crowd behind one address is let in while the machine is idle" do
-    for kind <- [:request, :page], do: fill("198.51.100.30", kind)
+    fill("198.51.100.30", :request)
 
     assert get(from("198.51.100.30"), ~p"/about").status == 200
     assert {:ok, _view, _html} = live(from("198.51.100.30"), ~p"/playground/hello")
@@ -92,19 +92,18 @@ defmodule DemoWeb.Plugs.PlacesTest do
     refute DemoWeb.Plugs.Places.call(conn, & &1).halted
   end
 
-  test "a live page over the address's limit is sent away and brought back" do
-    press()
-    fill("198.51.100.14", :page)
+  test "a live page there is no place for is sent away and brought back" do
+    gate_with(&put_in(&1.max_open.page.total, 0))
 
     for path <- [~p"/playground/hello", ~p"/tour", ~p"/memory", ~p"/reference/opcodes"] do
       conn = from("198.51.100.14")
-      to = "/full?" <> URI.encode_query(reason: "network", to: path)
+      to = "/full?" <> URI.encode_query(reason: "site", to: path)
 
       assert {:error, {:redirect, %{to: ^to}}} = live(conn, path)
     end
 
-    conn = get(from("198.51.100.14"), "/full?reason=network&to=%2Fplayground%2Fhello")
-    assert html_response(conn, 200) =~ "Too many pages are open"
+    conn = get(from("198.51.100.14"), "/full?reason=site&to=%2Fplayground%2Fhello")
+    assert html_response(conn, 200) =~ "The site is busy"
     assert conn.resp_body =~ ~r/content="\d+;url=\/playground\/hello"/
     refute conn.resp_body =~ "<script"
   end
@@ -121,15 +120,34 @@ defmodule DemoWeb.Plugs.PlacesTest do
     end
   end
 
-  test "a page closed to make room says so and waits to be asked" do
+  test "a page closed to make room says so, and comes back when there is room" do
     {:ok, view, _html} = live(from("198.51.100.32"), ~p"/playground/hello")
 
     send(view.pid, {RunGate, :evicted})
 
-    assert_redirect(view, "/full?reason=idle&to=%2Fplayground%2Fhello")
-    conn = get(from("198.51.100.32"), "/full?reason=idle&to=%2Fplayground%2Fhello")
-    assert html_response(conn, 200) =~ "This page was closed"
-    refute conn.resp_body =~ "http-equiv=\"refresh\""
+    to = "/full?reason=idle&to=%2Fplayground%2Fhello"
+    assert_redirect(view, to)
+
+    gate_with(&put_in(&1.max_open.page.total, 0))
+    conn = get(from("198.51.100.32"), to)
+    body = html_response(conn, 200)
+    assert body =~ "This page was closed"
+    assert body =~ "It comes back by itself when there is room"
+    refute body =~ "had not been used"
+    # It asks again for this page, not for the one that would close another's.
+    assert body =~ ~r/<meta http-equiv="refresh" content="\d+">/
+
+    gate_with(&put_in(&1.max_open.page.total, 1_500))
+    assert redirected_to(get(from("198.51.100.32"), to)) == "/playground/hello"
+  end
+
+  test "IPv6 addresses are one block by their first 48 bits" do
+    block = &Visitor.block(from(&1))
+
+    assert block.("2001:db8:1:2::1") == block.("2001:db8:1:ffff::1")
+    refute block.("2001:db8:1::1") == block.("2001:db8:2::1")
+    refute Visitor.key(from("2001:db8:1:2::1")) == Visitor.key(from("2001:db8:1:3::1"))
+    assert block.("198.51.100.1") == Visitor.key(from("198.51.100.1"))
   end
 
   test "without a trusted address nobody is held to one visitor's limit" do
@@ -326,12 +344,14 @@ defmodule DemoWeb.Plugs.PlacesTest do
       held(key, 0)
     end
 
-    test "a socket over the address's limit is refused", %{port: port} do
+    test "one address's many sockets refuse it nothing while there is room", %{port: port} do
       press()
-      fill("198.51.100.21", :socket)
+      key = Visitor.key(from("198.51.100.21"))
 
-      assert {_, "429"} = upgrade(port, "198.51.100.21")
-      assert {_, "101"} = upgrade(port, "198.51.100.22")
+      sockets = for _ <- 1..65, do: elem(upgrade(port, "198.51.100.21"), 1)
+
+      assert Enum.all?(sockets, &(&1 == "101"))
+      held(key, 65)
     end
   end
 end

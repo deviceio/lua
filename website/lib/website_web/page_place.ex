@@ -25,7 +25,7 @@ defmodule DemoWeb.PagePlace do
     if connected?(socket) do
       case RunGate.enter(:page, session["visitor"], RunGate, via: socket.transport_pid) do
         :ok -> {:cont, socket |> assign(:place_path, "/") |> follow()}
-        {:error, reason} -> {:cont, turn_away(socket, reason)}
+        {:error, :full} -> {:cont, turn_away(socket)}
       end
     else
       {:cont, socket}
@@ -41,11 +41,10 @@ defmodule DemoWeb.PagePlace do
 
   defp full(why, path), do: "/full?" <> URI.encode_query(reason: why, to: path)
 
-  defp turn_away(socket, reason) do
-    why = if reason == :too_many, do: "network", else: "site"
-
+  # A page is refused only when the whole site's places are taken.
+  defp turn_away(socket) do
     attach_hook(socket, :place_refused, :handle_params, fn _params, url, socket ->
-      {:halt, redirect(socket, to: full(why, path_of(url)))}
+      {:halt, redirect(socket, to: full("site", path_of(url)))}
     end)
   end
 

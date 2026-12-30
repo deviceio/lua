@@ -7,8 +7,8 @@ defmodule Website.RunGatePlacesTest do
 
   @limits %{
     request: %{per_key: 2, total: 3},
-    socket: %{per_key: 2, total: 3},
-    page: %{per_key: 2, total: 3}
+    socket: %{total: 3},
+    page: %{total: 3}
   }
 
   defp gate(opts \\ []) do
@@ -57,8 +57,8 @@ defmodule Website.RunGatePlacesTest do
 
   # Room for four pages, and no limit of one visitor's in the way.
   defp small(opts) do
-    limit = %{per_key: 10, total: 4}
-    gate([max_open: %{request: limit, socket: limit, page: limit}] ++ opts)
+    limit = %{total: 4}
+    gate([max_open: %{request: limit, socket: limit, page: limit}, protected: 1] ++ opts)
   end
 
   defp leave(pid) do
@@ -66,24 +66,24 @@ defmodule Website.RunGatePlacesTest do
     assert_receive {:left, ^pid}
   end
 
-  test "one key holds no more than its share, and others are not refused for it" do
+  test "one key has no more than its share of requests, and others are not refused for it" do
     gate = gate()
-    {first, :ok} = enter(gate, :page, :a)
-    {_, :ok} = enter(gate, :page, :a)
+    {first, :ok} = enter(gate, :request, :a)
+    {_, :ok} = enter(gate, :request, :a)
 
-    assert {_, {:error, :too_many}} = enter(gate, :page, :a)
-    assert {_, :ok} = enter(gate, :page, :b)
+    assert {_, {:error, :too_many}} = enter(gate, :request, :a)
+    assert {_, :ok} = enter(gate, :request, :b)
 
     leave(first)
-    assert RunGate.open(gate, :a).page == 1
+    assert RunGate.open(gate, :a).request == 1
   end
 
   test "one key's share does not apply until the machine is under pressure" do
     limit = %{per_key: 2, total: 10}
     gate = gate(max_open: %{request: limit, socket: limit, page: limit})
 
-    for _ <- 1..5, do: assert({_, :ok} = enter(gate, :page, :a))
-    assert {_, {:error, :too_many}} = enter(gate, :page, :a)
+    for _ <- 1..5, do: assert({_, :ok} = enter(gate, :request, :a))
+    assert {_, {:error, :too_many}} = enter(gate, :request, :a)
     assert {_, :ok} = enter(gate, :socket, :a)
   end
 
@@ -98,10 +98,26 @@ defmodule Website.RunGatePlacesTest do
         memory: fn -> :counters.get(memory, 1) end
       )
 
-    for _ <- 1..3, do: assert({_, :ok} = enter(gate, :page, :a))
+    for _ <- 1..3, do: assert({_, :ok} = enter(gate, :request, :a))
 
     :counters.put(memory, 1, 51)
-    assert {_, {:error, :too_many}} = enter(gate, :page, :a)
+    assert {_, {:error, :too_many}} = enter(gate, :request, :a)
+  end
+
+  test "one visitor's many idle pages and sockets refuse nobody a page or a socket" do
+    memory = fn -> 60 end
+    limit = %{total: 200}
+
+    gate =
+      gate(
+        max_open: %{request: limit, socket: limit, page: limit},
+        open_bytes: 100,
+        memory: memory
+      )
+
+    for kind <- [:page, :socket], key <- [:idler, :office], _ <- 1..75 do
+      assert {_, :ok} = enter(gate, kind, key)
+    end
   end
 
   test "a visitor with no known address has no share of their own, and it is said once" do
@@ -157,6 +173,59 @@ defmodule Website.RunGatePlacesTest do
     gate = gate()
 
     assert Process.info(Process.whereis(gate), :priority) == {:priority, :high}
+  end
+
+  test "a block's use of its pages keeps only so many of them open" do
+    limit = %{total: 4}
+    gate = gate(max_open: %{request: limit, socket: limit, page: limit}, protected: 2)
+    [first | rest] = for _ <- 1..4, do: elem(enter(gate, :page, :a), 0)
+    Process.sleep(2)
+    Enum.each(rest, &touch/1)
+
+    # All used a moment ago, but only two of them are kept for it.
+    assert {_, :ok} = enter(gate, :page, :b)
+    assert_receive {:told, ^first, {RunGate, :evicted}}
+    assert {_, :ok} = enter(gate, :page, :b)
+    assert {_, {:error, :full}} = enter(gate, :page, :c)
+    assert RunGate.open(gate, :a).page == 2
+  end
+
+  test "a page in use is not closed for a newcomer, however much its block holds" do
+    limit = %{total: 4}
+    gate = gate(max_open: %{request: limit, socket: limit, page: limit}, protected: 4)
+    for _ <- 1..4, do: enter(gate, :page, :a)
+
+    assert {_, {:error, :full}} = enter(gate, :page, :b)
+    refute_receive {:told, _, _}, 50
+  end
+
+  test "addresses of one block are ranked together" do
+    gate = small([])
+    {_, :ok} = enter(gate, :page, :a, group: :block)
+    {_, :ok} = enter(gate, :page, :b, group: :block)
+    {_, :ok} = enter(gate, :page, :c, group: :block)
+    {_, :ok} = enter(gate, :page, :office)
+
+    assert {_, :ok} = enter(gate, :page, :d)
+    assert_receive {:told, _, {RunGate, :evicted}}
+    assert RunGate.open(gate, :office).page == 1
+  end
+
+  test "there is room for a closed page to come back only with places to spare" do
+    limit = %{total: 20}
+    gate = gate(max_open: %{request: limit, socket: limit, page: limit})
+    pages = for _ <- 1..18, do: elem(enter(gate, :page, :a), 0)
+    assert RunGate.room?(gate)
+
+    {last, :ok} = enter(gate, :page, :a)
+    refute RunGate.room?(gate)
+
+    leave(last)
+    leave(hd(pages))
+    assert RunGate.room?(gate)
+
+    :sys.suspend(gate)
+    refute RunGate.room?(gate)
   end
 
   test "a gate that does not answer holds nobody up" do
@@ -279,8 +348,8 @@ defmodule Website.RunGatePlacesTest do
 
     for key <- [:b, :c], do: assert({_, :ok} = enter(gate, :page, key, via: socket))
 
-    assert {_, {:error, :too_many}} = enter(gate, :page, :d, via: socket)
     assert RunGate.open(gate, :a).page == 2
+    assert RunGate.open(gate, :b).page == 0
   end
 
   test "nothing new is opened while memory is over the line" do

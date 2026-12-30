@@ -37,7 +37,7 @@ defmodule DemoWeb.Plugs.Places do
     do: if(first in DemoWeb.static_paths(), do: nil, else: :request)
 
   defp within(conn, kind, next) do
-    case RunGate.enter(kind, Visitor.client(conn)) do
+    case RunGate.enter(kind, Visitor.client(conn), RunGate, group: Visitor.block(conn)) do
       :ok -> hold(conn, kind, next)
       {:error, reason} -> refuse(conn, reason)
     end
@@ -64,8 +64,8 @@ defmodule DemoWeb.Plugs.Places do
   The page that says why there was no place. It tries again by itself, at
   `back` if given and else at its own address, after a wait that differs from
   one visitor to the next so that they do not all return together. A page that
-  was closed for sitting unused waits to be asked, since returning by itself
-  would close somebody else's.
+  was closed to make room asks for itself again, and is sent `back` once the
+  site has room (`DemoWeb.PageController.full/2`).
   """
   @spec page(:too_many | :full | :idle, String.t() | nil) :: String.t()
   def page(reason, back \\ nil) do
@@ -93,7 +93,8 @@ defmodule DemoWeb.Plugs.Places do
     """
   end
 
-  defp refresh(:idle, _href), do: ""
+  # Going straight back would close somebody else's page.
+  defp refresh(:idle, _href), do: refresh(:full, nil)
 
   defp refresh(_reason, href) do
     url = if href, do: ";url=#{href}"
@@ -114,8 +115,8 @@ defmodule DemoWeb.Plugs.Places do
 
   defp advice(:idle),
     do:
-      "The site was full and this page had not been used for a while, so it was closed " <>
-        "to make room."
+      "The site was full, so this page was closed to make room. It comes back by itself " <>
+        "when there is room."
 
   defp refuse(conn, reason) do
     conn =
