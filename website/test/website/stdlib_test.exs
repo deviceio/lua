@@ -40,7 +40,7 @@ defmodule Website.StdlibTest do
     assert entry("file:read").marks == [:filesystem]
     assert entry("coroutine.create").marks == [:not_available]
     assert entry("os.execute").marks == [:not_available]
-    assert :differs in entry("string.format").marks
+    assert :differs in entry("os.clock").marks
   end
 
   test "shows the library's compatibility notes with their entries" do
