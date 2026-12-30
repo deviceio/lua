@@ -50,11 +50,10 @@ defmodule Lua.StdlibDocsTest do
     """,
     "debug.gethook" => "local a, b, c = debug.gethook() return a == nil and b == '' and c == 0",
     "debug.getinfo" => """
-    local function f() return debug.getinfo(1, 'n') end
-    local i, main, of_f = f(), debug.getinfo(1), debug.getinfo(f)
-    return i.func == nil and i.short_src == nil and i.nups == nil and i.istailcall == nil
-      and i.linedefined == nil and of_f.linedefined == 0 and of_f.lastlinedefined == 0
-      and main.what == 'Lua'
+    local function f() end
+    local level, of_f = debug.getinfo(1), debug.getinfo(f)
+    return of_f.func == nil and of_f.istailcall == nil and of_f.activelines == nil
+      and level.linedefined == nil and level.what == 'Lua'
     """,
     "debug.getlocal" => "local x = 1 return debug.getlocal(1, 1) == nil",
     "debug.getmetatable" => "return debug.getmetatable('a') ~= nil and debug.getmetatable(io.stdin) == nil",
@@ -74,8 +73,7 @@ defmodule Lua.StdlibDocsTest do
     "debug.traceback" => """
     local function running() return debug.traceback('m') end
     local trace = running()
-    local a, b = debug.traceback('m'), debug.traceback('m', 5)
-    return trace:find(':1:', 1, true) == nil and a == b
+    return trace:find('running', 1, true) == nil and trace:find('[C]', 1, true) == nil
     """,
     "debug.upvalueid" => "local u = 1 return debug.upvalueid(function() return u end, 1) == nil",
     "error" => """
@@ -101,16 +99,12 @@ defmodule Lua.StdlibDocsTest do
     "math.random" => "math.randomseed(1) return math.random(1, 1000000) ~= nil",
     "math.randomseed" => "math.randomseed(1) local a = math.random() math.randomseed(1) return a == math.random()",
     "os.clock" => "return os.clock() >= 0",
-    "os.date" => """
-    return os.date('%e %z %Q', 0) == '%e %z %Q' and os.date('!%F', 0) == '%F'
-      and os.date('%c', 0):find('Jan 01', 1, true) ~= nil and os.date('%H', 0) == '00'
-    """,
+    "os.date" => "return os.date('%H %z', 0) == '00 +0000'",
     "os.difftime" => "return os.difftime(2) == 2",
     "os.setlocale" => "return os.setlocale('en_US.UTF-8') == nil and os.setlocale('C') == 'C'",
     "os.time" => """
-    local t = {year = 2020, month = 14, day = 1, isdst = true}
-    local n = os.time(t)
-    return t.month == 14 and n == os.time({year = 2021, month = 2, day = 1})
+    local t = {year = 2020, month = 6, day = 1, isdst = true}
+    return os.time(t) == os.time({year = 2020, month = 6, day = 1, isdst = false}) and t.isdst == false
     """,
     "os.time_ms" => "return math.type(os.time_ms()) == 'integer'",
     "os.time_us" => "return math.type(os.time_us()) == 'integer'",
@@ -128,12 +122,6 @@ defmodule Lua.StdlibDocsTest do
     setmetatable({}, {__gc = function() called = true end})
     collectgarbage()
     return not called
-    """,
-    "string.format" => """
-    return string.format('%.3d', 5) == '5' and string.format('%05.3d', 5) == '00005'
-      and string.format('%#x %#o', 255, 8) == 'ff 10' and not pcall(string.format, '%.2a', 1.5)
-      and string.format('%s', setmetatable({}, {__tostring = function() return 'T' end})) == 'table'
-      and not pcall(string.format, '%c', 256)
     """,
     "string.lower" => "return string.lower('\\u{C9}') == '\\u{E9}'",
     "string.upper" => "return string.upper('\\u{E9}') == '\\u{C9}'",
@@ -513,12 +501,15 @@ defmodule Lua.StdlibDocsTest do
   end
 
   # The default state where it can call the name, and one that allows it otherwise.
-  defp state_for(%{status: :available}), do: Lua.new()
+  defp state_for(%{status: :available}), do: Lua.new(stderr: &ignore/1)
 
   defp state_for(%{compatibility: %{filesystem: true}}),
-    do: Lua.new(sandbox: Lua.Sandbox.files(Lua.Sandbox.trusted(), %{}))
+    do: Lua.new(sandbox: Lua.Sandbox.files(Lua.Sandbox.trusted(), %{}), stderr: &ignore/1)
 
-  defp state_for(_doc), do: Lua.new(sandboxed: [])
+  defp state_for(_doc), do: Lua.new(sandboxed: [], stderr: &ignore/1)
+
+  # What an example writes to standard error stays out of the test output.
+  defp ignore(_data), do: :ok
 
   defp words(line), do: line |> String.split() |> Enum.join(" ")
 
@@ -528,13 +519,13 @@ defmodule Lua.StdlibDocsTest do
     end
 
     test "answers for a built-in", %{lua: lua} do
-      assert {["available", "stdlib", "string.format(formatstring, ...)", differs], _} =
+      assert {["available", "stdlib", "os.clock()", differs], _} =
                Lua.eval!(lua, """
-               local f = help.get("string.format")
+               local f = help.get("os.clock")
                return f.status, f.source, f.signatures[1].signature, f.compatibility.differs
                """)
 
-      assert differs =~ "__tostring"
+      assert differs =~ "processor time"
     end
 
     test "answers for what the library does not have", %{lua: lua} do

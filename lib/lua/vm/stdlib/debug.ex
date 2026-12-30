@@ -43,30 +43,40 @@ defmodule Lua.VM.Stdlib.Debug do
     [
       {"debug.getinfo", "f [, what]", "Returns a table about a function or a level of the call stack.",
        partial:
-         "There is no func, short_src, nups or istailcall. linedefined and lastlinedefined are 0 for a function" <>
-           " and absent for a level, what is \"Lua\" also for the main chunk, and the what argument is ignored."},
+         "There is no istailcall or activelines, and no func: the function a level runs may be one the script" <>
+           " was never given. A level has only source, short_src, currentline, what, name and namewhat, and its" <>
+           " what is \"Lua\". The what argument is ignored."},
       {"debug.getlocal", "f, local", "Reads a local variable of a stack level.",
-       partial: "It is a stub: it returns nil."},
+       partial:
+         "It returns nil. Left out on purpose: the library runs scripts inside a program, and is not there to" <>
+           " debug them."},
       {"debug.getmetatable", "value", "Returns the metatable of a value, ignoring __metatable.",
-       partial: "Only for tables and strings: for another value, such as a file, it returns nil."},
+       partial:
+         "Only for tables and strings. For another value, such as a file, it returns nil, so that a script" <>
+           " cannot reach into what the host keeps."},
       {"debug.getupvalue", "f, up", "Returns the name and value of an upvalue of a function.",
        partial: "It reads the upvalues of Lua functions only."},
       {"debug.gethook", "", "Returns the current hook.",
-       partial: "It is a stub: it always returns nil, an empty string and 0."},
+       partial: "No hook can be set, so it always returns nil, an empty string and 0."},
       {"debug.sethook", "hook, mask [, count]", "Sets a hook function.",
-       partial: "It is a stub: the hook is never called."},
+       partial:
+         "The hook is never called. Left out on purpose: looking for one would slow every script." <>
+           " The :max_instructions option of Lua.new/1 bounds how long a script runs."},
       {"debug.setlocal", "level, local, value", "Sets a local variable of a stack level.",
-       partial: "It is a stub: it changes nothing."},
+       partial: "It changes nothing. Left out on purpose, as debug.getlocal is."},
       {"debug.setmetatable", "value, table", "Sets the metatable of a value.",
-       partial: "It only changes tables; for other types it does nothing."},
+       partial:
+         "It only changes tables. For another type it does nothing, so that one script cannot change how all" <>
+           " numbers or functions behave."},
       {"debug.setupvalue", "f, up, value", "Sets the value of an upvalue of a function.",
        partial: "It changes the upvalues of Lua functions only."},
       {"debug.traceback", "[message [, level]]", "Returns a string with a traceback of the call stack.",
        differs:
-         "There is no line for the function that is running, nor for one pcall called, so it can be the header" <>
-           " alone. The lines name no function, and level is ignored.", limits: "max_string_bytes"},
+         "The lines name no function: one run by pcall or as a callback keeps no name. There is no \"[C]\"" <>
+           " line for a library function. The message handler of xpcall runs after the failing calls have" <>
+           " returned, so a traceback taken in it does not show them.", limits: "max_string_bytes"},
       {"debug.upvalueid", "f, n", "Returns an identifier for an upvalue of a function.",
-       partial: "It is a stub: it returns nil for every upvalue."},
+       partial: "It returns nil for every upvalue: there is no light userdata here to identify one with."},
       {"debug.debug", "", "Starts an interactive prompt.", missing: true},
       {"debug.getregistry", "", "Returns the registry table.", missing: true},
       {"debug.getuservalue", "u", "Returns the value associated with a userdata.", missing: true},
@@ -132,6 +142,8 @@ defmodule Lua.VM.Stdlib.Debug do
   # Levels 1 and 2 exist on any stack. Above that, walk only as far as the
   # level asks: measuring the whole stack costs its depth on every call.
   defp debug_getinfo([level | rest], state) when is_integer(level) and level > 2 do
+    state = charge_walk!(state, level - 2)
+
     case Enum.drop(state.call_stack, level - 3) do
       [] -> {[nil], state}
       _frames -> frame_info([level | rest], state)
@@ -159,25 +171,30 @@ defmodule Lua.VM.Stdlib.Debug do
 
     info =
       case func do
-        {tag, proto, _upvalues} when tag in [:lua_closure, :compiled_closure] ->
+        {tag, proto, upvalues} when tag in [:lua_closure, :compiled_closure] ->
+          # Only a chunk has an upvalue it did not capture, its `_ENV`. It has
+          # no `function` keyword, so PUC-Lua defines it on line 0.
+          main? = proto.upvalue_descriptors == [] and proto.upvalue_names == ["_ENV"]
+          {first, last} = if main?, do: {0, 0}, else: proto.lines
+
           %{
-            "source" => Map.get(proto, :source, "=?"),
+            "source" => proto.source,
+            "short_src" => short_source(proto.source),
             "currentline" => -1,
-            "what" => "Lua",
+            "what" => if(main?, do: "main", else: "Lua"),
             "name" => nil,
-            "linedefined" => Map.get(proto, :line_defined, 0),
-            "lastlinedefined" => Map.get(proto, :last_line_defined, 0),
-            "nparams" => Map.get(proto, :param_count, 0),
-            "isvararg" => if(Map.get(proto, :is_vararg, false), do: true, else: false)
+            "linedefined" => first,
+            "lastlinedefined" => last,
+            "nups" => tuple_size(upvalues),
+            "nparams" => proto.param_count,
+            "isvararg" => proto.is_vararg
           }
 
-        {:native_func, _} ->
-          %{
-            "source" => "=[C]",
-            "currentline" => -1,
-            "what" => "C",
-            "name" => nil
-          }
+        {tag, _} when tag in [:native_func, :lua_func] ->
+          native_info()
+
+        {:compiled_func, _, _} ->
+          native_info()
 
         n when is_integer(n) ->
           stack_info_for_level(n, state)
@@ -205,6 +222,7 @@ defmodule Lua.VM.Stdlib.Debug do
     case stack_position_for_level(level, state) do
       {line, source} ->
         %{
+          "short_src" => short_source(source || "=?"),
           "source" => source || "=?",
           "currentline" => line || -1,
           "what" => "Lua",
@@ -222,6 +240,37 @@ defmodule Lua.VM.Stdlib.Debug do
         }
     end
   end
+
+  # Neither this nor the answer for a Lua function has `func`: the function a
+  # level runs can hold values the script was never given.
+  defp native_info do
+    %{
+      "source" => "=[C]",
+      "short_src" => "[C]",
+      "currentline" => -1,
+      "linedefined" => -1,
+      "lastlinedefined" => -1,
+      "what" => "C",
+      "name" => nil,
+      "nups" => 0,
+      "nparams" => 0,
+      "isvararg" => true
+    }
+  end
+
+  # Reaching a frame walks those above it, so they are charged.
+  defp charge_walk!(state, frames), do: Limits.charge!(state, min(max(frames, 0), state.call_depth))
+
+  # A source as PUC-Lua's `short_src` writes it: without the `=` or `@` which
+  # says what kind of name it is, and quoted when it is the chunk's own text.
+  # A long name keeps its start after `=`, and its end after `@`, where a file's
+  # own name is.
+  @short_source_bytes 59
+
+  defp short_source("=" <> name), do: binary_part(name, 0, min(byte_size(name), @short_source_bytes))
+  defp short_source("@" <> name) when byte_size(name) <= @short_source_bytes, do: name
+  defp short_source("@" <> name), do: "..." <> binary_part(name, byte_size(name), -(@short_source_bytes - 3))
+  defp short_source(source), do: source
 
   # The `"n"` fields describe how the function at `level` was reached, recovered
   # from the caller's call instruction (Lua 5.3 §6.10, PUC-Lua `getfuncname`).
@@ -263,7 +312,7 @@ defmodule Lua.VM.Stdlib.Debug do
 
   defp debug_traceback(args, state) do
     message = List.first(args)
-    _level = Args.opt_integer(args, 2, "debug.traceback", 1)
+    level = Args.opt_integer(args, 2, "debug.traceback", 1)
 
     header = "stack traceback:"
 
@@ -274,22 +323,40 @@ defmodule Lua.VM.Stdlib.Debug do
         header
       end
 
-    # A deep stack makes a long traceback, so the size is tracked per frame
-    # and the walk refuses as soon as it passes the ceiling.
-    Limits.check_string_size!(byte_size(prefix), state.max_string_bytes, state)
+    # The frames skipped are paid for before the walk.
+    state = charge_walk!(state, level - 2)
 
+    # A deep stack makes a long traceback, so the size is tracked per frame
+    # and the walk stops as soon as it passes the ceiling. What was built is
+    # paid for before it is refused.
     {lines, size} =
-      Enum.reduce(state.call_stack, {[prefix], byte_size(prefix)}, fn frame, {acc, size} ->
-        source = Executor.frame_source(frame) || "?"
-        line = Executor.frame_line(frame) || 0
-        entry = "\n\t#{source}:#{line}: in ?"
+      level
+      |> traceback_positions(state)
+      |> Enum.reduce_while({[prefix], byte_size(prefix)}, fn {line, source}, {acc, size} ->
+        entry = "\n\t#{source || "?"}:#{line || 0}: in ?"
         size = size + byte_size(entry)
-        Limits.check_string_size!(size, state.max_string_bytes, state)
-        {[entry | acc], size}
+        step = if size > state.max_string_bytes, do: :halt, else: :cont
+        {step, {[entry | acc], size}}
       end)
 
     state = Limits.charge!(state, size)
+    Limits.check_string_size!(size, state.max_string_bytes, state)
     {[lines |> Enum.reverse() |> IO.iodata_to_binary()], state}
+  end
+
+  # Where each level from `level` up is: level 1 is the line running now, and
+  # those above it are the calls which led there. The entries name no function,
+  # because one run by `pcall` or as a callback has no frame to carry its name.
+  defp traceback_positions(level, state) do
+    position = &{Executor.frame_line(&1), Executor.frame_source(&1)}
+
+    case level do
+      level when level > 1 ->
+        state.call_stack |> Enum.drop(level - 2) |> Stream.map(position)
+
+      _ ->
+        Stream.concat(List.wrap(stack_position_for_level(1, state)), Stream.map(state.call_stack, position))
+    end
   end
 
   # debug.getmetatable(obj) — returns metatable bypassing __metatable protection

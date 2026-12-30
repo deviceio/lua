@@ -118,10 +118,8 @@ defmodule Lua.Compiler.SourceLineTest do
       assert length(proto.prototypes) >= 1
       nested_proto = hd(proto.prototypes)
 
-      # Nested function should have lines 2-3
-      assert {first, last} = nested_proto.lines
-      assert first >= 2
-      assert last >= 3
+      # A function's lines are those of `function` and its `end`.
+      assert nested_proto.lines == {1, 4}
     end
   end
 end

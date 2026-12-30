@@ -3,6 +3,20 @@ defmodule Lua.VM.Stdlib.Util do
 
   import Lua.VM.Special, only: [is_lua_number: 1]
 
+  alias Lua.VM.Executor
+  alias Lua.VM.State
+
+  @doc """
+  Runs `fun` with a state which has already paid for work. Whatever `fun` raises
+  takes that state to the protected call which traps it, so the charge is kept.
+  """
+  @spec keep_charge(State.t(), (State.t() -> result)) :: result when result: term()
+  def keep_charge(state, fun) do
+    fun.(state)
+  rescue
+    e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
+  end
+
   @doc """
   Returns the Lua type name for a value as a string.
 

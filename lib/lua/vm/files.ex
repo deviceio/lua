@@ -19,6 +19,7 @@ defmodule Lua.VM.Files do
   alias Lua.VM.FileHandle
   alias Lua.VM.Limits
   alias Lua.VM.State
+  alias Lua.VM.Stdlib
 
   @chunk 64 * 1024
   @max_position 0x7FFFFFFFFFFFFFFF
@@ -67,8 +68,8 @@ defmodule Lua.VM.Files do
   defmodule Handle do
     @moduledoc false
 
-    # type:  :read, :write (at the end only), :update, :stdin, :stdout, or
-    #        :gone for one whose file a script removed or renamed another over
+    # type:  :read, :write (at the end only), :update, :stdin, :stdout, :stderr,
+    #        or :gone for one whose file a script removed or renamed another over
     # pos:   the place to read or, for :update, to write
     # cursor: where an append-only file was moved to, until its next write
     # file_size: what a :write file found the file to be, when others change it
@@ -122,7 +123,7 @@ defmodule Lua.VM.Files do
 
     {stdin, state} = add(state, %Handle{type: :stdin})
     {stdout, state} = add(state, %Handle{type: :stdout})
-    {stderr, state} = add(state, %Handle{type: :stdout})
+    {stderr, state} = add(state, %Handle{type: :stderr})
 
     state = update(state, &%{&1 | std: {stdin, stdout, stderr}, input: stdin, output: stdout})
     {state.cold.files.std, state}
@@ -798,7 +799,11 @@ defmodule Lua.VM.Files do
     case state.cold.files.handles[id] do
       %{type: :stdout} ->
         state = Limits.charge!(state, byte_size(data))
-        {:ok, Lua.VM.Stdlib.write_output(state, data)}
+        {:ok, Stdlib.write_output(state, data)}
+
+      %{type: :stderr} ->
+        state = Limits.charge!(state, byte_size(data))
+        {:ok, Stdlib.write_error_output(state, data)}
 
       %{type: type} when type in [:write, :update] and data == "" ->
         {:ok, state}
@@ -1238,7 +1243,7 @@ defmodule Lua.VM.Files do
   @doc "Moves the place a file is at. `whence` is `set`, `cur` or `end`."
   def seek(state, id, whence, offset) do
     case state.cold.files.handles[id] do
-      %{type: type} when type in [:stdin, :stdout] ->
+      %{type: type} when type in [:stdin, :stdout, :stderr] ->
         {:error, :espipe, state}
 
       %{type: :gone} ->

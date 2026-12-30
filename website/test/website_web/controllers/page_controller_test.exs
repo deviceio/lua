@@ -29,7 +29,7 @@ defmodule DemoWeb.PageControllerTest do
       docs = Map.new(Lua.docs(Lua.new()), &{&1.name, &1.compatibility})
 
       for {name, keys} <- [
-            {"string.format", [:differs, :limits]},
+            {"os.clock", [:differs]},
             {"lfs.attributes", [:differs, :partial]}
           ] do
         card = LazyHTML.query(page, "[id='fn-#{name}']")

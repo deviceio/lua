@@ -138,6 +138,8 @@ defmodule Lua do
     [below](#new/1-the-older-form-sandboxed-and-exclude).
   * `:stdout` - a function of one argument that is given what scripts print, in place of the
     host's stdout. See [below](#new/1-taking-what-scripts-print).
+  * `:stderr` - a function of one argument that is given what scripts write to `io.stderr`.
+    Without it that goes to `:stdout`, or to the host's stderr when neither is given.
   * `:debug` - (default `false`) when `true`, internal Lua VM frames are preserved in stack traces
     instead of being pruned. Useful when debugging library bugs.
   * `:max_call_depth` - (default `:infinity`) caps the depth of nested function calls. When a
@@ -353,10 +355,13 @@ defmodule Lua do
 
   ## Taking what scripts print
 
-  `:stdout` is given everything `print` writes, and `io.write` and `io.stderr`
-  when scripts have `io` (see `Lua.Sandbox.files/3`), as the bytes a script
-  wrote. One `print` is one call, with its newline; `io.write` is one call for
-  each argument.
+  `:stdout` is given everything `print` writes, and `io.write` when scripts have
+  `io` (see `Lua.Sandbox.files/3`), as the bytes a script wrote. One `print` is
+  one call, with its newline; `io.write` is one call for each argument.
+
+  `:stderr` is given what a script writes to `io.stderr`, in the same way. A host
+  which gives only `:stdout` is given that too. With neither, `print` and
+  `io.write` go to the host's stdout and `io.stderr` to its stderr.
 
       iex> me = self()
       iex> lua = Lua.new(stdout: &send(me, {:out, &1}))
@@ -530,6 +535,7 @@ defmodule Lua do
       Keyword.validate!(opts, [
         :sandbox,
         stdout: nil,
+        stderr: nil,
         sandboxed: @default_sandbox,
         exclude: [],
         debug: false,
@@ -565,7 +571,8 @@ defmodule Lua do
     gc_auto? = validate_gc!(Keyword.fetch!(opts, :gc))
     gc_minor_after = validate_gc_minor_after!(Keyword.fetch!(opts, :gc_minor_after))
     gc_major_pause = validate_gc_major_pause!(Keyword.fetch!(opts, :gc_major_pause))
-    stdout = validate_stdout!(Keyword.fetch!(opts, :stdout))
+    stdout = validate_output!(:stdout, Keyword.fetch!(opts, :stdout))
+    stderr = validate_output!(:stderr, Keyword.fetch!(opts, :stderr))
 
     lua =
       case Keyword.fetch(opts, :sandbox) do
@@ -597,7 +604,10 @@ defmodule Lua do
         }
     }
 
-    state = if stdout, do: %{state | cold: %{state.cold | stdout: stdout}}, else: state
+    state =
+      if stdout || stderr,
+        do: %{state | cold: %{state.cold | stdout: stdout, stderr: stderr}},
+        else: state
 
     %{lua | debug: debug, gc_auto?: gc_auto?, state: if(gc_auto?, do: GC.start_pacing(state), else: state)}
   end
@@ -840,10 +850,10 @@ defmodule Lua do
           ":max_decode_nodes must be a positive integer or :infinity, got: #{inspect(other)}"
   end
 
-  defp validate_stdout!(fun) when is_nil(fun) or is_function(fun, 1), do: fun
+  defp validate_output!(_name, fun) when is_nil(fun) or is_function(fun, 1), do: fun
 
-  defp validate_stdout!(other),
-    do: raise(ArgumentError, ":stdout must be a function of one argument, got: #{inspect(other)}")
+  defp validate_output!(name, other),
+    do: raise(ArgumentError, "#{inspect(name)} must be a function of one argument, got: #{inspect(other)}")
 
   defp validate_gc!(:manual), do: false
   defp validate_gc!(:auto), do: true

@@ -134,9 +134,11 @@ and a `Task` that is shut down. To bound how long a script runs, use
 
 ## What a script prints
 
-`print`, `io.write` and `io.stderr` go to your stdout. Give `Lua.new/1` a
-`:stdout` function to take them instead. It is given the bytes a script wrote,
-so a `StringIO` is opened with `encoding: :latin1` to keep them as they are:
+`print` and `io.write` go to your stdout, and `io.stderr` to your stderr. Give
+`Lua.new/1` a `:stdout` function to take all of it instead, and a `:stderr`
+function too to keep what goes to `io.stderr` apart. Each is given the bytes a
+script wrote, so a `StringIO` is opened with `encoding: :latin1` to keep them as
+they are:
 
 ```elixir
 {:ok, out} = StringIO.open("", encoding: :latin1)

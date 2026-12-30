@@ -224,7 +224,7 @@ defmodule Lua.VM.Stdlib.Io do
       nil ->
         closed!(state)
 
-      %{type: type} when type in [:stdin, :stdout] ->
+      %{type: type} when type in [:stdin, :stdout, :stderr] ->
         {[nil, "cannot close standard file", -1], state}
 
       _file ->

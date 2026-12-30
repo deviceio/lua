@@ -35,6 +35,7 @@ defmodule Lua.VM.Stdlib.String do
   alias Lua.VM.Executor
   alias Lua.VM.FloatFormat
   alias Lua.VM.Limits
+  alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.Stdlib.Args
   alias Lua.VM.Stdlib.Pattern
@@ -55,10 +56,6 @@ defmodule Lua.VM.Stdlib.String do
        "Finds the first match of a Lua pattern in s and returns its start, end and captures, or nil.",
        limits: "the instruction budget"},
       {"string.format", "formatstring, ...", "Formats values into a string, as C printf does.",
-       differs:
-         ~s{%d, %i, %u, %o, %x and %X ignore a precision ("%.3d" of 5 gives "5", "%05.3d" gives "00005"),} <>
-           ~s{ and # is ignored for %o, %x and %X ("%#x" of 255 gives "ff"). %a and %A raise with a precision.} <>
-           " %s does not call __tostring or read __name: a table formats as \"table\". %c raises outside 0 to 255.",
        limits: "max_string_bytes and the instruction budget"},
       {"string.gmatch", "s, pattern", "Returns an iterator over the matches of pattern in s.",
        limits: "the instruction budget"},
@@ -139,7 +136,7 @@ defmodule Lua.VM.Stdlib.String do
            bytes ->
              case Limits.charge!(state, bytes) do
                ^state -> function.(args, state)
-               charged -> keep_charge(charged, &function.(args, &1))
+               charged -> Util.keep_charge(charged, &function.(args, &1))
              end
          end
      end}
@@ -153,13 +150,6 @@ defmodule Lua.VM.Stdlib.String do
 
   defp numeral_bytes([_ | rest], 0, count) when count > 0, do: numeral_bytes(rest, 0, count - 1)
   defp numeral_bytes(_args, _skip, _count), do: 0
-
-  # An error raised after a charge must take the charge to whatever traps it.
-  defp keep_charge(state, fun) do
-    fun.(state)
-  rescue
-    e -> reraise Executor.annotate_frame_state(e, state), __STACKTRACE__
-  end
 
   # string.lower(s) - converts string to lowercase
   defp string_lower([str | _], state) when is_binary(str) do
@@ -342,7 +332,7 @@ defmodule Lua.VM.Stdlib.String do
   # string.format(formatstring, ...) - formats strings with C-style format specifiers
   defp string_format([fmt | args], state) when is_binary(fmt) do
     scanned = format_bytes(state, fmt, args)
-    keep_charge(Limits.charge!(state, scanned), &render_charged_format(&1, fmt, args, scanned))
+    Util.keep_charge(Limits.charge!(state, scanned), &render_charged_format(&1, fmt, args, scanned))
   end
 
   defp string_format(args, state) do
@@ -354,8 +344,36 @@ defmodule Lua.VM.Stdlib.String do
     # `argn` is the 1-based position of the next value argument. The format
     # string is arg #1, so the first conversion consumes arg #2; PUC reports a
     # missing value against this index ("bad argument #2 ... (no value)").
-    result = render_format(segments, args, [], 2, 0, state.max_string_bytes)
-    {[result], charge_growth!(state, byte_size(result), scanned)}
+    rendered = render_format(segments, args, [], 2, 0, state.max_string_bytes)
+    finish_format(rendered, state, scanned)
+  end
+
+  defp finish_format(result, state, scanned) when is_binary(result),
+    do: {[result], charge_growth!(state, byte_size(result), scanned)}
+
+  # `%s` writes a table or a function as `tostring` does, `__tostring` and
+  # `__name` included. That can run Lua, which the renderer cannot, so it stops
+  # at such a value and is resumed with the string. The conversions before it
+  # have been checked by then, and an error after it keeps what it did.
+  defp finish_format({:tostring, arg, segments, args, acc, argn, size}, state, scanned) do
+    {string, state} = format_string_of(arg, state)
+
+    # The string a metamethod gave is read and copied like any argument.
+    state = Limits.charge!(state, byte_size(string))
+    scanned = scanned + byte_size(string)
+
+    Util.keep_charge(state, fn state ->
+      rendered = render_format(segments, [string | args], acc, argn, size, state.max_string_bytes)
+      finish_format(rendered, state, scanned)
+    end)
+  end
+
+  defp format_string_of(arg, state) do
+    case Lua.VM.Stdlib.tostring_value(arg, state) do
+      {string, state} when is_binary(string) -> {string, state}
+      {number, state} when is_lua_number(number) -> {Value.to_string(number), state}
+      {_, state} -> raise RuntimeError, value: "'__tostring' must return a string", state: state
+    end
   end
 
   # Nothing is charged under `:infinity`, so the arguments are not walked.
@@ -424,9 +442,20 @@ defmodule Lua.VM.Stdlib.String do
     compile_format(rest, [{:bare, c} | acc])
   end
 
+  # A spec which cannot be read ends the template. It is refused when rendering
+  # reaches it, so that the conversions before it are checked and run first.
   defp compile_directive(rest, acc) do
-    {spec, rest2} = parse_format_spec(rest)
-    compile_format(rest2, [{:spec, spec} | acc])
+    case read_format_spec(rest) do
+      {:ok, spec, rest2} -> compile_format(rest2, [{:spec, spec} | acc])
+      {:invalid, _details} = invalid -> :lists.reverse([invalid | acc])
+    end
+  end
+
+  defp read_format_spec(str) do
+    {spec, rest} = parse_format_spec(str)
+    {:ok, spec, rest}
+  rescue
+    error in ArgumentError -> {:invalid, error.details}
   end
 
   defp prepend_literal(acc, ""), do: acc
@@ -451,6 +480,24 @@ defmodule Lua.VM.Stdlib.String do
     size = size + byte_size(literal)
     Limits.check_string_size!(size, max_bytes)
     render_format(rest, args, [acc, literal], argn, size, max_bytes)
+  end
+
+  defp render_format([{:bare, ?s} | _] = segments, [arg | args], acc, argn, size, _max_bytes) when is_tuple(arg),
+    do: {:tostring, arg, segments, args, acc, argn, size}
+
+  defp render_format(
+         [{:spec, {_flags, _width, _precision, ?s}} | _] = segments,
+         [arg | args],
+         acc,
+         argn,
+         size,
+         _max_bytes
+       )
+       when is_tuple(arg), do: {:tostring, arg, segments, args, acc, argn, size}
+
+  # A missing argument is reported first, by the last clause.
+  defp render_format([{:invalid, details} | _], [_ | _], _acc, _argn, _size, _max_bytes) do
+    raise ArgumentError, function_name: "string.format", details: details
   end
 
   defp render_format([{:bare, c} | rest], [arg | remaining_args], acc, argn, size, max_bytes) do
@@ -576,9 +623,9 @@ defmodule Lua.VM.Stdlib.String do
   #
   # %q emits a self-describing Lua literal whose exact byte sequence the reader
   # must parse back to the original value. C printf field-width padding would
-  # corrupt that literal, so %q never threads through the width/sign machinery
-  # (PUC-Lua likewise refuses to apply modifiers to %q). Every other conversion
-  # takes the padding pipeline below.
+  # corrupt that literal, so %q ignores flags, width and precision, as PUC-Lua
+  # 5.3 does, and never threads through the width/sign machinery. Every other
+  # conversion takes the padding pipeline below.
   defp apply_format_spec({_flags, _width, _precision, ?q}, arg, argn) do
     format_quoted(arg, argn)
   end
@@ -587,18 +634,21 @@ defmodule Lua.VM.Stdlib.String do
     specifier
     |> convert_raw(arg, argn, precision, flags, width)
     |> apply_sign_flag(flags, specifier)
-    |> apply_width_flags(width_flags(flags, arg), width)
+    |> apply_width_flags(width_flags(flags, precision, specifier, arg), width)
   end
 
-  # C printf pads an infinity or a NaN with spaces, whatever the `0` flag says.
-  @compile {:inline, width_flags: 2}
-  defp width_flags(flags, arg) when is_number(arg), do: flags
+  # C printf ignores the `0` flag when an integer conversion has a precision,
+  # and pads an infinity or a NaN with spaces whatever the flag says.
+  defp width_flags(flags, precision, specifier, _arg) when precision != nil and specifier in ~c"diuxXo",
+    do: flags &&& bnot(@flag_zero)
 
-  defp width_flags(flags, arg) when (flags &&& @flag_zero) != 0 do
+  defp width_flags(flags, _precision, _specifier, arg) when is_number(arg), do: flags
+
+  defp width_flags(flags, _precision, _specifier, arg) when (flags &&& @flag_zero) != 0 do
     if is_special(numeric_value(arg)), do: flags &&& bnot(@flag_zero), else: flags
   end
 
-  defp width_flags(flags, _arg), do: flags
+  defp width_flags(flags, _precision, _specifier, _arg), do: flags
 
   # A string that spells a number, such as "1e999", converts to it.
   defp numeric_value(value) when is_binary(value), do: Value.parse_number(value) || value
@@ -622,19 +672,19 @@ defmodule Lua.VM.Stdlib.String do
 
   defp convert_number(specifier, arg, argn, precision, flags, width) do
     case specifier do
-      ?d -> format_spec_integer(arg)
-      ?i -> format_spec_integer(arg)
-      ?u -> format_spec_unsigned(arg)
+      ?d -> format_spec_integer(arg, precision)
+      ?i -> format_spec_integer(arg, precision)
+      ?u -> format_spec_unsigned(arg, precision)
       ?f -> format_spec_float(arg, precision || 6, flags)
       ?e -> format_spec_scientific(arg, precision || 6, flags, :lower)
       ?E -> format_spec_scientific(arg, precision || 6, flags, :upper)
       ?g -> format_spec_general(arg, precision || 6, flags, :lower)
       ?G -> format_spec_general(arg, precision || 6, flags, :upper)
-      ?x -> format_spec_hex(arg, :lower)
-      ?X -> format_spec_hex(arg, :upper)
-      ?o -> format_spec_octal(arg)
-      ?a -> format_spec_hexfloat(arg, precision, :lower)
-      ?A -> format_spec_hexfloat(arg, precision, :upper)
+      ?x -> format_spec_hex(arg, precision, flags, :lower)
+      ?X -> format_spec_hex(arg, precision, flags, :upper)
+      ?o -> format_spec_octal(arg, precision, flags)
+      ?a -> format_spec_hexfloat(arg, precision, flags, :lower)
+      ?A -> format_spec_hexfloat(arg, precision, flags, :upper)
       ?c -> format_char(arg)
       ?s -> format_spec_string(arg, precision, flags, width)
       # Reached by a bare %q; one with modifiers is answered before this.
@@ -661,9 +711,22 @@ defmodule Lua.VM.Stdlib.String do
 
   defp apply_sign_flag(raw, _flags, _specifier), do: raw
 
-  defp format_spec_integer(val), do: Integer.to_string(val)
+  # For an integer conversion, C's precision is the least number of digits, and
+  # zero with a precision of 0 has none.
+  defp format_spec_integer(val, nil), do: Integer.to_string(val)
+  defp format_spec_integer(val, precision) when val < 0, do: "-" <> integer_digits(-val, 10, precision)
+  defp format_spec_integer(val, precision), do: integer_digits(val, 10, precision)
 
-  defp format_spec_unsigned(val), do: Integer.to_string(as_unsigned64(val))
+  defp format_spec_unsigned(val, precision), do: integer_digits(as_unsigned64(val), 10, precision)
+
+  defp integer_digits(val, base, nil), do: Integer.to_string(val, base)
+  defp integer_digits(0, _base, 0), do: ""
+
+  defp integer_digits(val, base, precision) do
+    digits = Integer.to_string(val, base)
+    missing = precision - byte_size(digits)
+    if missing > 0, do: fill("0", missing) <> digits, else: digits
+  end
 
   # C printf writes the infinities and NaN as words.
   defp format_spec_float(val, _precision, _flags) when is_special(val), do: special_string(val, :lower)
@@ -802,42 +865,43 @@ defmodule Lua.VM.Stdlib.String do
     if case_style == :upper, do: String.upcase(str), else: str
   end
 
-  defp format_spec_hex(val, :upper) do
-    Integer.to_string(as_unsigned64(val), 16)
-  end
+  # The `#` flag puts "0x" before a value which is not zero.
+  defp format_spec_hex(val, precision, flags, case_style) do
+    digits = integer_digits(as_unsigned64(val), 16, precision)
+    prefix = if (flags &&& @flag_hash) != 0 and val != 0, do: "0x", else: ""
 
-  defp format_spec_hex(val, :lower) do
-    # `Integer.to_string/2` emits uppercase hex; lowercase the ASCII A–F bytes
-    # directly instead of routing through `String.downcase/1`'s Unicode path,
-    # which showed up hot in format-heavy loops.
-    lower_hex(Integer.to_string(as_unsigned64(val), 16), <<>>)
+    case case_style do
+      :upper -> String.upcase(prefix, :ascii) <> digits
+      # `Integer.to_string/2` emits uppercase hex; lowercase the ASCII A–F bytes
+      # directly instead of routing through `String.downcase/1`'s Unicode path,
+      # which showed up hot in format-heavy loops.
+      :lower -> prefix <> lower_hex(digits, <<>>)
+    end
   end
 
   defp lower_hex(<<>>, acc), do: acc
   defp lower_hex(<<b, rest::binary>>, acc) when b >= ?A and b <= ?F, do: lower_hex(rest, <<acc::binary, b + 32>>)
   defp lower_hex(<<b, rest::binary>>, acc), do: lower_hex(rest, <<acc::binary, b>>)
 
-  defp format_spec_octal(val), do: Integer.to_string(as_unsigned64(val), 8)
+  # The `#` flag makes the first digit a 0.
+  defp format_spec_octal(val, precision, flags) do
+    case integer_digits(as_unsigned64(val), 8, precision) do
+      <<?0, _::binary>> = digits -> digits
+      digits when (flags &&& @flag_hash) != 0 -> "0" <> digits
+      digits -> digits
+    end
+  end
 
   # PUC-Lua's %x/%X/%o/%u read the integer as an unsigned 64-bit value, so a
   # negative argument prints its two's-complement bit pattern.
   defp as_unsigned64(val) when val < 0, do: val + 0x10000000000000000
   defp as_unsigned64(val), do: val
 
-  # %a/%A render a float as a C99 hexadecimal float literal. We support the
-  # plain conversion only: a precision modifier (%.3a) would require digit
-  # rounding, so we reject it, which lets callers detect the gap via pcall the
-  # way PUC-Lua's own suite does.
-  defp format_spec_hexfloat(_arg, precision, _case_style) when not is_nil(precision) do
-    raise ArgumentError,
-      function_name: "string.format",
-      details: "precision not supported for %a"
-  end
+  # %a/%A render a float as a C99 hexadecimal float literal.
+  defp format_spec_hexfloat(val, _precision, _flags, case_style) when is_special(val), do: special_string(val, case_style)
 
-  defp format_spec_hexfloat(val, _precision, case_style) when is_special(val), do: special_string(val, case_style)
-
-  defp format_spec_hexfloat(arg, _precision, case_style) when is_number(arg) do
-    str = float_to_hexfloat(arg / 1)
+  defp format_spec_hexfloat(arg, precision, flags, case_style) when is_number(arg) do
+    str = float_to_hexfloat(arg / 1, precision, (flags &&& @flag_hash) != 0)
     if case_style == :upper, do: String.upcase(str), else: str
   end
 
@@ -864,13 +928,8 @@ defmodule Lua.VM.Stdlib.String do
   defp contains_zero?(<<0, _::binary>>), do: true
   defp contains_zero?(<<_, rest::binary>>), do: contains_zero?(rest)
 
-  defp format_char(val) when val >= 0 and val <= 255, do: <<val>>
-
-  defp format_char(_) do
-    raise ArgumentError,
-      function_name: "string.format",
-      details: "invalid value for %c"
-  end
+  # C's `%c` keeps the low byte of the integer it is given.
+  defp format_char(val), do: <<val &&& 0xFF>>
 
   # %q emits a literal that the Lua reader parses back to the same value.
   # Strings are quoted byte-by-byte following PUC-Lua's `addquoted`; numbers,
@@ -936,50 +995,49 @@ defmodule Lua.VM.Stdlib.String do
     case <<val::float>> do
       @float_inf -> "1e9999"
       <<1::1, 0x7FF::11, 0::52>> -> "-1e9999"
-      _ -> float_to_hexfloat(val)
+      _ -> float_to_hexfloat(val, nil, false)
     end
   end
 
-  defp float_to_hexfloat(val) do
-    sign = if float_sign(val) == "-", do: "-", else: ""
+  # A float is 1 (0 for a subnormal or zero) and 13 hex digits of fraction,
+  # times a power of two. Without a precision the trailing zeros are left out;
+  # with one the fraction is rounded half to even, which can make the leading
+  # digit 2, as C writes it. `#` keeps the point when no digit follows it.
+  defp float_to_hexfloat(val, precision, point?) do
     <<_::1, exp::11, mantissa::52>> = <<abs(val)::float>>
 
-    cond do
-      # +/-0.0
-      exp == 0 and mantissa == 0 ->
-        sign <> "0x0p+0"
+    {lead, exponent} =
+      cond do
+        exp != 0 -> {1, exp - 1023}
+        mantissa == 0 -> {0, 0}
+        true -> {0, -1022}
+      end
 
-      # Subnormals: leading digit is 0, unbiased exponent fixed at -1022.
-      exp == 0 ->
-        sign <> "0x0" <> fraction(mantissa) <> "p-1022"
+    {lead, fraction} = hex_fraction(lead, mantissa, precision)
+    point = if fraction != "" or point?, do: ".", else: ""
+    exponent_sign = if exponent >= 0, do: "+", else: ""
 
-      # Normals: implicit leading 1, unbiased exponent is exp - 1023.
-      true ->
-        unbiased = exp - 1023
-        sign <> "0x1" <> fraction(mantissa) <> exponent_suffix(unbiased)
-    end
+    "#{float_sign(val)}0x#{lead}#{point}#{fraction}p#{exponent_sign}#{exponent}"
   end
 
-  # The fractional part of a hex float, omitting the radix point entirely when
-  # the mantissa has no significant hex digits (so `1.0` renders `0x1p+0`).
-  defp fraction(mantissa) do
-    case hex_mantissa(mantissa) do
-      "" -> ""
-      digits -> "." <> digits
-    end
+  defp hex_fraction(lead, mantissa, nil), do: {lead, mantissa |> hex_digits(13) |> String.trim_trailing("0")}
+
+  defp hex_fraction(lead, mantissa, precision) when precision >= 13,
+    do: {lead, hex_digits(mantissa, 13) <> fill("0", precision - 13)}
+
+  defp hex_fraction(lead, mantissa, precision) do
+    rounded = round_half_even_int(lead <<< 52 ||| mantissa, 1 <<< (4 * (13 - precision)))
+    bits = 4 * precision
+    fraction = if precision == 0, do: "", else: hex_digits(rounded &&& (1 <<< bits) - 1, precision)
+
+    {rounded >>> bits, fraction}
   end
 
-  defp exponent_suffix(e) when e >= 0, do: "p+#{e}"
-  defp exponent_suffix(e), do: "p-#{-e}"
-
-  # Render the 52-bit mantissa as 13 hex digits, trimming trailing zero digits
-  # (an empty fraction renders as no digits, matching `0x1p+0`).
-  defp hex_mantissa(mantissa) do
-    mantissa
+  defp hex_digits(value, count) do
+    value
     |> Integer.to_string(16)
-    |> String.downcase()
-    |> String.pad_leading(13, "0")
-    |> String.replace(~r/0+$/, "")
+    |> String.downcase(:ascii)
+    |> String.pad_leading(count, "0")
   end
 
   # The bytes that make a pattern more than the text it spells.
@@ -1015,7 +1073,7 @@ defmodule Lua.VM.Stdlib.String do
     else
       plain = plain != nil and plain != false
       state = Limits.charge!(state, byte_size(pattern))
-      keep_charge(state, &find_from(s, pattern, init, plain, &1))
+      Util.keep_charge(state, &find_from(s, pattern, init, plain, &1))
     end
   end
 

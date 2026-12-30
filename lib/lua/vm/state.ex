@@ -70,6 +70,9 @@ defmodule Lua.VM.State do
               # Where `print` and `io.write` send what a script writes, when the
               # host gave `Lua.new/1` a `:stdout`. `nil` is the host's stdout.
               stdout: nil,
+              # The same for what a script writes to `io.stderr`, from `:stderr`.
+              # `nil` is `stdout` when that is set, else the host's stderr.
+              stderr: nil,
               # The API modules loaded, newest first, with what each set, for
               # `Lua.docs/1`. See `t:Lua.Doc.api/0`.
               apis: [],
@@ -184,6 +187,7 @@ defmodule Lua.VM.State do
           sandbox_stubs: [term()],
           files: struct() | nil,
           stdout: (binary() -> term()) | nil,
+          stderr: (binary() -> term()) | nil,
           apis: [Lua.Doc.api()],
           loading: %{optional(binary()) => true}
         }

@@ -207,6 +207,11 @@ defmodule Lua.Compiler.Codegen do
 
   defp emit_source_line(_, _), do: []
 
+  # The lines of `function` and its `end`. A node built by hand may carry
+  # neither, so its body stands in.
+  defp function_lines(%{meta: %{start: %{line: first}, end: %{line: last}}}), do: {first, last}
+  defp function_lines(%{body: body}), do: compute_line_range(body)
+
   defp compute_line_range(%Block{stmts: stmts}) do
     lines =
       Enum.flat_map(stmts, fn
@@ -1608,8 +1613,7 @@ defmodule Lua.Compiler.Codegen do
         current_function: func_key
       })
 
-    # Compute line range from function body
-    lines = compute_line_range(node.body)
+    lines = function_lines(node)
 
     body_instructions = flatten(body_instructions)
 

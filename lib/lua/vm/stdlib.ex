@@ -25,12 +25,14 @@ defmodule Lua.VM.Stdlib do
 
   # Installed in this order: it is the order `pairs(_G)` and
   # `pairs(package.loaded)` report the library tables in.
-  # What one call of the `:stdout` function costs, in units of native work: as
+  # What one call of the `:stdout` or `:stderr` function costs, in units of native work: as
   # much as one use of a file.
   @stdout_call_units 256
 
   @foreign_value_message "the :stdout function raised an error value of another Lua state, " <>
                            "which cannot be used in this one"
+  @foreign_error_value_message "the :stderr function raised an error value of another Lua state, " <>
+                                 "which cannot be used in this one"
 
   @libraries [
     Lua.VM.Stdlib.String,
@@ -128,6 +130,29 @@ defmodule Lua.VM.Stdlib do
   defp lua_type([], _state), do: raise(ArgumentError.value_expected("type", 1))
 
   # tostring(v) — converts a value to its string representation
+  @doc false
+  # A value as `tostring` writes it, for the library functions which write one
+  # the same way (`luaL_tolstring`).
+  # What `__tostring` returns is given back as it is, for the caller to check.
+  def tostring_value({:tref, id} = value, state) do
+    case State.fetch_table!(state, id).metatable do
+      {:tref, mt_id} ->
+        case Map.get(State.fetch_table!(state, mt_id).data, "__tostring") do
+          nil ->
+            value_to_string_with_mt(value, state)
+
+          metamethod ->
+            {results, state} = Executor.call_function(metamethod, [value], state)
+            {List.first(results), state}
+        end
+
+      _ ->
+        value_to_string_with_mt(value, state)
+    end
+  end
+
+  def tostring_value(value, state), do: value_to_string_with_mt(value, state)
+
   defp lua_tostring([value | _], state) do
     {str, state} = value_to_string_with_mt(value, state)
     {[str], state}
@@ -203,9 +228,25 @@ defmodule Lua.VM.Stdlib do
   # Where everything a script prints goes: to the host's `:stdout` function
   # when it gave one, and else to its stdout.
   def write_output(%{cold: %{stdout: nil}} = state, data) do
-    write_stdout(data)
+    write_device(:stdio, data)
     state
   end
+
+  def write_output(%{cold: %{stdout: fun}} = state, data), do: call_output(state, fun, data, @foreign_value_message)
+
+  @doc false
+  # Where `io.stderr` writes: the host's `:stderr` function, else its `:stdout`
+  # one, so that a host which takes what scripts print takes all of it, and
+  # else its stderr.
+  def write_error_output(%{cold: %{stderr: nil, stdout: nil}} = state, data) do
+    write_device(:stderr, data)
+    state
+  end
+
+  def write_error_output(%{cold: %{stderr: nil}} = state, data), do: write_output(state, data)
+
+  def write_error_output(%{cold: %{stderr: fun}} = state, data),
+    do: call_output(state, fun, data, @foreign_error_value_message)
 
   # A call of the function costs something however little it is given: the host
   # may send a message or write a row for each one. The bytes are charged by the
@@ -214,7 +255,7 @@ defmodule Lua.VM.Stdlib do
   # The function was handed no state, so nothing it raises can name anything in
   # this one. The script goes on from the state as it was when it wrote, with the
   # output already charged.
-  def write_output(%{cold: %{stdout: fun}} = state, data) do
+  defp call_output(state, fun, data, foreign_value_message) do
     state = Limits.charge!(state, @stdout_call_units)
 
     try do
@@ -222,13 +263,13 @@ defmodule Lua.VM.Stdlib do
       state
     rescue
       exception ->
-        reraise Map.put(ProtectedCall.disown(exception, @foreign_value_message), :__lua_state__, state), __STACKTRACE__
+        reraise Map.put(ProtectedCall.disown(exception, foreign_value_message), :__lua_state__, state), __STACKTRACE__
     catch
       kind, reason -> Lua.VM.Files.carry(kind, reason, __STACKTRACE__, state)
     end
   end
 
-  # What reaches the host's stdout.
+  # What reaches the host's stdout or stderr.
   #
   # Lua strings are byte strings and a byte-oriented operation can leave
   # bytes that are not valid UTF-8, so what reaches the device depends on what
@@ -244,11 +285,11 @@ defmodule Lua.VM.Stdlib do
   #     result is deterministic and the valid text around it is untouched.
   #
   # The bytes go out in one request so concurrent writers cannot split them.
-  defp write_stdout(line) do
+  defp write_device(device, line) do
     cond do
-      ascii_only?(line) -> IO.write(line)
-      byte_device?() -> IO.binwrite(line)
-      true -> IO.write(valid_text(line))
+      ascii_only?(line) -> IO.write(device, line)
+      byte_device?(device) -> IO.binwrite(device, line)
+      true -> IO.write(device, valid_text(line))
     end
   end
 
@@ -258,12 +299,15 @@ defmodule Lua.VM.Stdlib do
 
   # A device that does not answer (or has no encoding option) is treated as a
   # Unicode text device, the default for stdout, `capture_io` and releases.
-  defp byte_device? do
-    case :io.getopts() do
+  defp byte_device?(device) do
+    case device |> erlang_device() |> :io.getopts() do
       opts when is_list(opts) -> Keyword.get(opts, :encoding) == :latin1
       _ -> false
     end
   end
+
+  defp erlang_device(:stdio), do: :standard_io
+  defp erlang_device(:stderr), do: :standard_error
 
   defp valid_text(line) do
     line
