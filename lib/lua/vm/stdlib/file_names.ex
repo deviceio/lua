@@ -45,7 +45,10 @@ defmodule Lua.VM.Stdlib.FileNames do
         {[path], state}
 
       {:error, kind, state} ->
-        raise RuntimeError, value: "unable to generate a unique filename (#{Files.message(kind)})", state: state
+        raise RuntimeError,
+          value: "unable to generate a unique filename (#{Files.message(kind)})",
+          position: :caller,
+          state: state
     end
   end
 
@@ -98,7 +101,7 @@ defmodule Lua.VM.Stdlib.FileNames do
   end
 
   defp cannot_open!(path, kind, state),
-    do: raise(RuntimeError, value: "cannot open #{path}: #{Files.message(kind)}", state: state)
+    do: raise(RuntimeError, value: "cannot open #{path}: #{Files.message(kind)}", position: :caller, state: state)
 
   # As `string.gmatch` does: a missing cell is a finished listing, or, under
   # `gc: :auto`, one that only the host still held.

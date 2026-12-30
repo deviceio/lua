@@ -19,7 +19,8 @@ defmodule Lua.VM.Stdlib.BaseArgumentsTest do
         {"select(-2, 'a')", "bad argument #1 to 'select' (index out of range)"}
       ] do
     test "#{call} raises #{message}" do
-      assert {[false, unquote(message)], _} = Lua.eval!("return pcall(function() return #{unquote(call)} end)")
+      assert {[false, unquote("<eval>:1: " <> message)], _} =
+               Lua.eval!("return pcall(function() return #{unquote(call)} end)")
     end
   end
 

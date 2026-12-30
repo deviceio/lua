@@ -20,10 +20,12 @@ defmodule Lua.VM.Executor do
   import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.Dispatcher
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
+  alias Lua.VM.Position
   alias Lua.VM.RuntimeError
   alias Lua.VM.Special
   alias Lua.VM.State
@@ -156,6 +158,47 @@ defmodule Lua.VM.Executor do
   @spec call_function(term(), list(), State.t()) :: {list(), State.t()}
   def call_function(callee, args, state), do: call_resolving_call_metamethod(callee, args, state, 0)
 
+  @doc false
+  # Whether a value which is not a function can be called through `__call`.
+  def call_metamethod?(value, state), do: lookup_metamethod(value, "__call", state) != nil
+
+  # A `__call` which is a Lua function, or one which resolves through another.
+  defp call_metamethod_of_call({tag, _, _} = closure, args, state, proto, line)
+       when tag in [:lua_closure, :compiled_closure], do: call_at_floor(closure, args, state, proto, line)
+
+  defp call_metamethod_of_call(callee, args, state, _proto, _line),
+    do: call_resolving_call_metamethod(callee, args, state, 1)
+
+  # A call which the VM makes for the script and not a library function: a
+  # metamethod, or the iterator of a `for`. `proto` and `line` say where the
+  # script made it, when that is known.
+  defp call_from_script(callee, args, state, proto \\ :unknown, line \\ nil)
+
+  defp call_from_script({tag, _, _} = closure, args, state, proto, line) when tag in [:lua_closure, :compiled_closure],
+    do: call_at_floor(closure, args, state, proto, line)
+
+  defp call_from_script(callee, args, state, _proto, _line), do: call_function(callee, args, state)
+
+  # The callee gets no call frame: see `Lua.VM.ErrorLevel`. A call which
+  # returns pays nothing for that: what it needs is put together when it raises.
+  # `caller` is as `Lua.VM.ErrorLevel.stop/3` takes it, or the prototype or the
+  # source which made the call at `line`.
+  defp call_at_floor(callee, args, state, caller, line \\ nil) do
+    charge_and_call(callee, args, state)
+  catch
+    :error, %{error_level: %{}} = error ->
+      stopped = ErrorLevel.stop(error, state.call_stack, caller_at(caller, line))
+      :erlang.raise(:error, stopped, __STACKTRACE__)
+
+    :error, %{lua_value: message} = error when caller == :native and is_binary(message) ->
+      :erlang.raise(:error, ErrorLevel.direct(error, callee), __STACKTRACE__)
+  end
+
+  defp caller_at(%{source: source}, line), do: {line, source}
+  defp caller_at(source, line) when is_binary(source) and is_integer(line) and line > 0, do: {line, source}
+  defp caller_at(source, _line) when is_binary(source) or is_nil(source), do: :unknown
+  defp caller_at(caller, _line), do: caller
+
   # For a native function that calls back many times and keeps no table, closure
   # or userdata that a call made. `floor` is `next_id` from before the first
   # call, so that a later call may free what an earlier one left behind.
@@ -286,14 +329,17 @@ defmodule Lua.VM.Executor do
     {results, %{new_state | call_depth: depth}}
   end
 
-  defp call_resolving_call_metamethod({:lua_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_resolving_call_metamethod({tag, _, _} = closure, args, state, _)
+       when tag in [:lua_closure, :compiled_closure], do: call_at_floor(closure, args, state, :library)
 
-  defp call_resolving_call_metamethod({:compiled_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
-
-  defp call_resolving_call_metamethod({:native_func, _} = native, args, state, _hops),
-    do: charge_and_call(native, args, state)
+  # What a native function raises here names no line, as no calling instruction
+  # is at hand. That covers a native used as a metamethod, although reference Lua
+  # does name a line for some of those.
+  defp call_resolving_call_metamethod({:native_func, _} = native, args, state, _hops) do
+    call_at_floor(native, args, state, :native)
+  rescue
+    e -> reraise Position.bare(e), __STACKTRACE__
+  end
 
   defp call_resolving_call_metamethod(_callee, _args, state, hops) when hops >= @metamethod_chain_limit,
     do: raise_call_chain_too_long(state)
@@ -332,159 +378,156 @@ defmodule Lua.VM.Executor do
   # current `proto` (for source attribution) and returns the same
   # `{value, state}` shape the interpreter clauses produce.
   #
-  # Line position for these non-call raise sites is passed as `nil` rather
-  # than a literal line: the dispatcher does not yet bake per-instruction
-  # lines into binop / compare / index / concat opcodes (that is B5d-v2's
-  # subject). `nil` lets `Lua.VM.TypeError.exception/1` / `RuntimeError`
-  # fall back to `current_position/0` instead of rendering a bogus `:0:`.
-  # The pcall error *value* is unaffected (TypeError's §6.1 value carries no
-  # source:line: prefix); this only keeps the rich render / `to_map` line in
-  # sync with the interpreter. Native callbacks invoked via metamethods
-  # still get accurate positions via the process-dictionary bridge installed
-  # at the call boundary.
+  # Each helper also takes the line of the instruction, so that an error it
+  # raises names the same place as the interpreter's.
 
   @doc false
-  @spec dispatcher_binop(atom(), term(), term(), State.t(), term(), term(), term()) ::
+  @spec dispatcher_binop(atom(), term(), term(), State.t(), term(), term(), term(), non_neg_integer()) ::
           {term(), State.t()}
-  def dispatcher_binop(:add, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_binop(:add, a, b, state, proto, hint_a, hint_b, line) do
     try_binary_metamethod("__add", a, b, state, fn ->
-      safe_add(a, b, nil, proto.source, hint_a, hint_b, state)
+      safe_add(a, b, line, proto.source, hint_a, hint_b, state)
     end)
   end
 
-  def dispatcher_binop(:subtract, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_binop(:subtract, a, b, state, proto, hint_a, hint_b, line) do
     try_binary_metamethod("__sub", a, b, state, fn ->
-      safe_subtract(a, b, nil, proto.source, hint_a, hint_b, state)
+      safe_subtract(a, b, line, proto.source, hint_a, hint_b, state)
     end)
   end
 
-  def dispatcher_binop(:multiply, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_binop(:multiply, a, b, state, proto, hint_a, hint_b, line) do
     try_binary_metamethod("__mul", a, b, state, fn ->
-      safe_multiply(a, b, nil, proto.source, hint_a, hint_b, state)
+      safe_multiply(a, b, line, proto.source, hint_a, hint_b, state)
     end)
   end
 
-  def dispatcher_binop(:divide, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_binop(:divide, a, b, state, proto, hint_a, hint_b, line) do
     try_binary_metamethod("__div", a, b, state, fn ->
-      safe_divide(a, b, nil, proto.source, hint_a, hint_b, state)
+      safe_divide(a, b, line, proto.source, hint_a, hint_b, state)
     end)
   end
 
-  def dispatcher_binop(:floor_divide, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_binop(:floor_divide, a, b, state, proto, hint_a, hint_b, line) do
     try_binary_metamethod("__idiv", a, b, state, fn ->
-      safe_floor_divide(a, b, nil, proto.source, hint_a, hint_b, state)
+      safe_floor_divide(a, b, line, proto.source, hint_a, hint_b, state)
     end)
   end
 
-  def dispatcher_binop(:modulo, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_binop(:modulo, a, b, state, proto, hint_a, hint_b, line) do
     try_binary_metamethod("__mod", a, b, state, fn ->
-      safe_modulo(a, b, nil, proto.source, hint_a, hint_b, state)
+      safe_modulo(a, b, line, proto.source, hint_a, hint_b, state)
     end)
   end
 
-  def dispatcher_binop(:power, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_binop(:power, a, b, state, proto, hint_a, hint_b, line) do
     try_binary_metamethod("__pow", a, b, state, fn ->
-      safe_power(a, b, nil, proto.source, hint_a, hint_b, state)
+      safe_power(a, b, line, proto.source, hint_a, hint_b, state)
     end)
   end
 
   @doc false
-  @spec dispatcher_unop(atom(), term(), State.t(), term(), term()) :: {term(), State.t()}
-  def dispatcher_unop(:negate, val, state, proto, hint) do
-    try_unary_metamethod("__unm", val, state, fn -> safe_negate(val, nil, proto.source, hint, state) end)
+  @spec dispatcher_unop(atom(), term(), State.t(), term(), term(), non_neg_integer()) :: {term(), State.t()}
+  def dispatcher_unop(:negate, val, state, proto, hint, line) do
+    try_unary_metamethod("__unm", val, state, fn -> safe_negate(val, line, proto.source, hint, state) end)
   end
 
   # Bitwise bridges mirror the `:bitwise_*` / `:shift_*` interpreter clauses
-  # (do_execute) with `line = 0`, matching how `dispatcher_binop/7` drops the
-  # line. The dispatcher inlines the two-integer fast path for band/bor/bxor
+  # (do_execute). The dispatcher inlines the two-integer fast path for band/bor/bxor
   # and bridges here for everything else (non-integers, metamethods) and for
   # all of shl/shr (no profitable inline fast path — shift semantics live in
   # `lua_shift_left` / `lua_shift_right`).
   @doc false
-  @spec dispatcher_bitwise(atom(), term(), term(), State.t(), term(), term(), term()) ::
+  @spec dispatcher_bitwise(atom(), term(), term(), State.t(), term(), term(), term(), non_neg_integer()) ::
           {term(), State.t()}
-  def dispatcher_bitwise(:band, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_bitwise(:band, a, b, state, proto, hint_a, hint_b, line) do
     src = proto.source
 
     try_binary_metamethod("__band", a, b, state, fn ->
-      Numeric.to_signed_int64(Bitwise.band(to_integer!(a, 0, src, hint_a, state), to_integer!(b, 0, src, hint_b, state)))
+      Numeric.to_signed_int64(
+        Bitwise.band(to_integer!(a, line, src, hint_a, state), to_integer!(b, line, src, hint_b, state))
+      )
     end)
   end
 
-  def dispatcher_bitwise(:bor, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_bitwise(:bor, a, b, state, proto, hint_a, hint_b, line) do
     src = proto.source
 
     try_binary_metamethod("__bor", a, b, state, fn ->
-      Numeric.to_signed_int64(Bitwise.bor(to_integer!(a, 0, src, hint_a, state), to_integer!(b, 0, src, hint_b, state)))
+      Numeric.to_signed_int64(
+        Bitwise.bor(to_integer!(a, line, src, hint_a, state), to_integer!(b, line, src, hint_b, state))
+      )
     end)
   end
 
-  def dispatcher_bitwise(:bxor, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_bitwise(:bxor, a, b, state, proto, hint_a, hint_b, line) do
     src = proto.source
 
     try_binary_metamethod("__bxor", a, b, state, fn ->
-      Numeric.to_signed_int64(Bitwise.bxor(to_integer!(a, 0, src, hint_a, state), to_integer!(b, 0, src, hint_b, state)))
+      Numeric.to_signed_int64(
+        Bitwise.bxor(to_integer!(a, line, src, hint_a, state), to_integer!(b, line, src, hint_b, state))
+      )
     end)
   end
 
-  def dispatcher_bitwise(:shl, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_bitwise(:shl, a, b, state, proto, hint_a, hint_b, line) do
     src = proto.source
 
     try_binary_metamethod("__shl", a, b, state, fn ->
-      lua_shift_left(to_integer!(a, 0, src, hint_a, state), to_integer!(b, 0, src, hint_b, state))
+      lua_shift_left(to_integer!(a, line, src, hint_a, state), to_integer!(b, line, src, hint_b, state))
     end)
   end
 
-  def dispatcher_bitwise(:shr, a, b, state, proto, hint_a, hint_b) do
+  def dispatcher_bitwise(:shr, a, b, state, proto, hint_a, hint_b, line) do
     src = proto.source
 
     try_binary_metamethod("__shr", a, b, state, fn ->
-      lua_shift_right(to_integer!(a, 0, src, hint_a, state), to_integer!(b, 0, src, hint_b, state))
+      lua_shift_right(to_integer!(a, line, src, hint_a, state), to_integer!(b, line, src, hint_b, state))
     end)
   end
 
   @doc false
-  @spec dispatcher_bnot(term(), State.t(), term(), term()) :: {term(), State.t()}
-  def dispatcher_bnot(val, state, proto, hint) do
+  @spec dispatcher_bnot(term(), State.t(), term(), term(), non_neg_integer()) :: {term(), State.t()}
+  def dispatcher_bnot(val, state, proto, hint, line) do
     src = proto.source
 
     try_unary_metamethod("__bnot", val, state, fn ->
-      Numeric.to_signed_int64(Bitwise.bnot(to_integer!(val, 0, src, hint, state)))
+      Numeric.to_signed_int64(Bitwise.bnot(to_integer!(val, line, src, hint, state)))
     end)
   end
 
   @doc false
-  @spec dispatcher_cmp(atom(), term(), term(), State.t(), term()) :: {term(), State.t()}
-  def dispatcher_cmp(:less_than, a, b, state, proto) do
-    compare_lt(a, b, state, nil, proto.source)
+  @spec dispatcher_cmp(atom(), term(), term(), State.t(), term(), non_neg_integer()) :: {term(), State.t()}
+  def dispatcher_cmp(:less_than, a, b, state, proto, line) do
+    compare_lt(a, b, state, line, proto.source)
   end
 
-  def dispatcher_cmp(:less_equal, a, b, state, proto) do
-    compare_le(a, b, state, nil, proto.source)
+  def dispatcher_cmp(:less_equal, a, b, state, proto, line) do
+    compare_le(a, b, state, line, proto.source)
   end
 
-  def dispatcher_cmp(:greater_than, a, b, state, proto) do
+  def dispatcher_cmp(:greater_than, a, b, state, proto, line) do
     # Lua 5.3 §3.4.4: a > b dispatches __lt with swapped operands.
-    compare_lt(b, a, state, nil, proto.source)
+    compare_lt(b, a, state, line, proto.source)
   end
 
-  def dispatcher_cmp(:greater_equal, a, b, state, proto) do
+  def dispatcher_cmp(:greater_equal, a, b, state, proto, line) do
     # Lua 5.3 §3.4.4: a >= b is rewritten to b <= a.
-    compare_le(b, a, state, nil, proto.source)
+    compare_le(b, a, state, line, proto.source)
   end
 
-  def dispatcher_cmp(:equal, a, b, state, _proto) do
+  def dispatcher_cmp(:equal, a, b, state, _proto, _line) do
     try_equality_metamethod(a, b, state, fn -> lua_equal(a, b) end)
   end
 
-  def dispatcher_cmp(:not_equal, a, b, state, _proto) do
+  def dispatcher_cmp(:not_equal, a, b, state, _proto, _line) do
     {eq, new_state} = try_equality_metamethod(a, b, state, fn -> lua_equal(a, b) end)
     {not eq, new_state}
   end
 
   @doc false
-  @spec dispatcher_get_field(term(), term(), State.t(), term(), term()) :: {term(), State.t()}
-  def dispatcher_get_field({:tref, id} = tref, name, state, proto, name_hint) do
+  @spec dispatcher_get_field(term(), term(), State.t(), term(), term(), non_neg_integer()) :: {term(), State.t()}
+  def dispatcher_get_field({:tref, id} = tref, name, state, proto, name_hint, line) do
     # Fast path mirrors the interpreter's `:get_field` clause: skip the
     # full `index_value` pipeline when the table has the key and either
     # has no metatable, or the key is present at the data layer.
@@ -497,68 +540,73 @@ defmodule Lua.VM.Executor do
       _ ->
         case :erlang.map_get(:metatable, table) do
           nil -> {nil, state}
-          _ -> index_value(tref, name, state, nil, proto.source, name_hint)
+          _ -> index_value(tref, name, state, line, proto.source, name_hint)
         end
     end
   end
 
-  def dispatcher_get_field(value, name, state, proto, name_hint) do
-    index_value(value, name, state, nil, proto.source, name_hint)
+  def dispatcher_get_field(value, name, state, proto, name_hint, line) do
+    index_value(value, name, state, line, proto.source, name_hint)
   end
 
   # ── Dispatcher bridges: table opcodes ───────────────────────────────────
   #
   # These wrap the same `defp` helpers that the interpreter's `:get_table`
   # / `:set_table` / `:set_field` / `:length` clauses call, so the
-  # dispatcher inherits metamethod fidelity for free. Line attribution is
-  # uniformly `nil` here so the error render falls back to
-  # `current_position/0` instead of `:0:`; threading honest line info into
-  # compiled prototypes is B5d-v2. Native callbacks reached via metamethods
-  # still see accurate positions via the process-dictionary bridge installed
-  # at the call boundary.
+  # dispatcher inherits metamethod fidelity for free.
 
   @doc false
-  @spec dispatcher_get_table(term(), term(), State.t(), term(), term()) ::
+  @spec dispatcher_get_table(term(), term(), State.t(), term(), term(), non_neg_integer()) ::
           {term(), State.t()}
-  def dispatcher_get_table(value, key, state, proto, name_hint) do
-    index_value(value, key, state, nil, proto.source, name_hint)
+  def dispatcher_get_table(value, key, state, proto, name_hint, line) do
+    index_value(value, key, state, line, proto.source, name_hint)
   end
 
   @doc false
-  @spec dispatcher_set_table(term(), term(), term(), State.t(), term(), term()) ::
+  @spec dispatcher_set_table(term(), term(), term(), State.t(), term(), term(), non_neg_integer()) ::
           State.t() | no_return()
-  def dispatcher_set_table({:tref, _} = tref, key, value, state, _proto, _name_hint) do
-    table_newindex(tref, key, value, state)
+  def dispatcher_set_table({:tref, _} = tref, key, value, state, proto, _name_hint, line) do
+    newindex_at(tref, key, value, state, line, proto.source)
   end
 
-  def dispatcher_set_table(value, _key, _value, state, proto, name_hint) do
-    raise_index_type_error(value, nil, proto.source, name_hint, state)
+  def dispatcher_set_table(value, _key, _value, state, proto, name_hint, line) do
+    raise_index_type_error(value, line, proto.source, name_hint, state)
   end
 
   # A write to a table with no metatable runs no Lua code and makes nothing,
   # so the caller needs no collection check after it.
   @doc false
-  @spec dispatcher_raw_set(Table.t(), pos_integer(), term(), term(), State.t()) :: State.t() | no_return()
-  def dispatcher_raw_set(table, id, key, value, state) do
-    store_table(state, id, put_checked(table, key, value, state))
-  end
-
-  @doc false
-  @spec dispatcher_set_field(term(), binary(), term(), State.t(), term(), term()) ::
+  @spec dispatcher_raw_set(Table.t(), pos_integer(), term(), term(), State.t(), term(), non_neg_integer()) ::
           State.t() | no_return()
-  def dispatcher_set_field({:tref, _} = tref, name, value, state, _proto, _name_hint) do
-    table_newindex(tref, name, value, state)
+  def dispatcher_raw_set(_table, _id, key, _value, state, proto, line) when key == nil or key == :nan do
+    raise RuntimeError,
+      value: bad_key_message(key),
+      line: line,
+      source: proto.source,
+      position: Position.at(line, proto.source),
+      state: state
   end
 
-  def dispatcher_set_field(value, _name, _value, state, proto, name_hint) do
-    raise_index_type_error(value, nil, proto.source, name_hint, state)
+  def dispatcher_raw_set(table, id, key, value, state, _proto, _line) do
+    store_table(state, id, Table.put(table, key, value))
   end
 
   @doc false
-  @spec dispatcher_length(term(), State.t(), term()) :: {term(), State.t()}
-  def dispatcher_length(value, state, _proto) when is_binary(value), do: {byte_size(value), state}
+  @spec dispatcher_set_field(term(), binary(), term(), State.t(), term(), term(), non_neg_integer()) ::
+          State.t() | no_return()
+  def dispatcher_set_field({:tref, _} = tref, name, value, state, proto, _name_hint, line) do
+    newindex_at(tref, name, value, state, line, proto.source)
+  end
 
-  def dispatcher_length(value, state, proto) do
+  def dispatcher_set_field(value, _name, _value, state, proto, name_hint, line) do
+    raise_index_type_error(value, line, proto.source, name_hint, state)
+  end
+
+  @doc false
+  @spec dispatcher_length(term(), State.t(), term(), non_neg_integer()) :: {term(), State.t()}
+  def dispatcher_length(value, state, _proto, _line) when is_binary(value), do: {byte_size(value), state}
+
+  def dispatcher_length(value, state, proto, line) do
     try_unary_metamethod("__len", value, state, fn ->
       case value do
         {:tref, id} ->
@@ -569,7 +617,7 @@ defmodule Lua.VM.Executor do
           length(v)
 
         _ ->
-          raise_length_type_error(value, nil, proto.source, state)
+          raise_length_type_error(value, line, proto.source, state)
       end
     end)
   end
@@ -587,24 +635,21 @@ defmodule Lua.VM.Executor do
   end
 
   @doc false
-  @spec dispatcher_coerce_numeric_for_controls(term(), term(), term(), State.t()) ::
+  @spec dispatcher_coerce_numeric_for_controls(term(), term(), term(), State.t(), term(), non_neg_integer()) ::
           {Lua.lua_number(), Lua.lua_number(), Lua.lua_number()}
-  def dispatcher_coerce_numeric_for_controls(init, limit, step, state) do
-    coerce_numeric_for_controls(init, limit, step, state)
+  def dispatcher_coerce_numeric_for_controls(init, limit, step, state, proto, line) do
+    coerce_numeric_for_controls(init, limit, step, state, line, proto.source)
   end
 
   # ── Dispatcher bridges: B5c-v2 ──────────────────────────────────────────
   #
   # `:self` method resolution. Wraps `index_value/6` so __index metamethod
-  # dispatch matches the interpreter clause-for-clause. Line attribution is
-  # `nil` for the same reason as the other non-call bridges — it falls back
-  # to `current_position/0` rather than rendering `:0:`; per-instruction line
-  # baking for these opcodes is B5d-v2.
+  # dispatch matches the interpreter clause-for-clause.
   @doc false
-  @spec dispatcher_index_method_target(term(), term(), State.t(), term(), term()) ::
+  @spec dispatcher_index_method_target(term(), term(), State.t(), term(), term(), non_neg_integer()) ::
           {term(), State.t()}
-  def dispatcher_index_method_target(obj, method_name, state, proto, name_hint) do
-    index_value(obj, method_name, state, nil, proto.source, name_hint)
+  def dispatcher_index_method_target(obj, method_name, state, proto, name_hint, line) do
+    index_value(obj, method_name, state, line, proto.source, name_hint)
   end
 
   # `:generic_for` step: invoke the iterator function. The iterator can be
@@ -630,12 +675,12 @@ defmodule Lua.VM.Executor do
   # `:concatenate` with an operand which is neither a string nor a number, so
   # one that consults `__concat`.
   @doc false
-  @spec dispatcher_concat(term(), term(), State.t(), term()) :: {term(), State.t()}
-  def dispatcher_concat(left, right, state, proto) do
+  @spec dispatcher_concat(term(), term(), State.t(), term(), non_neg_integer()) :: {term(), State.t()}
+  def dispatcher_concat(left, right, state, proto, line) do
     src = proto.source
 
     try_binary_metamethod("__concat", left, right, state, fn ->
-      concat_checked(concat_coerce(left, nil, src, state), concat_coerce(right, nil, src, state), state)
+      concat_checked(concat_coerce(left, line, src, state), concat_coerce(right, line, src, state), state, line, src)
     end)
   end
 
@@ -681,8 +726,13 @@ defmodule Lua.VM.Executor do
     :erlang.put(@position_key, {line, proto.source})
 
     # Matches the interpreter: a direct native call from Lua is not charged.
+    # Only an error waiting for a line is caught, so that one which has its
+    # place, as `error` gives its own, is not raised a second time.
     try do
       call_function_uncharged(nf, args, state)
+    catch
+      :error, %{position: waiting} = e when waiting in [:caller, :operator] ->
+        :erlang.raise(:error, Position.place(e, line, proto.source), __STACKTRACE__)
     after
       case prev_pos do
         :undefined -> :erlang.erase(@position_key)
@@ -704,7 +754,7 @@ defmodule Lua.VM.Executor do
           state: state
 
       call_mm ->
-        call_resolving_call_metamethod(call_mm, [other | args], state, 1)
+        call_metamethod_of_call(call_mm, [other | args], state, proto, line)
     end
   end
 
@@ -926,18 +976,20 @@ defmodule Lua.VM.Executor do
         end
 
       # After generic_for body — call iterator and re-check
-      [{:cps_generic_for, base, var_regs, body, rest, outer_cont} | _] ->
+      [{:cps_generic_for, base, var_regs, body, rest, outer_cont, for_line} | _] ->
         iter_func = elem(regs, base)
         invariant_state = elem(regs, base + 1)
         control = elem(regs, base + 2)
 
         state = stamp_tally(state, instruction_count)
-        {results, state} = call_value(iter_func, [invariant_state, control], proto, state, line)
+        # The body moved `line` on. The call of the iterator, and what an error
+        # in it names, belong to the line of the `for`.
+        {results, state} = call_value(iter_func, [invariant_state, control], proto, state, for_line)
         instruction_count = state.instruction_count
         first_result = List.first(results)
 
         if first_result == nil do
-          check_execute(rest, regs, upvalues, proto, state, outer_cont, frames, line, instruction_count)
+          check_execute(rest, regs, upvalues, proto, state, outer_cont, frames, for_line, instruction_count)
         else
           {state, instruction_count} = tick(state, instruction_count)
           regs = put_elem(regs, base + 2, first_result)
@@ -952,8 +1004,19 @@ defmodule Lua.VM.Executor do
           state = gc(state, regs, frames)
 
           loop_exit_cont = [{:loop_exit, rest} | outer_cont]
-          body_done = {:cps_generic_for, base, var_regs, body, rest, outer_cont}
-          do_execute(body, regs, upvalues, proto, state, [body_done | loop_exit_cont], frames, line, instruction_count)
+          body_done = {:cps_generic_for, base, var_regs, body, rest, outer_cont, for_line}
+
+          do_execute(
+            body,
+            regs,
+            upvalues,
+            proto,
+            state,
+            [body_done | loop_exit_cont],
+            frames,
+            for_line,
+            instruction_count
+          )
         end
 
       # Continuation stack exhausted — check frames for pending function return
@@ -1301,7 +1364,14 @@ defmodule Lua.VM.Executor do
     # loop start and write the canonical numbers back into the control
     # registers so subsequent iterations work on numbers.
     {counter, limit, step} =
-      coerce_numeric_for_controls(elem(regs, base), elem(regs, base + 1), elem(regs, base + 2), state)
+      coerce_numeric_for_controls(
+        elem(regs, base),
+        elem(regs, base + 1),
+        elem(regs, base + 2),
+        state,
+        line,
+        proto.source
+      )
 
     regs =
       regs
@@ -1368,7 +1438,7 @@ defmodule Lua.VM.Executor do
       state = gc(state, regs, frames)
 
       loop_exit_cont = [{:loop_exit, rest} | cont]
-      body_done = {:cps_generic_for, base, var_regs, body, rest, cont}
+      body_done = {:cps_generic_for, base, var_regs, body, rest, cont, line}
       do_execute(body, regs, upvalues, proto, state, [body_done | loop_exit_cont], frames, line, instruction_count)
     end
   end
@@ -1632,7 +1702,7 @@ defmodule Lua.VM.Executor do
                   value: "native function returned invalid result: #{inspect(other)}, expected {results, state}"
             end
           rescue
-            e -> reraise annotate_frame_state(e, state), __STACKTRACE__
+            e -> reraise annotate_frame_state(Position.place(e, line, proto.source), state), __STACKTRACE__
           after
             restore_position(prev_pos)
           end
@@ -1679,7 +1749,7 @@ defmodule Lua.VM.Executor do
           call_mm ->
             args = collect_args(regs, base + 1, total_args)
             state = stamp_tally(state, instruction_count)
-            {results, state} = call_resolving_call_metamethod(call_mm, [other | args], state, 1)
+            {results, state} = call_metamethod_of_call(call_mm, [other | args], state, proto, line)
             instruction_count = state.instruction_count
 
             continue_after_call(
@@ -2107,7 +2177,13 @@ defmodule Lua.VM.Executor do
 
         {result, new_state} =
           try_binary_metamethod("__concat", left, right, state, fn ->
-            concat_checked(concat_coerce(left, line, src, state), concat_coerce(right, line, src, state), state)
+            concat_checked(
+              concat_coerce(left, line, src, state),
+              concat_coerce(right, line, src, state),
+              state,
+              line,
+              src
+            )
           end)
 
         regs = put_elem(regs, dest, result)
@@ -2834,10 +2910,10 @@ defmodule Lua.VM.Executor do
         state =
           case table_value(state, id) do
             %{metatable: nil} = table ->
-              dispatcher_raw_set(table, id, key, value, state)
+              dispatcher_raw_set(table, id, key, value, state, proto, line)
 
             _ ->
-              state = table_newindex(table_val, key, value, state)
+              state = newindex_at(table_val, key, value, state, line, proto.source)
               gc(state, regs, frames)
           end
 
@@ -2973,10 +3049,10 @@ defmodule Lua.VM.Executor do
         state =
           case table_value(state, id) do
             %{metatable: nil} = table ->
-              dispatcher_raw_set(table, id, name, value, state)
+              dispatcher_raw_set(table, id, name, value, state, proto, line)
 
             _ ->
-              state = table_newindex(table_val, name, value, state)
+              state = newindex_at(table_val, name, value, state, line, proto.source)
               gc(state, regs, frames)
           end
 
@@ -3010,10 +3086,10 @@ defmodule Lua.VM.Executor do
         state =
           case table_value(state, id) do
             %{metatable: nil} = table ->
-              dispatcher_raw_set(table, id, name, value, state)
+              dispatcher_raw_set(table, id, name, value, state, proto, line)
 
             _ ->
-              state = table_newindex(table_val, name, value, state)
+              state = newindex_at(table_val, name, value, state, line, proto.source)
               gc(state, regs, frames)
           end
 
@@ -3247,7 +3323,7 @@ defmodule Lua.VM.Executor do
 
   defp stamp_tally(state, instruction_count), do: State.stamp_tally(state, instruction_count)
 
-  defp do_frame_return(results, _callee_regs, state, frame, rest_frames, line, instruction_count) do
+  defp do_frame_return(results, _callee_regs, state, frame, rest_frames, _line, instruction_count) do
     %{
       rest: rest,
       cont: caller_cont,
@@ -3259,9 +3335,13 @@ defmodule Lua.VM.Executor do
       open_upvalues: saved_open_upvalues
     } = frame
 
+    # The caller goes on at the line of its call, which its stack entry holds;
+    # the line handed in is wherever the callee finished.
+    [{_source, line, _hint} | call_stack] = state.call_stack
+
     state = %{
       state
-      | call_stack: tl(state.call_stack),
+      | call_stack: call_stack,
         call_depth: state.call_depth - 1,
         open_upvalues: saved_open_upvalues
     }
@@ -3524,11 +3604,11 @@ defmodule Lua.VM.Executor do
 
   defp call_value(callable, args, proto, state, line), do: call_value(callable, args, proto, state, line, 0)
 
-  defp call_value({:lua_closure, _, _} = closure, args, _proto, state, _line, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_value({:lua_closure, _, _} = closure, args, proto, state, line, _hops),
+    do: call_from_script(closure, args, state, proto, line)
 
-  defp call_value({:compiled_closure, _, _} = closure, args, _proto, state, _line, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_value({:compiled_closure, _, _} = closure, args, proto, state, line, _hops),
+    do: call_from_script(closure, args, state, proto, line)
 
   defp call_value({:native_func, _} = native, args, proto, %State{call_depth: depth} = state, line, hops) when hops > 0 do
     {results, new_state} = call_value(native, args, proto, State.charge_call!(state), line, 0)
@@ -3556,7 +3636,7 @@ defmodule Lua.VM.Executor do
       # raise (e.g. `utf8.codes`, `next`) keeps the current frame's pre-loop
       # heap mutations. Innermost annotation wins — a state-bearing inner
       # raise still takes precedence.
-      e -> reraise annotate_frame_state(e, state), __STACKTRACE__
+      e -> reraise annotate_frame_state(Position.place(e, line, proto.source), state), __STACKTRACE__
     after
       restore_position(prev_pos)
     end
@@ -3608,7 +3688,10 @@ defmodule Lua.VM.Executor do
 
     cond do
       size > max_bytes ->
-        raise RuntimeError, value: "resulting string too large", state: state
+        raise RuntimeError,
+          value: "resulting string too large",
+          position: Position.at(line, proto.source),
+          state: state
 
       size < 64 or max == :infinity ->
         regs = put_elem(regs, dest, left <> right)
@@ -3666,13 +3749,14 @@ defmodule Lua.VM.Executor do
   # field read (`state.max_string_bytes`, settable via `Lua.new/1`), so
   # this stays cheap on the hot path. The state is threaded through so the
   # over-limit raise carries the raise-time snapshot for protected unwinds.
-  @compile {:inline, concat_checked: 3}
-  defp concat_checked(left, right, %{max_string_bytes: max}) when byte_size(left) + byte_size(right) <= max do
+  @compile {:inline, concat_checked: 5}
+  defp concat_checked(left, right, %{max_string_bytes: max}, _line, _source)
+       when byte_size(left) + byte_size(right) <= max do
     left <> right
   end
 
-  defp concat_checked(_left, _right, state) do
-    raise RuntimeError, value: "resulting string too large", state: state
+  defp concat_checked(_left, _right, state, line, source) do
+    raise RuntimeError, value: "resulting string too large", position: Position.at(line, source), state: state
   end
 
   # ── Metamethod support ─────────────────────────────────────────────────────
@@ -3696,8 +3780,10 @@ defmodule Lua.VM.Executor do
 
   defp get_metatable(_value, _state), do: nil
 
-  defp index_value({:tref, _} = tref, key, state, _line, _source, _name_hint) do
-    table_index(tref, key, state)
+  defp index_value({:tref, _} = tref, key, state, line, source, _name_hint) do
+    table_index(tref, key, state, 0, line, source)
+  rescue
+    e in [RuntimeError, TypeError] -> reraise Position.operator(e, line, source), __STACKTRACE__
   end
 
   defp index_value(value, key, state, line, source, name_hint) do
@@ -3713,10 +3799,10 @@ defmodule Lua.VM.Executor do
             raise_index_type_error(value, line, source, name_hint, state)
 
           {:tref, _} = idx_tbl ->
-            table_index(idx_tbl, key, state)
+            index_value(idx_tbl, key, state, line, source, name_hint)
 
           func when is_tuple(func) ->
-            {results, state} = call_function(func, [value, key], state)
+            {results, state} = call_from_script(func, [value, key], state, source, line)
             {List.first(results), state}
 
           other ->
@@ -3730,7 +3816,10 @@ defmodule Lua.VM.Executor do
   # the hops, which a metatable set on such a value can make endless.
   defp index_through(value, key, state, depth, line, source) do
     if depth >= @metamethod_chain_limit do
-      raise RuntimeError, value: "'__index' chain too long; possible loop", state: state
+      raise RuntimeError,
+        value: "'__index' chain too long; possible loop",
+        position: Position.at(line, source) || :operator,
+        state: state
     end
 
     index =
@@ -3744,10 +3833,10 @@ defmodule Lua.VM.Executor do
         raise_index_type_error(value, line, source, nil, state)
 
       {:tref, _} = index_table ->
-        table_index(index_table, key, state, depth)
+        table_index(index_table, key, state, depth, line, source)
 
       func when is_tuple(func) ->
-        {results, state} = call_function(func, [value, key], state)
+        {results, state} = call_from_script(func, [value, key], state)
         {List.first(results), state}
 
       other ->
@@ -3787,13 +3876,20 @@ defmodule Lua.VM.Executor do
   end
 
   defp raise_index_type_error(value, line, source, name_hint, state) do
-    raise TypeError,
+    # Built as a struct: a script can catch this in a loop, and
+    # `TypeError.exception/1` looks up each option in turn.
+    {current_line, current_source} = current_position()
+
+    raise %TypeError{
       value: "attempt to index a #{Value.type_name(value)} value" <> format_target_hint(name_hint),
-      line: line,
-      source: source,
+      line: line || current_line,
+      source: source || current_source,
+      call_stack: [],
+      position: Position.at(line, source) || :operator,
       error_kind: :index_non_table,
       value_type: value_type(value),
       state: state
+    }
   end
 
   # Formats a `name_hint` tagged-tuple (or `nil`) as the
@@ -3844,14 +3940,17 @@ defmodule Lua.VM.Executor do
   """
   @spec table_index({:tref, non_neg_integer()}, term(), State.t()) :: {term(), State.t()}
   def table_index({:tref, _} = tref, key, state) do
-    table_index(tref, key, state, 0)
+    table_index(tref, key, state, 0, nil, nil)
   end
 
-  defp table_index({:tref, id}, key, state, depth) do
+  def table_index(value, key, state), do: index_through(value, key, state, 0, nil, nil)
+
+  # `line` and `source` are where the script indexed, nil for a library's read.
+  defp table_index({:tref, id}, key, state, depth, line, source) do
     state = charge_hops(state, depth)
 
     if depth >= @metamethod_chain_limit do
-      raise RuntimeError, value: "'__index' chain too long; possible loop", state: state
+      raise RuntimeError, value: "'__index' chain too long; possible loop", position: :operator, state: state
     end
 
     table = table_value(state, id)
@@ -3870,10 +3969,10 @@ defmodule Lua.VM.Executor do
                 {nil, state}
 
               {:tref, _} = index_table ->
-                table_index(index_table, key, state, depth + 1)
+                table_index(index_table, key, state, depth + 1, line, source)
 
               func when is_tuple(func) ->
-                {results, state} = call_function(func, [{:tref, id}, key], state)
+                {results, state} = call_from_script(func, [{:tref, id}, key], state, source, line)
                 {List.first(results), state}
 
               other ->
@@ -3898,15 +3997,21 @@ defmodule Lua.VM.Executor do
   # Lua 5.3 §2.1: any value except nil and NaN may be a key; both are refused
   # at the point of the raw store ("table index is nil" / "table index is NaN").
   @spec put_checked(Table.t(), term(), term(), State.t()) :: Table.t()
-  def put_checked(_table, nil, _value, state) do
-    raise RuntimeError, value: "table index is nil", state: state
-  end
-
-  def put_checked(_table, :nan, _value, state) do
-    raise RuntimeError, value: "table index is NaN", state: state
+  def put_checked(_table, key, _value, state) when key == nil or key == :nan do
+    raise RuntimeError, value: bad_key_message(key), position: :operator, state: state
   end
 
   def put_checked(table, key, value, _state), do: Table.put(table, key, value)
+
+  defp bad_key_message(nil), do: "table index is nil"
+  defp bad_key_message(:nan), do: "table index is NaN"
+
+  # `table_newindex/4` for a write made by an instruction.
+  defp newindex_at(tref, key, value, state, line, source) do
+    table_newindex(tref, key, value, state, 0, line, source)
+  rescue
+    e in [RuntimeError, TypeError] -> reraise Position.operator(e, line, source), __STACKTRACE__
+  end
 
   @doc """
   Writes `t[key] = value` honoring the `__newindex` metamethod chain.
@@ -3919,22 +4024,23 @@ defmodule Lua.VM.Executor do
   """
   @spec table_newindex({:tref, non_neg_integer()}, term(), term(), State.t()) :: State.t()
   def table_newindex({:tref, _} = tref, key, value, state) do
-    table_newindex(tref, key, value, state, 0)
+    table_newindex(tref, key, value, state, 0, nil, nil)
   end
 
-  defp table_newindex({:tref, id}, key, value, state, depth) do
+  # `line` and `source` are where the script wrote, nil for a library's write.
+  defp table_newindex({:tref, id}, key, value, state, depth, line, source) do
     state = charge_hops(state, depth)
 
     if depth >= @metamethod_chain_limit do
-      raise RuntimeError, value: "'__newindex' chain too long; possible loop", state: state
+      raise RuntimeError, value: "'__newindex' chain too long; possible loop", position: :operator, state: state
     end
 
     table = table_value(state, id)
     # Only a raw store (no `__newindex` takes the write) rejects a nil or NaN key.
-    table_newindex_raw(table, id, key, value, state, depth)
+    table_newindex_raw(table, id, key, value, state, depth, line, source)
   end
 
-  defp table_newindex_raw(table, id, key, value, state, depth) do
+  defp table_newindex_raw(table, id, key, value, state, depth, line, source) do
     # Fast path: no metatable means no `__newindex` to consult and no need
     # to look up the key first to decide whether the metamethod applies.
     # This is the overwhelmingly common case for plain tables and benchmarks
@@ -3958,10 +4064,10 @@ defmodule Lua.VM.Executor do
               store_table(state, id, updated)
 
             {:tref, _} = newindex_table ->
-              table_newindex(newindex_table, key, value, state, depth + 1)
+              table_newindex(newindex_table, key, value, state, depth + 1, line, source)
 
             func when is_tuple(func) ->
-              {_results, state} = call_function(func, [{:tref, id}, key, value], state)
+              {_results, state} = call_from_script(func, [{:tref, id}, key, value], state, source, line)
               state
 
             other ->
@@ -4116,15 +4222,15 @@ defmodule Lua.VM.Executor do
         {default_fn.(), state}
 
       {:native_func, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       {:lua_closure, _, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       {:compiled_closure, _, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       _ ->
@@ -4201,7 +4307,12 @@ defmodule Lua.VM.Executor do
         Special.floor_div(na, nb)
 
       nb == 0 ->
-        raise RuntimeError, value: "attempt to divide by zero", line: line, source: source, state: state
+        raise RuntimeError,
+          value: "attempt to divide by zero",
+          line: line,
+          source: source,
+          position: Position.at(line, source),
+          state: state
 
       true ->
         Numeric.to_signed_int64(lua_idiv(na, nb))
@@ -4220,7 +4331,12 @@ defmodule Lua.VM.Executor do
         Special.mod(na, nb)
 
       nb == 0 ->
-        raise RuntimeError, value: "attempt to perform 'n%0'", line: line, source: source, state: state
+        raise RuntimeError,
+          value: "attempt to perform 'n%0'",
+          line: line,
+          source: source,
+          position: Position.at(line, source),
+          state: state
 
       true ->
         Numeric.to_signed_int64(na - lua_idiv(na, nb) * nb)
@@ -4331,10 +4447,10 @@ defmodule Lua.VM.Executor do
   # init and step are integers, the loop runs with integers; otherwise,
   # init is promoted to float (limit stays as whatever number it parsed
   # to — counter/limit comparison works numerically across int/float).
-  defp coerce_numeric_for_controls(init, limit, step, state) do
-    init_n = coerce_for_value(init, "'for' initial value must be a number", state)
-    limit_n = coerce_for_value(limit, "'for' limit must be a number", state)
-    step_n = coerce_for_value(step, "'for' step must be a number", state)
+  defp coerce_numeric_for_controls(init, limit, step, state, line, source) do
+    init_n = coerce_for_value(init, "'for' initial value must be a number", state, line, source)
+    limit_n = coerce_for_value(limit, "'for' limit must be a number", state, line, source)
+    step_n = coerce_for_value(step, "'for' step must be a number", state, line, source)
 
     if is_integer(init_n) and is_integer(step_n) do
       limit_n = if is_special(limit_n), do: Special.for_int_limit(init_n, limit_n, step_n), else: limit_n
@@ -4344,13 +4460,15 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  defp coerce_for_value(v, _msg, _state) when is_lua_number(v), do: v
+  defp coerce_for_value(v, _msg, _state, _line, _source) when is_lua_number(v), do: v
 
-  defp coerce_for_value(v, msg, state) when is_binary(v) do
+  defp coerce_for_value(v, msg, state, line, source) when is_binary(v) do
     case Value.parse_number(v) do
       nil ->
         raise TypeError,
           value: msg,
+          line: line,
+          source: source,
           error_kind: :for_loop_non_number,
           value_type: :string,
           state: state
@@ -4360,9 +4478,11 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  defp coerce_for_value(v, msg, state) do
+  defp coerce_for_value(v, msg, state, line, source) do
     raise TypeError,
       value: msg,
+      line: line,
+      source: source,
       error_kind: :for_loop_non_number,
       value_type: value_type(v),
       state: state

@@ -343,16 +343,17 @@ defmodule Lua.VM.Stdlib.Io do
      fn _args, state ->
        state = Files.charge_use(state)
 
-       if !Files.fetch(state, file), do: raise(RuntimeError, value: "file is already closed", state: state)
+       if !Files.fetch(state, file),
+         do: raise(RuntimeError, value: "file is already closed", position: :caller, state: state)
 
        case read(state, file, formats) do
          {[nil, message, _number], state} when is_binary(message) ->
-           raise RuntimeError, value: message, state: state
+           raise RuntimeError, value: message, position: :caller, state: state
 
          {[nil | _], state} when close? ->
            case Files.close(state, id) do
              {:ok, state} -> {[nil], state}
-             {:error, kind, state} -> raise RuntimeError, value: Files.message(kind), state: state
+             {:error, kind, state} -> raise RuntimeError, value: Files.message(kind), position: :caller, state: state
            end
 
          read ->
@@ -398,11 +399,11 @@ defmodule Lua.VM.Stdlib.Io do
 
     if Files.fetch(state, file),
       do: file,
-      else: raise(RuntimeError, value: "standard #{which} file is closed", state: state)
+      else: raise(RuntimeError, value: "standard #{which} file is closed", position: :caller, state: state)
   end
 
   defp cannot_open!(state, kind, path) do
-    raise RuntimeError, value: "cannot open file '#{path}' (#{Files.message(kind)})", state: state
+    raise RuntimeError, value: "cannot open file '#{path}' (#{Files.message(kind)})", position: :caller, state: state
   end
 
   defp open!(name, value, state) do
@@ -413,7 +414,7 @@ defmodule Lua.VM.Stdlib.Io do
     end
   end
 
-  defp closed!(state), do: raise(RuntimeError, value: "attempt to use a closed file", state: state)
+  defp closed!(state), do: raise(RuntimeError, value: "attempt to use a closed file", position: :caller, state: state)
 
   defp string!(name, args, n) do
     case Enum.at(args, n - 1) do

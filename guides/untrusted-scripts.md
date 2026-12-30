@@ -250,7 +250,7 @@ deeply_nested = "return " <> String.duplicate("(", 500) <> "1" <> String.duplica
 {:error, %Lua.CompilerException{}} = Tenant.load(Tenant.new(), deeply_nested)
 
 {wrong, spent}
-#=> {"Lua runtime error: table index is nil", "Lua runtime error: instruction budget exceeded"}
+#=> {"Lua runtime error: table index is nil (at handler:4)", "Lua runtime error: instruction budget exceeded"}
 ```
 
 ### The script wrong, or out of room

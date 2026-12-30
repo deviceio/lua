@@ -29,6 +29,7 @@ defmodule Lua.Compiler.Codegen do
         scope: scope_state,
         prototypes: [],
         prototype_count: 0,
+        line: nil,
         current_function: :chunk
       })
 
@@ -74,6 +75,7 @@ defmodule Lua.Compiler.Codegen do
         saved_next_reg = ctx.next_reg
         # Emit source_line before each statement
         line_instr = emit_source_line(stmt, ctx)
+        ctx = %{ctx | line: line_of(stmt)}
         {new_instructions, ctx} = gen_statement(stmt, ctx)
         # Track peak for max_registers, then reset for next statement.
         # `record_peak/1` (called at every internal reset of next_reg —
@@ -206,6 +208,33 @@ defmodule Lua.Compiler.Codegen do
   end
 
   defp emit_source_line(_, _), do: []
+
+  # The line of an expression which can raise: its operator, or the token which
+  # makes it a call or an index.
+  defp line_of(%{meta: %{metadata: %{at: line}}}), do: line
+  defp line_of(%{meta: %{start: %{line: line}}}), do: line
+  defp line_of(_node), do: nil
+
+  # The part of a method call which looks the method up.
+  defp method_name(%{meta: %{metadata: %{name_at: line} = metadata} = meta} = call) do
+    %{call | meta: %{meta | metadata: %{metadata | at: line}}}
+  end
+
+  defp method_name(call), do: call
+
+  # A runtime error names the line of the last `:source_line` before it. A
+  # statement emits one, so only an instruction on some other line needs its
+  # own: a statement which spans lines, or a condition. `ctx.line` is the line
+  # in force, or nil after code which may or may not have run.
+  defp at_line(node, ctx) do
+    line = line_of(node)
+
+    if is_nil(line) or line == ctx.line do
+      {[], ctx}
+    else
+      {[Instruction.source_line(line, ctx.source)], %{ctx | line: line}}
+    end
+  end
 
   defp compute_line_range(%Block{stmts: stmts}) do
     lines =
@@ -552,8 +581,9 @@ defmodule Lua.Compiler.Codegen do
   end
 
   defp gen_statement(%Statement.While{condition: condition, body: body}, ctx) do
-    # Generate code for the condition
-    {condition_instructions, cond_reg, ctx} = gen_expr(condition, ctx)
+    # Generate code for the condition. It runs again after the body, so it says
+    # where it is.
+    {condition_instructions, cond_reg, ctx} = gen_expr(condition, %{ctx | line: nil})
 
     # Generate code for the body
     {body_instructions, ctx} = gen_block(body, ctx)
@@ -571,7 +601,7 @@ defmodule Lua.Compiler.Codegen do
     {body_instructions, ctx} = gen_block(body, ctx)
 
     # Generate code for the condition
-    {condition_instructions, cond_reg, ctx} = gen_expr(condition, ctx)
+    {condition_instructions, cond_reg, ctx} = gen_expr(condition, %{ctx | line: nil})
 
     # The repeat-until condition is part of the body's scope (Lua 5.3 §3.3.4),
     # so it may read body locals; close the body's open-upvalue cells only
@@ -1083,12 +1113,14 @@ defmodule Lua.Compiler.Codegen do
   defp changed_by_earlier?(_expr, _earlier, _ctx), do: true
 
   # Helpers for assignment target code generation
-  defp gen_assign_target({:evaluated, %Expr.Property{field: field}, table_reg, nil, hint}, value_reg, ctx) do
-    {[Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
+  defp gen_assign_target({:evaluated, %Expr.Property{field: field} = node, table_reg, nil, hint}, value_reg, ctx) do
+    {line_instructions, ctx} = at_line(node, ctx)
+    {[line_instructions, Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
   end
 
-  defp gen_assign_target({:evaluated, %Expr.Index{}, table_reg, key_reg, hint}, value_reg, ctx) do
-    {[Instruction.set_table(table_reg, key_reg, value_reg, hint)], ctx}
+  defp gen_assign_target({:evaluated, %Expr.Index{} = node, table_reg, key_reg, hint}, value_reg, ctx) do
+    {line_instructions, ctx} = at_line(node, ctx)
+    {[line_instructions, Instruction.set_table(table_reg, key_reg, value_reg, hint)], ctx}
   end
 
   defp gen_assign_target(%Expr.Var{} = target_var, value_reg, ctx) do
@@ -1119,7 +1151,9 @@ defmodule Lua.Compiler.Codegen do
         {[Instruction.set_upvalue(index, value_reg)], ctx}
 
       {:env_field, env_ref, name} ->
-        gen_env_field_set(env_ref, name, value_reg, ctx)
+        {line_instructions, ctx} = at_line(target_var, ctx)
+        {instructions, ctx} = gen_env_field_set(env_ref, name, value_reg, ctx)
+        {[line_instructions, instructions], ctx}
 
       nil ->
         # Should never happen after scope analysis.
@@ -1127,18 +1161,22 @@ defmodule Lua.Compiler.Codegen do
     end
   end
 
-  defp gen_assign_target(%Expr.Property{table: table_expr, field: field}, value_reg, ctx) do
+  defp gen_assign_target(%Expr.Property{table: table_expr, field: field} = node, value_reg, ctx) do
     hint = name_hint(table_expr, ctx)
     {table_instructions, table_reg, ctx} = gen_expr(table_expr, ctx)
-    {[table_instructions, Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
+    {line_instructions, ctx} = at_line(node, ctx)
+    {[table_instructions, line_instructions, Instruction.set_field(table_reg, field, value_reg, hint)], ctx}
   end
 
-  defp gen_assign_target(%Expr.Index{table: table_expr, key: key_expr}, value_reg, ctx) do
+  defp gen_assign_target(%Expr.Index{table: table_expr, key: key_expr} = node, value_reg, ctx) do
     hint = name_hint(table_expr, ctx)
     {table_instructions, table_reg, ctx} = gen_expr(table_expr, ctx)
     {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
 
-    {[table_instructions, key_instructions, Instruction.set_table(table_reg, key_reg, value_reg, hint)], ctx}
+    {line_instructions, ctx} = at_line(node, ctx)
+    set_table = Instruction.set_table(table_reg, key_reg, value_reg, hint)
+
+    {[table_instructions, key_instructions, line_instructions, set_table], ctx}
   end
 
   # Helper functions for if statement code generation
@@ -1155,7 +1193,7 @@ defmodule Lua.Compiler.Codegen do
 
   defp gen_elseifs_and_else([{elseif_cond, elseif_block} | rest_elseifs], else_block, ctx) do
     # Generate condition for this elseif
-    {condition_instructions, cond_reg, ctx} = gen_expr(elseif_cond, ctx)
+    {condition_instructions, cond_reg, ctx} = gen_expr(elseif_cond, %{ctx | line: nil})
 
     # Generate body for this elseif
     {then_instructions, ctx} = gen_block(elseif_block, ctx)
@@ -1197,7 +1235,7 @@ defmodule Lua.Compiler.Codegen do
 
   defp gen_expr(%Expr.BinOp{} = binop, ctx), do: gen_binop(binop, ctx)
 
-  defp gen_expr(%Expr.UnOp{op: op, operand: operand}, ctx) do
+  defp gen_expr(%Expr.UnOp{op: op, operand: operand} = unop, ctx) do
     hint = name_hint(operand, ctx)
 
     # Generate code for operand
@@ -1208,6 +1246,8 @@ defmodule Lua.Compiler.Codegen do
     ctx = %{ctx | next_reg: dest_reg + 1}
 
     # Generate the operation instruction
+    {line_instructions, ctx} = if op == :not, do: {[], ctx}, else: at_line(unop, ctx)
+
     operation_instruction =
       case op do
         :neg -> Instruction.negate(dest_reg, operand_reg, hint)
@@ -1216,7 +1256,7 @@ defmodule Lua.Compiler.Codegen do
         :bnot -> Instruction.bitwise_not(dest_reg, operand_reg, hint)
       end
 
-    {[operand_instructions, operation_instruction], dest_reg, ctx}
+    {[operand_instructions, line_instructions, operation_instruction], dest_reg, ctx}
   end
 
   defp gen_expr(%Expr.Var{} = var, ctx) do
@@ -1240,7 +1280,9 @@ defmodule Lua.Compiler.Codegen do
 
       {:env_field, env_ref, name} ->
         # Free name -> _ENV.name (Plan A16: Lua 5.3 _ENV semantics).
-        gen_env_field_get(env_ref, name, ctx)
+        {line_instructions, ctx} = at_line(var, ctx)
+        {instructions, reg, ctx} = gen_env_field_get(env_ref, name, ctx)
+        {[line_instructions, instructions], reg, ctx}
 
       nil ->
         # Variable not in scope (shouldn't happen after scope resolution)
@@ -1254,7 +1296,7 @@ defmodule Lua.Compiler.Codegen do
     gen_closure_from_node(func, ctx)
   end
 
-  defp gen_expr(%Expr.Call{func: func_expr, args: args}, ctx) do
+  defp gen_expr(%Expr.Call{func: func_expr, args: args} = call, ctx) do
     # Allocate base register for the call
     base_reg = ctx.next_reg
 
@@ -1313,9 +1355,17 @@ defmodule Lua.Compiler.Codegen do
           vararg_base = base_reg + 1 + arg_count
           vararg_instruction = Instruction.vararg(vararg_base, 0)
           call_instruction = Instruction.call(base_reg, -(arg_count + 1), 1, name_hint)
+          {line_instructions, ctx} = at_line(call, ctx)
 
           {[
-             [function_instructions, move_function, arg_instructions, move_instructions, vararg_instruction],
+             [
+               function_instructions,
+               move_function,
+               arg_instructions,
+               move_instructions,
+               vararg_instruction,
+               line_instructions
+             ],
              call_instruction
            ], ctx}
 
@@ -1343,9 +1393,17 @@ defmodule Lua.Compiler.Codegen do
 
           # Outer call uses {:multi, fixed_count} to collect fixed + expanded args
           call_instruction = Instruction.call(base_reg, {:multi, fixed_count}, 1, name_hint)
+          {line_instructions, ctx} = at_line(call, ctx)
 
           {[
-             [function_instructions, move_function, arg_instructions, move_instructions, inner_call_instructions],
+             [
+               function_instructions,
+               move_function,
+               arg_instructions,
+               move_instructions,
+               inner_call_instructions,
+               line_instructions
+             ],
              call_instruction
            ], ctx}
 
@@ -1360,8 +1418,12 @@ defmodule Lua.Compiler.Codegen do
           move_instructions = gen_move_args(arg_regs, base_reg + 1)
 
           call_instruction = Instruction.call(base_reg, arg_count, 1, name_hint)
+          {line_instructions, ctx} = at_line(call, ctx)
 
-          {[[function_instructions, move_function, arg_instructions, move_instructions], call_instruction], ctx}
+          {[
+             [function_instructions, move_function, arg_instructions, move_instructions, line_instructions],
+             call_instruction
+           ], ctx}
       end
 
     # A single-result call leaves its result in `base_reg`; the callee,
@@ -1425,25 +1487,30 @@ defmodule Lua.Compiler.Codegen do
     {[new_table_instruction, chunks, tail_chunk], dest, %{record_peak(ctx) | next_reg: start_reg}}
   end
 
-  defp gen_expr(%Expr.Property{table: table_expr, field: field}, ctx) do
+  defp gen_expr(%Expr.Property{table: table_expr, field: field} = node, ctx) do
     hint = name_hint(table_expr, ctx)
     {table_instructions, table_reg, ctx} = gen_expr(table_expr, ctx)
     dest = ctx.next_reg
     ctx = %{ctx | next_reg: dest + 1}
-    {[table_instructions, Instruction.get_field(dest, table_reg, field, hint)], dest, ctx}
+    {line_instructions, ctx} = at_line(node, ctx)
+
+    {[table_instructions, line_instructions, Instruction.get_field(dest, table_reg, field, hint)], dest, ctx}
   end
 
-  defp gen_expr(%Expr.Index{table: table_expr, key: key_expr}, ctx) do
+  defp gen_expr(%Expr.Index{table: table_expr, key: key_expr} = node, ctx) do
     hint = name_hint(table_expr, ctx)
     {table_instructions, table_reg, ctx} = gen_expr(table_expr, ctx)
     {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
     dest = ctx.next_reg
     ctx = %{ctx | next_reg: dest + 1}
 
-    {[table_instructions, key_instructions, Instruction.get_table(dest, table_reg, key_reg, hint)], dest, ctx}
+    {line_instructions, ctx} = at_line(node, ctx)
+    get_table = Instruction.get_table(dest, table_reg, key_reg, hint)
+
+    {[table_instructions, key_instructions, line_instructions, get_table], dest, ctx}
   end
 
-  defp gen_expr(%Expr.MethodCall{object: obj_expr, method: method, args: args}, ctx) do
+  defp gen_expr(%Expr.MethodCall{object: obj_expr, method: method, args: args} = method_call, ctx) do
     # Method call: obj:method(a, b)
     # Layout: R[base] = obj["method"], R[base+1] = obj (self), R[base+2..] = args
     base_reg = ctx.next_reg
@@ -1454,6 +1521,8 @@ defmodule Lua.Compiler.Codegen do
 
     # Compile the object expression
     {object_instructions, obj_reg, ctx} = gen_expr(obj_expr, ctx)
+
+    {self_line, ctx} = at_line(method_name(method_call), ctx)
 
     # self instruction: R[base+1] = obj, R[base] = obj["method"]
     self_instruction = Instruction.self_instr(base_reg, obj_reg, method, obj_hint)
@@ -1496,8 +1565,10 @@ defmodule Lua.Compiler.Codegen do
         vararg_instruction = Instruction.vararg(vararg_base, 0)
         # Fixed slots above R[base]: self (1) + arg_count.
         call_instruction = Instruction.call(base_reg, -(arg_count + 2), 1, call_hint)
+        {call_line, ctx} = at_line(method_call, ctx)
 
-        prefix = [object_instructions, self_instruction, arg_instructions, move_instructions, vararg_instruction]
+        head = [object_instructions, self_line, self_instruction, arg_instructions, move_instructions]
+        prefix = [head, vararg_instruction, call_line]
         {[prefix, call_instruction], base_reg, ctx}
 
       :multi_call ->
@@ -1523,8 +1594,10 @@ defmodule Lua.Compiler.Codegen do
 
         # Fixed slots above R[base]: self (1) + fixed_count.
         call_instruction = Instruction.call(base_reg, {:multi, 1 + fixed_count}, 1, call_hint)
+        {call_line, ctx} = at_line(method_call, ctx)
 
-        prefix = [object_instructions, self_instruction, arg_instructions, move_instructions, inner_call_instructions]
+        head = [object_instructions, self_line, self_instruction, arg_instructions, move_instructions]
+        prefix = [head, inner_call_instructions, call_line]
         {[prefix, call_instruction], base_reg, ctx}
 
       :normal ->
@@ -1537,8 +1610,9 @@ defmodule Lua.Compiler.Codegen do
         move_instructions = gen_move_args(arg_regs, base_reg + 2)
 
         call_instruction = Instruction.call(base_reg, arg_count + 1, 1, call_hint)
+        {call_line, ctx} = at_line(method_call, ctx)
 
-        prefix = [object_instructions, self_instruction, arg_instructions, move_instructions]
+        prefix = [object_instructions, self_line, self_instruction, arg_instructions, move_instructions, call_line]
         {[prefix, call_instruction], base_reg, ctx}
     end
   end
@@ -1605,6 +1679,7 @@ defmodule Lua.Compiler.Codegen do
         scope: func_locals_scope,
         prototypes: [],
         prototype_count: 0,
+        line: nil,
         current_function: func_key
       })
 
@@ -1796,7 +1871,7 @@ defmodule Lua.Compiler.Codegen do
     and_instruction =
       Instruction.test_and(dest_reg, left_reg, flatten([right_instructions, move_instruction]))
 
-    {[left_instructions, and_instruction], dest_reg, ctx}
+    {[left_instructions, and_instruction], dest_reg, %{ctx | line: nil}}
   end
 
   defp gen_binop(%Expr.BinOp{op: :or, left: left, right: right}, ctx) do
@@ -1823,10 +1898,10 @@ defmodule Lua.Compiler.Codegen do
     or_instruction =
       Instruction.test_or(dest_reg, left_reg, flatten([right_instructions, move_instruction]))
 
-    {[left_instructions, or_instruction], dest_reg, ctx}
+    {[left_instructions, or_instruction], dest_reg, %{ctx | line: nil}}
   end
 
-  defp gen_binop(%Expr.BinOp{op: op, left: left, right: right}, ctx) do
+  defp gen_binop(%Expr.BinOp{op: op, left: left, right: right} = binop, ctx) do
     # Resolve operand origin hints before codegen consumes them so the
     # executor can render PUC-Lua-style `(field 'huge')` / `(global 'x')`
     # suffixes on arithmetic / bitwise type errors. Only meaningful for
@@ -1844,6 +1919,8 @@ defmodule Lua.Compiler.Codegen do
     # Allocate destination register
     dest_reg = ctx.next_reg
     ctx = %{ctx | next_reg: dest_reg + 1}
+
+    {line_instructions, ctx} = at_line(binop, ctx)
 
     # Generate the operation instruction
     operation_instruction =
@@ -1870,7 +1947,7 @@ defmodule Lua.Compiler.Codegen do
         _ -> raise "Unsupported binary operator: #{op}"
       end
 
-    {[left_instructions, right_instructions, operation_instruction], dest_reg, ctx}
+    {[left_instructions, right_instructions, line_instructions, operation_instruction], dest_reg, ctx}
   end
 
   # Copies each `local`'s value into its register, or clears it when the

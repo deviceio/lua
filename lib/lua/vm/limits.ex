@@ -248,7 +248,7 @@ defmodule Lua.VM.Limits do
   def check_string_size!(bytes, max, _state) when is_integer(bytes) and bytes <= max, do: :ok
 
   def check_string_size!(_bytes, _max, state) do
-    raise RuntimeError, value: "resulting string too large", state: state
+    raise RuntimeError, value: "resulting string too large", position: :caller, state: state
   end
 
   @doc """
@@ -269,7 +269,7 @@ defmodule Lua.VM.Limits do
   def check_slice_count!(count, max) when is_integer(count) and count <= max, do: :ok
 
   def check_slice_count!(_count, _max) do
-    raise RuntimeError, value: "string slice too long"
+    raise RuntimeError, value: "string slice too long", position: :caller
   end
 
   @doc """
@@ -279,6 +279,6 @@ defmodule Lua.VM.Limits do
   def check_result_count!(count, max) when is_integer(count) and count <= max, do: :ok
 
   def check_result_count!(_count, _max) do
-    raise RuntimeError, value: "too many results"
+    raise RuntimeError, value: "too many results", position: :caller
   end
 end

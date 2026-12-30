@@ -640,10 +640,9 @@ defmodule Lua.Parser do
                 {:ok, %Statement.CallStmt{call: call, meta: Meta.new(starting_pos)}, rest}
 
               other ->
-                # Prefer the AST node's meta when populated; some postfix
-                # expressions (e.g. Property, Index) currently have
-                # `meta: nil`, so fall back to the position of the first
-                # token we consumed.
+                # Prefer the AST node's start when it has one; postfix
+                # expressions (e.g. Property, Index) do not, so fall back to
+                # the position of the first token we consumed.
                 pos =
                   case other do
                     %{meta: %Meta{start: %{} = p}} -> p
@@ -713,7 +712,7 @@ defmodule Lua.Parser do
   # syntax error.
   # `assign_pos` is the position of the `=` operator, used as a fallback when
   # the offending target node carries no position (e.g. an `Expr.Call` LHS,
-  # built with `meta: nil`) so the error still points at the right line rather
+  # which has no start position) so the error still points at the right line rather
   # than degrading to a nil position.
   defp validate_assign_targets(targets, assign_pos) do
     Enum.reduce_while(targets, :ok, fn target, :ok ->
@@ -729,6 +728,14 @@ defmodule Lua.Parser do
   defp target_position(%{meta: %Meta{start: %{} = pos}}), do: pos
   defp target_position(%{meta: %{start: %{} = pos}}), do: pos
   defp target_position(_), do: nil
+
+  # A call or an index has no start position of its own. Its meta holds the line
+  # of the `(`, `.`, `[` or `{` which makes it, for the line of a runtime error.
+  defp at(%{line: line}), do: Meta.new(nil, nil, %{at: line})
+
+  # A method call can raise twice: at its name, where the method is looked up,
+  # and at the `(`, string or `{` which calls it.
+  defp at(%{line: line}, %{line: name_line}), do: Meta.new(nil, nil, %{at: line, name_at: name_line})
 
   # Helper: parse list of names (for local declarations, for loops)
   defp parse_name_list(tokens) do
@@ -966,10 +973,10 @@ defmodule Lua.Parser do
         end
 
       # Postfix: function call
-      {:delimiter, :lparen, _} ->
+      {:delimiter, :lparen, pos} ->
         case parse_call_args(tokens, levels) do
           {:ok, args, rest} ->
-            new_left = %Expr.Call{func: left, args: args, meta: nil}
+            new_left = %Expr.Call{func: left, args: args, meta: at(pos)}
             parse_infix(new_left, rest, min_prec, true, levels)
 
           {:error, reason} ->
@@ -980,14 +987,14 @@ defmodule Lua.Parser do
       {:string, value, pos} ->
         string_arg = %Expr.String{value: value, meta: Meta.new(pos)}
         {_, rest} = consume(tokens)
-        new_left = %Expr.Call{func: left, args: [string_arg], meta: nil}
+        new_left = %Expr.Call{func: left, args: [string_arg], meta: at(pos)}
         parse_infix(new_left, rest, min_prec, true, levels)
 
       # Postfix: function call with table constructor (syntactic sugar)
-      {:delimiter, :lbrace, _} ->
+      {:delimiter, :lbrace, pos} ->
         case parse_table(tokens, levels) do
           {:ok, table, rest} ->
-            new_left = %Expr.Call{func: left, args: [table], meta: nil}
+            new_left = %Expr.Call{func: left, args: [table], meta: at(pos)}
             parse_infix(new_left, rest, min_prec, true, levels)
 
           {:error, reason} ->
@@ -995,10 +1002,10 @@ defmodule Lua.Parser do
         end
 
       # Postfix: indexing
-      {:delimiter, :lbracket, _} ->
+      {:delimiter, :lbracket, pos} ->
         case parse_index(tokens, levels) do
           {:ok, key, rest} ->
-            new_left = %Expr.Index{table: left, key: key, meta: nil}
+            new_left = %Expr.Index{table: left, key: key, meta: at(pos)}
             parse_infix(new_left, rest, min_prec, true, levels)
 
           {:error, reason} ->
@@ -1006,12 +1013,12 @@ defmodule Lua.Parser do
         end
 
       # Postfix: property access or method call
-      {:delimiter, :dot, _} ->
+      {:delimiter, :dot, pos} ->
         {_, rest} = consume(tokens)
 
         case expect(rest, :identifier) do
           {:ok, {_, field, _}, rest2} ->
-            new_left = %Expr.Property{table: left, field: field, meta: nil}
+            new_left = %Expr.Property{table: left, field: field, meta: at(pos)}
             parse_infix(new_left, rest2, min_prec, true, levels)
 
           {:error, reason} ->
@@ -1022,14 +1029,14 @@ defmodule Lua.Parser do
         {_, rest} = consume(tokens)
 
         case expect(rest, :identifier) do
-          {:ok, {_, method, _}, rest2} ->
+          {:ok, {_, method, name_pos}, rest2} ->
             # Method calls support syntactic sugar: obj:method"str" or obj:method{...}
             case rest2 do
               # Regular method call with parentheses
-              [{:delimiter, :lparen, _} | _] ->
+              [{:delimiter, :lparen, pos} | _] ->
                 case parse_call_args(rest2, levels) do
                   {:ok, args, rest3} ->
-                    new_left = %Expr.MethodCall{object: left, method: method, args: args, meta: nil}
+                    new_left = %Expr.MethodCall{object: left, method: method, args: args, meta: at(pos, name_pos)}
                     parse_infix(new_left, rest3, min_prec, true, levels)
 
                   {:error, reason} ->
@@ -1039,14 +1046,14 @@ defmodule Lua.Parser do
               # Method call with string literal (syntactic sugar)
               [{:string, value, pos} | rest3] ->
                 string_arg = %Expr.String{value: value, meta: Meta.new(pos)}
-                new_left = %Expr.MethodCall{object: left, method: method, args: [string_arg], meta: nil}
+                new_left = %Expr.MethodCall{object: left, method: method, args: [string_arg], meta: at(pos, name_pos)}
                 parse_infix(new_left, rest3, min_prec, true, levels)
 
               # Method call with table constructor (syntactic sugar)
-              [{:delimiter, :lbrace, _} | _] ->
+              [{:delimiter, :lbrace, pos} | _] ->
                 case parse_table(rest2, levels) do
                   {:ok, table, rest3} ->
-                    new_left = %Expr.MethodCall{object: left, method: method, args: [table], meta: nil}
+                    new_left = %Expr.MethodCall{object: left, method: method, args: [table], meta: at(pos, name_pos)}
                     parse_infix(new_left, rest3, min_prec, true, levels)
 
                   {:error, reason} ->

@@ -68,7 +68,7 @@ defmodule Lua.ChunkCompatibilityTest do
              false,
              "-no-source-:14: boom",
              false,
-             "attempt to index a nil value (local 'x')"
+             "-no-source-:15: attempt to index a nil value (local 'x')"
            ]
   end
 

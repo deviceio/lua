@@ -215,7 +215,7 @@ defmodule Lua.VM.Stdlib.Os do
   # os.exit([code [, close]]) — the sandbox cannot terminate the host, so
   # raise to unwind the current evaluation.
   defp os_exit(_args, _state) do
-    raise RuntimeError, value: "os.exit is not supported in embedded mode"
+    raise RuntimeError, value: "os.exit is not supported in embedded mode", position: :caller
   end
 
   ## Helpers
@@ -232,7 +232,7 @@ defmodule Lua.VM.Stdlib.Os do
   defp date_field(data, key, delta, default) do
     case Map.get(data, key) do
       nil when default == :required ->
-        raise RuntimeError, value: "field '#{key}' missing in date table for 'os.time'"
+        raise RuntimeError, value: "field '#{key}' missing in date table for 'os.time'", position: :caller
 
       nil ->
         default
@@ -241,7 +241,7 @@ defmodule Lua.VM.Stdlib.Os do
         n = field_integer(value, key)
 
         if n - delta < @c_int_min or n - delta > @c_int_max do
-          raise RuntimeError, value: "field '#{key}' is out-of-bound"
+          raise RuntimeError, value: "field '#{key}' is out-of-bound", position: :caller
         end
 
         n
@@ -271,7 +271,7 @@ defmodule Lua.VM.Stdlib.Os do
 
   defp field_integer(_other, key), do: not_an_integer!(key)
 
-  defp not_an_integer!(key), do: raise(RuntimeError, value: "field '#{key}' is not an integer")
+  defp not_an_integer!(key), do: raise(RuntimeError, value: "field '#{key}' is not an integer", position: :caller)
 
   # Lua 5.3 §6.9: date-table fields need not be within their valid ranges —
   # C mktime normalises them (day = 0 is the last day of the previous month,
@@ -310,8 +310,11 @@ defmodule Lua.VM.Stdlib.Os do
   # the leading '!' but does not change the result.
   defp to_datetime(time, _utc?) do
     case DateTime.from_unix(time, :second) do
-      {:ok, datetime} -> datetime
-      {:error, _reason} -> raise RuntimeError, value: "time result cannot be represented in this installation"
+      {:ok, datetime} ->
+        datetime
+
+      {:error, _reason} ->
+        raise RuntimeError, value: "time result cannot be represented in this installation", position: :caller
     end
   end
 

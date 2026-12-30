@@ -8,11 +8,13 @@ defmodule Lua do
 
   import Lua.VM.Special, only: [is_special: 1]
 
+  alias Lua.Compiler.Bytecode
   alias Lua.Sandbox
   alias Lua.Util
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
   alias Lua.VM.Display
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.Files
   alias Lua.VM.FunctionSize
@@ -166,11 +168,11 @@ defmodule Lua do
 
     The ceiling is not a cap on every string a script can hold. A string a script already
     has is never re-checked, and a string that is only a message may go past it by a
-    bounded amount: `error/2` with a string message prepends a `source:line: ` position
-    prefix (the length of the chunk name plus a few bytes) to a message that was itself
-    already within the ceiling, and `string.format` builds the one conversion piece it is
+    bounded amount: a message gains a `source:line: ` position prefix (the length of the
+    chunk name plus a few bytes) each time it is raised with a position, by `error`,
+    by `assert`, or as a caught error raised again, and `string.format` builds the one conversion piece it is
     working on (at most 99 bytes of padding, or one escaped `%q` argument) before it
-    refuses. Neither grows with the number of arguments or frames.
+    refuses. Neither grows with the number of arguments or frames in one raise.
 
     When running the VM inside a process capped with `:max_heap_size`, set this comfortably
     below the heap cap: the default ceiling permits strings large enough to trip a smaller
@@ -1474,8 +1476,10 @@ defmodule Lua do
     Display.wrap_results(decoded, state, decode?)
   end
 
-  defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
-  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
+  # A chunk kept from an earlier release says which form it is in. One from
+  # before formats were numbered has no `:format` key.
+  defp current_prototype(%Lua.Chunk{format: 3, prototype: proto}), do: proto
+  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Bytecode.upgrade(proto)
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
@@ -1885,7 +1889,9 @@ defmodule Lua do
     {results, new_state} = Executor.call_function_uncharged(function, args, %{state | running: true})
     {:ok, results, %{new_state | running: state.running}}
   rescue
-    e -> {:error, e, %{recover_state(e, state) | running: state.running}}
+    e ->
+      e = leave_host_call(e, state)
+      {:error, e, %{recover_state(e, state) | running: state.running}}
   end
 
   defp charge_and_call(function, args, %State{running: running} = state) do
@@ -1895,8 +1901,21 @@ defmodule Lua do
       {results, new_state} = Executor.call_function_uncharged(function, args, State.charge_call!(entry))
       {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
     rescue
-      e -> {:error, e, %{recover_state(e, entry) | running: running}}
+      e ->
+        e = leave_host_call(e, state)
+        {:error, e, %{recover_state(e, entry) | running: running}}
     end
+  end
+
+  # A call made while Lua is running gets no call frame: see `Lua.VM.ErrorLevel`.
+  # `state` is the one the host called with.
+  defp leave_host_call(exception, %State{running: false}), do: exception
+
+  defp leave_host_call(exception, state) do
+    ErrorLevel.stop(exception, state.call_stack, :library)
+  rescue
+    # Adding the prefix is charged, and may spend the budget.
+    spent -> spent
   end
 
   # This is a protected-call boundary like pcall: trapping the error

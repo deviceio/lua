@@ -30,6 +30,7 @@ defmodule Lua.VM.Stdlib.Table do
   import Lua.VM.Special, only: [is_lua_number: 1]
 
   alias Lua.VM.ArgumentError
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
@@ -319,11 +320,15 @@ defmodule Lua.VM.Stdlib.Table do
     state = Limits.charge!(state, sort_comparisons(len))
     table = State.fetch_table!(state, id)
 
-    if table.metatable == nil do
-      sort_plain(id, table, len, comp, state)
-    else
-      sort_via_metamethods(tref, len, comp, state)
-    end
+    # The comparator is called by sort, not by a line of the script, so `error`
+    # with a level finds no position past it.
+    ErrorLevel.from_library(state, fn state ->
+      if table.metatable == nil do
+        sort_plain(id, table, len, comp, state)
+      else
+        sort_via_metamethods(tref, len, comp, state)
+      end
+    end)
   end
 
   defp table_sort([tref | _], _state) do
@@ -469,7 +474,8 @@ defmodule Lua.VM.Stdlib.Table do
   defp default_compare(a, b) do
     raise ArgumentError,
       function_name: "table.sort",
-      details: "attempt to compare #{Util.typeof(a)} with #{Util.typeof(b)}"
+      details: "attempt to compare #{Util.typeof(a)} with #{Util.typeof(b)}",
+      position: nil
   end
 
   # table.pack(...)
@@ -503,7 +509,7 @@ defmodule Lua.VM.Stdlib.Table do
     # Reject an oversized result count before materialising anything, with
     # the message `lua_checkstack` gives at PUC's stack limit.
     if i <= j and j - i >= state.cold.max_table_elements do
-      raise RuntimeError.exception(value: "too many results to unpack")
+      raise RuntimeError.exception(value: "too many results to unpack", position: :caller)
     end
 
     state = Limits.charge!(state, j - i + 1)

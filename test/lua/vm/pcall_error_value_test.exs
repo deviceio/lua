@@ -163,7 +163,7 @@ defmodule Lua.VM.PcallErrorValueTest do
           )
 
         assert [false, "string", err] = results
-        assert err == "bad argument #1 to 'pairs' (table expected, got string)"
+        assert err == "test.lua:2: bad argument #1 to 'pairs' (table expected, got string)"
       end
     end
 
@@ -223,7 +223,7 @@ defmodule Lua.VM.PcallErrorValueTest do
         assert results == [false, "table", 2]
       end
 
-      test "an erroring handler falls back to the original raw value" do
+      test "an erroring handler gives \"error in error handling\"" do
         {results, _state} =
           run(
             """
@@ -232,12 +232,12 @@ defmodule Lua.VM.PcallErrorValueTest do
             end, function(_)
               error("handler boom")
             end)
-            return ok, type(err), err and err.code
+            return ok, err
             """,
             @engine
           )
 
-        assert results == [false, "table", 2]
+        assert results == [false, "error in error handling"]
       end
     end
 
@@ -338,7 +338,7 @@ defmodule Lua.VM.PcallErrorValueTest do
       assert compiled == interpreted
     end
 
-    test "a native call raising inside a repeat-until condition keeps the loop's line" do
+    test "a native call raising inside a repeat-until condition names the condition's line" do
       code = """
       local ok, err = pcall(function()
         repeat
@@ -350,10 +350,8 @@ defmodule Lua.VM.PcallErrorValueTest do
       {[false, "string", compiled], _} = run(code, :compiled)
       {[false, "string", interpreted], _} = run(code, :interpreted)
 
-      # The condition body carries no `:source_line` of its own, so it
-      # inherits the enclosing loop's line (the `repeat` at line 2) under
-      # both engines — the point is that they agree, with no `:0:` leak.
-      assert compiled == "test.lua:2: rc"
+      # The call is on line 3, not on the line of `repeat`.
+      assert compiled == "test.lua:3: rc"
       assert compiled == interpreted
     end
 
@@ -375,7 +373,7 @@ defmodule Lua.VM.PcallErrorValueTest do
       {[false, "string", compiled], _} = run(code, :compiled)
       {[false, "string", interpreted], _} = run(code, :interpreted)
 
-      assert compiled == "bad argument #1 to 'pairs' (table expected, got string)"
+      assert compiled == "test.lua:2: bad argument #1 to 'pairs' (table expected, got string)"
       assert compiled == interpreted
     end
   end
