@@ -659,8 +659,7 @@ const hooks = {...colocatedHooks, LuaEditor, ShareSnippet, CopyButton, BytecodeH
 
 const csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute("content")
 const liveSocket = new LiveSocket("/live", Socket, {
-  // The path lets the server bring back a page it had no room for.
-  params: () => ({_csrf_token: csrfToken, path: window.location.pathname + window.location.search}),
+  params: {_csrf_token: csrfToken},
   hooks: hooks,
 })
 
@@ -838,10 +837,6 @@ async function runExample(box) {
       // it to say a script is too long, whatever its length.
       body: JSON.stringify({name: box.dataset.example, source: source.slice(0, 20001)}),
     })
-    if (response.status === 429 || response.status === 503) {
-      showResult(result, [["The site is busy with requests like this one. Try again in a moment.", "error"]])
-      return
-    }
     if (!response.ok) throw new Error(response.status)
     const ran = await response.json()
     const parts = []

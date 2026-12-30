@@ -206,7 +206,34 @@ defmodule Website.RunGatePlacesTest do
     gate = slow_gate(600)
 
     assert RunGate.enter(:page, :a, gate, timeout: 20) == {:error, :full}
-    refute_receive _, 700
+    assert RunGate.open(gate).page == 0
+    refute_receive _, 0
+  end
+
+  test "an admission nobody waits for any more takes no place and closes no page" do
+    gate = gate(max_open: %{page: %{per_key: 5, total: 1}}, idle_ms: 0)
+    test = self()
+
+    held =
+      spawn(fn ->
+        :ok = RunGate.enter(:page, :a, gate)
+        send(test, :held)
+        receive do: (message -> send(test, {:held_got, message}))
+      end)
+
+    assert_receive :held
+    :sys.suspend(gate)
+
+    # A stopped gate lets the newcomer in uncounted, and does nothing for it
+    # later.
+    assert RunGate.enter(:page, :b, gate, timeout: 20) == :ok
+    Process.sleep(250)
+    :sys.resume(gate)
+
+    assert RunGate.open(gate, :a).page == 1
+    assert RunGate.open(gate, :b).page == 0
+    refute_receive {:held_got, _}, 50
+    Process.exit(held, :kill)
   end
 
   test "the site holds no more than its total, and each kind is counted apart" do

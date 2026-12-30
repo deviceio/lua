@@ -97,7 +97,7 @@ defmodule DemoWeb.Plugs.PlacesTest do
     fill("198.51.100.14", :page)
 
     for path <- [~p"/playground/hello", ~p"/tour", ~p"/memory", ~p"/reference/opcodes"] do
-      conn = put_connect_params(from("198.51.100.14"), %{"path" => path})
+      conn = from("198.51.100.14")
       to = "/full?" <> URI.encode_query(reason: "network", to: path)
 
       assert {:error, {:redirect, %{to: ^to}}} = live(conn, path)

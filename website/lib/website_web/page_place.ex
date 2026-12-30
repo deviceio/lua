@@ -4,8 +4,9 @@ defmodule DemoWeb.PagePlace do
   sends away one there is no place for. One socket can carry many pages, so
   the sockets' places do not count them.
 
-  The browser says which path it is on when it joins, so that the page it is
-  sent to can bring it back.
+  A page is turned away once its address is known, which is in
+  `handle_params`, so that the page it is sent to can bring it back. Its
+  `handle_params` does not run.
   """
 
   import Phoenix.Component, only: [assign: 3]
@@ -18,15 +19,9 @@ defmodule DemoWeb.PagePlace do
 
   def on_mount(:default, _params, session, socket) do
     if connected?(socket) do
-      path = path(get_connect_params(socket)["path"])
-
       case RunGate.enter(:page, session["visitor"], RunGate, via: socket.transport_pid) do
-        :ok ->
-          {:cont, socket |> assign(:place_path, path) |> follow()}
-
-        {:error, reason} ->
-          why = if reason == :too_many, do: "network", else: "site"
-          {:halt, redirect(socket, to: full(why, path))}
+        :ok -> {:cont, socket |> assign(:place_path, "/") |> follow()}
+        {:error, reason} -> {:cont, turn_away(socket, reason)}
       end
     else
       {:cont, socket}
@@ -42,6 +37,19 @@ defmodule DemoWeb.PagePlace do
 
   defp full(why, path), do: "/full?" <> URI.encode_query(reason: why, to: path)
 
+  defp turn_away(socket, reason) do
+    why = if reason == :too_many, do: "network", else: "site"
+
+    attach_hook(socket, :place_refused, :handle_params, fn _params, url, socket ->
+      {:halt, redirect(socket, to: full(why, path_of(url)))}
+    end)
+  end
+
+  defp path_of(url) do
+    %{path: at, query: query} = URI.parse(url)
+    path(if query, do: "#{at}?#{query}", else: at)
+  end
+
   # Keeps the gate told that the page is in use, and leaves it when asked to.
   defp follow(socket) do
     socket
@@ -50,10 +58,8 @@ defmodule DemoWeb.PagePlace do
       {:cont, socket}
     end)
     |> attach_hook(:place_moved, :handle_params, fn _params, url, socket ->
-      %{path: at, query: query} = URI.parse(url)
       RunGate.touch()
-      at = if query, do: "#{at}?#{query}", else: at
-      {:cont, assign(socket, :place_path, path(at))}
+      {:cont, assign(socket, :place_path, path_of(url))}
     end)
     |> attach_hook(:place_evicted, :handle_info, fn
       {RunGate, :evicted}, socket ->

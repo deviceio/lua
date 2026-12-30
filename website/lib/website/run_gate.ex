@@ -135,7 +135,8 @@ defmodule Website.RunGate do
         uncounted(kind)
 
       pid ->
-        request = :gen_server.send_request(pid, {:enter, kind, key, opts[:via]})
+        expires = now() + wait * @patience
+        request = :gen_server.send_request(pid, {:enter, kind, key, opts[:via], expires})
         await(request, pid, kind, wait, @patience)
     end
   end
@@ -159,9 +160,16 @@ defmodule Website.RunGate do
           # Takes the answer if it has just come, and otherwise sees that it
           # never arrives.
           case :gen_server.receive_response(request, 0) do
-            {:reply, answer} -> answer
-            _ when stopped? -> uncounted(kind)
-            _ -> {:error, :full}
+            {:reply, answer} ->
+              answer
+
+            _ when stopped? ->
+              uncounted(kind)
+
+            # The gate may yet give the place, to somebody who has gone.
+            _ ->
+              GenServer.cast(pid, {:leave, kind, self()})
+              {:error, :full}
           end
         end
     end
@@ -241,43 +249,11 @@ defmodule Website.RunGate do
     end
   end
 
-  def handle_call({:enter, kind, key, via}, {pid, _}, state) do
-    key =
-      case state.places do
-        %{{^via, :socket} => socket} -> socket.key
-        _ -> key
-      end
-
-    state = warn_unknown(state, key)
-    limit = Map.fetch!(state.max_open, kind)
-    place = %{key: key, via: via, touched: now()}
-
-    full? = count(state, kind, :all) >= limit.total
-
-    cond do
-      Map.has_key?(state.places, {pid, kind}) ->
-        {:reply, :ok, state}
-
-      key != nil and count(state, kind, {:key, key}) >= limit.per_key and pressed?(state, kind) ->
-        {:reply, {:error, :too_many}, state}
-
-      # Settled before the memory is read, which is slow while the machine is
-      # busy, and a flood of these requests is when it is busiest.
-      full? and kind == :request ->
-        {:reply, {:error, :full}, state}
-
-      state.memory.() > state.open_bytes ->
-        {:reply, {:error, :full}, state}
-
-      not full? ->
-        {:reply, :ok, occupy(state, {pid, kind}, place)}
-
-      true ->
-        case evict(state, kind, key) do
-          {:ok, state} -> {:reply, :ok, occupy(state, {pid, kind}, place)}
-          :none -> {:reply, {:error, :full}, state}
-        end
-    end
+  # Nobody is waiting for the answer any more, so nothing is taken or closed.
+  def handle_call({:enter, _, _, _, expires} = enter, from, state) do
+    if now() > expires,
+      do: {:reply, {:error, :full}, state},
+      else: admit(enter, from, state)
   end
 
   def handle_call({:open, key}, _from, state) do
@@ -387,6 +363,45 @@ defmodule Website.RunGate do
         entered: Map.put(state.entered, ref, id),
         counts: tally(state.counts, kind, place.key, 1)
     }
+  end
+
+  defp admit({:enter, kind, key, via, _}, {pid, _}, state) do
+    key =
+      case state.places do
+        %{{^via, :socket} => socket} -> socket.key
+        _ -> key
+      end
+
+    state = warn_unknown(state, key)
+    limit = Map.fetch!(state.max_open, kind)
+    place = %{key: key, via: via, touched: now()}
+
+    full? = count(state, kind, :all) >= limit.total
+
+    cond do
+      Map.has_key?(state.places, {pid, kind}) ->
+        {:reply, :ok, state}
+
+      key != nil and count(state, kind, {:key, key}) >= limit.per_key and pressed?(state, kind) ->
+        {:reply, {:error, :too_many}, state}
+
+      # Settled before the memory is read, which is slow while the machine is
+      # busy, and a flood of these requests is when it is busiest.
+      full? and kind == :request ->
+        {:reply, {:error, :full}, state}
+
+      state.memory.() > state.open_bytes ->
+        {:reply, {:error, :full}, state}
+
+      not full? ->
+        {:reply, :ok, occupy(state, {pid, kind}, place)}
+
+      true ->
+        case evict(state, kind, key) do
+          {:ok, state} -> {:reply, :ok, occupy(state, {pid, kind}, place)}
+          :none -> {:reply, {:error, :full}, state}
+        end
+    end
   end
 
   # Closes one page or socket to make room for one of `newcomer`'s. A request
