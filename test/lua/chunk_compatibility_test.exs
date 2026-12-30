@@ -76,6 +76,74 @@ defmodule Lua.ChunkCompatibilityTest do
     refute Map.has_key?(old_chunk(), :format)
   end
 
+  describe "a chunk in an unknown format" do
+    # The first statement calls the host, so a test sees whether anything ran.
+    defp unknown_format_chunk(format) do
+      {:ok, chunk} = Lua.parse_chunk("charge() return 1")
+      %{chunk | format: format}
+    end
+
+    defp lua_with_charge do
+      test = self()
+
+      Lua.set!(Lua.new(), [:charge], fn _args ->
+        send(test, :charged)
+        []
+      end)
+    end
+
+    defmodule InstallsUnknownFormat do
+      @moduledoc false
+      use Lua.API
+
+      @impl Lua.API
+      def install(_lua, _scope, chunk), do: chunk
+    end
+
+    for format <- [1, 3, "next", nil] do
+      test "is refused by every function that takes a chunk: #{inspect(format)}" do
+        lua = lua_with_charge()
+        chunk = unknown_format_chunk(unquote(format))
+
+        for run <- [
+              fn -> Lua.eval!(chunk) end,
+              fn -> Lua.eval!(chunk, decode: false) end,
+              fn -> Lua.eval!(lua, chunk) end,
+              fn -> Lua.eval!(lua, chunk, decode: false) end,
+              fn -> Lua.eval(lua, chunk) end,
+              fn -> Lua.load_chunk!(lua, chunk) end,
+              fn -> Lua.load_api(lua, InstallsUnknownFormat, data: chunk) end
+            ] do
+          error = assert_raise ArgumentError, run
+
+          assert Exception.message(error) ==
+                   "cannot run this %Lua.Chunk{}: it is in format #{inspect(unquote(format))}, " <>
+                     "and this version of :lua reads only format 2 and the chunks without a format " <>
+                     "that 1.1.0 and earlier compiled. Nothing was run. Compile it again from its " <>
+                     "source with Lua.parse_chunk/1, or run it with the version of :lua that compiled it."
+        end
+
+        refute_received :charged
+      end
+    end
+
+    test "format 2 runs, and so does the same chunk loaded first" do
+      lua = lua_with_charge()
+      {chunk, lua} = Lua.load_chunk!(lua, unknown_format_chunk(2))
+
+      assert {[1], _lua} = Lua.eval!(lua, chunk)
+      assert {:ok, [1], _lua} = Lua.eval(lua, chunk)
+      assert_received :charged
+    end
+
+    test "a chunk compiled by 1.1.0 passes through every function" do
+      {chunk, lua} = Lua.load_chunk!(Lua.new(), old_chunk())
+
+      assert {[5 | _], _lua} = Lua.eval!(lua, chunk)
+      assert {:ok, [5 | _], _lua} = Lua.eval(lua, chunk)
+    end
+  end
+
   # Each of these was also compiled by 1.1.0, under the name "stored.lua". The
   # calls sit inside functions, where compiled bytecode runs, and inside the
   # blocks that have bytecode of their own.

@@ -1256,6 +1256,12 @@ defmodule Lua do
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
+  # A clause of its own, as the `rescue` of the one below would report this as a
+  # script's error.
+  def eval!(%__MODULE__{}, %Lua.Chunk{format: format}, _opts) when format != 2 do
+    refuse_format!(format)
+  end
+
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
     # `:source` is accepted for symmetry with the string clause but ignored: a
     # chunk was already compiled with its source name baked into the prototype,
@@ -1323,13 +1329,15 @@ defmodule Lua do
   spent in, and the next call from the host starts with a full budget again. A
   deadline that passed stays passed until `set_deadline/2` is called again.
 
-  An option that `eval!/3` does not accept raises an `ArgumentError`.
+  An option that `eval!/3` does not accept raises an `ArgumentError`, and so does
+  a chunk in a format this version does not know (see `Lua.Chunk`).
   """
   @spec eval(t(), String.t() | Lua.Chunk.t(), keyword()) ::
           {:ok, [term()], t()} | {:error, Lua.RuntimeException.t() | Lua.CompilerException.t(), t()}
   def eval(%__MODULE__{} = lua, script, opts \\ []) when is_binary(script) or is_struct(script, Lua.Chunk) do
     # Outside the rescues below: a bad option is the caller's mistake, not the script's.
     opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"))
+    check_format!(script)
     lua = forget_file_error(lua)
 
     try do
@@ -1474,6 +1482,22 @@ defmodule Lua do
     Display.wrap_results(decoded, state, decode?)
   end
 
+  # A chunk in an unknown format is refused before anything runs. It would
+  # otherwise run up to the first instruction this version does not know, with
+  # the effects of all that came before.
+  defp check_format!(%Lua.Chunk{format: format}) when format != 2, do: refuse_format!(format)
+  # Source, a chunk in format 2, or one with no `:format` key.
+  defp check_format!(_script_or_chunk), do: :ok
+
+  @spec refuse_format!(term()) :: no_return()
+  defp refuse_format!(format) do
+    raise ArgumentError,
+          "cannot run this %Lua.Chunk{}: it is in format #{inspect(format)}, and this version of :lua " <>
+            "reads only format 2 and the chunks without a format that 1.1.0 and earlier compiled. " <>
+            "Nothing was run. Compile it again from its source with Lua.parse_chunk/1, " <>
+            "or run it with the version of :lua that compiled it."
+  end
+
   defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
   defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
 
@@ -1608,6 +1632,7 @@ defmodule Lua do
   end
 
   def load_chunk!(%__MODULE__{} = lua, %Lua.Chunk{} = chunk) do
+    check_format!(chunk)
     {chunk, lua}
   end
 
