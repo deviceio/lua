@@ -24,8 +24,14 @@ defmodule Lua.Fragment.Fill do
     %Fragment{kind: kind, ast: walk(ast, env)}
   end
 
-  # The node one hole fills a value position with.
-  def value_at(%{file: file}, holes, i), do: value(hole(%{holes: holes, file: file}, i))
+  # The node one hole fills a value position with, or `:code` if the value holds
+  # a fragment or a chunk anywhere inside it, a `Lua.Encoder`'s result included.
+  def value_at(%{file: file}, holes, i) do
+    case %{holes: holes, file: file} |> hole(i) |> expr(budget()) do
+      {node, {_left, false}} -> {:ok, node}
+      {_node, {_left, true}} -> :code
+    end
+  end
 
   # The variable names the template writes itself. A name hole filled with a
   # string may not be one of them: the string is data, and must not come to mean
@@ -388,10 +394,15 @@ defmodule Lua.Fragment.Fill do
   defp recomment(meta, _filled), do: meta
 
   # A value can hold one list many times over, and so stand for far more than the
-  # memory it takes. `left` counts down the values written for one hole.
-  defp value(hole), do: hole |> expr(Limits.max_element_count()) |> elem(0)
+  # memory it takes. The budget is `{left, code?}`: how many more values may be
+  # written for one hole, and whether any of them was code.
+  defp budget, do: {Limits.max_element_count(), false}
 
-  defp splice_fields(hole), do: hole |> splice_fields(Limits.max_element_count()) |> elem(0)
+  defp value(hole), do: hole |> expr(budget()) |> elem(0)
+
+  defp splice_fields(hole), do: hole |> splice_fields(budget()) |> elem(0)
+
+  defp code({left, _}), do: {left, true}
 
   defp splice_fields({%Fragment{kind: :splice, ast: items}, info, path} = hole, left) do
     case items do
@@ -422,7 +433,7 @@ defmodule Lua.Fragment.Fill do
     end
   end
 
-  defp stmts(hole), do: hole |> stmts(Limits.max_element_count()) |> elem(0)
+  defp stmts(hole), do: hole |> stmts(budget()) |> elem(0)
 
   defp stmts({value, _, _} = hole, left) do
     left = spend(hole, left)
@@ -442,8 +453,9 @@ defmodule Lua.Fragment.Fill do
 
       _ ->
         case statements(value) do
+          # Every statement is one more, however few pieces they came in.
           {:ok, stmts} ->
-            {stmts, left}
+            {stmts, spend(hole, left, length(stmts))}
 
           :error ->
             fail(
@@ -455,8 +467,12 @@ defmodule Lua.Fragment.Fill do
     end
   end
 
-  defp spend(hole, 0), do: fail(hole, elem(hole, 0), "it stands for more than #{Limits.max_element_count()} values")
-  defp spend(_hole, left), do: left - 1
+  defp spend(hole, budget, count \\ 1)
+
+  defp spend(_hole, {left, code?}, count) when count <= left, do: {left - count, code?}
+
+  defp spend(hole, _budget, _count),
+    do: fail(hole, elem(hole, 0), "it stands for more than #{Limits.max_element_count()} values")
 
   defp params(params, env) do
     params =
@@ -554,14 +570,14 @@ defmodule Lua.Fragment.Fill do
         fail(hole, value, "_ENV holds the globals, and a value may not take it over")
 
       %Fragment{kind: :expr, ast: ast} ->
-        {ast, left}
+        {ast, code(left)}
 
       %Fragment{kind: :block, ast: %Block{stmts: [%Statement.CallStmt{call: call}]}} ->
-        {call, left}
+        {call, code(left)}
 
       %Lua.Chunk{} ->
         case statements(value) do
-          {:ok, [%Statement.CallStmt{call: call}]} -> {call, left}
+          {:ok, [%Statement.CallStmt{call: call}]} -> {call, code(left)}
           _ -> fail(hole, value, "statements cannot stand where a value goes")
         end
 

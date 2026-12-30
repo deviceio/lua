@@ -31,6 +31,8 @@ defmodule Lua.Fragment.Error do
           label: term()
         }
 
+  @excerpt_width 160
+
   @impl Exception
   def message(%__MODULE__{} = error) do
     headline = headline(error)
@@ -68,8 +70,10 @@ defmodule Lua.Fragment.Error do
 
   defp shown(value), do: inspect(value, limit: 5, printable_limit: 60)
 
-  # The template's line with the hole underlined, as parse errors show theirs.
+  # The template's line with the hole underlined, as parse errors show theirs. A
+  # long line is cut to the part around the hole.
   defp excerpt(%{excerpt: {source, at, width}, line: line}) do
+    {source, at, width} = window(source, at, width)
     number = line |> Integer.to_string() |> String.pad_leading(4)
     # Tabs stay, so that the marks are under the hole however wide a tab is.
     indent = source |> String.slice(0, at - 1) |> String.replace(~r/[^\t]/u, " ")
@@ -79,6 +83,20 @@ defmodule Lua.Fragment.Error do
   end
 
   defp excerpt(_), do: []
+
+  defp window(source, at, width) do
+    if String.length(source) <= @excerpt_width do
+      {source, at, width}
+    else
+      from = max(at - div(@excerpt_width, 2), 0)
+      cut = String.slice(source, from, @excerpt_width)
+      before = if from > 0, do: "... ", else: ""
+      rest = if from + @excerpt_width < String.length(source), do: " ...", else: ""
+      at = at - from
+
+      {before <> cut <> rest, at + String.length(before), min(width, @excerpt_width - at + 1)}
+    end
+  end
 
   defp path([root, _ | _] = path) do
     full = Enum.reduce(tl(path), to_string(root), &segment/2)

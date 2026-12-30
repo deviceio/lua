@@ -1420,13 +1420,13 @@ defmodule Lua do
     try do
       chunk = eval_chunk(lua.state, script, opts[:source])
       {proto, state} = with_args(lua, lua.state, current_prototype(chunk), args)
-      {chunk, proto, %{lua | state: Lua.Fragment.remember(state, proto)}}
+      {chunk, proto, %{lua | state: state}}
     rescue
       e -> finish_call(lua, {:error, e, lua.state})
     else
       {chunk, proto, lua} ->
         with {:error, error, lua} <- eval_protected(lua, proto, opts[:decode]) do
-          {:error, Lua.Fragment.locate_error(error, chunk, [lua.state]), lua}
+          {:error, Lua.Fragment.locate_error(error, chunk), lua}
         end
     end
   end
@@ -1465,12 +1465,12 @@ defmodule Lua do
     opts = Keyword.validate!(opts, decode: true, source: nil, args: [])
     {proto, state} = with_args(lua, state, current_prototype(chunk), opts[:args])
 
-    {results, saved, wrapped} = run_prototype(Lua.Fragment.remember(state, proto), proto, opts[:decode])
+    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
 
     {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
-      reraise e |> pass_through(lua) |> Lua.Fragment.locate_error(chunk, [lua.state]), __STACKTRACE__
+      reraise e |> pass_through(lua) |> Lua.Fragment.locate_error(chunk), __STACKTRACE__
 
     # Library bug, not a Lua program error — keep the full Elixir
     # stack so the failing internal call site is visible.
@@ -1481,16 +1481,10 @@ defmodule Lua do
     # `Lua.RuntimeException.exception/1` clause for arbitrary exceptions
     # picks up `:line`, `:source`, and `:call_stack`.
     e in [RuntimeError, TypeError, AssertionError] ->
-      reraise locate_raised(e, lua, chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
+      reraise e |> wrap_error(lua) |> Lua.Fragment.locate_error(chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
 
     e ->
-      reraise locate_raised(e, lua, chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
-  end
-
-  # The state the error was raised in has what this evaluation defined.
-  defp locate_raised(exception, lua, chunk) do
-    states = [lua.state, Map.get(exception, :state)]
-    exception |> wrap_error(lua) |> Lua.Fragment.locate_error(chunk, states)
+      reraise e |> wrap_error(lua) |> Lua.Fragment.locate_error(chunk), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
   defp check_args!(args) when is_list(args), do: args
@@ -1667,15 +1661,29 @@ defmodule Lua do
     Display.wrap_results(decoded, state, decode?)
   end
 
-  defp current_prototype(%Lua.Chunk{format: 2, prototype: proto}), do: proto
-  defp current_prototype(%Lua.Chunk{prototype: proto}), do: Lua.Compiler.Bytecode.upgrade(proto)
+  # A chunk that a release before 1.2.0 compiled, read back from storage, has no
+  # `:format` key at all.
+  defp current_prototype(%Lua.Chunk{prototype: proto} = chunk) do
+    case Map.get(chunk, :format) do
+      nil ->
+        Lua.Compiler.Bytecode.upgrade(proto)
+
+      format when format in [2, 3] ->
+        proto
+
+      format ->
+        raise ArgumentError,
+              "this chunk is in format #{inspect(format)}, which this version of :lua cannot run; " <>
+                "compile it again from its source"
+    end
+  end
 
   defp wrap_error(exception, %__MODULE__{state: state}) do
     wrapper = exception |> Lua.RuntimeException.exception() |> strip_for(state)
 
     wrapper =
       case exception do
-        %{__lua_origin__: origin} -> Map.put(%{wrapper | origin: origin}, :__lua_located__, true)
+        %{__lua_origin__: origin} -> %{wrapper | origin: origin}
         _ -> wrapper
       end
 
@@ -3364,7 +3372,7 @@ defmodule Lua do
   # A function of a program put together from templates knows where its lines
   # were written, which the error it raised does not.
   defp place_error({:error, exception, state} = result, {_kind, proto, _upvalues}) do
-    case Lua.Fragment.origin_at(proto, exception, [state]) do
+    case Lua.Fragment.origin_at(proto, exception) do
       nil -> result
       origin -> {:error, Map.put(exception, :__lua_origin__, origin), state}
     end

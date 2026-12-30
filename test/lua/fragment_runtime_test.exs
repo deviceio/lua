@@ -105,7 +105,7 @@ defmodule Lua.FragmentRuntimeTest do
 
       error = assert_raise Lua.RuntimeException, fn -> Lua.call_function!(lua, [:fail], []) end
       # no file of the host is in what a script can see
-      assert Exception.message(error) =~ "bad (at template:1)"
+      assert Exception.message(error) =~ ~r/bad \(at template-[0-9a-f]{8}:1\)/
     end
 
     test "says what to do with a fragment given as a value" do

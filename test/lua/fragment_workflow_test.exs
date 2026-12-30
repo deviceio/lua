@@ -161,7 +161,7 @@ defmodule Lua.FragmentWorkflowTest do
     program = Fragment.compile!([~LUA[trace = ""], steps, boom])
 
     error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(program) end
-    assert [_, line] = Regex.run(~r/program:(\d+)/, Exception.message(error))
+    assert [_, line] = Regex.run(~r/program-[0-9a-f]{8}:(\d+)/, Exception.message(error))
     origin = Lua.Program.origin(program, String.to_integer(line))
     assert %{label: :third, file: "test/lua/fragment_workflow_test.exs"} = origin
     assert origin.file |> File.read!() |> String.split("\n") |> Enum.at(origin.line - 1) =~ ~s|error("stop "|

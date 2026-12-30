@@ -19,7 +19,7 @@ defmodule Lua.FragmentRuntimeErrorsTest do
     piece = ~LUA[error(#{"boom"})]
     error = fail!(piece)
 
-    assert %{source: "template", line: 1} = error
+    assert %{source: "template-" <> _, line: 1} = error
     assert error.origin == %{file: Path.relative_to_cwd(__ENV__.file), line: line, label: nil}
     assert Exception.message(error) =~ "written at test/lua/fragment_runtime_errors_test.exs:#{line}"
   end
@@ -29,14 +29,14 @@ defmodule Lua.FragmentRuntimeErrorsTest do
     refute message =~ "test/lua"
 
     {[message], _} = Lua.eval!(~LUA[local ok, e = pcall(function() error(#{"boom"}) end); return e])
-    assert message == "template:1: boom"
+    assert message =~ ~r/^template-[0-9a-f]{8}:1: boom$/
   end
 
   test "one template run for several steps: the step is named, from the printed program" do
     error = fail!([~LUA"stop = 'check'" | steps()])
 
-    assert %{source: "program", origin: %{label: "check"}} = error
-    assert Exception.message(error) =~ ~s|at program:|
+    assert %{source: "program-" <> _, origin: %{label: "check"}} = error
+    assert Exception.message(error) =~ ~r/at program-[0-9a-f]{8}:/
     assert Exception.message(error) =~ ~s|, step "check"|
   end
 
@@ -45,12 +45,12 @@ defmodule Lua.FragmentRuntimeErrorsTest do
     second = Fragment.parse!("\n\nerror('boom')", file: "lib/second.ex")
     error = fail!([first, second])
 
-    assert error.source == "program"
+    assert "program-" <> _ = error.source
     assert error.origin == %{file: "lib/second.ex", line: 3, label: nil}
   end
 
   test "parsed text without a file keeps its own lines" do
-    assert %{line: 3, source: "template"} = fail!(Fragment.parse!("local x\n\nerror('boom')"))
+    assert %{line: 3, source: "template-" <> _} = fail!(Fragment.parse!("local x\n\nerror('boom')"))
   end
 
   test "a name given with source: goes with that text's lines" do
@@ -114,6 +114,37 @@ defmodule Lua.FragmentRuntimeErrorsTest do
     {_, lua} = Lua.eval!(Lua.new(), "function fail() error('no') end")
 
     assert {:error, %{origin: nil}, _} = Lua.call_function(lua, :fail, [])
+  end
+
+  test "programs written in different places do not share a name" do
+    name = fn piece -> fail!(piece).source end
+    first = Fragment.parse!("error('x')", file: "lib/first.ex")
+
+    assert name.(first) == name.(first)
+    refute name.(first) == name.(Fragment.parse!("error('x')", file: "lib/second.ex"))
+    refute name.(first) == name.(Fragment.label(first, "other"))
+  end
+
+  test "a prepared template that is labelled is named as one compiled when run" do
+    piece = Fragment.label(~LUA[local x = #{1} error('x')], "step")
+    assert Fragment.prepared?(piece)
+
+    plain = %{piece | prepared: nil}
+    assert Map.take(fail!(piece), [:source, :origin]) == Map.take(fail!(plain), [:source, :origin])
+    assert fail!(piece).call_stack == fail!(plain).call_stack
+  end
+
+  test "a script cannot name its own text after a program to take its origin" do
+    {_, lua} = Lua.eval!(Lua.new(), Fragment.parse!("function f() end", file: "lib/check.ex"))
+    %{source: name} = fail!(Fragment.parse!("error('x')", file: "lib/check.ex"))
+
+    script = "local f = load(\"error('forged')\", '=#{name}') f()"
+
+    for run <- [script, Fragment.parse!(script, file: "lib/check.ex")] do
+      error = assert_raise Lua.RuntimeException, fn -> Lua.eval!(lua, run) end
+      refute error.source == name
+      assert error.origin == nil
+    end
   end
 
   describe "a function left behind by another program" do

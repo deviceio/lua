@@ -44,7 +44,6 @@ defmodule Lua.Fragment do
   alias Lua.Parser
   alias Lua.Program
   alias Lua.VM.Limits
-  alias Lua.VM.State
 
   # The parts of syntax tree one program may have.
   @max_nodes 5_000_000
@@ -146,10 +145,14 @@ defmodule Lua.Fragment do
         _ -> "a statement"
       end
 
+    # The parser takes some of these after `return`, so it has no error to give:
+    # what is wrong then is the first statement after the first.
     position =
-      case expression_error(source, depth) do
-        %{position: position} -> position
-        nil -> nil
+      case {expression_error(source, depth), stmts} do
+        {%{position: position}, _} -> position
+        {nil, [_, %{meta: %{start: start}} | _]} -> start
+        {nil, [%{meta: %{start: start}} | _]} -> start
+        {nil, _} -> nil
       end
 
     Parser.Error.new(:unexpected_token, "expected one expression, got #{got}", position)
@@ -316,6 +319,10 @@ defmodule Lua.Fragment do
   def label(piece, label) do
     fragment = fragment!(piece)
 
+    # Labelling copies the tree, which holds a piece used many times over only
+    # once. So it is counted first.
+    with {:error, {:limit, reason}} <- measure(fragment.ast, :infinity), do: raise(%Error{reason: reason})
+
     put = fn
       %{meta: %Meta{start: start} = meta} = node when is_map(start) ->
         %{node | meta: %{meta | start: Map.put_new(start, :label, label)}}
@@ -382,7 +389,9 @@ defmodule Lua.Fragment do
 
   ## Options
 
-    * `:source` - the chunk's name in runtime errors. Defaults to `"program"`
+    * `:source` - the chunk's name in runtime errors. Defaults to `"program-"` and
+      eight characters from where its lines were written, so that programs from
+      different places do not share a name
 
       iex> {:error, error} = Lua.Fragment.compile(Lua.Fragment.parse!("break"))
       iex> error.reason
@@ -390,14 +399,16 @@ defmodule Lua.Fragment do
   """
   @spec compile(piece(), keyword()) :: {:ok, Program.t()} | {:error, Error.t()}
   def compile(piece, opts \\ []) do
-    opts = Keyword.validate!(opts, source: "program")
+    opts = Keyword.validate!(opts, [:source])
 
-    with {:ok, block, _size} <- unlimited(assemble(fragment!(piece))),
+    with {:ok, fragment} <- gather(piece),
+         {:ok, block, _size} <- unlimited(assemble(fragment)),
          source = print(block),
          {:ok, printed} <- reparse(source),
-         {:ok, proto} <- compile_block(printed, block, opts[:source]),
+         origins = origins(block, printed),
+         name = opts[:source] || chunk_name("program", origins),
+         {:ok, proto} <- compile_block(printed, block, name),
          {:ok, %{depth: depth}} <- measure(printed, :infinity) do
-      origins = origins(block, printed)
       chunk = %Lua.Chunk{prototype: with_origins(proto, origins)}
       {:ok, %Program{source: source, chunk: chunk, origins: origins, depth: depth}}
     end
@@ -435,7 +446,7 @@ defmodule Lua.Fragment do
     if (max_bytes == :infinity or text_bound(prepared, values, extra_depth, extra_parts) <= max_bytes) and
          size.nodes + extra_parts <= @max_nodes and
          (max_depth == :infinity or (depth * 2 <= max_depth and size.blocks <= max_depth)) do
-      %Lua.Chunk{prototype: Prepared.prototype(prepared, values)}
+      %Lua.Chunk{prototype: Prepared.prototype(prepared, values), format: Prepared.format(values)}
     else
       to_chunk(%{fragment | prepared: nil}, nil, %{max_source_bytes: max_bytes, max_nesting_depth: max_depth})
     end
@@ -445,13 +456,15 @@ defmodule Lua.Fragment do
     %{max_source_bytes: max_bytes, max_nesting_depth: max_depth} = limits
 
     with {:ok, block, size} <- assemble(piece, max_bytes),
-         :ok <- check_blocks(size, max_depth),
-         {name, lines} = own_lines(block, source),
+         :ok <- check_levels(size, max_depth),
+         {base, lines} = own_lines(block, source),
          near_limit? = max_depth != :infinity and size.depth * 2 > max_depth,
          {:ok, text, tree} <- tree_to_compile(block, lines, near_limit? or max_bytes != :infinity),
          _ = text && check_text!(text, size.depth, limits),
+         origins = origins(block, tree),
+         name = source || chunk_name(base, origins),
          {:ok, proto} <- compile_block(tree, block, name) do
-      %Lua.Chunk{prototype: with_origins(proto, origins(block, tree))}
+      %Lua.Chunk{prototype: with_origins(proto, origins)}
     else
       {:error, {:limit, reason}} -> raise Lua.CompilerException, reason
       {:error, error} -> raise error
@@ -476,6 +489,13 @@ defmodule Lua.Fragment do
   def size(%__MODULE__{ast: ast}) do
     {:ok, size} = measure(ast, :infinity)
     size
+  end
+
+  # `fragment!/1`, giving the error of a list that stands for too much.
+  defp gather(piece) do
+    {:ok, fragment!(piece)}
+  rescue
+    error in Error -> {:error, error}
   end
 
   defp unlimited({:error, {:limit, reason}}), do: {:error, %Error{reason: reason}}
@@ -539,27 +559,36 @@ defmodule Lua.Fragment do
     end
   end
 
-  # Each block inside another takes a level at least, so this needs no text. It
-  # comes before printing, which indents every line by its blocks.
-  defp check_blocks(_size, :infinity), do: :ok
-  defp check_blocks(%{blocks: blocks}, limit) when blocks <= limit, do: :ok
+  # Each block inside another takes a level at least, and so does each table,
+  # argument list and unary operator inside another. So a tree that is certainly
+  # too deep for the parser is refused before any text of it is written.
+  defp check_levels(_size, :infinity), do: :ok
+  defp check_levels(%{blocks: blocks, nest: nest}, limit) when blocks <= limit and nest <= limit, do: :ok
 
-  defp check_blocks(%{blocks: blocks}, limit) do
-    raise Lua.CompilerException, "chunk has too many syntax levels (limit is #{limit}, blocks nest #{blocks} deep)"
+  defp check_levels(%{blocks: blocks, nest: nest}, limit) do
+    what = if blocks > limit, do: "blocks nest #{blocks} deep", else: "expressions nest #{nest} deep"
+    raise Lua.CompilerException, "chunk has too many syntax levels (limit is #{limit}, #{what})"
   end
 
   # A fragment can hold one piece many times over, and so stand for far more than
   # the memory it takes. Counts it, and stops where it is past what a program may
   # be, so that nothing after walks it without end.
   defp measure(ast, max_bytes) do
-    {:ok, measure(ast, {0, 0}, %{nodes: 0, bytes: 0, depth: 0, blocks: 0}, max_bytes)}
+    {:ok, measure(ast, {0, 0, 0}, %{nodes: 0, bytes: 0, depth: 0, blocks: 0, nest: 0}, max_bytes)}
   catch
     {:too_big, reason} -> {:error, {:limit, reason}}
   end
 
-  defp measure(%kind{} = node, {depth, blocks}, size, max) do
+  defp measure(%kind{} = node, {depth, blocks, nest}, size, max) do
     {depth, blocks} = {depth + levels(node), if(kind == Block, do: blocks + 1, else: blocks)}
-    size = %{size | nodes: size.nodes + 1, depth: max(size.depth, depth), blocks: max(size.blocks, blocks)}
+
+    size = %{
+      size
+      | nodes: size.nodes + 1,
+        depth: max(size.depth, depth),
+        blocks: max(size.blocks, blocks),
+        nest: max(size.nest, nest)
+    }
 
     cond do
       size.nodes > @max_nodes ->
@@ -570,7 +599,7 @@ defmodule Lua.Fragment do
         throw({:too_big, "source exceeds max_source_bytes (#{max} bytes)"})
 
       true ->
-        node |> Map.from_struct() |> Map.delete(:meta) |> Map.values() |> measure({depth, blocks}, size, max)
+        measure_children(node, {depth, blocks, nest}, size, max)
     end
   end
 
@@ -587,6 +616,23 @@ defmodule Lua.Fragment do
 
   defp measure(_other, _at, size, _max), do: size
 
+  # What the parser reads with a level more than what holds it. A function called
+  # and an object indexed take none.
+  defp measure_children(%Expr.Table{fields: fields}, at, size, max), do: measure(fields, deeper(at), size, max)
+
+  defp measure_children(%Expr.UnOp{operand: operand}, at, size, max), do: measure(operand, deeper(at), size, max)
+
+  defp measure_children(%Expr.Call{func: func, args: args}, at, size, max),
+    do: measure(args, deeper(at), measure(func, at, size, max), max)
+
+  defp measure_children(%Expr.MethodCall{object: object, method: method, args: args}, at, size, max),
+    do: measure(args, deeper(at), measure([object, method], at, size, max), max)
+
+  defp measure_children(node, at, size, max),
+    do: node |> Map.from_struct() |> Map.delete(:meta) |> Map.values() |> measure(at, size, max)
+
+  defp deeper({depth, blocks, nest}), do: {depth, blocks, nest + 1}
+
   # The parser holds a level for every assignment target after the first while it
   # reads what follows, and a splice can put any number of them there.
   defp levels(%Statement.Assign{targets: targets}), do: length(targets)
@@ -595,86 +641,51 @@ defmodule Lua.Fragment do
   # Errors
 
   # Adds where the failing line was written to a runtime error of a program.
-  #
-  # An error names its line and the source name, not the function that failed,
-  # and every program compiled from templates has the same names. So a state
-  # keeps the tables of the programs that left functions behind, and `:origin` is
-  # given only when none of them says otherwise: missing, never wrong.
   @doc false
-  def locate_error(%Lua.RuntimeException{origin: nil} = error, %Lua.Chunk{prototype: proto}, states) do
-    case proto do
-      # An error from an evaluation inside this one has had its answer.
-      %{origins: [_ | _]} when not is_map_key(error, :__lua_located__) ->
-        Map.put(%{error | origin: origin_at(proto, error, states)}, :__lua_located__, true)
-
-      _ ->
-        error
+  def locate_error(%Lua.RuntimeException{origin: nil} = error, %Lua.Chunk{prototype: proto}) do
+    case origin_at(proto, error) do
+      nil -> error
+      origin -> %{error | origin: origin}
     end
   end
 
-  def locate_error(error, _chunk, _states), do: error
+  def locate_error(error, _chunk), do: error
 
-  # Where the line an error names was written, when it can only be from
-  # `proto`'s text. A prototype compiled by an earlier release has no `:origins`
-  # key.
+  # Where the line an error names was written, when the error is from `proto`'s
+  # text. A prototype compiled by an earlier release has no `:origins` key.
   @doc false
-  def origin_at(%{source: source} = proto, %{source: source, line: line}, states) when is_integer(line) do
-    with [_ | _] = origins <- Map.get(proto, :origins),
-         origin when origin != nil <- Program.find_origin(origins, line),
-         true <- Enum.all?(states, &agrees?(&1, source, line, origin)) do
-      origin
-    else
+  def origin_at(%{source: source} = proto, %{source: source, line: line}) when is_integer(line) do
+    case Map.get(proto, :origins) do
+      [_ | _] = origins -> Program.find_origin(origins, line)
       _ -> nil
     end
   end
 
-  def origin_at(_proto, _error, _states), do: nil
+  def origin_at(_proto, _error), do: nil
 
-  # The most programs of one source name a state keeps tables for. With more,
-  # their errors have no `:origin`.
-  @max_remembered 16
+  # An error names its line and the source name, not the function that failed. So
+  # that the two find the right place, a name that was not given ends in a hash of
+  # where the program's lines were written: programs that differ in that do not
+  # share a name.
+  defp chunk_name(base, []), do: base
 
-  # Called as a program is run. One that defines no function leaves nothing that
-  # could fail later.
+  defp chunk_name(base, origins) do
+    hash = origins |> :erlang.phash2(4_294_967_296) |> Integer.to_string(16) |> String.downcase()
+    base <> "-" <> String.pad_leading(hash, 8, "0")
+  end
+
+  # A prepared template's prototype after its origins changed. The name is also in
+  # the calls it makes.
   @doc false
-  def remember(%State{cold: cold} = state, %{origins: [_ | _] = origins, prototypes: [_ | _] = functions} = proto) do
-    remembered = Map.get(cold, :templated, %{})
-    tables = Map.get(remembered, proto.source, %{})
+  def rename(%{source: old, origins: origins} = proto), do: rename(proto, old, chunk_name("template", origins))
 
-    cond do
-      tables == :many or Map.has_key?(tables, origins) ->
-        state
+  defp rename(old, old, new), do: new
+  defp rename([head | tail], old, new), do: [rename(head, old, new) | rename(tail, old, new)]
 
-      map_size(tables) < @max_remembered ->
-        put_remembered(state, remembered, proto.source, Map.put(tables, origins, functions))
+  defp rename(tuple, old, new) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> rename(old, new) |> List.to_tuple()
 
-      true ->
-        put_remembered(state, remembered, proto.source, :many)
-    end
-  end
-
-  def remember(state, _proto), do: state
-
-  defp put_remembered(%State{cold: cold} = state, remembered, source, tables),
-    do: %{state | cold: Map.put(cold, :templated, Map.put(remembered, source, tables))}
-
-  # No function a state remembers, among those which have the line, was written
-  # anywhere else.
-  defp agrees?(%State{cold: cold}, source, line, origin) do
-    case cold |> Map.get(:templated, %{}) |> Map.get(source, %{}) do
-      :many ->
-        false
-
-      tables ->
-        Enum.all?(tables, fn {origins, functions} ->
-          not Enum.any?(functions, &has_line?(&1, line)) or Program.find_origin(origins, line) == origin
-        end)
-    end
-  end
-
-  defp agrees?(_no_state, _source, _line, _origin), do: true
-
-  defp has_line?(%{lines: {first, last}} = proto, line), do: line >= first and line <= last_line(proto, last)
+  defp rename(map, old, new) when is_map(map), do: :maps.map(fn _key, value -> rename(value, old, new) end, map)
+  defp rename(other, _old, _new), do: other
 
   # Every function of the program keeps the part of the table that covers its
   # own lines, so that one the host calls later can still say where it failed.
@@ -873,13 +884,58 @@ defmodule Lua.Fragment do
   defp locate_goto(block, message) do
     message = to_string(message)
 
-    with [_, label] <- Regex.run(~r/'([^']+)'/, message),
-         statement when statement != nil <- named(all_statements(block), label, message =~ "already defined") do
+    with [_, name] <- Regex.run(~r/'([^']+)'/, message),
+         statement when statement != nil <- failing_statement(block, message, name) do
       at(statement)
     else
       _ -> %Error{}
     end
   end
+
+  # The message names a label, or for a jump into a scope the local crossed.
+  defp failing_statement(block, message, name) do
+    cond do
+      message =~ "into the scope" -> goto_past(block, name)
+      message =~ "already defined" -> named(all_statements(block), name, true)
+      true -> named(all_statements(block), name, false)
+    end
+  end
+
+  # The first `goto` to a label further on in an enclosing block, with `local`
+  # declared between the two and something left for it to be in scope for.
+  defp goto_past(%Block{stmts: stmts} = block, local) do
+    indexed = Enum.with_index(stmts)
+
+    Enum.find_value(indexed, fn
+      {%Statement.Label{name: label}, j} ->
+        if Enum.any?(Enum.drop(stmts, j + 1), &(not match?(%Statement.Label{}, &1))),
+          do: goto_before(Enum.take(stmts, j), label, local)
+
+      _ ->
+        nil
+    end) || goto_in_blocks(Map.from_struct(block).stmts, local)
+  end
+
+  defp goto_before(stmts, label, local) do
+    stmts
+    |> Enum.reverse()
+    |> Enum.drop_while(&(not declares?(&1, local)))
+    |> Enum.drop(1)
+    |> Enum.reverse()
+    |> then(&all_statements(%Block{stmts: &1}))
+    |> named(label, false)
+  end
+
+  defp goto_in_blocks(%Block{} = block, local), do: goto_past(block, local)
+  defp goto_in_blocks(%Meta{}, _local), do: nil
+  defp goto_in_blocks(%_{} = node, local), do: node |> Map.from_struct() |> Map.values() |> goto_in_blocks(local)
+  defp goto_in_blocks(list, local) when is_list(list), do: Enum.find_value(list, &goto_in_blocks(&1, local))
+  defp goto_in_blocks(tuple, local) when is_tuple(tuple), do: goto_in_blocks(Tuple.to_list(tuple), local)
+  defp goto_in_blocks(_, _), do: nil
+
+  defp declares?(%Statement.Local{names: names}, local), do: local in names
+  defp declares?(%Statement.LocalFunc{name: name}, local), do: name == local
+  defp declares?(_statement, _local), do: false
 
   defp named(statements, label, true) do
     statements |> Enum.filter(&match?(%Statement.Label{name: ^label}, &1)) |> Enum.at(1)
@@ -948,21 +1004,32 @@ defmodule Lua.Fragment do
           "expected a fragment, a chunk written with ~LUA, or a list of them, got: #{inspect(other, limit: 3)}"
   end
 
-  defp statements!(piece, at \\ [])
+  # One list can hold another many times over, so every item looked at is
+  # counted, and every statement it gives.
+  defp statements!(piece), do: piece |> statements!([], {[], Limits.max_element_count()}) |> elem(0) |> Enum.reverse()
 
-  defp statements!(piece, _at) when piece in [nil, false], do: []
-
-  defp statements!(pieces, at) when is_list(pieces) do
-    pieces |> Enum.with_index(1) |> Enum.flat_map(fn {piece, i} -> statements!(piece, at ++ [i]) end)
+  defp statements!(_piece, _at, {_stmts, left}) when left < 0 do
+    raise %Error{reason: "a list of pieces stands for more than #{Limits.max_element_count()} statements"}
   end
 
-  defp statements!(piece, at) do
+  defp statements!(piece, _at, {stmts, left}) when piece in [nil, false], do: {stmts, left - 1}
+
+  defp statements!(pieces, at, {stmts, left}) when is_list(pieces) do
+    pieces
+    |> Enum.with_index(1)
+    |> Enum.reduce({stmts, left - 1}, fn {piece, i}, acc -> statements!(piece, [i | at], acc) end)
+  end
+
+  defp statements!(piece, at, {stmts, left}) do
     case Fill.statements(piece) do
-      {:ok, stmts} ->
-        stmts
+      {:ok, more} ->
+        case left - length(more) do
+          left when left >= 0 -> {Enum.reverse(more, stmts), left}
+          left -> statements!(nil, at, {stmts, left})
+        end
 
       :error ->
-        item = if at == [], do: "", else: "item #{Enum.join(at, ".")} of the list: "
+        item = if at == [], do: "", else: "item #{at |> Enum.reverse() |> Enum.join(".")} of the list: "
 
         raise ArgumentError,
               "#{item}expected a fragment made of statements, or a chunk written with ~LUA, " <>

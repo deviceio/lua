@@ -25,7 +25,7 @@ defmodule Lua.FragmentInspectTest do
     assert inspect(chunk) == ~S(#Lua.Chunk<"-no-source-", 2 lines>)
 
     program = Fragment.compile!(~LUA[return #{1}])
-    assert inspect(program) == ~S(#Lua.Program<"program", 1 line>)
+    assert inspect(program) =~ ~r/^#Lua.Program<"program-[0-9a-f]{8}", 1 line>$/
   end
 
   test "a printed program breaks long tables and separates its steps" do

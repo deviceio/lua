@@ -115,4 +115,26 @@ defmodule Lua.FragmentMessagesTest do
     assert Exception.message(error) =~ "rule 4:1:5: "
     assert Lua.format_exception(error) =~ "rule 4:1:5"
   end
+
+  test "text with more than one statement read as an expression says where the second starts" do
+    assert {:error, error} = Lua.Fragment.parse("f() f()", as: :expression)
+    assert {error.line, error.column} == {1, 5}
+    assert Exception.message(error) =~ "1:5: expected one expression, got a statement"
+
+    assert {:error, %{line: 2, column: 1}} = Lua.Fragment.parse("f()\nf()", as: :expression)
+  end
+
+  test "the excerpt of a long line shows only the part around the hole" do
+    error = %Lua.Fragment.Error{
+      reason: "no",
+      line: 3,
+      excerpt: {String.duplicate("a", 5000) <> "\#{x}" <> String.duplicate("b", 5000), 5001, 4}
+    }
+
+    [_, source, marks] = error |> Exception.message() |> String.split("\n") |> Enum.take(-3)
+
+    assert String.length(source) < 200
+    {start, _} = :binary.match(marks, "^^^^")
+    assert String.slice(source, String.length(binary_part(marks, 0, start)), 4) == "\#{x}"
+  end
 end

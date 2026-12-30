@@ -7,8 +7,9 @@ defmodule Lua.Fragment.Prepared do
   #
   # The values that take this path are those with nothing but values in them:
   # `nil`, booleans, numbers, strings and tables of these. A table is made by one
-  # instruction, `Lua.VM.Literal`, anew each time it runs. A hole holding code is
-  # filled and compiled as every other template is.
+  # instruction, `Lua.VM.Literal`, anew each time it runs. A hole holding code,
+  # however far inside its value, is filled and compiled as every other template
+  # is.
 
   alias Lua.AST.Block
   alias Lua.AST.Expr
@@ -56,7 +57,7 @@ defmodule Lua.Fragment.Prepared do
 
   # A label is only part of where each line came from, so a prepared template
   # keeps what was compiled.
-  def label(%{proto: proto} = prepared, label), do: %{prepared | proto: relabel(proto, label)}
+  def label(%{proto: proto} = prepared, label), do: %{prepared | proto: proto |> relabel(label) |> Fragment.rename()}
 
   defp relabel(proto, label) do
     origins = Enum.map(proto.origins, fn {line, origin} -> {line, %{origin | label: origin.label || label}} end)
@@ -78,6 +79,13 @@ defmodule Lua.Fragment.Prepared do
     end
   end
 
+  # The `Lua.Chunk` format of a program filled with these values: a table is
+  # made by `load_table`.
+  @doc false
+  def format(values) do
+    if values |> Tuple.to_list() |> Enum.any?(&match?({kind, _} when kind in [:list, :record], &1)), do: 3, else: 2
+  end
+
   # The prototype of a filled template.
   def prototype(%{proto: proto}, values), do: write(proto, values)
 
@@ -90,7 +98,7 @@ defmodule Lua.Fragment.Prepared do
     |> Enum.with_index()
     |> Enum.reduce_while([], fn {{value, _}, i}, found ->
       with false <- code?(value),
-           node = Fill.value_at(template, tuple, i),
+           {:ok, node} <- Fill.value_at(template, tuple, i),
            {:ok, constant, depth, count} <- constant(node),
            # A boolean and a table have instructions of their own. Where the
            # hole's constant was folded into another instruction, they cannot.
@@ -117,6 +125,7 @@ defmodule Lua.Fragment.Prepared do
   defp constant(%Expr.Number{value: value}), do: {:ok, value, 0, 0}
   defp constant(%Expr.String{value: value}), do: {:ok, value, 0, 0}
 
+  # A table is all positional or all named fields: what a value fills one with.
   defp constant(%Expr.Table{fields: [{:record, _, _} | _] = fields}), do: table(:record, fields)
   defp constant(%Expr.Table{fields: fields}), do: table(:list, fields)
   defp constant(_code), do: :error
@@ -124,7 +133,7 @@ defmodule Lua.Fragment.Prepared do
   defp table(kind, fields) do
     fields
     |> Enum.reduce_while({[], 0, 1}, fn field, {entries, depth, count} ->
-      case entry(field) do
+      case entry(kind, field) do
         {:ok, entry, inner, parts} -> {:cont, {[entry | entries], max(depth, inner), count + parts + 1}}
         :error -> {:halt, :error}
       end
@@ -135,9 +144,9 @@ defmodule Lua.Fragment.Prepared do
     end
   end
 
-  defp entry({:list, node}), do: constant(node)
+  defp entry(:list, {:list, node}), do: constant(node)
 
-  defp entry({:record, key, value}) do
+  defp entry(:record, {:record, key, value}) do
     with {:ok, key, 0, _} <- constant(key),
          {:ok, value, depth, count} <- constant(value) do
       {:ok, {key, value}, depth, count + 1}
@@ -146,12 +155,14 @@ defmodule Lua.Fragment.Prepared do
     end
   end
 
+  defp entry(_kind, _field), do: :error
+
   defp compile(kind, ast) do
     fragment = %Fragment{kind: kind, ast: ast}
     limits = %{max_source_bytes: :infinity, max_nesting_depth: :infinity}
 
     case Fragment.to_chunk(fragment, nil, limits) do
-      %Lua.Chunk{prototype: %{source: "template"} = proto} -> {:ok, proto, Fragment.size(fragment)}
+      %Lua.Chunk{prototype: %{source: "template" <> _} = proto} -> {:ok, proto, Fragment.size(fragment)}
       _ -> :error
     end
   rescue

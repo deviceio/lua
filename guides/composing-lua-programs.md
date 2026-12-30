@@ -428,27 +428,28 @@ steps =
 
 start = ~LUA|stop = "check"|
 Lua.eval!([start, steps])
-#=> ** (Lua.RuntimeException) Lua runtime error: boom (at program:6)
+#=> ** (Lua.RuntimeException) Lua runtime error: boom (at program-9d21f4a7:6)
 #=>     written at lib/my_app/flow.ex:3, step "check"
 ```
 
 The same is in `error.origin`, as `%{file: ..., line: ..., label: ...}`.
 
 Lua code never sees a file of yours. Through `pcall` and `debug` the program is
-called `"template"`, `"program"` or the name you gave with `source:`, and that is
-`error.source` too. When the templates are all in one file and each line stands
-for one step, the name is `"template"` and `error.line` counts the lines of the
-template that failed. Otherwise (several files, one template run for several
-steps, or your own `source:`) it counts the lines of the program's text, which
-`Lua.Fragment.compile/2` returns. In both cases `error.origin` has your file and
-line.
+called the name you gave with `source:`, or `"template-"` or `"program-"` and
+eight characters such as `"template-3f9c01ab"`, and that is `error.source` too.
+The characters come from where the program's lines were written, so two programs
+assembled from different places do not share a name. When the templates are all
+in one file and each line stands for one step, the name starts with `"template"`
+and `error.line` counts the lines of the template that failed. Otherwise (several
+files, one template run for several steps, or your own `source:`) it counts the
+lines of the program's text, which `Lua.Fragment.compile/2` returns. In both
+cases `error.origin` has your file and line.
 
 A function the program defined keeps its origin when the host calls it later
 with `Lua.call_function/3`. When a different program calls it, `error.origin` is
-`nil` rather than a guess: two programs both called `"template"` or `"program"`
-cannot be told apart by name, so where either could have failed there is no
-origin. Compile a program of shared functions with a `source:` of its own, so
-that the host's calls to them are not confused with another program.
+`nil`, and `error.source` and `error.line` still say where it was. If you name
+programs yourself with `source:`, give each one its own name: an error is placed
+by its name and line.
 
 ## Names and text from users
 
