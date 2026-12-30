@@ -44,14 +44,18 @@ defmodule Website.RunGate do
   It must hold two or more places than the newcomer, or have been unused for
   `:idle_ms`, so that two visitors do not close each other's pages in turn.
 
-  A gate that does not answer in time lets the newcomer in, uncounted.
+  A gate that has stopped lets the newcomer in, uncounted. One that is only
+  slow is waited for, so that a busy site is not the one with no limits.
   """
   use GenServer
 
   require Logger
 
-  # How long to wait to be counted before going on without.
+  # A gate that does no work for this long while a newcomer waits has stopped.
+  # One that is working is given this long @patience times before the newcomer
+  # is told the site is full.
   @enter_timeout_ms 500
+  @patience 10
 
   @defaults [
     name: __MODULE__,
@@ -113,22 +117,59 @@ defmodule Website.RunGate do
 
   Returns `{:error, :too_many}` when `key` holds as many as one visitor may
   while the machine is under pressure, and `{:error, :full}` when the site holds
-  as many as it can. Returns `:ok` when the gate does not answer.
+  as many as it can, or is too busy to answer. Returns `:ok` when the gate has stopped.
 
   Options:
 
     * `:via` - the process of the socket that carries a `:page`; the page counts
       for the socket's visitor, whatever `key` says
-    * `:timeout` - how long to wait for the answer, in milliseconds
+    * `:timeout` - how long, in milliseconds, a gate may do no work before it
+      is taken to have stopped
   """
   @spec enter(kind(), term(), GenServer.server(), keyword()) :: :ok | {:error, :too_many | :full}
   def enter(kind, key, gate \\ __MODULE__, opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, @enter_timeout_ms)
-    GenServer.call(gate, {:enter, kind, key, opts[:via]}, timeout)
-  catch
-    :exit, _ ->
-      Logger.warning("RunGate did not answer; a #{kind} goes uncounted")
-      :ok
+    wait = Keyword.get(opts, :timeout, @enter_timeout_ms)
+
+    case GenServer.whereis(gate) do
+      nil ->
+        uncounted(kind)
+
+      pid ->
+        request = :gen_server.send_request(pid, {:enter, kind, key, opts[:via]})
+        await(request, pid, kind, wait, @patience)
+    end
+  end
+
+  defp await(request, pid, kind, wait, patience) do
+    before = Process.info(pid, :reductions)
+
+    case :gen_server.wait_response(request, wait) do
+      {:reply, answer} ->
+        answer
+
+      {:error, _} ->
+        uncounted(kind)
+
+      :timeout ->
+        stopped? = Process.info(pid, :reductions) == before
+
+        if not stopped? and patience > 1 do
+          await(request, pid, kind, wait, patience - 1)
+        else
+          # Takes the answer if it has just come, and otherwise sees that it
+          # never arrives.
+          case :gen_server.receive_response(request, 0) do
+            {:reply, answer} -> answer
+            _ when stopped? -> uncounted(kind)
+            _ -> {:error, :full}
+          end
+        end
+    end
+  end
+
+  defp uncounted(kind) do
+    Logger.warning("RunGate did not answer; a #{kind} goes uncounted")
+    :ok
   end
 
   @doc "Gives back the calling process's place."
@@ -211,6 +252,8 @@ defmodule Website.RunGate do
     limit = Map.fetch!(state.max_open, kind)
     place = %{key: key, via: via, touched: now()}
 
+    full? = count(state, kind, :all) >= limit.total
+
     cond do
       Map.has_key?(state.places, {pid, kind}) ->
         {:reply, :ok, state}
@@ -218,10 +261,15 @@ defmodule Website.RunGate do
       key != nil and count(state, kind, {:key, key}) >= limit.per_key and pressed?(state, kind) ->
         {:reply, {:error, :too_many}, state}
 
+      # Settled before the memory is read, which is slow while the machine is
+      # busy, and a flood of these requests is when it is busiest.
+      full? and kind == :request ->
+        {:reply, {:error, :full}, state}
+
       state.memory.() > state.open_bytes ->
         {:reply, {:error, :full}, state}
 
-      count(state, kind, :all) < limit.total ->
+      not full? ->
         {:reply, :ok, occupy(state, {pid, kind}, place)}
 
       true ->
@@ -343,8 +391,6 @@ defmodule Website.RunGate do
 
   # Closes one page or socket to make room for one of `newcomer`'s. A request
   # is being answered, and is left to finish.
-  defp evict(_state, :request, _newcomer), do: :none
-
   defp evict(state, kind, newcomer) do
     mine = if newcomer, do: count(state, kind, {:key, newcomer}), else: 0
     idle_since = now() - state.idle_ms

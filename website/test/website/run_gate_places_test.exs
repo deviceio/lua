@@ -169,6 +169,46 @@ defmodule Website.RunGatePlacesTest do
     assert RunGate.open(gate).page == 0
   end
 
+  # A gate that takes `ms` of work over each answer.
+  defp slow_gate(ms) do
+    gate(open_bytes: 100, memory: fn -> spin(System.monotonic_time(:millisecond) + ms) end)
+  end
+
+  defp spin(until),
+    do: if(System.monotonic_time(:millisecond) < until, do: spin(until), else: 0)
+
+  test "turning away a request of a full site does not read the memory" do
+    test = self()
+
+    memory = fn ->
+      send(test, :read)
+      0
+    end
+
+    max_open = %{request: %{per_key: 5, total: 1}}
+    gate = gate(open_bytes: 100, memory: memory, max_open: max_open)
+
+    assert RunGate.enter(:request, :a, gate) == :ok
+    assert_receive :read
+    other = Task.async(fn -> RunGate.enter(:request, :b, gate) end)
+    assert Task.await(other) == {:error, :full}
+    refute_receive :read
+  end
+
+  test "a gate that is busy is waited for, so that the newcomer is still counted" do
+    gate = slow_gate(150)
+
+    assert RunGate.enter(:page, :a, gate, timeout: 50) == :ok
+    assert RunGate.open(gate).page == 1
+  end
+
+  test "a gate that stays busy turns newcomers away rather than let them by" do
+    gate = slow_gate(600)
+
+    assert RunGate.enter(:page, :a, gate, timeout: 20) == {:error, :full}
+    refute_receive _, 700
+  end
+
   test "the site holds no more than its total, and each kind is counted apart" do
     gate = gate()
     for key <- [:a, :b, :c], do: assert({_, :ok} = enter(gate, :page, key))
