@@ -78,10 +78,6 @@ defmodule Lua.VM.State do
               loading: %{}
             },
             call_stack: [],
-            # `call_stack` as it was when the innermost protected call began,
-            # so that `error` with a level above 1 names no line of a frame
-            # outside it.
-            protected_stack: [],
             # Call depth tracked as an O(1) counter that moves in lockstep
             # with `call_stack` — `length(call_stack)` would be O(depth) per
             # call — plus host calls into Lua, which push no frame (see

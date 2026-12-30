@@ -287,12 +287,13 @@ defmodule Lua.VM.Stdlib do
   defp lua_error([message | rest], state) do
     {line, source} = Executor.current_position()
     level = Args.opt_integer([message | rest], 2, "error", 1)
-    prefixed = prefix_position(message, level, line, source, state)
+    {prefixed, frame_depth} = prefix_position(message, level, line, source, state)
     state = charge_prefixed(state, message, prefixed)
 
     raise RuntimeError,
       value: message,
       lua_value: prefixed,
+      frame_depth: frame_depth,
       line: line,
       source: source,
       state: state
@@ -304,37 +305,28 @@ defmodule Lua.VM.Stdlib do
   # of Lua gets none, as when `pcall` itself called the function.
   defp prefix_position(message, level, line, source, state) when is_binary(message) and level != 0 do
     case error_position(level, line, source, state) do
-      {source, line} -> "#{source}:#{line}: #{message}"
-      nil -> message
+      {source, line, depth} -> {"#{source}:#{line}: #{message}", depth}
+      nil -> {message, nil}
     end
   end
 
-  defp prefix_position(message, _level, _line, _source, _state), do: message
+  defp prefix_position(message, _level, _line, _source, _state), do: {message, nil}
 
-  # `pcall(error, ...)`: level 1 is `pcall` itself, level 2 the line calling it,
-  # and the levels above that are the frames since the protected call around it.
-  defp error_position(level, line, source, %{protected_stack: {:error, _}}) when level == 2, do: Position.at(line, source)
-  defp error_position(level, _line, _source, %{protected_stack: {:error, _}}) when level < 2, do: nil
+  defp error_position(level, line, source, _state) when level < 2, do: frame_position(line, source, nil)
 
-  defp error_position(level, _line, _source, %{call_stack: call_stack, protected_stack: {:error, outer}}) do
-    frame_position(outer_frame(call_stack, outer, level - 3))
+  defp error_position(level, _line, _source, %{call_stack: call_stack}) do
+    case Enum.drop(call_stack, level - 2) do
+      [{source, line, _name_hint} | below] -> frame_position(line, source, length(below) + 1)
+      [] -> nil
+    end
   end
 
-  defp error_position(level, line, source, _state) when level < 2, do: Position.at(line, source)
-
-  defp error_position(level, _line, _source, %{call_stack: call_stack, protected_stack: protected}) do
-    frame_position(outer_frame(call_stack, protected, level - 2))
+  defp frame_position(line, source, depth) do
+    case Position.at(line, source) do
+      {source, line} -> {source, line, depth}
+      nil -> nil
+    end
   end
-
-  defp frame_position({source, line, _name_hint}), do: Position.at(line, source)
-  defp frame_position(nil), do: nil
-
-  # The frame `skip` below the top, never one that was on the stack before the
-  # innermost protected call: its function was called by `pcall`, not by Lua.
-  defp outer_frame(protected, protected, _skip), do: nil
-  defp outer_frame([frame | _], _protected, 0), do: frame
-  defp outer_frame([_ | rest], protected, skip), do: outer_frame(rest, protected, skip - 1)
-  defp outer_frame([], _protected, _skip), do: nil
 
   # Adding the prefix copies the message.
   defp charge_prefixed(state, message, message), do: state
@@ -368,6 +360,7 @@ defmodule Lua.VM.Stdlib do
     {[true | results], state}
   rescue
     exception ->
+      exception = within_call(exception, func, state)
       state = ProtectedCall.unwind(state, exception)
       value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
       {value, state} = charge_message(state, exception, value)
@@ -387,6 +380,7 @@ defmodule Lua.VM.Stdlib do
     {[true | results], state}
   rescue
     exception ->
+      exception = within_call(exception, func, state)
       state = ProtectedCall.unwind(state, exception)
       value = ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state)
       {value, state} = charge_message(state, exception, value)
@@ -395,14 +389,28 @@ defmodule Lua.VM.Stdlib do
 
   defp lua_xpcall(_, state), do: {[false, "bad argument to 'xpcall'"], state}
 
-  # A failed call leaves the caller's state, the one before this mark, for
-  # `ProtectedCall.unwind/2` to build on, so only success has to restore it.
-  # `{:error, outer}` marks `pcall(error, ...)`, where no line of Lua calls `error`.
-  defp call_protected(func, args, %{protected_stack: outer} = state) do
-    mark = if func == {:native_func, &lua_error/2}, do: {:error, outer}, else: state.call_stack
-    {results, state} = Executor.call_function(func, args, %{state | protected_stack: mark})
-    {results, %{state | protected_stack: outer}}
+  # `pcall(error, ...)` calls `error` from no line of Lua: its level 1 is
+  # `pcall`, and level 2 is the line calling `pcall`.
+  defp call_protected(func, args, state) do
+    args = if func == {:native_func, &lua_error/2}, do: one_level_down(args), else: args
+    Executor.call_function(func, args, state)
   end
+
+  defp one_level_down([message]), do: [message, 0]
+  defp one_level_down([message, nil | _]), do: [message, 0]
+  defp one_level_down([message, level | _]) when is_number(level) and level >= 1, do: [message, level - 1]
+  defp one_level_down(args), do: args
+
+  # `error` with a level above 1 may name the line of a frame that was already
+  # running when the protected call began. `pcall` called the function that ran
+  # then, not that line, so the value stays bare. Unless `pcall` called `error`
+  # itself, when the levels count on from the line calling `pcall`.
+  defp within_call(%RuntimeError{frame_depth: depth, value: value} = error, func, %{call_stack: entry})
+       when is_integer(depth) do
+    if depth > length(entry) or func == {:native_func, &lua_error/2}, do: error, else: %{error | lua_value: value}
+  end
+
+  defp within_call(error, _func, _state), do: error
 
   # A type or argument error builds its message from names the script chose,
   # anew at every raise, and a position prefix copies the message it goes on,

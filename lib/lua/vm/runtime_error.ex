@@ -33,7 +33,9 @@ defmodule Lua.VM.RuntimeError do
   # raw `:value`, so host-facing rendering (which adds its own
   # `at source:line:` header) never doubles the location.
   @derive {Inspect, except: [:state]}
-  defexception [:value, :lua_value, :source, :call_stack, :line, :state, :position]
+  # `:frame_depth` is set by `error` with a level above 1: how deep in the call
+  # stack the frame is whose line its value names.
+  defexception [:value, :lua_value, :source, :call_stack, :line, :state, :position, :frame_depth]
 
   @impl true
   def exception(opts) do
@@ -41,6 +43,7 @@ defmodule Lua.VM.RuntimeError do
 
     %__MODULE__{
       value: Keyword.get(opts, :value),
+      frame_depth: Keyword.get(opts, :frame_depth),
       lua_value: Keyword.get(opts, :lua_value),
       source: Keyword.get(opts, :source) || auto_source,
       call_stack: Keyword.get(opts, :call_stack, []),
