@@ -54,9 +54,10 @@ defmodule Lua.VM.Bootstrap do
 
   @memoized_keys [{Lua, :new_lua}, {Lua, :default_lua}, {Sandboxing, :base_state}]
 
-  # Earlier builds tracked the keys here at runtime. Erased by `reset/0` so a
-  # release upgraded from one of those builds does not keep the entry forever.
-  @obsolete_registry {__MODULE__, :keys}
+  # Keys of earlier builds: where they tracked the keys at runtime, and where the
+  # library state was kept. Erased by `reset/0` so a release upgraded from one of
+  # those builds does not keep the entries forever.
+  @obsolete_keys [{__MODULE__, :keys}, {Lua, :base_state}]
 
   @check_reloads Application.compile_env(:lua, :check_reloads, true)
 
@@ -100,7 +101,7 @@ defmodule Lua.VM.Bootstrap do
   """
   @spec reset() :: :ok
   def reset do
-    Enum.each([@obsolete_registry | @memoized_keys], &:persistent_term.erase/1)
+    Enum.each(@obsolete_keys ++ @memoized_keys, &:persistent_term.erase/1)
     :ok
   end
 

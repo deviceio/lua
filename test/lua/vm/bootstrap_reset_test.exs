@@ -75,6 +75,16 @@ defmodule Lua.VM.BootstrapResetTest do
       end
     end
 
+    test "erases the key an earlier build kept the library state under" do
+      old = {Lua, :base_state}
+      on_exit(fn -> :persistent_term.erase(old) end)
+      :persistent_term.put(old, :template)
+
+      assert Bootstrap.reset() == :ok
+
+      assert :persistent_term.get(old, :missing) == :missing
+    end
+
     test "Lua.new/1 still works after a reset" do
       _warm = Lua.new()
 
