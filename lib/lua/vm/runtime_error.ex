@@ -32,8 +32,9 @@ defmodule Lua.VM.RuntimeError do
   # `format_message`, `raw_message`, or `stringify` — those keep reading the
   # raw `:value`, so host-facing rendering (which adds its own
   # `at source:line:` header) never doubles the location.
-  @derive {Inspect, except: [:state]}
-  defexception [:value, :lua_value, :source, :call_stack, :line, :state]
+  # `:error_level`: see `Lua.VM.ErrorLevel`.
+  @derive {Inspect, except: [:state, :error_level]}
+  defexception [:value, :lua_value, :source, :call_stack, :line, :state, :error_level]
 
   @impl true
   def exception(opts) do

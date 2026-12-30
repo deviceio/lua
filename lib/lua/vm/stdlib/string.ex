@@ -32,6 +32,7 @@ defmodule Lua.VM.Stdlib.String do
   import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.ArgumentError
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.FloatFormat
   alias Lua.VM.Limits
@@ -1159,8 +1160,12 @@ defmodule Lua.VM.Stdlib.String do
           raise_bad_replacement(repl)
       end
 
-    {result, count, state} = Pattern.gsub_stateful(s, pattern, repl_fn, state, max_n)
-    {[result, count], state}
+    # A replacement function is called by gsub, not by a line of the script, so
+    # `error` with a level finds no position past it.
+    ErrorLevel.from_library(state, fn state ->
+      {result, count, state} = Pattern.gsub_stateful(s, pattern, repl_fn, state, max_n)
+      {[result, count], state}
+    end)
   end
 
   defp string_gsub(args, state) do

@@ -13,6 +13,7 @@ defmodule Lua do
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
   alias Lua.VM.Display
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.Files
   alias Lua.VM.FunctionSize
@@ -1885,7 +1886,9 @@ defmodule Lua do
     {results, new_state} = Executor.call_function_uncharged(function, args, %{state | running: true})
     {:ok, results, %{new_state | running: state.running}}
   rescue
-    e -> {:error, e, %{recover_state(e, state) | running: state.running}}
+    e ->
+      e = leave_host_call(e, state)
+      {:error, e, %{recover_state(e, state) | running: state.running}}
   end
 
   defp charge_and_call(function, args, %State{running: running} = state) do
@@ -1895,8 +1898,21 @@ defmodule Lua do
       {results, new_state} = Executor.call_function_uncharged(function, args, State.charge_call!(entry))
       {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
     rescue
-      e -> {:error, e, %{recover_state(e, entry) | running: running}}
+      e ->
+        e = leave_host_call(e, state)
+        {:error, e, %{recover_state(e, entry) | running: running}}
     end
+  end
+
+  # A call made while Lua is running gets no call frame: see `Lua.VM.ErrorLevel`.
+  # `state` is the one the host called with.
+  defp leave_host_call(exception, %State{running: false}), do: exception
+
+  defp leave_host_call(exception, state) do
+    ErrorLevel.stop(exception, state.call_stack, :library)
+  rescue
+    # Adding the prefix is charged, and may spend the budget.
+    spent -> spent
   end
 
   # This is a protected-call boundary like pcall: trapping the error

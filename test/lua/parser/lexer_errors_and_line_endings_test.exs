@@ -54,8 +54,7 @@ defmodule Lua.Parser.LexerErrorsAndLineEndingsTest do
       lua = Lua.new(sandboxed: [])
 
       {[nil, message], _} = Lua.eval!(lua, ~S|return load('\n\nreturn "ab\\300"')|)
-      assert message =~ "at line 3"
-      assert message =~ ~S|decimal escape too large near '"ab\300"'|
+      assert message =~ ~S|:3: decimal escape too large near '"ab\300"'|
     end
 
     # `luac` prints the offending bytes raw. These messages are Elixir strings,

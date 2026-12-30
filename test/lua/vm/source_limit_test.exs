@@ -232,7 +232,7 @@ defmodule Lua.VM.SourceLimitTest do
       broken = String.pad_trailing("this is not lua", 1_000)
 
       assert load_under(100, broken) =~ "instruction budget exceeded"
-      assert load_under(10_000, broken) =~ "Parse Error"
+      assert load_under(10_000, broken) =~ "isn't a Lua statement"
     end
 
     test "a script that runs out in load gets the budget error pcall can catch" do

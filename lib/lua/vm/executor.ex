@@ -20,6 +20,7 @@ defmodule Lua.VM.Executor do
   import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.Dispatcher
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
@@ -156,6 +157,45 @@ defmodule Lua.VM.Executor do
   @spec call_function(term(), list(), State.t()) :: {list(), State.t()}
   def call_function(callee, args, state), do: call_resolving_call_metamethod(callee, args, state, 0)
 
+  @doc false
+  # Whether a value which is not a function can be called through `__call`.
+  def call_metamethod?(value, state), do: lookup_metamethod(value, "__call", state) != nil
+
+  # A `__call` which is a Lua function, or one which resolves through another.
+  defp call_metamethod_of_call({tag, _, _} = closure, args, state, proto, line)
+       when tag in [:lua_closure, :compiled_closure], do: call_at_floor(closure, args, state, proto, line)
+
+  defp call_metamethod_of_call(callee, args, state, _proto, _line),
+    do: call_resolving_call_metamethod(callee, args, state, 1)
+
+  # A call which the VM makes for the script and not a library function: a
+  # metamethod, or the iterator of a `for`. `proto` and `line` say where the
+  # script made it, when that is known.
+  defp call_from_script(callee, args, state, proto \\ :unknown, line \\ nil)
+
+  defp call_from_script({tag, _, _} = closure, args, state, proto, line) when tag in [:lua_closure, :compiled_closure],
+    do: call_at_floor(closure, args, state, proto, line)
+
+  defp call_from_script(callee, args, state, _proto, _line), do: call_function(callee, args, state)
+
+  # The callee gets no call frame: see `Lua.VM.ErrorLevel`. A call which
+  # returns pays nothing for that: what it needs is put together when it raises.
+  # `caller` is as `Lua.VM.ErrorLevel.stop/3` takes it, or the prototype which
+  # made the call at `line`.
+  defp call_at_floor(callee, args, state, caller, line \\ nil) do
+    charge_and_call(callee, args, state)
+  catch
+    :error, %{error_level: %{}} = error ->
+      stopped = ErrorLevel.stop(error, state.call_stack, caller_at(caller, line))
+      :erlang.raise(:error, stopped, __STACKTRACE__)
+
+    :error, %{lua_value: message} = error when caller == :native and is_binary(message) ->
+      :erlang.raise(:error, ErrorLevel.direct(error, callee), __STACKTRACE__)
+  end
+
+  defp caller_at(%{source: source}, line), do: {line, source}
+  defp caller_at(caller, _line), do: caller
+
   # For a native function that calls back many times and keeps no table, closure
   # or userdata that a call made. `floor` is `next_id` from before the first
   # call, so that a later call may free what an earlier one left behind.
@@ -286,14 +326,11 @@ defmodule Lua.VM.Executor do
     {results, %{new_state | call_depth: depth}}
   end
 
-  defp call_resolving_call_metamethod({:lua_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
-
-  defp call_resolving_call_metamethod({:compiled_closure, _, _} = closure, args, state, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_resolving_call_metamethod({tag, _, _} = closure, args, state, _)
+       when tag in [:lua_closure, :compiled_closure], do: call_at_floor(closure, args, state, :library)
 
   defp call_resolving_call_metamethod({:native_func, _} = native, args, state, _hops),
-    do: charge_and_call(native, args, state)
+    do: call_at_floor(native, args, state, :native)
 
   defp call_resolving_call_metamethod(_callee, _args, state, hops) when hops >= @metamethod_chain_limit,
     do: raise_call_chain_too_long(state)
@@ -704,7 +741,7 @@ defmodule Lua.VM.Executor do
           state: state
 
       call_mm ->
-        call_resolving_call_metamethod(call_mm, [other | args], state, 1)
+        call_metamethod_of_call(call_mm, [other | args], state, proto, line)
     end
   end
 
@@ -1679,7 +1716,7 @@ defmodule Lua.VM.Executor do
           call_mm ->
             args = collect_args(regs, base + 1, total_args)
             state = stamp_tally(state, instruction_count)
-            {results, state} = call_resolving_call_metamethod(call_mm, [other | args], state, 1)
+            {results, state} = call_metamethod_of_call(call_mm, [other | args], state, proto, line)
             instruction_count = state.instruction_count
 
             continue_after_call(
@@ -3524,11 +3561,11 @@ defmodule Lua.VM.Executor do
 
   defp call_value(callable, args, proto, state, line), do: call_value(callable, args, proto, state, line, 0)
 
-  defp call_value({:lua_closure, _, _} = closure, args, _proto, state, _line, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_value({:lua_closure, _, _} = closure, args, proto, state, line, _hops),
+    do: call_from_script(closure, args, state, proto, line)
 
-  defp call_value({:compiled_closure, _, _} = closure, args, _proto, state, _line, _hops),
-    do: charge_and_call(closure, args, state)
+  defp call_value({:compiled_closure, _, _} = closure, args, proto, state, line, _hops),
+    do: call_from_script(closure, args, state, proto, line)
 
   defp call_value({:native_func, _} = native, args, proto, %State{call_depth: depth} = state, line, hops) when hops > 0 do
     {results, new_state} = call_value(native, args, proto, State.charge_call!(state), line, 0)
@@ -3716,7 +3753,7 @@ defmodule Lua.VM.Executor do
             table_index(idx_tbl, key, state)
 
           func when is_tuple(func) ->
-            {results, state} = call_function(func, [value, key], state)
+            {results, state} = call_from_script(func, [value, key], state)
             {List.first(results), state}
 
           other ->
@@ -3747,7 +3784,7 @@ defmodule Lua.VM.Executor do
         table_index(index_table, key, state, depth)
 
       func when is_tuple(func) ->
-        {results, state} = call_function(func, [value, key], state)
+        {results, state} = call_from_script(func, [value, key], state)
         {List.first(results), state}
 
       other ->
@@ -3847,6 +3884,8 @@ defmodule Lua.VM.Executor do
     table_index(tref, key, state, 0)
   end
 
+  def table_index(value, key, state), do: index_through(value, key, state, 0, nil, nil)
+
   defp table_index({:tref, id}, key, state, depth) do
     state = charge_hops(state, depth)
 
@@ -3873,7 +3912,7 @@ defmodule Lua.VM.Executor do
                 table_index(index_table, key, state, depth + 1)
 
               func when is_tuple(func) ->
-                {results, state} = call_function(func, [{:tref, id}, key], state)
+                {results, state} = call_from_script(func, [{:tref, id}, key], state)
                 {List.first(results), state}
 
               other ->
@@ -3961,7 +4000,7 @@ defmodule Lua.VM.Executor do
               table_newindex(newindex_table, key, value, state, depth + 1)
 
             func when is_tuple(func) ->
-              {_results, state} = call_function(func, [{:tref, id}, key, value], state)
+              {_results, state} = call_from_script(func, [{:tref, id}, key, value], state)
               state
 
             other ->
@@ -4116,15 +4155,15 @@ defmodule Lua.VM.Executor do
         {default_fn.(), state}
 
       {:native_func, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       {:lua_closure, _, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       {:compiled_closure, _, _} = func ->
-        {results, new_state} = call_function(func, args, state)
+        {results, new_state} = call_from_script(func, args, state)
         {List.first(results), new_state}
 
       _ ->
