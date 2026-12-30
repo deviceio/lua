@@ -403,6 +403,18 @@ defmodule Lua.StdlibDocsTest do
       assert %{status: :sandboxed} = docs(Lua.sandbox(Lua.new(), [:math]))["math.floor"]
     end
 
+    test "knows a closed function after the state is sent to another process" do
+      lua = Lua.sandbox(Lua.new(), [:string, :len])
+
+      assert %{status: :sandboxed} = Task.await(Task.async(fn -> docs(lua)["string.len"] end))
+    end
+
+    test "a function the host puts where a closed one was is not called closed" do
+      lua = Lua.set!(Lua.new(), [:os, :getenv], fn _args -> raise Lua.RuntimeException, "os.getenv(_) is sandboxed" end)
+
+      refute docs(lua)["os.getenv"].status == :sandboxed
+    end
+
     test "says a removed name is removed" do
       {_, lua} = Lua.eval!(Lua.new(), "string.len = nil")
 
@@ -509,6 +521,30 @@ defmodule Lua.StdlibDocsTest do
       lua = Lua.set!(Lua.new(), [:string, :len], fn _ -> [0] end)
 
       assert docs(lua)["string.len"].examples == []
+    end
+
+    # `state_for/1` opens everything for a name a new state does not have, so an
+    # example which needs that must say so.
+    test "an example a new state cannot run says what the host has to allow" do
+      new_state = Lua.new(sandbox: Lua.Sandbox.files(%{}))
+
+      needing =
+        for doc <- Lua.docs(Lua.new()), doc.source == :stdlib, doc.status != :sandboxed, example <- doc.examples do
+          try do
+            ExUnit.CaptureIO.with_io(:stderr, fn ->
+              ExUnit.CaptureIO.capture_io(fn -> Lua.eval!(new_state, example) end)
+            end)
+
+            nil
+          rescue
+            error in Lua.RuntimeException ->
+              assert Exception.message(error) =~ "is sandboxed", "#{doc.name}: #{Exception.message(error)}"
+              assert example =~ "the\n-- host allows it", doc.name
+              doc.name
+          end
+        end
+
+      assert Enum.reject(needing, &is_nil/1) == ["dofile", "loadfile"]
     end
   end
 

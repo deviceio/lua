@@ -8,7 +8,7 @@ model, or to let the script itself look it up.
 
 ## Write the doc for the person writing Lua
 
-```elixir
+````elixir
 # api
 defmodule PagesAPI do
   use Lua.API, scope: "docs"
@@ -30,7 +30,7 @@ defmodule PagesAPI do
   @doc "Counts the pages."
   deflua count(), do: 2
 end
-```
+````
 
 ## Read it from your application
 
@@ -198,7 +198,7 @@ which has since been replaced or removed, with `Lua.set!/3`, by the script or by
 a later load, is left out.
 
 A value set with `Lua.set!/3` is not listed, also when an `c:Lua.API.install/3`
-callback sets it, and nor is the standard library. A function is looked for
+callback sets it. A function is looked for
 where it was loaded: a copy which a script keeps under another name is not
 listed. Loading the module again lists what it loads.
 

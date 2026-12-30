@@ -79,7 +79,8 @@ defmodule Lua.VM.Stdlib.DocExamples do
     print(debug.upvalueid(read, 1)) --> nil
     """,
     "dofile" => ~S"""
-    -- There is no dofile. load compiles source you hold as a string.
+    -- There is no dofile. load compiles source you hold as a string, once the
+    -- host allows it: a new state does not.
     local chunk = assert(load("return 6 * 7"))
     print(chunk()) --> 42
     """,
@@ -243,7 +244,8 @@ defmodule Lua.VM.Stdlib.DocExamples do
     print(load("return x * 2", "chunk", "t", env)()) --> 20
     """,
     "loadfile" => ~S"""
-    -- There is no loadfile. load compiles source you hold as a string.
+    -- There is no loadfile. load compiles source you hold as a string, once the
+    -- host allows it: a new state does not.
     local chunk = assert(load("return 6 * 7"))
     print(chunk()) --> 42
     """,

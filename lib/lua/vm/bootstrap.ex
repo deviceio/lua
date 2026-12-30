@@ -50,11 +50,14 @@ defmodule Lua.VM.Bootstrap do
   # has to erase. Fixed at compile time on purpose: the store stays a known,
   # bounded size, and `reset/0` needs no bookkeeping that a concurrent cold
   # start could lose.
-  @memoized_keys [{Lua, :new_lua}, {Lua, :default_lua}, {Lua, :base_state}]
+  alias Lua.VM.Sandboxing
 
-  # Earlier builds tracked the keys here at runtime. Erased by `reset/0` so a
-  # release upgraded from one of those builds does not keep the entry forever.
-  @obsolete_registry {__MODULE__, :keys}
+  @memoized_keys [{Lua, :new_lua}, {Lua, :default_lua}, {Sandboxing, :base_state}]
+
+  # Keys of earlier builds: where they tracked the keys at runtime, and where the
+  # library state was kept. Erased by `reset/0` so a release upgraded from one of
+  # those builds does not keep the entries forever.
+  @obsolete_keys [{__MODULE__, :keys}, {Lua, :base_state}]
 
   @check_reloads Application.compile_env(:lua, :check_reloads, true)
 
@@ -98,7 +101,7 @@ defmodule Lua.VM.Bootstrap do
   """
   @spec reset() :: :ok
   def reset do
-    Enum.each([@obsolete_registry | @memoized_keys], &:persistent_term.erase/1)
+    Enum.each(@obsolete_keys ++ @memoized_keys, &:persistent_term.erase/1)
     :ok
   end
 
@@ -131,7 +134,15 @@ defmodule Lua.VM.Bootstrap do
     # captured closure inside it: struct layouts, table splitting, and default
     # limits are baked into the stored term at build time, so reloading any of
     # these must invalidate the template even though no fun in it points there.
-    @template_modules [__MODULE__, Lua, Lua.VM.Limits, Lua.VM.State, Lua.VM.Stdlib, Lua.VM.Table]
+    @template_modules [
+      __MODULE__,
+      Lua,
+      Sandboxing,
+      Lua.VM.Limits,
+      Lua.VM.State,
+      Lua.VM.Stdlib,
+      Lua.VM.Table
+    ]
 
     @spec fingerprint(term()) :: fingerprint()
     defp fingerprint(term) do
