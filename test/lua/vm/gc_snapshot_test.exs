@@ -118,6 +118,27 @@ defmodule Lua.VM.GCSnapshotTest do
     assert [%{name: {:global, "a"}, objects: 2}, %{name: {:global, "math"}, objects: 1}] = snap(lua, base).roots
   end
 
+  test "a local that a closure captured is reachable while its function waits on a host function", %{base: base} do
+    test = self()
+
+    lua =
+      Lua.set!(Lua.new(), [:look], fn _args, lua ->
+        send(test, {:snapshot, snap(lua, base)})
+        {[], lua}
+      end)
+
+    # Nothing but the running script's own frame holds the captured variable.
+    Lua.eval!(lua, """
+    local captured = {}
+    local get = function() return captured end
+    look()
+    return get()
+    """)
+
+    assert_received {:snapshot, %{nodes: nodes, totals: %{dead_young: 0}}}
+    assert [%{reachable?: true}] = Enum.filter(nodes, &match?({:cell, _}, &1.id))
+  end
+
   test "a returned function still points at what it holds" do
     {[fun], lua} = Lua.eval!(Lua.new(), "local t = {} return function() return t end")
     base = Lua.new().state.next_id
