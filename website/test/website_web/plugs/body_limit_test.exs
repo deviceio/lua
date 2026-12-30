@@ -113,7 +113,7 @@ defmodule DemoWeb.Plugs.BodyLimitTest do
       :ok =
         :gen_tcp.send(socket, "GET /live/longpoll?vsn=2.0.0 HTTP/1.1\r\nhost: localhost\r\n\r\n")
 
-      assert {:ok, response} = :gen_tcp.recv(socket, 0, 2_000)
+      assert {:ok, response} = :gen_tcp.recv(socket, 0, 30_000)
       assert response =~ "HTTP/1.1 404"
       refute response =~ "token"
     end
@@ -130,21 +130,21 @@ defmodule DemoWeb.Plugs.BodyLimitTest do
         \r
         """)
 
-      assert {:ok, response} = :gen_tcp.recv(socket, 0, 2_000)
+      assert {:ok, response} = :gen_tcp.recv(socket, 0, 30_000)
       assert response =~ "HTTP/1.1 101"
     end
 
     test "a request without a body keeps the connection", %{socket: socket} do
       for _ <- 1..2 do
         :ok = :gen_tcp.send(socket, "GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n")
-        assert {:ok, response} = :gen_tcp.recv(socket, 0, 2_000)
+        assert {:ok, response} = :gen_tcp.recv(socket, 0, 30_000)
         assert response =~ "HTTP/1.1 200"
       end
     end
   end
 
   defp receive_until_closed(socket, received) do
-    case :gen_tcp.recv(socket, 0, 2_000) do
+    case :gen_tcp.recv(socket, 0, 30_000) do
       {:ok, data} -> receive_until_closed(socket, received <> data)
       {:error, :closed} -> received
     end

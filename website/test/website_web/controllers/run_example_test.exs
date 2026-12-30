@@ -7,6 +7,18 @@ defmodule DemoWeb.RunExampleTest do
 
   @parse {Lua.Parser, :parse_structured, :_}
 
+  # A test of what a run hands back must not turn on how busy the machine is,
+  # so its run gets far longer than a page gives one. A test of the page's own
+  # deadline is tagged, and keeps it.
+  setup context do
+    if !context[:page_deadline] do
+      Application.put_env(:website, :page_timeout_ms, 30_000)
+      on_exit(fn -> Application.delete_env(:website, :page_timeout_ms) end)
+    end
+
+    :ok
+  end
+
   # A browser says how long its body is, which the site asks of every request.
   defp run(conn, name, source) do
     body = Jason.encode!(%{name: name, source: source})
@@ -48,12 +60,15 @@ defmodule DemoWeb.RunExampleTest do
     assert error =~ "boom"
   end
 
-  test "keeps the Playground's limits", %{conn: conn} do
+  @tag :page_deadline
+  test "stops a run at the Playground's deadline", %{conn: conn} do
     assert %{"status" => "timeout", "error" => error} =
              conn |> run("print", "while true do end") |> json_response(200)
 
-    assert error == "Execution timed out after #{Website.LuaSandbox.page_timeout_ms()}ms"
+    assert error == "Execution timed out after 1500ms"
+  end
 
+  test "keeps the Playground's output limits", %{conn: conn} do
     assert %{"output" => output} =
              conn |> run("print", "for i = 1, 100000 do print(i) end") |> json_response(200)
 

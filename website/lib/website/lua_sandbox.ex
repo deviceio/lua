@@ -119,7 +119,7 @@ defmodule Website.LuaSandbox do
   Run both stop it then.
   """
   @spec page_timeout_ms() :: pos_integer()
-  def page_timeout_ms, do: 1_500
+  def page_timeout_ms, do: Application.get_env(:website, :page_timeout_ms, 1_500)
 
   # What a script of an example may keep in its file system.
   @file_limits [
@@ -493,10 +493,10 @@ defmodule Website.LuaSandbox do
   defp collect_output(pid) do
     send(pid, {:dump, self()})
 
+    # With no time limit of its own: the run's deadline covers this wait too,
+    # and a collector that dies takes this process with it.
     receive do
       {:output, text} -> text
-    after
-      50 -> ""
     end
   end
 
