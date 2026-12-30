@@ -411,7 +411,9 @@ defmodule Lua.FragmentAdversarialPropertyTest do
       one_of([
         inner |> list_of(max_length: 4) |> map(fn pieces -> ~LUA"#{pieces}" end),
         map(inner, fn piece -> ~LUA"do #{piece} end" end),
-        map({inner, term()}, fn {piece, label} -> Fragment.label(piece, label) end),
+        # A label is any term. A small one will do: left to grow with the run
+        # number, building them takes most of the time.
+        map({inner, resize(term(), 5)}, fn {piece, label} -> Fragment.label(piece, label) end),
         map(inner, fn piece ->
           v = Fragment.fresh("v")
 
