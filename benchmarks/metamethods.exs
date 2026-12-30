@@ -173,7 +173,7 @@ luerl_state = :luerl.init()
 bench = fn name, call_str, chunk, c_lua_func ->
   Bench.banner(name)
 
-  Benchee.run(
+  Bench.run(
     Map.merge(
       %{
         "lua (eval)" => fn -> Lua.eval!(lua, call_str) end,

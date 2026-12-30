@@ -28,6 +28,8 @@ defmodule Lua.RuntimeException do
     * `:line`        — line number where the error was raised
     * `:source`      — source name (filename or the default `<eval>`)
     * `:call_stack`  — list of Lua frames at failure
+    * `:cause`       — the `Lua.FileError` behind a file that could not
+      be saved, or `nil`
 
   An exception that leaves the outermost call holds no VM state. Inside a host
   function, an exception from a nested call that failed still holds that call's
@@ -50,7 +52,7 @@ defmodule Lua.RuntimeException do
 
   @type t :: %__MODULE__{}
 
-  defexception [:original, :kind, :value, :state, :line, :source, :call_stack]
+  defexception [:original, :kind, :value, :state, :line, :source, :call_stack, :cause]
 
   @impl true
   def exception({:lua_error, error, _state}) do

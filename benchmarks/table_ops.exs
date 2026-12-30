@@ -160,7 +160,7 @@ bench = fn name, chunks_map, lua_func ->
       jobs
     end
 
-  Benchee.run(jobs, [{:inputs, chunks_map} | Bench.opts()])
+  Bench.run(jobs, [{:inputs, chunks_map} | Bench.opts()])
 end
 
 bench.("Table Build", build_chunks, :run_table_build)

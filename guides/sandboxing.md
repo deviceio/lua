@@ -15,6 +15,10 @@ is allowed to *consume*":
 
 This guide covers all three.
 
+Most examples here show one setting at a time and leave the rest at its default,
+and many of those defaults are generous or `:infinity`. To run a script you do
+not trust, use them together, as in [Putting it together](#putting-it-together).
+
 ## Capability sandboxing
 
 ### The default
@@ -23,7 +27,8 @@ This guide covers all three.
 sandboxed function raises when called, so the script can still *refer* to it
 but cannot *use* it:
 
-* **Filesystem / IO** — the whole `io` library
+* **Filesystem / IO** — the whole `io` library, until you [give scripts a file
+  system](files.md)
 * **Operating system** — `os.execute`, `os.exit`, `os.getenv`,
   `os.remove`, `os.rename`, `os.tmpname`
 * **Code loading** — `require` and `package`, `load`, `dofile`
@@ -559,7 +564,15 @@ For most scripts, `Lua.set_deadline/2` with an instruction budget is enough. Bot
 stop a loop that never ends, in the calling process, with an ordinary Lua error:
 
 ```elixir
-lua = Lua.new(max_instructions: 10_000_000) |> Lua.set_deadline(1_000)
+lua =
+  Lua.new(
+    max_instructions: 10_000_000,
+    max_call_depth: 200,
+    max_string_bytes: 1024 * 1024,
+    max_table_elements: 100_000,
+    max_decode_nodes: 100_000
+  )
+  |> Lua.set_deadline(1_000)
 
 {:error, message} =
   try do
@@ -569,9 +582,9 @@ lua = Lua.new(max_instructions: 10_000_000) |> Lua.set_deadline(1_000)
   end
 ```
 
-The deadline is soft: Lua looks at the clock between steps, so one long pattern
-match or one slow Elixir function runs to its end first. Set it before each
-evaluation, since time that is up stays up.
+A deadline is checked between steps, so a single long step can pass it by
+seconds. Only killing the process from outside is a hard limit. Set the deadline
+before each evaluation, since time that is up stays up.
 
 Neither limits the memory of the host process. A script can still accumulate
 memory in ways the per-operation guards don't catch (for example, growing a
@@ -593,6 +606,8 @@ defmodule SafeLua do
   # ~64 MB, in heap words (8 bytes/word on a 64-bit VM).
   @heap_words 8_000_000
   @timeout_ms 1_000
+  # What the caller may be sent, in words.
+  @max_result_words 1_000_000
 
   def run(lua, source) do
     # Monitored, not linked: however the worker ends, the caller gets one
@@ -615,7 +630,12 @@ defmodule SafeLua do
         lua = Lua.set_deadline(lua, 2 * @timeout_ms)
 
         {result, _lua} = Lua.eval!(lua, source)
-        exit({:ok, result})
+
+        # The caller gets a copy, outside the heap limit. A function in the
+        # result is small here and can be huge there.
+        if :erts_debug.flat_size(result) > @max_result_words,
+          do: exit(:result_too_large),
+          else: exit({:ok, result})
       end)
 
     receive do
@@ -627,7 +647,8 @@ defmodule SafeLua do
       {:DOWN, ^ref, :process, ^worker, :killed} ->
         {:error, :memory_limit}
 
-      # Anything else is an error in the script, as `{exception, stacktrace}`.
+      # Anything else is `:result_too_large`, or an error in the script as
+      # `{exception, stacktrace}`.
       {:DOWN, ^ref, :process, ^worker, reason} ->
         {:error, reason}
     after
@@ -640,6 +661,11 @@ defmodule SafeLua do
   end
 end
 ```
+
+This copies `lua` into the worker. A `%Lua{}` is [meant to stay in one
+process](`m:Lua#module-keep-a-state-in-one-process`), so keep the state you pass
+here freshly built, or build it inside the worker: a state that has run scripts
+can grow many times larger in the copy.
 
 Three details make this robust:
 
@@ -666,19 +692,47 @@ Three details make this robust:
 ## Putting it together
 
 A typical configuration for running untrusted scripts combines all three
-layers — the default sandbox, the in-VM recursion and instruction bounds,
-and a process wrapper for time and memory:
+layers: the default sandbox, finite limits inside the VM, and a process wrapper
+for time and memory. The numbers are starting values. Choose yours from the
+largest script and reply you expect:
 
 ```elixir
-lua = Lua.new(max_call_depth: 200, max_instructions: 10_000_000)
+lua =
+  Lua.new(
+    max_source_bytes: 32 * 1024,
+    max_nesting_depth: 200,
+    max_instructions: 100_000,
+    max_call_depth: 200,
+    max_string_bytes: 1024 * 1024,
+    max_table_elements: 100_000,
+    max_decode_nodes: 100_000
+  )
+  # Drop what a script prints, if you do not read it.
+  |> Lua.set!([:print], fn _args -> [] end)
 
 SafeLua.run(lua, untrusted_source)
 ```
 
-The default sandbox blocks the OS/filesystem/loader surface, the built-in
-guards turn allocation bombs into catchable errors, `:max_call_depth`
-bounds recursion, `:max_instructions` bounds CPU work deterministically
-inside the VM (the collections `gc: :auto` makes on its own are not charged to
-it: their work grows with what the script allocates), and `SafeLua.run/2` adds a wall-clock timeout and a total
-memory ceiling — with the host process surviving every one of those
-failures.
+The default sandbox closes the operating system, the filesystem and code
+loading. The limits turn a script that asks for too much into an ordinary Lua
+error. `SafeLua.run/2` sets a deadline, and adds a timeout and a heap limit for
+the worker, so that a script stopped by either takes only the worker with it.
+
+What this does not promise:
+
+* **The memory of the node.** `@heap_words` is in words, 8 bytes each on a
+  64-bit VM, so about 64 MB, large strings included. The BEAM
+  [checks it when it collects](https://www.erlang.org/doc/apps/erts/erlang.html#process_flag/2),
+  so one large library call can pass it first. It is a limit for each process:
+  twenty jobs may use twenty times as much, and how many run at once is yours to
+  decide.
+* **The size of a reply.** `:max_decode_nodes` counts values, not bytes. One
+  string can be used in many places of a reply, and writing it out repeats it.
+* **Elapsed time.** `:max_instructions` counts work a script does, not seconds,
+  and not the compiling of the source you hand to `Lua.eval!/2`, nor the
+  collections `gc: :auto` makes on its own. A deadline is checked between steps. Only killing the process from outside is a hard limit.
+* **Effects outside the worker.** What your functions did before a kill stays
+  done.
+
+If a script must not be able to take your application down, run scripts on a
+separate BEAM node, under a container or systemd limit on memory and CPU.

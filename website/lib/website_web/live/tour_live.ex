@@ -456,7 +456,7 @@ defmodule DemoWeb.TourLive do
 
             <%= if @show_bytecode and has_editor?(@lesson) and runnable?(@lesson) do %>
               <.tour_bytecode
-                source={@source}
+                lesson_source={@lesson.source}
                 result={@result}
                 selected={@selected_block}
               />
@@ -570,21 +570,21 @@ defmodule DemoWeb.TourLive do
     """
   end
 
-  attr :source, :string, required: true
+  attr :lesson_source, :string, required: true
   attr :result, :map, default: nil
   attr :selected, :integer, default: 0
 
+  # The lesson's own listing until a run, then the run's. What the visitor has
+  # typed is never compiled here: only a run holds it to limits.
   defp tour_bytecode(assigns) do
     blocks =
-      cond do
-        match?(%{bytecode: [_ | _]}, assigns.result) ->
-          assigns.result.bytecode
+      case assigns.result do
+        nil ->
+          {:ok, _chunk, blocks} = LuaSandbox.compile(assigns.lesson_source)
+          blocks
 
-        true ->
-          case LuaSandbox.compile(assigns.source) do
-            {:ok, _, bs} -> bs
-            _ -> []
-          end
+        result ->
+          result.bytecode
       end
 
     assigns = assign(assigns, :blocks, blocks)
@@ -596,7 +596,7 @@ defmodule DemoWeb.TourLive do
         selected={@selected}
         variant={:full}
         max_height="max-h-[400px]"
-        empty_label="Run the snippet to see bytecode."
+        empty_label="No bytecode: the last run did not finish."
       />
     </div>
     """

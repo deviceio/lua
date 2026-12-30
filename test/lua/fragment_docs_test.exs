@@ -32,10 +32,12 @@ defmodule Lua.FragmentDocsTest do
   test "a module which uses ~LUA in its functions and install has its docs" do
     lua = Lua.load_api(Lua.new(), Greeter)
 
-    assert Lua.docs(lua) == Lua.API.docs(Greeter)
-    assert [answer, double] = Lua.docs(lua)
-    assert answer.signature == "greeter.answer()"
-    assert double.signature == "greeter.double(n)"
+    docs = Enum.filter(Lua.docs(lua), &(&1.source == :host))
+
+    assert docs == Lua.API.docs(Greeter)
+    assert [answer, double] = docs
+    assert [%{signature: "greeter.answer()"}] = answer.signatures
+    assert [%{signature: "greeter.double(n)"}] = double.signatures
     assert double.examples == ["return greeter.double(2)\n"]
 
     assert {[4, 42, true], _} = Lua.eval!(lua, "return greeter.double(2), greeter.answer(), installed")

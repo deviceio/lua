@@ -13,9 +13,11 @@ defmodule DemoWeb.Endpoint do
     same_site: "Lax"
   ]
 
+  # Websocket only. Nothing limits how many long-poll sessions one client may
+  # open, and each is a process the server holds, so that transport is off.
   socket "/live", Phoenix.LiveView.Socket,
     websocket: [connect_info: [session: @session_options]],
-    longpoll: [connect_info: [session: @session_options]]
+    longpoll: false
 
   # Serve at "/" the static files from "priv/static" directory.
   #
@@ -48,12 +50,9 @@ defmodule DemoWeb.Endpoint do
   plug Plug.RequestId
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 
-  plug Plug.Parsers,
-    parsers: [:urlencoded, :multipart, :json],
-    pass: ["*/*"],
-    json_decoder: Phoenix.json_library()
-
-  plug Plug.MethodOverride
+  # There is no `Plug.Parsers` here: a route that takes a body parses it in its
+  # own router pipeline (see `DemoWeb.Plugs.BodyLimit`).
+  plug :fetch_query_params
   plug Plug.Head
   plug Plug.Session, @session_options
   plug DemoWeb.Router

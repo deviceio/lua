@@ -87,7 +87,9 @@ defmodule DemoWeb.ClientInputTest do
   test "a shared link to a long script keeps only part of its listing", %{conn: conn} do
     encoded = Base.url_encode64(:zlib.gzip(@many_statements), padding: false)
 
-    {:ok, view, html} = live(conn, "/playground?source=" <> encoded, on_error: :warn)
+    {:ok, view, _html} = live(conn, "/playground?source=" <> encoded, on_error: :warn)
+    render_hook(view, "run", %{"source" => @many_statements})
+    html = render_async(view)
 
     assert Enum.sum(Enum.map(assigns(view).blocks, &length(&1.instructions))) == 500
     assert html =~ "more instructions are not shown."
@@ -132,25 +134,23 @@ defmodule DemoWeb.ClientInputTest do
     assert websocket[:max_fragmented_message_size] == 262_144
   end
 
-  describe "a request body" do
-    @limit DemoWeb.Plugs.BodyLimit.max_bytes()
+  # The notice is in the page from the start; the browser reveals it when the
+  # socket fails.
+  test "the reconnect notice says that websockets may be blocked", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/playground/hello")
 
-    test "over the limit is refused before the long-poll transport reads it", %{conn: conn} do
-      conn =
-        conn
-        |> put_req_header("content-type", "application/x-ndjson")
-        |> put_req_header("content-length", Integer.to_string(@limit + 1))
-        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
-
-      assert conn.status == 413
+    for id <- ["#client-error", "#server-error"] do
+      assert has_element?(view, id, "your network may be blocking WebSockets")
     end
+  end
 
+  describe "a request body" do
     test "of undeclared length is refused", %{conn: conn} do
       conn =
         conn
-        |> put_req_header("content-type", "application/x-ndjson")
+        |> put_req_header("content-type", "application/json")
         |> put_req_header("transfer-encoding", "chunked")
-        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
+        |> post("/playground", "[]")
 
       assert conn.status == 411
     end
@@ -158,21 +158,10 @@ defmodule DemoWeb.ClientInputTest do
     test "with neither length header, as HTTP/2 allows, is refused", %{conn: conn} do
       conn =
         conn
-        |> put_req_header("content-type", "application/x-ndjson")
-        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
+        |> put_req_header("content-type", "application/json")
+        |> post("/playground", "[]")
 
       assert conn.status == 411
-    end
-
-    test "within the limit reaches the transport", %{conn: conn} do
-      conn =
-        conn
-        |> put_req_header("content-type", "application/x-ndjson")
-        |> put_req_header("content-length", Integer.to_string(@limit))
-        |> post("/live/longpoll?vsn=2.0.0&token=none", "[]")
-
-      # The transport's own answer for a session it does not know.
-      assert conn.resp_body =~ "410"
     end
   end
 end

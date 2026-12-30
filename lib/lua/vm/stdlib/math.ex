@@ -52,6 +52,41 @@ defmodule Lua.VM.Stdlib.Math do
   @impl true
   def lib_name, do: "math"
 
+  @doc false
+  def docs do
+    [
+      {"math.abs", "x", "Returns the absolute value of x.", []},
+      {"math.acos", "x", "Returns the arc cosine of x, in radians.", []},
+      {"math.asin", "x", "Returns the arc sine of x, in radians.", []},
+      {"math.atan", "y [, x]", "Returns the arc tangent of y/x, in radians.", []},
+      {"math.ceil", "x", "Returns the smallest integral value not less than x.", []},
+      {"math.cos", "x", "Returns the cosine of x, given in radians.", []},
+      {"math.deg", "x", "Converts x from radians to degrees.", []},
+      {"math.exp", "x", "Returns e raised to the power x.", []},
+      {"math.floor", "x", "Returns the largest integral value not greater than x.", []},
+      {"math.fmod", "x, y", "Returns the remainder of x divided by y, with the quotient rounded towards zero.", []},
+      {"math.huge", nil, "A float larger than any other number: infinity.", []},
+      {"math.log", "x [, base]", "Returns the logarithm of x, natural unless base is given.", []},
+      {"math.max", "x, ...", "Returns the largest argument.", []},
+      {"math.maxinteger", nil, "The largest integer.", []},
+      {"math.min", "x, ...", "Returns the smallest argument.", []},
+      {"math.mininteger", nil, "The smallest integer.", []},
+      {"math.modf", "x", "Returns the integral part of x and its fractional part.", []},
+      {"math.pi", nil, "The value of pi.", []},
+      {"math.rad", "x", "Converts x from degrees to radians.", []},
+      {"math.random", ["", "m", "m, n"], "Returns a random float in [0,1), an integer in [1,m], or an integer in [m,n].",
+       differs: "The generator is not PUC Lua's, so a seed gives another sequence."},
+      {"math.randomseed", "x", "Seeds the random generator of this state.",
+       differs: "The generator is not PUC Lua's, so a seed gives another sequence."},
+      {"math.sin", "x", "Returns the sine of x, given in radians.", []},
+      {"math.sqrt", "x", "Returns the square root of x.", []},
+      {"math.tan", "x", "Returns the tangent of x, given in radians.", []},
+      {"math.tointeger", "x", "Returns x as an integer if it has an exact integer value, or nil.", []},
+      {"math.type", "x", ~s(Returns "integer", "float", or nil if x is not a number.), []},
+      {"math.ult", "m, n", "Returns whether m is below n when both are compared as unsigned integers.", []}
+    ]
+  end
+
   @impl true
   def install(state) do
     math_table = %{

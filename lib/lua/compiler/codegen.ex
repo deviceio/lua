@@ -1377,44 +1377,52 @@ defmodule Lua.Compiler.Codegen do
     {instructions, base_reg, ctx}
   end
 
+  # Fields are evaluated in the order written. A named or keyed field is stored
+  # at once; positional values wait in registers and are stored
+  # `Limits.constructor_batch/0` at a time, as PUC-Lua does. So when both write
+  # one key, the positional value wins unless its group was stored before the
+  # keyed field was reached. A register per value for the whole constructor would
+  # make the register tuple as long as it is, and each write copies that tuple.
   defp gen_expr(%Expr.Table{fields: fields}, ctx) do
     dest = ctx.next_reg
-    ctx = %{ctx | next_reg: dest + 1}
+    start_reg = dest + 1
+    ctx = %{ctx | next_reg: start_reg}
 
-    # Separate list and record fields
-    list_fields = for {:list, val} <- fields, do: val
-    record_fields = for {:record, k, v} <- fields, do: {k, v}
-
-    array_hint = length(list_fields)
-    hash_hint = length(record_fields)
+    array_hint = Enum.count(fields, &match?({:list, _}, &1))
+    hash_hint = length(fields) - array_hint
 
     new_table_instruction = Instruction.new_table(dest, array_hint, hash_hint)
 
-    {list_instructions, ctx} = gen_constructor_list(list_fields, dest, ctx)
+    # A call or `...` gives all its values only as the last field of all.
+    {fields, tail} =
+      case Enum.split(fields, -1) do
+        {init, [{:list, %struct{} = last}]} when struct in [Expr.Vararg, Expr.Call, Expr.MethodCall] -> {init, last}
+        _ -> {fields, nil}
+      end
 
-    # Compile record fields
-    {record_chunks, ctx} =
-      Enum.reduce(record_fields, {[], ctx}, fn {key_expr, val_expr}, {chunks, ctx} ->
-        first_temp = ctx.next_reg
-        {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
+    groups = constructor_groups(fields)
 
-        {chunk, ctx} =
-          case key_expr do
-            %Expr.String{value: name} ->
-              {[[Instruction.set_field(dest, name, val_reg)], value_instructions], ctx}
+    # A trailing `...` or call is stored together with the last group.
+    {groups, last_group} =
+      case {tail, Enum.split(groups, -1)} do
+        {nil, _} -> {groups, []}
+        {_, {full, [last]}} -> {full, last}
+        {_, {[], []}} -> {[], []}
+      end
 
-            _ ->
-              {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
+    {chunks, {offset, ctx}} =
+      Enum.map_reduce(groups, {0, ctx}, fn group, {offset, ctx} ->
+        {instructions, count, ctx} = gen_constructor_group(group, dest, start_reg, ctx)
 
-              {[[Instruction.set_table(dest, key_reg, val_reg)], key_instructions, value_instructions], ctx}
-          end
+        set_list =
+          if count == 0, do: [], else: Instruction.set_list(dest, start_reg, count, offset)
 
-        # The field is stored, so the next one reuses its temporaries.
-        ctx = record_peak(ctx)
-        {chunk ++ chunks, %{ctx | next_reg: first_temp}}
+        {[instructions, set_list], {offset + count, ctx}}
       end)
 
-    {[new_table_instruction, list_instructions, Enum.reverse(record_chunks)], dest, ctx}
+    {tail_chunk, ctx} = gen_constructor_tail(tail, last_group, dest, start_reg, offset, ctx)
+
+    {[new_table_instruction, chunks, tail_chunk], dest, %{record_peak(ctx) | next_reg: start_reg}}
   end
 
   defp gen_expr(%Expr.Property{table: table_expr, field: field}, ctx) do
@@ -1656,52 +1664,78 @@ defmodule Lua.Compiler.Codegen do
     end
   end
 
-  # The positional fields of a constructor, stored `Limits.constructor_batch/0`
-  # at a time, as PUC-Lua does. Holding every value in its own register until one
-  # final `set_list` made the register tuple as long as the constructor, and
-  # each register write copies that tuple.
-  defp gen_constructor_list([], _dest, ctx), do: {[], ctx}
+  # Splits a constructor's fields after every `Limits.constructor_batch/0`th
+  # positional one, where the values held so far are stored.
+  defp constructor_groups(fields) do
+    batch = Limits.constructor_batch()
 
-  defp gen_constructor_list(fields, dest, ctx) do
-    {fixed, tail} =
-      case Enum.split(fields, -1) do
-        {init, [%struct{} = last]} when struct in [Expr.Vararg, Expr.Call, Expr.MethodCall] -> {init, last}
-        _ -> {fields, nil}
+    Enum.chunk_while(
+      fields,
+      {[], 0},
+      fn
+        {:list, _} = field, {group, count} when count + 1 == batch -> {:cont, Enum.reverse(group, [field]), {[], 0}}
+        {:list, _} = field, {group, count} -> {:cont, {[field | group], count + 1}}
+        field, {group, count} -> {:cont, {[field | group], count}}
+      end,
+      fn
+        {[], _} = acc -> {:cont, acc}
+        {group, _} = acc -> {:cont, Enum.reverse(group), acc}
       end
-
-    batches = Enum.chunk_every(fixed, Limits.constructor_batch())
-
-    # A trailing `...` or call is stored together with the last batch.
-    {batches, last_batch} =
-      case {tail, Enum.split(batches, -1)} do
-        {nil, _} -> {batches, []}
-        {_, {full, [last]}} -> {full, last}
-        {_, {[], []}} -> {[], []}
-      end
-
-    start_reg = ctx.next_reg
-
-    {chunks, {offset, ctx}} =
-      Enum.map_reduce(batches, {0, ctx}, fn batch, {offset, ctx} ->
-        count = length(batch)
-        ctx = %{ctx | next_reg: start_reg + count}
-        {value_instructions, ctx} = gen_list_fields(batch, start_reg, ctx)
-        set_list = Instruction.set_list(dest, start_reg, count, offset)
-        {[value_instructions, set_list], {offset + count, ctx}}
-      end)
-
-    {tail_chunk, ctx} = gen_constructor_tail(tail, last_batch, dest, start_reg, offset, ctx)
-
-    {[chunks, tail_chunk], %{record_peak(ctx) | next_reg: start_reg}}
+    )
   end
 
-  defp gen_constructor_tail(nil, _batch, _dest, _start_reg, _offset, ctx), do: {[], ctx}
+  # The fields of one group, in order. Returns the instructions and the number of
+  # positional values left in the registers from `start_reg` for `set_list`.
+  defp gen_constructor_group(fields, dest, start_reg, ctx) do
+    count = Enum.count(fields, &match?({:list, _}, &1))
 
-  defp gen_constructor_tail(tail, batch, dest, start_reg, offset, ctx) do
-    count = length(batch)
+    {chunks, {_index, ctx}} =
+      Enum.map_reduce(fields, {0, ctx}, fn
+        {:list, val_expr}, {index, ctx} ->
+          # Temporaries go above the group's slots, filled or not.
+          {instructions, ctx} = gen_list_field(val_expr, start_reg + index, start_reg + count, ctx)
+          {instructions, {index + 1, ctx}}
+
+        {:record, key_expr, val_expr}, {index, ctx} ->
+          # Above the values waiting to be stored; the field is stored at once,
+          # so what follows reuses these registers.
+          ctx = %{ctx | next_reg: start_reg + index}
+          {instructions, ctx} = gen_record_field(key_expr, val_expr, dest, ctx)
+          {instructions, {index, record_peak(ctx)}}
+      end)
+
+    {chunks, count, ctx}
+  end
+
+  defp gen_record_field(%Expr.String{value: name}, val_expr, dest, ctx) do
+    {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
+    {[value_instructions, Instruction.set_field(dest, name, val_reg)], ctx}
+  end
+
+  defp gen_record_field(key_expr, val_expr, dest, ctx) do
+    {key_instructions, key_reg, ctx} = gen_expr(key_expr, ctx)
+    {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
+
+    # A captured local used as a key is read when the field is stored, after the
+    # value, as PUC-Lua reads a local's register.
+    evaluation =
+      if captured_local?(key_expr, key_instructions),
+        do: [value_instructions, key_instructions],
+        else: [key_instructions, value_instructions]
+
+    {[evaluation, Instruction.set_table(dest, key_reg, val_reg)], ctx}
+  end
+
+  # Only a name is looked into: flattening the code of every key would make
+  # nested constructor keys quadratic to compile.
+  defp captured_local?(%Expr.Var{}, instructions), do: match?([{:get_open_upvalue, _, _}], List.flatten(instructions))
+  defp captured_local?(_key_expr, _instructions), do: false
+
+  defp gen_constructor_tail(nil, _group, _dest, _start_reg, _offset, ctx), do: {[], ctx}
+
+  defp gen_constructor_tail(tail, group, dest, start_reg, offset, ctx) do
+    {group_instructions, count, ctx} = gen_constructor_group(group, dest, start_reg, ctx)
     tail_reg = start_reg + count
-    ctx = %{ctx | next_reg: tail_reg}
-    {value_instructions, ctx} = gen_list_fields(batch, start_reg, ctx)
     ctx = %{ctx | next_reg: tail_reg}
 
     {tail_instructions, ctx} =
@@ -1716,34 +1750,23 @@ defmodule Lua.Compiler.Codegen do
 
     # `{:multi, count}`: the fixed values plus `state.multi_return_count` more.
     set_list = Instruction.set_list(dest, start_reg, {:multi, count}, offset)
-    {[value_instructions, tail_instructions, set_list], ctx}
+    {[group_instructions, tail_instructions, set_list], ctx}
   end
 
-  # Evaluates each list field of a table constructor into the register
-  # `set_list` will read it from.
-  defp gen_list_fields(fields, start_reg, ctx) do
-    first_temp = start_reg + length(fields)
+  # Evaluates a positional field into the register `set_list` will read it from.
+  defp gen_list_field(val_expr, target_reg, first_temp, ctx) do
+    ctx = %{ctx | next_reg: first_temp}
+    {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
+    ctx = record_peak(ctx)
 
-    {chunks, ctx} =
-      fields
-      |> Enum.with_index()
-      |> Enum.reduce({[], ctx}, fn {val_expr, i}, {chunks, ctx} ->
-        target_reg = start_reg + i
-        ctx = %{ctx | next_reg: first_temp}
-        {value_instructions, val_reg, ctx} = gen_expr(val_expr, ctx)
-        ctx = record_peak(ctx)
+    move =
+      if val_reg == target_reg do
+        []
+      else
+        [Instruction.move(target_reg, val_reg)]
+      end
 
-        move =
-          if val_reg == target_reg do
-            []
-          else
-            [Instruction.move(target_reg, val_reg)]
-          end
-
-        {[move, value_instructions | chunks], ctx}
-      end)
-
-    {Enum.reverse(chunks), ctx}
+    {[value_instructions, move], ctx}
   end
 
   defp gen_operand(%Expr.BinOp{} = binop, ctx), do: gen_binop(binop, ctx)

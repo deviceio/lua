@@ -2,6 +2,7 @@ defmodule Lua.MixProject do
   use Mix.Project
 
   alias Lua.API.Help
+  alias Lua.FileError
   alias Lua.Parser.Error
   alias Mix.Tasks.Lua.Eval
 
@@ -19,6 +20,7 @@ defmodule Lua.MixProject do
     Lua.Decoder,
     Lua.Encoder,
     Lua.Sandbox,
+    FileError,
     Lua.Table,
     Lua.Chunk,
     Lua.Fragment,
@@ -85,7 +87,18 @@ defmodule Lua.MixProject do
           "Lua.VM.State.tick!/2"
         ],
         groups_for_modules: [
-          Core: [Lua, Lua.API, Help, Lua.Doc, Lua.Encoder, Lua.Decoder, Lua.Sandbox, Lua.Table, Lua.Chunk],
+          Core: [
+            Lua,
+            Lua.API,
+            Help,
+            Lua.Doc,
+            Lua.Encoder,
+            Lua.Decoder,
+            Lua.Sandbox,
+            FileError,
+            Lua.Table,
+            Lua.Chunk
+          ],
           "Composing Lua": [Lua.Fragment, Lua.Program],
           Errors: [
             Lua.RuntimeException,
@@ -101,6 +114,7 @@ defmodule Lua.MixProject do
           "guides/upgrading-to-1.2.md": [title: "Upgrading to 1.2"],
           "guides/sandboxing.md": [title: "Security & Sandboxing"],
           "guides/untrusted-scripts.md": [title: "Running Untrusted Scripts"],
+          "guides/files.md": [title: "Giving Scripts Files"],
           "guides/require-and-libraries.md": [title: "require & Libraries"],
           "guides/function-docs.md": [title: "Documenting your functions"],
           "guides/composing-lua-programs.md": [title: "Composing Lua programs"],
@@ -122,6 +136,7 @@ defmodule Lua.MixProject do
             "guides/upgrading-to-1.2.md",
             "guides/sandboxing.md",
             "guides/untrusted-scripts.md",
+            "guides/files.md",
             "guides/require-and-libraries.md",
             "guides/function-docs.md",
             "guides/composing-lua-programs.md",
@@ -160,6 +175,7 @@ defmodule Lua.MixProject do
   defp deps do
     [
       {:telemetry, "~> 1.1"},
+      {:vfs, "~> 0.1.0"},
       {:tidewave, "~> 0.5", only: [:dev]},
       {:usage_rules, "~> 0.1", only: [:dev]},
       {:ex_doc, "~> 0.38", only: :dev, runtime: false},

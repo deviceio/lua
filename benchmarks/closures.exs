@@ -84,7 +84,7 @@ luerl_state = :luerl.init()
       {%{}, fn -> :ok end}
   end
 
-Benchee.run(
+Bench.run(
   Map.merge(
     %{
       "lua (eval)" => fn -> Lua.eval!(lua, call_closures) end,

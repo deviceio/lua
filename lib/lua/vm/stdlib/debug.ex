@@ -38,6 +38,43 @@ defmodule Lua.VM.Stdlib.Debug do
   @impl true
   def lib_name, do: "debug"
 
+  @doc false
+  def docs do
+    [
+      {"debug.getinfo", "f [, what]", "Returns a table about a function or a level of the call stack.",
+       partial:
+         "There is no func, short_src, nups or istailcall. linedefined and lastlinedefined are 0 for a function" <>
+           " and absent for a level, what is \"Lua\" also for the main chunk, and the what argument is ignored."},
+      {"debug.getlocal", "f, local", "Reads a local variable of a stack level.",
+       partial: "It is a stub: it returns nil."},
+      {"debug.getmetatable", "value", "Returns the metatable of a value, ignoring __metatable.",
+       partial: "Only for tables and strings: for another value, such as a file, it returns nil."},
+      {"debug.getupvalue", "f, up", "Returns the name and value of an upvalue of a function.",
+       partial: "It reads the upvalues of Lua functions only."},
+      {"debug.gethook", "", "Returns the current hook.",
+       partial: "It is a stub: it always returns nil, an empty string and 0."},
+      {"debug.sethook", "hook, mask [, count]", "Sets a hook function.",
+       partial: "It is a stub: the hook is never called."},
+      {"debug.setlocal", "level, local, value", "Sets a local variable of a stack level.",
+       partial: "It is a stub: it changes nothing."},
+      {"debug.setmetatable", "value, table", "Sets the metatable of a value.",
+       partial: "It only changes tables; for other types it does nothing."},
+      {"debug.setupvalue", "f, up, value", "Sets the value of an upvalue of a function.",
+       partial: "It changes the upvalues of Lua functions only."},
+      {"debug.traceback", "[message [, level]]", "Returns a string with a traceback of the call stack.",
+       differs:
+         "There is no line for the function that is running, nor for one pcall called, so it can be the header" <>
+           " alone. The lines name no function, and level is ignored.", limits: "max_string_bytes"},
+      {"debug.upvalueid", "f, n", "Returns an identifier for an upvalue of a function.",
+       partial: "It is a stub: it returns nil for every upvalue."},
+      {"debug.debug", "", "Starts an interactive prompt.", missing: true},
+      {"debug.getregistry", "", "Returns the registry table.", missing: true},
+      {"debug.getuservalue", "u", "Returns the value associated with a userdata.", missing: true},
+      {"debug.setuservalue", "udata, value", "Associates a value with a userdata.", missing: true},
+      {"debug.upvaluejoin", "f1, n1, f2, n2", "Makes two closures share an upvalue.", missing: true}
+    ]
+  end
+
   @impl true
   def install(state) do
     {tref, state} = State.alloc_table(state, functions())

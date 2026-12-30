@@ -22,6 +22,11 @@ defmodule Lua.VM.GCWriteSitesTest do
   #     write to put_table.
   #   * alloc_table and alloc_userdata only add an object with a new id, which is
   #     young by definition.
+  #   * Files.adopt adds the file handles of a later state of the run that
+  #     started from this one. A handle is new, so young, or one this state has,
+  #     and a userdata payload never changes. That is safe onto the state the
+  #     stopped Lua started from and no other: a second run from the same state
+  #     gives the same ids to other objects.
   #   * unwind_to carries the heap and the collector's records out of a failed call
   #     together, so they stay consistent with each other.
   #   * Lua.new sets the pacing options on a state nothing has collected.
@@ -38,7 +43,11 @@ defmodule Lua.VM.GCWriteSitesTest do
       {"lua/vm/executor.ex", :store_table},
       {"lua/vm/dispatcher.ex", :store_table}
     ],
-    userdata: [{"lua/vm/state.ex", :alloc_userdata}, {"lua/vm/state.ex", :unwind_to}],
+    userdata: [
+      {"lua/vm/state.ex", :alloc_userdata},
+      {"lua/vm/state.ex", :unwind_to},
+      {"lua/vm/files.ex", :adopt}
+    ],
     gc: [
       {"lua.ex", :build},
       {"lua/vm/state.ex", :put_table},

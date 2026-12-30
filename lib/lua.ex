@@ -15,6 +15,7 @@ defmodule Lua do
   alias Lua.VM.Bootstrap
   alias Lua.VM.Display
   alias Lua.VM.Executor
+  alias Lua.VM.Files
   alias Lua.VM.FunctionSize
   alias Lua.VM.GC
   alias Lua.VM.InternalError
@@ -93,6 +94,10 @@ defmodule Lua do
 
   @default_sandbox @default_sandbox ++ @sandboxed_debug
 
+  # For `Lua.Sandbox.of/1`.
+  @doc false
+  def default_sandbox_paths, do: @default_sandbox
+
   defimpl Inspect do
     def inspect(_lua, _opts) do
       "#Lua<>"
@@ -135,6 +140,8 @@ defmodule Lua do
     e.g. `sandbox: Lua.Sandbox.allow("os.getenv")`. The default is `Lua.Sandbox.default()`.
   * `:sandboxed` and `:exclude` - the older form of `:sandbox`, see
     [below](#new/1-the-older-form-sandboxed-and-exclude).
+  * `:stdout` - a function of one argument that is given what scripts print, in place of the
+    host's stdout. See [below](#new/1-taking-what-scripts-print).
   * `:debug` - (default `false`) when `true`, internal Lua VM frames are preserved in stack traces
     instead of being pruned. Useful when debugging library bugs.
   * `:max_call_depth` - (default `:infinity`) caps the depth of nested function calls. When a
@@ -204,8 +211,9 @@ defmodule Lua do
   * `:max_source_bytes` - (default `:infinity`) refuses source longer than this many bytes,
     before it is lexed or compiled. It applies to `Lua.eval!/2` and `Lua.load_chunk!/2`,
     which raise `Lua.CompilerException`; to `load` inside a script, which returns
-    `nil, message`; and to `require`, which raises a Lua error. A `load` reader is stopped at
-    the first piece that passes the limit, before the pieces are joined. It does not apply to
+    `nil, message`; to `require`, which raises a Lua error; and to `Lua.load_file!/2`. A file is
+    not read past the limit, and a `load` reader is stopped at
+    the first piece that passes it, before the pieces are joined. It does not apply to
     `Lua.parse_chunk/1` or the `~LUA` sigil, which take no state, or to a chunk that is
     already compiled. Accepts a positive integer or `:infinity` for no limit.
 
@@ -244,11 +252,17 @@ defmodule Lua do
     made travel on the error. They are kept when the host function lets the error through,
     or raises an exception that keeps the rescued one: `reraise/2`,
     `raise Lua.RuntimeException, e`, or any exception with the rescued one in an `:original`
-    field. The script's `pcall` then gets the error value as the failed code raised it,
-    whatever its type, and not the message the host reads from the exception. A table in it
-    is there for the script or for the host to decode. An exception built from nothing but
-    a message carries neither, and the instructions and changes of the failed call are
-    dropped. So are they when the host function rescues the error and returns.
+    field. An exception built from nothing but a message does not keep it, and the
+    instructions and changes of the failed call are dropped. So are they when the host
+    function rescues the error and returns.
+
+    What the script's `pcall` gets depends on which exception leaves the host function.
+    With `reraise/2` or `raise Lua.RuntimeException, e` it is the error value as the failed
+    code raised it, whatever its type, and not the message the host reads from the
+    exception. A table in it is there for the script or for the host to decode. With an
+    exception of your own it is the string `"error in host function"`, even when the
+    rescued one is in its `:original` field. This holds for a limit error, such as
+    `instruction budget exceeded`, as for any other.
 
     To rescue the error and hand its value on yourself, use `call_function/3`, which
     returns the state the value belongs to. A table, function or userdata in an error value
@@ -340,6 +354,34 @@ defmodule Lua do
 
   * `:max_function_terms` - (default 4,000,000) the most terms a function made while Lua runs may
     capture. Accepts a positive integer or `:infinity`.
+
+  ## Taking what scripts print
+
+  `:stdout` is given everything `print` writes, and `io.write` and `io.stderr`
+  when scripts have `io` (see `Lua.Sandbox.files/3`), as the bytes a script
+  wrote. One `print` is one call, with its newline; `io.write` is one call for
+  each argument.
+
+      iex> me = self()
+      iex> lua = Lua.new(stdout: &send(me, {:out, &1}))
+      iex> {_, _lua} = Lua.eval!(lua, ~S[print("a", 1)])
+      iex> receive do
+      ...>   {:out, text} -> text
+      ...> end
+      "a\\t1\\n"
+
+  The function runs in the process that runs the script, and what it returns is
+  ignored. It cannot change the Lua state, so to collect the output, send it to
+  a process, or write it to an `IO` device with `IO.binwrite/2`. The bytes need
+  not be valid UTF-8. To keep them as they are in a `StringIO`, open it with
+  `StringIO.open("", encoding: :latin1)`: one opened the default way stores
+  `é` as `Ã©`. What the function raises is an error of the script, as from any
+  host function.
+
+  A call costs a script instructions for itself and for the bytes passed, so
+  `:max_instructions` bounds the output. That budget is for the script's work and
+  is not a size for what you keep: a host that collects output should set a limit
+  of its own on it.
 
   ## Random numbers
 
@@ -491,6 +533,7 @@ defmodule Lua do
     opts =
       Keyword.validate!(opts, [
         :sandbox,
+        stdout: nil,
         sandboxed: @default_sandbox,
         exclude: [],
         debug: false,
@@ -526,6 +569,7 @@ defmodule Lua do
     gc_auto? = validate_gc!(Keyword.fetch!(opts, :gc))
     gc_minor_after = validate_gc_minor_after!(Keyword.fetch!(opts, :gc_minor_after))
     gc_major_pause = validate_gc_major_pause!(Keyword.fetch!(opts, :gc_major_pause))
+    stdout = validate_stdout!(Keyword.fetch!(opts, :stdout))
 
     lua =
       case Keyword.fetch(opts, :sandbox) do
@@ -556,6 +600,8 @@ defmodule Lua do
             major_pause: gc_major_pause
         }
     }
+
+    state = if stdout, do: %{state | cold: %{state.cold | stdout: stdout}}, else: state
 
     %{lua | debug: debug, gc_auto?: gc_auto?, state: if(gc_auto?, do: GC.start_pacing(state), else: state)}
   end
@@ -608,7 +654,7 @@ defmodule Lua do
   # starts from it. Anything else pays only for its own sandbox pass, over the
   # install before sandboxing.
   defp template(@default_sandbox, []) do
-    Bootstrap.fetch({__MODULE__, :default_lua}, fn -> sandbox_all(@default_sandbox, []) end)
+    Bootstrap.fetch({__MODULE__, :default_lua}, fn -> unnamed(sandbox_all(@default_sandbox, [])) end)
   end
 
   # The default list with some paths left out, which is what `:exclude` asks for.
@@ -625,21 +671,29 @@ defmodule Lua do
       end
 
     if Enum.any?(restored, fn {_path, _keys, value} -> is_nil(value) end) do
-      sandbox_all(@default_sandbox, exclude)
+      unnamed(sandbox_all(@default_sandbox, exclude))
     else
       lua = template(@default_sandbox, [])
-      {started_as, blocked} = lua.state.cold.sandbox
+      {_, blocked} = lua.state.cold.sandbox
 
       {lua, blocked} =
         Enum.reduce(restored, {lua, blocked}, fn {path, keys, value}, {lua, blocked} ->
           {put_global(lua, keys, value), List.delete(blocked, path)}
         end)
 
-      %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, blocked}}}}
+      unnamed(%{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {:trusted, blocked}}}})
     end
   end
 
   defp template(sandboxed, exclude), do: sandbox_all(sandboxed, exclude)
+
+  # The paths closed by default are recorded as any other, and counted, so that
+  # `Lua.Sandbox.of/1` can tell them from the paths a host names. A list given as
+  # `:sandboxed` is named by the host.
+  defp unnamed(%{state: %{cold: cold} = state} = lua) do
+    {_, paths} = cold.sandbox
+    %{lua | state: %{state | cold: %{cold | sandbox: {{:defaults, length(paths)}, paths}}}}
+  end
 
   defp sandbox_all(sandboxed, exclude) do
     lua = %__MODULE__{state: base_state()}
@@ -663,10 +717,12 @@ defmodule Lua do
       cond do
         sandbox.functions == default.functions -> template(@default_sandbox, [])
         sandbox.functions == Sandbox.trusted().functions -> %__MODULE__{state: base_state()}
-        true -> apply_changes(template(@default_sandbox, []), Sandbox.changes(default, sandbox))
+        true -> apply_changes(template(@default_sandbox, []), own_changes(default, sandbox))
       end
 
-    lua = %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {sandbox, []}}}}
+    # The file system is kept apart, in `state.cold.files`: it changes as scripts run.
+    state = %{lua.state | cold: %{lua.state.cold | sandbox: {%{sandbox | files: nil}, []}}}
+    lua = %{lua | state: Lua.VM.Stdlib.Io.attach(state, sandbox)}
 
     case sandbox.require_paths do
       [] -> lua
@@ -677,6 +733,17 @@ defmodule Lua do
   defp sandbox_template(other, _given) do
     raise ArgumentError, ":sandbox must be a Lua.Sandbox, such as Lua.Sandbox.default(), got: #{inspect(other)}"
   end
+
+  # What `apply_changes/2` has to do. The functions over a file system are not
+  # copied from the base state: `Lua.VM.Stdlib.Io.attach/2` puts them in.
+  defp own_changes(default, %Sandbox{files: files} = sandbox) do
+    Enum.reject(Sandbox.changes(default, sandbox), &attached?(&1, files))
+  end
+
+  # `lfs` is in no state without a file system, so there is nothing to block.
+  defp attached?({["lfs" | _], status}, files), do: files == nil or status != :block
+  defp attached?({_path, _status}, nil), do: false
+  defp attached?({path, status}, _files), do: status == :allow and Enum.join(path, ".") in Sandbox.file_functions()
 
   # Starts from the default template, so a sandbox costs what it changes.
   defp apply_changes(lua, changes) do
@@ -715,7 +782,16 @@ defmodule Lua do
     %{lua | state: state}
   end
 
-  defp base_state do
+  # The paths `new/1` closes when it is given no `:sandboxed`, as `Lua.docs/1`
+  # names them. Made once.
+  @default_sandbox_names Enum.map(@default_sandbox, fn path -> Enum.map(path, &Atom.to_string/1) end)
+
+  @doc false
+  def default_sandbox_names, do: @default_sandbox_names
+
+  @doc false
+  # The standard library with nothing closed, as `Lua.new/1` starts from it.
+  def base_state do
     Bootstrap.fetch({__MODULE__, :base_state}, fn -> Lua.VM.Stdlib.install(State.new()) end)
   end
 
@@ -767,6 +843,11 @@ defmodule Lua do
     raise ArgumentError,
           ":max_decode_nodes must be a positive integer or :infinity, got: #{inspect(other)}"
   end
+
+  defp validate_stdout!(fun) when is_nil(fun) or is_function(fun, 1), do: fun
+
+  defp validate_stdout!(other),
+    do: raise(ArgumentError, ":stdout must be a function of one argument, got: #{inspect(other)}")
 
   defp validate_gc!(:manual), do: false
   defp validate_gc!(:auto), do: true
@@ -879,15 +960,32 @@ defmodule Lua do
   """
   @spec sandbox(t(), [atom() | String.t()]) :: t()
   def sandbox(lua, path) do
+    before = lua.state
+
     lua =
       set!(lua, path, fn args ->
         raise Lua.RuntimeException,
               "#{Util.format_function(path, Enum.count(args))} is sandboxed"
       end)
 
+    lua = block_docs(lua, before, path)
+
+    # Kept so that the docs can tell this stand-in from a function a host set.
+    stub = Lua.Doc.value_at(lua.state, Enum.map(List.wrap(path), &to_string/1))
+
     # Kept as given, and worked out only when a host asks `Lua.Sandbox.of/1`.
     {started_as, paths} = lua.state.cold.sandbox
-    %{lua | state: %{lua.state | cold: %{lua.state.cold | sandbox: {started_as, [path | paths]}}}}
+    cold = lua.state.cold
+    cold = %{cold | sandbox: {started_as, [path | paths]}, sandbox_stubs: [stub | cold.sandbox_stubs]}
+    %{lua | state: %{lua.state | cold: cold}}
+  end
+
+  # A state with no API loaded, as every template is, has no docs to mark.
+  defp block_docs(%{state: %{cold: %{apis: []}}} = lua, _before, _path), do: lua
+
+  defp block_docs(%{state: %{cold: cold} = state} = lua, before, path) do
+    apis = Lua.Doc.block(cold.apis, before, state, Enum.map(List.wrap(path), &to_string/1))
+    %{lua | state: %{state | cold: %{cold | apis: apis}}}
   end
 
   @doc """
@@ -971,6 +1069,12 @@ defmodule Lua do
       ...>   end)
       iex> {[3], _} = Lua.eval!(lua, "set_count(1, 2, 3); return count")
 
+  A value which is a reference must come from `lua`, or from a state it came
+  from. Never set one made by another state, another fork included: a script
+  could read and change a table it was never given. Decode it there and pass the
+  data instead. The same holds for what the function returns, as values or as an
+  error. See
+  [References belong to one state](#module-references-belong-to-one-state).
   """
   @spec set!(t(), atom() | String.t() | [atom() | String.t()], term()) :: t()
   def set!(%__MODULE__{}, [], _) do
@@ -981,7 +1085,7 @@ defmodule Lua do
     keys = keys |> List.wrap() |> to_writable_path!()
     {function_name, scope} = List.pop_at(keys, -1)
 
-    {wrapped, state} = wrap_callback(func, lua.state, lua.measured, function_name, scope)
+    {wrapped, state} = wrap_callback(func, lua.state, lua.measured, function_name, scope, true)
 
     state = do_set_nested(state, keys, wrapped)
     %{lua | state: state}
@@ -1180,10 +1284,9 @@ defmodule Lua do
     opts = Keyword.validate!(opts, decode: true, source: "<eval>")
 
     proto = compile_source!(state, script, opts[:source])
-    {:ok, results, new_state} = Lua.VM.execute(proto, state)
-    wrapped = present_results(results, new_state, opts[:decode])
+    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
 
-    {wrapped, %{lua | state: collect_after_call(lua, new_state, results)}}
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -1218,10 +1321,9 @@ defmodule Lua do
     opts = Keyword.validate!(opts, decode: true, source: nil)
     proto = current_prototype(chunk)
 
-    {:ok, results, new_state} = Lua.VM.execute(proto, state)
-    wrapped = present_results(results, new_state, opts[:decode])
+    {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
 
-    {wrapped, %{lua | state: collect_after_call(lua, new_state, results)}}
+    {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
   rescue
     e in [Lua.RuntimeException, Lua.CompilerException] ->
       reraise pass_through(e, lua), __STACKTRACE__
@@ -1288,6 +1390,7 @@ defmodule Lua do
              is_struct(script, Lua.Program) do
     # Outside the rescues below: a bad option is the caller's mistake, not the script's.
     opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"))
+    lua = forget_file_error(lua)
 
     try do
       eval_prototype(lua.state, script, opts[:source])
@@ -1300,7 +1403,7 @@ defmodule Lua do
 
   # The same protected-call boundary as `call_function/3`, around a whole chunk.
   defp eval_protected(%__MODULE__{state: state} = lua, proto, decode?) do
-    Lua.VM.execute(proto, state)
+    save_on_exit(state, fn -> Lua.VM.execute(proto, state) end)
   rescue
     e ->
       # A top-level evaluation starts a fresh budget, as `Lua.VM.execute/2` does.
@@ -1314,14 +1417,95 @@ defmodule Lua do
       rescue
         e -> eval_error(lua, e, new_state)
       else
-        values -> {:ok, values, %{lua | state: collect_after_call(lua, new_state, results)}}
+        values ->
+          case save_files(new_state) do
+            {:ok, saved} -> {:ok, values, %{lua | state: collect_after_call(lua, saved, results)}}
+            {:error, message, saved} -> {:error, lost(message), %{lua | state: collect_after_call(lua, saved, results)}}
+          end
       end
   end
 
+  # The script's own error is the one to report, also when saving fails too.
   defp eval_error(lua, exception, state) do
     {:error, exception, lua_after} = finish_call(lua, {:error, exception, state})
 
-    {:error, exception, %{lua_after | state: collect_after_call(lua, lua_after.state, exception)}}
+    {:error, exception, %{lua_after | state: collect_after_call(lua, keep_saved(lua_after.state), exception)}}
+  end
+
+  # Runs a chunk for `eval!` and saves what it wrote. A state has files from when
+  # it is made or never. Without them a short chunk is not to pay for the work
+  # that would find there is nothing to save, which shows in a measurement.
+  defp run_prototype(%State{cold: %{files: nil}} = state, proto, decode?) do
+    {:ok, results, new_state} = Lua.VM.execute(proto, state)
+    {results, new_state, present_results(results, new_state, decode?)}
+  end
+
+  defp run_prototype(state, proto, decode?) do
+    entry = Files.begin(state)
+    {:ok, results, new_state} = save_on_raise(entry, fn -> Lua.VM.execute(proto, entry) end)
+    # Saved first, as turning the values into Elixir terms can raise too.
+    saved = save_files!(new_state)
+    {results, saved, present_results(results, saved, decode?)}
+  end
+
+  # `file_error/1` speaks of what has run since the last evaluation started.
+  defp forget_file_error(%__MODULE__{state: state} = lua), do: %{lua | state: Files.begin(state)}
+
+  # What a script left unsaved in an open file is saved when control comes back
+  # to the host. Inside a host function the script is still running, and it is
+  # left alone.
+  defp save_files(%State{cold: %{files: nil}} = state), do: {:ok, state}
+  defp save_files(%State{running: true} = state), do: {:ok, state}
+  defp save_files(state), do: Files.save(state)
+
+  defp save_files!(state) do
+    case save_files(state) do
+      {:ok, state} -> state
+      {:error, message, _state} -> raise lost(message)
+    end
+  end
+
+  defp keep_saved(state) do
+    case save_files(state) do
+      {:ok, state} -> state
+      {:error, _message, state} -> state
+    end
+  end
+
+  # What a script wrote is saved however it ends, so that a file it emptied to
+  # write does not stay empty. An error carries the state it was raised in.
+  defp save_on_raise(entry, fun) do
+    save_on_exit(entry, fun)
+  rescue
+    e ->
+      keep_saved(ProtectedCall.unwind(entry, e))
+      reraise e, __STACKTRACE__
+  end
+
+  # One state is saved for one way out. An exception has its own, see
+  # `save_on_raise/2`, and this saves for a `throw` or an `exit` only, which
+  # goes on as it was, its files in the stack trace, see `Lua.VM.Files.carry/4`.
+  # A call made from inside a script leaves it there for the one outside.
+  # A state has files from when it is made or never, so without them there is
+  # nothing to save and no stack trace to read.
+  defp save_on_exit(%State{cold: %{files: nil}}, fun), do: fun.()
+
+  defp save_on_exit(entry, fun) do
+    fun.()
+  catch
+    kind, reason ->
+      case Files.carried(__STACKTRACE__) do
+        {raised, stacktrace} when not entry.running ->
+          if raised && kind != :error, do: keep_saved(Files.adopt(entry, raised))
+          :erlang.raise(kind, reason, stacktrace)
+
+        _ ->
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+  end
+
+  defp lost({message, cause}) do
+    %{Lua.RuntimeException.exception(RuntimeError.exception(value: message)) | cause: cause}
   end
 
   defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
@@ -1534,6 +1718,10 @@ defmodule Lua do
       iex> name
       "Ada"
 
+  The function and every reference among the arguments must come from `lua`, or
+  from a state it came from, never from another state or another fork. See
+  [References belong to one state](#module-references-belong-to-one-state).
+
   ## Errors
 
   When the function raises, `call_function/3` returns `{:error, exception,
@@ -1559,16 +1747,39 @@ defmodule Lua do
       iex> exception.value
       42
 
+  A table, userdata or function in `:value` is a reference into the returned
+  state. Decode it with that state before you hand it to any other.
+
   """
   @spec call_function(t(), term(), [term()]) ::
           {:ok, [term()], t()} | {:error, Exception.t(), t()}
-  def call_function(%__MODULE__{} = lua, name, args) do
+  # A call on a state with no files does none of the work for them: even the two
+  # calls that would find there is nothing to do show in a small call.
+  def call_function(%__MODULE__{state: %State{cold: %{files: nil}}} = lua, name, args) do
     case finish_call(lua, resolve_and_call(lua, name, args)) do
       {:ok, results, lua} ->
         {:ok, results, %{lua | state: collect_after_call(lua, lua.state, name, args, results)}}
 
       {:error, exception, lua} ->
         {:error, exception, %{lua | state: collect_after_call(lua, lua.state, name, args, exception)}}
+    end
+  end
+
+  def call_function(%__MODULE__{} = lua, name, args) do
+    lua = forget_file_error(lua)
+
+    case finish_call(lua, save_on_exit(lua.state, fn -> resolve_and_call(lua, name, args) end)) do
+      {:ok, results, lua} ->
+        case save_files(lua.state) do
+          {:ok, state} ->
+            {:ok, results, %{lua | state: collect_after_call(lua, state, name, args, results)}}
+
+          {:error, message, state} ->
+            {:error, lost(message), %{lua | state: collect_after_call(lua, state, name, args, results)}}
+        end
+
+      {:error, exception, lua} ->
+        {:error, exception, %{lua | state: collect_after_call(lua, keep_saved(lua.state), name, args, exception)}}
     end
   end
 
@@ -1629,6 +1840,12 @@ defmodule Lua do
     do_call_function(func, args, lua)
   end
 
+  # `nil`, a boolean or a number is a value, not a name. A host function gets one
+  # when a script passes it where a function is expected.
+  defp resolve_and_call(%__MODULE__{} = lua, value, args) when is_nil(value) or is_boolean(value) or is_number(value) do
+    do_call_function(value, args, lua)
+  end
+
   defp resolve_and_call(%__MODULE__{} = lua, name, args) when is_function(name) do
     {ref, lua} = encode!(lua, name)
     do_call_function(ref, args, lua)
@@ -1638,14 +1855,21 @@ defmodule Lua do
     keys = name |> List.wrap() |> to_lua_path()
     func = do_get_nested(lua.state, keys)
 
-    if is_tuple(func) do
-      do_call_function(func, args, lua)
-    else
-      # Report the *name that was looked up* — not the resolved `nil` — and
-      # reuse the VM's `attempt to call a <type> value (<namewhat> '<name>')`
-      # phrasing so the programmatic boundary matches an in-Lua call.
-      error = Executor.call_type_error(func, call_target_hint(name), lua.state)
-      {:error, error, lua.state}
+    cond do
+      is_tuple(func) ->
+        do_call_function(func, args, lua)
+
+      # Infinity and NaN are numbers held as atoms. They are also valid names,
+      # so they are read as numbers only when no such name is defined.
+      is_nil(func) and name in [:inf, :neg_inf, :nan] ->
+        do_call_function(name, args, lua)
+
+      true ->
+        # Report the *name that was looked up* — not the resolved `nil` — and
+        # reuse the VM's `attempt to call a <type> value (<namewhat> '<name>')`
+        # phrasing so the programmatic boundary matches an in-Lua call.
+        error = host_call_error(func, call_target_hint(name), lua.state)
+        {:error, error, lua.state}
     end
   rescue
     # A table on the way to the name was freed by a collection.
@@ -1668,7 +1892,7 @@ defmodule Lua do
   defp do_call_function({:lua_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
   defp do_call_function({:compiled_closure, _, _} = closure, args, lua), do: encode_and_call(closure, args, lua)
 
-  # A resolved tuple that isn't one of the callable shapes above — e.g. a
+  # A value that isn't one of the callable shapes above, e.g. a number or a
   # table or userdata reference. No name is available at this layer, so the
   # error is reported by type without a name hint.
   #
@@ -1679,8 +1903,46 @@ defmodule Lua do
   # value-application path, so callable tables are out of scope (and the prior
   # implementation errored on them too).
   defp do_call_function(other, _args, %__MODULE__{state: state}) do
-    {:error, Executor.call_type_error(other, nil, state), state}
+    {:error, host_call_error(other, nil, state), state}
   end
+
+  defp host_call_error(value, name_hint, state),
+    do: %{Executor.call_type_error(value, name_hint, state) | host_call: :unnamed}
+
+  # A host function which called a non-function names itself on the error as it
+  # leaves, in the message and as a frame. The innermost one does. `named?` is
+  # false for a function found inside a value or returned by another, whose
+  # `function_name` is not its own.
+  #
+  # The error is under one wrapper, or two if the function raised it again. No
+  # deeper: walking the whole chain at every level of nested callbacks would be
+  # quadratic in their depth.
+  defp name_host_function(exception, scope, function_name, named?, wrappers \\ 2)
+
+  defp name_host_function(%Lua.RuntimeException{original: original} = exception, scope, function_name, named?, wrappers)
+       when wrappers > 0 do
+    case name_host_function(original, scope, function_name, named?, wrappers - 1) do
+      ^original -> exception
+      named -> %{exception | original: named, value: named.value, call_stack: named.call_stack}
+    end
+  end
+
+  defp name_host_function(%TypeError{host_call: :unnamed} = error, scope, function_name, true, _wrappers) do
+    name = Enum.join(scope ++ [function_name], ".")
+
+    call_stack =
+      case Executor.current_position() do
+        {nil, _source} -> error.call_stack
+        {line, source} -> [%{source: source, line: line, name: name} | error.call_stack]
+      end
+
+    %{error | value: "#{error.value} (in host function '#{name}')", call_stack: call_stack, host_call: :named}
+  end
+
+  defp name_host_function(%TypeError{host_call: :unnamed} = error, _scope, _function_name, false, _wrappers),
+    do: %{error | value: "#{error.value} (in a host function)", host_call: :named}
+
+  defp name_host_function(exception, _scope, _function_name, _named?, _wrappers), do: exception
 
   # A host call into Lua is charged like a library callback: one instruction and
   # one level of `call_depth`. When no Lua is running on the state, this is a
@@ -1733,15 +1995,32 @@ defmodule Lua do
   ```
   """
   @spec call_function!(t(), term(), [term()]) :: {[term()], t()}
+  def call_function!(%__MODULE__{state: %State{cold: %{files: nil}}} = lua, func, args) do
+    case resolve_and_call(lua, func, args) do
+      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(lua, new_state, func, args, ret)}}
+      {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
+      {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
+    end
+  end
+
   def call_function!(%__MODULE__{} = lua, func, args) do
     # Unlike `call_function/3`, the raising variant keeps the rich
     # `ErrorFormatter` render: re-raising the original VM exception through
     # `Lua.RuntimeException` runs `Exception.message/1` (the terminal renderer)
     # and copies its `:line` / `:source` / `:call_stack` onto the wrapper.
-    case resolve_and_call(lua, func, args) do
-      {:ok, ret, new_state} -> {ret, %{lua | state: collect_after_call(lua, new_state, func, args, ret)}}
-      {:error, e, _new_state} when is_exception(e) -> raise wrap_error(e, lua)
-      {:error, reason, new_state} -> raise Lua.RuntimeException, {:lua_error, reason, new_state}
+    lua = forget_file_error(lua)
+
+    case save_on_exit(lua.state, fn -> resolve_and_call(lua, func, args) end) do
+      {:ok, ret, new_state} ->
+        {ret, %{lua | state: collect_after_call(lua, save_files!(new_state), func, args, ret)}}
+
+      {:error, e, new_state} when is_exception(e) ->
+        keep_saved(ProtectedCall.unwind(new_state, e))
+        raise wrap_error(e, lua)
+
+      {:error, reason, new_state} ->
+        keep_saved(new_state)
+        raise Lua.RuntimeException, {:lua_error, reason, new_state}
     end
   end
 
@@ -1754,7 +2033,8 @@ defmodule Lua do
   @compile {:inline, collect_after_call: 3, collect_after_call: 5}
   defp collect_after_call(%{gc_auto?: false}, state, _keep), do: state
 
-  defp collect_after_call(_lua, %State{running: false} = state, keep), do: GC.collect(state, keep, :auto, :automatic)
+  defp collect_after_call(_lua, %State{running: false} = state, keep),
+    do: state |> GC.collect(keep, :auto, :automatic) |> Files.sweep()
 
   defp collect_after_call(_lua, state, _keep), do: state
 
@@ -1832,6 +2112,12 @@ defmodule Lua do
       iex> {encoded, _} = Lua.encode!(Lua.new(), %{a: 1})
       iex> match?({:tref, _}, encoded)
       true
+
+  A value which is already a reference stays that same reference: nothing is
+  copied into `lua`. It must therefore come from `lua`, or from a state it came from: one
+  made by another state, another fork included, can name a different table
+  there. Encode decoded data instead. See
+  [References belong to one state](#module-references-belong-to-one-state).
   """
   @spec encode!(t(), term()) :: {term(), t()}
   # Elixir `nil` maps to Lua `nil`, mirroring `decode!/2` so the round trip is
@@ -2027,6 +2313,9 @@ defmodule Lua do
   scope are thrown away.
 
   Mimics the functionality of Lua's [dofile](https://www.lua.org/manual/5.3/manual.html#pdf-dofile)
+
+  A file longer than `:max_source_bytes` raises `Lua.CompilerException`, and no
+  more than one byte past the limit is read.
   """
   @spec load_file!(t(), String.t()) :: t()
   def load_file!(%__MODULE__{} = lua, path) when is_binary(path) do
@@ -2038,10 +2327,13 @@ defmodule Lua do
         path <> ".lua"
       end
 
-    case File.read(full_path) do
+    case Limits.read_source(full_path, lua.state.cold.max_source_bytes) do
       {:ok, content} ->
         {_results, lua} = eval!(lua, content)
         lua
+
+      {:too_large, message} ->
+        raise Lua.CompilerException, "#{message} in file #{inspect(full_path)}"
 
       {:error, :enoent} ->
         raise "Cannot load lua file, #{inspect(full_path)} does not exist"
@@ -2091,24 +2383,37 @@ defmodule Lua do
   end
 
   @doc """
-  The documentation of the Elixir functions loaded into `lua` with `load_api/3`,
-  sorted by name. See `Lua.Doc`.
+  The documentation of what a script running on `lua` can call, sorted by name:
+  the Elixir functions loaded with `load_api/3`, and every function and constant
+  of the standard library. See `Lua.Doc`.
+
+  `source` is `:host` for the former and `:stdlib` for the latter, so your own
+  functions are one `Enum.filter/2` away. A Lua function a script puts under a
+  standard library name is `:script`, not one of yours:
 
       iex> lua = Lua.load_api(Lua.new(), Lua.API.Help)
-      iex> Enum.map(Lua.docs(lua), & &1.signature)
+      iex> own = Enum.filter(Lua.docs(lua), &(&1.source == :host))
+      iex> Enum.flat_map(own, fn doc -> Enum.map(doc.signatures, & &1.signature) end)
       ["help.get(name)", "help.search([query])"]
       iex> lua = Lua.sandbox(lua, [:help, :get])
-      iex> Enum.map(Lua.docs(lua), & &1.status)
+      iex> Enum.map(Enum.filter(Lua.docs(lua), &(&1.source == :host)), & &1.status)
       [:sandboxed, :available]
 
-  Functions set with `set!/3`, also those an `c:Lua.API.install/3` callback
-  sets, are not listed, and a script which replaces a function does not change
-  what is listed.
+  `status` and `compatibility` say what this state does with a standard library
+  function, and how it differs from PUC Lua 5.3:
+
+      iex> docs = Map.new(Lua.docs(Lua.new()), &{&1.name, &1})
+      iex> {docs["string.len"].status, docs["os.getenv"].status, docs["lfs.dir"].status}
+      {:available, :sandboxed, :unavailable}
+
+  A host function is listed while a script can still call it: one which
+  `set!/3`, a script or a later load has replaced or removed is left out. A
+  standard library name stays: as `:removed`, or, when something else was put
+  under it, with the `source` `Lua.Doc` describes. Other functions set with `set!/3`, also those an
+  `c:Lua.API.install/3` callback sets, are not listed.
   """
   @spec docs(t()) :: [Lua.Doc.t()]
-  def docs(%__MODULE__{state: %{cold: %{apis: apis, sandbox: {_, blocked}}}}) do
-    Lua.Doc.of_state(apis, blocked)
-  end
+  def docs(%__MODULE__{state: state}), do: Lua.Doc.of_state(state)
 
   @doc """
   Gives Lua code running on `lua` a time limit, in milliseconds from now.
@@ -2130,11 +2435,10 @@ defmodule Lua do
 
   The limit is soft. Lua checks the clock at loop iterations, at calls between
   Lua functions, and before every call to an Elixir or standard library
-  function, so it can run a little past the time. No such function starts once
+  function, so a single long step can pass the time by seconds. No such function starts once
   the time is up. Nothing interrupts work between two checks: an Elixir function
   that is already running, or a long `string.rep`, pattern match or table
-  operation. To stop untrusted code for certain, run it in a process you can
-  kill.
+  operation. Only killing the process from outside is a hard limit.
 
   Once the time is up, it stays up on the state returned from the run. Every
   later evaluation on that state raises again at its first check, until you call
@@ -2290,8 +2594,9 @@ defmodule Lua do
        to find a lost reference.
     5. Older copies of a state keep working: a collection leaves the state it
        was given as it was. A reference, though, means something only with the
-       state it came from, or one derived from that state. Used with an older
-       state it can silently read as another value.
+       state it came from, or one derived from that state. Never use it with
+       any other, an older state or another fork included: there it can
+       silently name another value, which a script can then read and change.
     6. A callback must return the state it was given, or one derived from it.
        Returning one kept from an earlier callback or call is not supported
        and is not checked: it may raise, or silently give the script a
@@ -2443,9 +2748,85 @@ defmodule Lua do
         %{lua | state: GC.collect_in_callback(state, floor, keep, mode)}
 
       _ ->
-        %{lua | state: GC.collect(state, keep, mode)}
+        %{lua | state: state |> GC.collect(keep, mode) |> Files.sweep()}
     end
   end
+
+  @doc """
+  The file system of a state made with `Lua.Sandbox.files/3`, with everything
+  scripts have written to it.
+
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(%{}))
+      iex> {_, lua} = Lua.eval!(lua, ~S[io.open("/out/report.txt", "w"):write("done"):close()])
+      iex> {:ok, names, fs} = VFS.readdir(Lua.files(lua), "/out")
+      iex> Enum.to_list(names)
+      ["report.txt"]
+      iex> {:ok, report, _fs} = VFS.read_file(fs, "/out/report.txt")
+      iex> report
+      "done"
+
+  It is the file system you gave, updated, and a map given comes back as a
+  [`VFS`](https://hexdocs.pm/vfs). Read and write it with `VFS.read_file/2`,
+  `VFS.write_file/3` and the rest, or give it to the next state. To see what a
+  script did, list the directories and read the files you care about. Raises
+  `ArgumentError` when the state has no file system, and `Lua.RuntimeException`
+  when something a script wrote cannot be saved.
+  """
+  @spec files(t()) :: VFS.Mountable.t()
+  def files(%__MODULE__{state: state}) do
+    has_files!(state)
+
+    case Files.save(state) do
+      {:ok, saved} -> saved.cold.files.fs
+      {:error, message, _state} -> raise lost(message)
+    end
+  end
+
+  @doc """
+  What went wrong inside the file system of a state in the last evaluation, or
+  `nil`.
+
+  A file system of your own that raises, throws, exits or returns something
+  that is not an answer gives the script an input or output error, which it may
+  handle and carry on. The original is kept here, as a
+  `Lua.FileError`, for the host to log or raise. It is forgotten when
+  the next `eval/3`, `eval!/3`, `call_function/3` or `call_function!/3` starts,
+  so look at it on the state that call returned. One made by a host function
+  while a script runs forgets nothing. Raises `ArgumentError` when the state
+  has no file system.
+  """
+  @spec file_error(t()) :: Lua.FileError.t() | nil
+  def file_error(%__MODULE__{state: state}) do
+    has_files!(state)
+
+    state.cold.files.failure
+  end
+
+  @doc """
+  Gives a state another file system, or the files of a map of paths to contents.
+
+      iex> lua = Lua.new(sandbox: Lua.Sandbox.files(VFS.Memory.new()))
+      iex> {:ok, fs} = VFS.write_file(Lua.files(lua), "/in.txt", "42")
+      iex> lua = Lua.put_files(lua, fs)
+      iex> {[answer], _lua} = Lua.eval!(lua, ~S[return io.open("/in.txt"):read("n")])
+      iex> answer
+      42
+
+  Files a script had open are closed, what was not saved in them is dropped, and
+  the limits on what scripts write count from zero again.
+  """
+  @spec put_files(t(), VFS.Mountable.t() | %{optional(String.t()) => binary()}) :: t()
+  def put_files(%__MODULE__{state: state} = lua, fs) do
+    has_files!(state)
+
+    %{lua | state: Files.replace(state, Lua.Files.Backend.from_host!(fs))}
+  end
+
+  defp has_files!(%State{cold: %{files: nil}}) do
+    raise ArgumentError, "this state has no file system. Make it with Lua.new(sandbox: Lua.Sandbox.files(fs))"
+  end
+
+  defp has_files!(_state), do: :ok
 
   # Note: These functions are called from load_api and always go through set!/3's
   # arity-2 clause, which wraps the state as %Lua{} before calling. So `lua` is
@@ -2509,7 +2890,11 @@ defmodule Lua do
               )
 
       {:error, reason} ->
-        raise_reason!(reason, lua, nil, function_name, scope)
+        # No state came back with the reason, so a reference in it is read
+        # against the one the function was handed, and trusted like a returned
+        # value. One that names nothing there is refused here, before a table
+        # made later can take its id.
+        raise_reason!(ProtectedCall.resolvable(reason, lua.state), lua, lua.state, function_name, scope)
 
       {:error, reason, %Lua{} = returned_lua} ->
         raise_reason!(reason, returned_lua, returned_lua.state, function_name, scope)
@@ -2543,9 +2928,7 @@ defmodule Lua do
   defp relabel(exception, _stacktrace, _module, _name, _scope), do: exception
 
   defp record_api(%{state: %{cold: cold} = state} = lua, module, scope) do
-    key = {module, scope}
-    {_, blocked} = cold.sandbox
-    apis = [{key, length(blocked)} | List.keydelete(cold.apis, key, 0)]
+    apis = Lua.Doc.record(cold.apis, state, module, scope)
 
     %{lua | state: %{state | cold: %{cold | apis: apis}}}
   end
@@ -2578,7 +2961,9 @@ defmodule Lua do
   # there so that the closure keeps them.
   #
   # Returns the state too: measuring is charged to its instruction budget.
-  defp wrap_callback(func, state, hint, function_name, scope) when is_function(func, 1) do
+  defp wrap_callback(func, state, hint, function_name, scope, named? \\ false)
+
+  defp wrap_callback(func, state, hint, function_name, scope, named?) when is_function(func, 1) do
     mark = GC.function_mark(func)
     {size, state} = measure_callback!(func, state, hint, function_name, scope)
 
@@ -2594,14 +2979,18 @@ defmodule Lua do
          rescue
            # This function was handed no state, so no reference it raises can
            # be shown to be this one's.
-           e -> reraise ProtectedCall.disown(e), __STACKTRACE__
+           e ->
+             e = name_host_function(e, scope, function_name, named?)
+             reraise ProtectedCall.disown(e), __STACKTRACE__
+         catch
+           kind, reason -> Files.carry(kind, reason, __STACKTRACE__, state)
          end
        end}
 
     {wrapped, state}
   end
 
-  defp wrap_callback(func, state, hint, function_name, scope) when is_function(func, 2) do
+  defp wrap_callback(func, state, hint, function_name, scope, named?) when is_function(func, 2) do
     mark = GC.function_mark(func)
     {size, state} = measure_callback!(func, state, hint, function_name, scope)
 
@@ -2643,7 +3032,21 @@ defmodule Lua do
                  else: encode_returns(value, state, FunctionSize.hint(func, size), function_name, scope)
            end
          rescue
-           e -> reraise ProtectedCall.leave_callback(e, callback_mark, state), __STACKTRACE__
+           e ->
+             e = name_host_function(e, scope, function_name, named?)
+             e = ProtectedCall.leave_callback(e, callback_mark, state)
+             # Reading the stack trace costs on every raise, and only a state
+             # with files has anything to take from it.
+             if is_nil(state.cold.files) do
+               reraise e, __STACKTRACE__
+             else
+               {e, stacktrace} = ProtectedCall.adopt_carried(e, __STACKTRACE__, callback_mark, state)
+               reraise e, stacktrace
+             end
+         catch
+           kind, reason ->
+             stacktrace = Files.hand_out(__STACKTRACE__, state, callback_mark)
+             Files.carry(kind, reason, stacktrace, state)
          end
        end}
 

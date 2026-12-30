@@ -12,6 +12,7 @@ defmodule Lua.VM.Stdlib do
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
   alias Lua.VM.Executor
+  alias Lua.VM.FileHandle
   alias Lua.VM.GC
   alias Lua.VM.Limits
   alias Lua.VM.ProtectedCall
@@ -24,6 +25,13 @@ defmodule Lua.VM.Stdlib do
 
   # Installed in this order: it is the order `pairs(_G)` and
   # `pairs(package.loaded)` report the library tables in.
+  # What one call of the `:stdout` function costs, in units of native work: as
+  # much as one use of a file.
+  @stdout_call_units 256
+
+  @foreign_value_message "the :stdout function raised an error value of another Lua state, " <>
+                           "which cannot be used in this one"
+
   @libraries [
     Lua.VM.Stdlib.String,
     Lua.VM.Stdlib.Math,
@@ -186,11 +194,42 @@ defmodule Lua.VM.Stdlib do
     output = strings |> Enum.reverse() |> Enum.intersperse("\t")
     state = Limits.charge!(state, IO.iodata_length(output))
 
-    write_print_line(output)
+    state = write_output(state, IO.iodata_to_binary([output, "\n"]))
 
     {[], state}
   end
 
+  @doc false
+  # Where everything a script prints goes: to the host's `:stdout` function
+  # when it gave one, and else to its stdout.
+  def write_output(%{cold: %{stdout: nil}} = state, data) do
+    write_stdout(data)
+    state
+  end
+
+  # A call of the function costs something however little it is given: the host
+  # may send a message or write a row for each one. The bytes are charged by the
+  # caller, with or without a function.
+  #
+  # The function was handed no state, so nothing it raises can name anything in
+  # this one. The script goes on from the state as it was when it wrote, with the
+  # output already charged.
+  def write_output(%{cold: %{stdout: fun}} = state, data) do
+    state = Limits.charge!(state, @stdout_call_units)
+
+    try do
+      fun.(data)
+      state
+    rescue
+      exception ->
+        reraise Map.put(ProtectedCall.disown(exception, @foreign_value_message), :__lua_state__, state), __STACKTRACE__
+    catch
+      kind, reason -> Lua.VM.Files.carry(kind, reason, __STACKTRACE__, state)
+    end
+  end
+
+  # What reaches the host's stdout.
+  #
   # Lua strings are byte strings and a byte-oriented operation can leave
   # bytes that are not valid UTF-8, so what reaches the device depends on what
   # the device can take:
@@ -204,10 +243,8 @@ defmodule Lua.VM.Stdlib do
   #     is written as the Latin-1 characters with those byte values, so the
   #     result is deterministic and the valid text around it is untouched.
   #
-  # The line goes out in one request so concurrent writers cannot split it.
-  defp write_print_line(output) do
-    line = IO.iodata_to_binary([output, "\n"])
-
+  # The bytes go out in one request so concurrent writers cannot split them.
+  defp write_stdout(line) do
     cond do
       ascii_only?(line) -> IO.write(line)
       byte_device?() -> IO.binwrite(line)
@@ -737,6 +774,13 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
+  defp lua_getmetatable([{:udref, id} | _], state) do
+    case state.userdata do
+      %{^id => %FileHandle{}} -> {[Map.get(state.metatables, "FILE*")], state}
+      _ -> {[nil], state}
+    end
+  end
+
   defp lua_getmetatable([_other | _], state) do
     {[nil], state}
   end
@@ -906,10 +950,13 @@ defmodule Lua.VM.Stdlib do
   defp search_files(modname, state) do
     patterns = String.split(state.cold.module_paths, ";", trim: true)
 
-    case find_module_file(modname, patterns) do
+    case find_module_file(modname, patterns, state.cold.max_source_bytes) do
       {:ok, file_path, content} ->
         {loader, state} = file_loader(modname, file_path, content, state)
         {[loader, file_path], state}
+
+      {:too_large, file_path, message} ->
+        raise_load_error(modname, file_path, message, state)
 
       {:error, tried} ->
         {[searcher_reason(Enum.map(tried, &["\n\tno file '", &1, "'"]), state)], state}
@@ -930,13 +977,9 @@ defmodule Lua.VM.Stdlib do
   end
 
   # Compiles a module file into the function that runs it, which receives the
-  # loader's arguments as `...`. A file that does not compile, or is over
-  # `max_source_bytes`, fails the search.
+  # loader's arguments as `...`. A file that does not compile fails the search.
   defp file_loader(modname, file_path, content, state) do
-    case Limits.check_source_size(byte_size(content), state.cold.max_source_bytes) do
-      :ok -> compile_module(modname, file_path, content, Limits.charge_compile!(state, content))
-      {:error, msg} -> raise_load_error(modname, file_path, msg, state)
-    end
+    compile_module(modname, file_path, content, Limits.charge_compile!(state, content))
   end
 
   # Takes the state already charged, so a module that does not compile keeps the
@@ -1000,15 +1043,17 @@ defmodule Lua.VM.Stdlib do
   end
 
   # Find a module file by searching the patterns. When there is none, returns
-  # the file names that were tried.
-  defp find_module_file(modname, patterns) do
+  # the file names that were tried. A file over `max_source_bytes` ends the
+  # search: a later match is not loaded in its place.
+  defp find_module_file(modname, patterns, max_bytes) do
     case module_file_name(modname) do
       {:ok, resolved} ->
         paths = Enum.map(patterns, &String.replace(&1, "?", resolved))
 
         Enum.find_value(paths, {:error, paths}, fn file_path ->
-          case File.read(file_path) do
+          case Limits.read_source(file_path, max_bytes) do
             {:ok, content} -> {:ok, file_path, content}
+            {:too_large, message} -> {:too_large, file_path, message}
             {:error, _} -> nil
           end
         end)
@@ -1037,6 +1082,12 @@ defmodule Lua.VM.Stdlib do
   # Convert a value to string, checking for __tostring metamethod
   defp value_to_string_with_mt(value, state) do
     case value do
+      {:udref, id} = udref ->
+        case state.userdata do
+          %{^id => %FileHandle{}} -> {Lua.VM.Stdlib.Io.describe(udref, state), state}
+          _ -> {Value.to_string(value), state}
+        end
+
       {:tref, id} ->
         table = State.fetch_table!(state, id)
 

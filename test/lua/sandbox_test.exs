@@ -147,7 +147,7 @@ defmodule Lua.SandboxTest do
     end
 
     test "only/1, for each set and each function alone" do
-      for {set, names} <- Sandbox.sets(), set != :io do
+      for {set, names} <- Sandbox.sets(), set not in [:io, :lfs] do
         assert Sandbox.allowed(Sandbox.only(set)) == Sandbox.allowed(Sandbox.trusted()) -- (all_names() -- names)
       end
 
@@ -172,7 +172,7 @@ defmodule Lua.SandboxTest do
           change.(Sandbox.trusted(), name)
         end
 
-      sets = for {set, _} <- Sandbox.sets(), set != :io, do: Sandbox.only(set)
+      sets = for {set, _} <- Sandbox.sets(), set not in [:io, :lfs], do: Sandbox.only(set)
 
       for sandbox <- [Sandbox.default(), Sandbox.none(), Sandbox.allow("require")] ++ sets ++ sandboxes do
         present = sandbox |> new() |> functions_in() |> MapSet.new()
@@ -438,8 +438,9 @@ defmodule Lua.SandboxTest do
           {"debug", ~s|no function named "debug" in the Lua standard library. Did you mean :debug?|},
           {:strings, ~s|no set named :strings in the Lua standard library. Did you mean :string?|},
           {[[:package], [:require]], ~s|no set named :package in the Lua standard library. Did you mean "require"?|},
-          {"io.open", ~r/cannot allow "io.open": this library does not implement it/},
-          {:io, ~r/cannot allow :io: this library does not implement it/},
+          {"io.open", ~r/cannot allow "io.open": it works on the files of a script.*Lua.Sandbox.files/},
+          {:io, ~r/cannot allow :io: it works on the files of a script.*Lua.Sandbox.files/},
+          {"io.popen", ~r/cannot allow "io.popen": this library does not implement it/},
           {42, ~r/expected a function such as/}
         ] do
       test "allow(#{inspect(names)})" do
@@ -543,7 +544,9 @@ defmodule Lua.SandboxTest do
     end
 
     assert Lua.new() |> Lua.sandbox([:string]) |> Sandbox.of() == Sandbox.default()
-    assert "require" |> Sandbox.allow() |> new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.allow("require")
+    # The file functions of `os` were blocked already, and the host has now named them too.
+    named = "require" |> Sandbox.allow() |> Sandbox.block(["os.remove", "os.rename", "os.tmpname"])
+    assert "require" |> Sandbox.allow() |> new() |> Lua.sandbox([:os]) |> Sandbox.of() == named
     assert Lua.new() |> Lua.sandbox([:os]) |> Sandbox.of() == Sandbox.block(:os)
   end
 

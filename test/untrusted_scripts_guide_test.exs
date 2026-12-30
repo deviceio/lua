@@ -51,6 +51,7 @@ defmodule UntrustedScriptsGuideTest do
              "# server",
              "# many events",
              "# keep",
+             "# between states",
              "# telemetry",
              "# count collections",
              "# event struct",
@@ -95,6 +96,10 @@ defmodule UntrustedScriptsGuideTest do
 
   test "a kept reference survives a collection" do
     assert_shown("keep")
+  end
+
+  test "data moves to another state" do
+    assert_shown("between states")
   end
 
   test "counts collections for a tenant" do
@@ -153,6 +158,44 @@ defmodule UntrustedScriptsGuideTest do
       {{:error, :script_error, _}, lua} = run_call(lua)
 
       assert Lua.get!(lua, [:n]) == 1
+    end
+
+    test "one decode budget covers the whole reply" do
+      source = "function handle() return {1}, {2} end"
+
+      {:ok, lua} = run_tenant(source, max_decode_nodes: 4)
+      assert {{:ok, [[1], [2]]}, _} = run_call(lua)
+
+      {:ok, lua} = run_tenant(source, max_decode_nodes: 3)
+      assert {{:error, :bad_result, message}, _} = run_call(lua)
+      assert message =~ ":max_decode_nodes (3)"
+    end
+
+    test "a table returned many times is refused" do
+      {:ok, lua} =
+        run_tenant("""
+        local t = {} for i = 1, 40000 do t[i] = i end
+        local all = {} for i = 1, 25 do all[i] = t end
+        function handle() return table.unpack(all) end
+        """)
+
+      assert {{:error, :bad_result, message}, _} = run_call(lua)
+      assert message =~ ":max_decode_nodes (100000)"
+    end
+
+    test "a reply which would be huge in a copy is refused" do
+      body = String.duplicate("x = x + 1\n", 1_000)
+
+      {:ok, lua} =
+        run_tenant("""
+        local function f() local x = 0
+        #{body} return x end
+        local kept = {}
+        for i = 1, 1000 do kept[i] = f end
+        function handle() return kept end
+        """)
+
+      assert {{:error, :bad_result, "reply too large"}, _} = run_call(lua)
     end
 
     test "a passed deadline reads as out of time" do

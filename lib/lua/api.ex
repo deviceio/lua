@@ -134,6 +134,13 @@ defmodule Lua.API do
   A table or function which is already a Lua value, such as an argument, can be
   returned on its own, as in `[table, "ok"]`. Inside a map or list it raises.
 
+  Return only references which belong to the state your function was called
+  with: its arguments, or what that state (or one made from it in this call)
+  holds. A reference from another state, another fork included, can name a
+  different table here, which the script can then read and change. Decode it in
+  its own state and return the data. See
+  [References belong to one state](`m:Lua#module-references-belong-to-one-state`).
+
   Arguments are not converted. A table passed to your function arrives as a
   reference, which `Lua.decode!/2` turns into Elixir data:
 
@@ -151,6 +158,9 @@ defmodule Lua.API do
   A reason which cannot be encoded reaches `pcall` as
   `"error in host function"`. The host finds the reason as you returned it on
   `exception.original.value`.
+
+  The rule for returned references holds for a `reason` too, and for the
+  `:value` of an error you rescued from another state: decode it there first.
 
   > #### Warning {: .warning}
   >
@@ -203,8 +213,8 @@ defmodule Lua.API do
   A module with `docs: false`, and a module which is not a `Lua.API`, has none.
 
       iex> [get, search] = Lua.API.docs(Lua.API.Help)
-      iex> {get.signature, search.signature}
-      {"help.get(name)", "help.search([query])"}
+      iex> Enum.map(get.signatures ++ search.signatures, & &1.signature)
+      ["help.get(name)", "help.search([query])"]
       iex> [get, _search] = Lua.API.docs(Lua.API.Help, scope: ["manual"])
       iex> get.name
       "manual.get"
@@ -452,8 +462,17 @@ defmodule Lua.API do
       if Module.get_attribute(env.module, :lua_api_docs) do
         env.module |> Module.get_attribute(:lua_api_head) |> Enum.reverse() |> Lua.Doc.entries()
       else
-        []
+        %{}
       end
+
+    # The names kept out of the docs, by name, so that asking about one is a
+    # single map read however many functions the module has.
+    hidden =
+      for attribute <- attributes,
+          name = Atom.to_string(elem(attribute, 0)),
+          not Map.has_key?(docs, name),
+          into: %{},
+          do: {name, true}
 
     quote do
       def __lua_functions__ do
@@ -463,6 +482,11 @@ defmodule Lua.API do
       @doc false
       def __lua_api_docs__ do
         unquote(Macro.escape(docs))
+      end
+
+      @doc false
+      def __lua_api_hidden__ do
+        unquote(Macro.escape(hidden))
       end
     end
   end

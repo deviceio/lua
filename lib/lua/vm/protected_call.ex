@@ -21,6 +21,7 @@ defmodule Lua.VM.ProtectedCall do
   #    `Exception.message/1` (ANSI + location header).
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
+  alias Lua.VM.Files
   alias Lua.VM.RuntimeError
   alias Lua.VM.State
   alias Lua.VM.TypeError
@@ -135,31 +136,53 @@ defmodule Lua.VM.ProtectedCall do
     end
   end
 
+  # A host function can turn a `throw` or an `exit` that stopped Lua further in
+  # into an exception. The stack trace then still holds the state of that Lua,
+  # see `Lua.VM.Files.carry/4`. An exception with no state of its own takes the
+  # files from there, onto `state`, the one the host function was handed and that
+  # Lua started from. One that has a state keeps that state's files: it comes
+  # from another run, which has other objects at the same ids. Either way the
+  # trace gives the files up: what is left to save is in one place, and is saved
+  # once. Only the files: the rest of what that Lua did is dropped, as it is when
+  # the state has no file system.
+  def adopt_carried(exception, stacktrace, mark, %State{} = state) do
+    case Files.carried(stacktrace) do
+      {%{mark: ^mark} = newer, rest} ->
+        case raised_state(exception) do
+          nil -> {put_raised(exception, Files.adopt(state, newer)), rest}
+          _ -> {exception, rest}
+        end
+
+      {_, rest} ->
+        {exception, rest}
+    end
+  end
+
   # Takes every reference and every state out of an exception and those it
   # wraps. A host function that was handed no state can show nothing about what
   # it raises, so all of it goes through here. The walk down `:original` stops at
   # an exception already disowned, which keeps unwinding linear in the callback
-  # depth.
-  def disown(exception) do
+  # depth. `message` takes the place of an error value that was a reference.
+  def disown(exception, message \\ @unplaced_value_message) do
     exception
-    |> replace_references()
+    |> replace_references(message)
     |> forget_state()
-    |> disown_original()
+    |> disown_original(message)
     |> Map.put(:__lua_disowned__, true)
   end
 
-  defp replace_references(%module{} = exception) when module == Lua.RuntimeException or module in @vm_errors do
+  defp replace_references(%module{} = exception, message) when module == Lua.RuntimeException or module in @vm_errors do
     exception
-    |> Map.replace_lazy(:value, &own_value/1)
+    |> Map.replace_lazy(:value, &own_value(&1, message))
     |> Map.replace_lazy(:lua_value, fn
-      {:encoded_reason, seen} -> {:encoded_reason, own_value(seen)}
-      value -> own_value(value)
+      {:encoded_reason, seen} -> {:encoded_reason, own_value(seen, message)}
+      value -> own_value(value, message)
     end)
   end
 
-  defp replace_references(exception), do: exception
+  defp replace_references(exception, _message), do: exception
 
-  defp own_value(value), do: if(reference?(value), do: @unplaced_value_message, else: value)
+  defp own_value(value, message), do: if(reference?(value), do: message, else: value)
 
   # The instruction count stays: the work was done, whosever state it was.
   defp forget_state(exception) do
@@ -174,12 +197,12 @@ defmodule Lua.VM.ProtectedCall do
     |> clear_state()
   end
 
-  defp disown_original(%{original: %{__lua_disowned__: true}} = exception), do: exception
+  defp disown_original(%{original: %{__lua_disowned__: true}} = exception, _message), do: exception
 
-  defp disown_original(%{original: original} = exception) when is_exception(original),
-    do: %{exception | original: disown(original)}
+  defp disown_original(%{original: original} = exception, message) when is_exception(original),
+    do: %{exception | original: disown(original, message)}
 
-  defp disown_original(exception), do: exception
+  defp disown_original(exception, _message), do: exception
 
   defp raised_after(exception, mark, depth) do
     case {raised_state(exception), exception} do

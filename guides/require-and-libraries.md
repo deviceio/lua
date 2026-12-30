@@ -234,9 +234,12 @@ lua = Lua.new(sandbox: Lua.Sandbox.require_from(paths))
 
 What does not work:
 
-- **C modules** (LuaFileSystem, lpeg, cjson). `require` reads Lua source only.
-- **Files and processes.** `io` is not implemented, and `os.execute`,
-  `os.remove`, `os.rename` and `os.getenv` are unavailable by default (see the
+- **C modules** (lpeg, cjson). `require` reads Lua source only. The one
+  exception is part of LuaFileSystem, which comes with a [file
+  system](files.md).
+- **Files and processes.** `io`, `os.remove` and `os.rename` work only on a
+  [file system you give](files.md), and `os.execute` and `os.getenv` are
+  unavailable by default (see the
   [sandboxing guide](sandboxing.md#choosing-what-a-script-can-call)). A library
   that only mentions them may load and fail later, when it calls one.
 
