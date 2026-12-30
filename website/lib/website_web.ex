@@ -52,6 +52,8 @@ defmodule DemoWeb do
     quote do
       use Phoenix.LiveView
 
+      on_mount DemoWeb.PagePlace
+
       unquote(html_helpers())
     end
   end

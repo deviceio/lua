@@ -49,6 +49,7 @@ defmodule DemoWeb.Router do
 
   scope "/", DemoWeb do
     get "/health", PageController, :health
+    get "/full", PageController, :full
   end
 
   scope "/", DemoWeb do

@@ -26,3 +26,9 @@ config :phoenix_live_view,
 # Sort query params output of verified routes for robust url comparisons
 config :phoenix,
   sort_verified_routes_query_params: true
+
+# The tests say who is visiting with `fly-client-ip`.
+config :website, :trust_fly_client_ip, true
+
+# The test VM's memory says nothing about a server's, and some tests fill it.
+config :website, :run_gate, open_bytes: :infinity

@@ -2,6 +2,9 @@ defmodule DemoWeb.Endpoint do
   use Phoenix.Endpoint, otp_app: :website
 
   @before_compile DemoWeb.Plugs.BodyLimit
+  # Declared last, so that it is outermost: what there is no place for gets no
+  # further.
+  @before_compile DemoWeb.Plugs.Places
 
   # The session will be stored in the cookie and signed,
   # this means its contents can be read but not tampered with.

@@ -837,6 +837,10 @@ async function runExample(box) {
       // it to say a script is too long, whatever its length.
       body: JSON.stringify({name: box.dataset.example, source: source.slice(0, 20001)}),
     })
+    if (response.status === 429 || response.status === 503) {
+      showResult(result, [["The site is busy with requests like this one. Try again in a moment.", "error"]])
+      return
+    }
     if (!response.ok) throw new Error(response.status)
     const ran = await response.json()
     const parts = []

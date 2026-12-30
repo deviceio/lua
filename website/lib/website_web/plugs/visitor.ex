@@ -2,6 +2,12 @@ defmodule DemoWeb.Plugs.Visitor do
   @moduledoc """
   Keeps a hash of the visitor's address in the session, for the pages that cap
   how much one address may hold on the server.
+
+  Behind Fly's proxy the address is the one in `fly-client-ip`, which the proxy
+  sets on every request it passes on, and nothing outside reaches this server
+  but through it. Anywhere else a client could write that header itself, so it
+  is read only where `:trust_fly_client_ip` is set, and the peer's address is
+  used otherwise.
   """
   @behaviour Plug
 
@@ -12,20 +18,23 @@ defmodule DemoWeb.Plugs.Visitor do
   def init(opts), do: opts
 
   @impl true
-  def call(conn, _opts) do
-    # Fly's proxy sets this header itself, so a visitor cannot choose it there.
-    # The last value is the one nearest this server, should there ever be two.
-    address =
-      case get_req_header(conn, "fly-client-ip") do
-        [] -> conn.remote_ip |> :inet.ntoa() |> to_string()
-        values -> List.last(values)
-      end
+  def call(conn, _opts), do: put_session(conn, "visitor", key(conn))
 
-    put_session(
-      conn,
-      "visitor",
-      :sha256 |> :crypto.hash(network(address)) |> binary_part(0, 8) |> Base.encode16()
-    )
+  @doc "The hash that stands for the address a request comes from."
+  @spec key(Plug.Conn.t()) :: String.t()
+  def key(conn),
+    do: :sha256 |> :crypto.hash(network(address(conn))) |> binary_part(0, 8) |> Base.encode16()
+
+  # The last value is the one nearest this server, should there ever be two.
+  defp address(conn) do
+    with true <- Application.get_env(:website, :trust_fly_client_ip, false),
+         [_ | _] = values <- get_req_header(conn, "fly-client-ip"),
+         value = List.last(values),
+         {:ok, _} <- :inet.parse_strict_address(String.to_charlist(value)) do
+      value
+    else
+      _ -> conn.remote_ip |> :inet.ntoa() |> to_string()
+    end
   end
 
   # An IPv6 customer is given at least a /64 and can use any address in it, so
@@ -41,9 +50,6 @@ defmodule DemoWeb.Plugs.Visitor do
 
       {:ok, ipv4} ->
         ipv4 |> :inet.ntoa() |> to_string()
-
-      {:error, _} ->
-        address
     end
   end
 end
