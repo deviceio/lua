@@ -117,9 +117,20 @@ or replace a file. To stop scripts changing files, block all of `os.remove`,
 ## Closing files
 
 What a script writes is saved when it closes or flushes the file, and at the
-end of the evaluation. A script should close what it opens: a file it no longer
+end of the evaluation, however that ends: with a result, an error, a `throw` or
+an `exit` of one of your functions, or a script stopped by its instruction
+budget or deadline. A script should close what it opens: a file it no longer
 refers to counts as open until the state is garbage collected (see `Lua.gc/2`,
 or make the state with `gc: :auto`).
+
+A function of yours that runs Lua must return the state it got back, or raise
+the error unchanged, or what that Lua wrote can be lost.
+
+A process that is killed runs nothing more, so it cannot save: what was not
+saved yet is lost, and a file the script opened with `"w"` was already emptied.
+This is so for `Process.exit(pid, :kill)`, an exit signal from a linked process,
+and a `Task` that is shut down. To bound how long a script runs, use
+`Lua.set_deadline/2`, which stops it and saves.
 
 ## What a script prints
 
@@ -185,8 +196,8 @@ To keep files somewhere else, such as a database, implement the
   instruction budget cannot stop it. Give your own calls timeouts.
 - A script chooses the paths. Keep every one of them inside what belongs to
   this script, such as one tenant's rows.
-- Writes reach your storage as the script makes them. A script that fails later
-  does not undo them.
+- Writes reach your storage as the script saves them, and at the end of the
+  evaluation at the latest. A script that fails later does not undo them.
 - If your code raises, throws or exits, the script gets an input or output
   error and `Lua.file_error/1` gives you the original. A write that cannot be
   saved makes the evaluation return an error.

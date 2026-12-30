@@ -2,7 +2,6 @@ defmodule DemoWeb.Endpoint do
   use Phoenix.Endpoint, otp_app: :website
 
   @before_compile DemoWeb.Plugs.BodyLimit
-  @before_compile DemoWeb.Plugs.RunBodyLimit
 
   # The session will be stored in the cookie and signed,
   # this means its contents can be read but not tampered with.
@@ -49,12 +48,9 @@ defmodule DemoWeb.Endpoint do
   plug Plug.RequestId
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 
-  plug Plug.Parsers,
-    parsers: [:urlencoded, :multipart, :json],
-    pass: ["*/*"],
-    json_decoder: Phoenix.json_library()
-
-  plug Plug.MethodOverride
+  # There is no `Plug.Parsers` here: a route that takes a body parses it in its
+  # own router pipeline (see `DemoWeb.Plugs.BodyLimit`).
+  plug :fetch_query_params
   plug Plug.Head
   plug Plug.Session, @session_options
   plug DemoWeb.Router

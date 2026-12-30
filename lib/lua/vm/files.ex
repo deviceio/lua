@@ -21,6 +21,7 @@ defmodule Lua.VM.Files do
   alias Lua.VM.State
 
   @chunk 64 * 1024
+  @max_position 0x7FFFFFFFFFFFFFFF
   # What asking the file system for anything costs, before the bytes.
   @call_units 1_000
   # And for each entry the file system may look through to answer: half an
@@ -959,6 +960,89 @@ defmodule Lua.VM.Files do
     end
   end
 
+  # A `throw` or an `exit` holds no state, unlike an exception. The stack trace
+  # takes what is needed to save to the host call: the files, and nothing else of
+  # the state, as a host function that catches one sees the trace. It is behind a
+  # function so that printing a trace does not print what is in the files. It goes
+  # also with nothing left to save: a state further out may still hold what this
+  # one has since written.
+  #
+  # The files go whole, not only what is not saved yet. A host function may turn
+  # the throw or exit into an exception, and the script then goes on with them,
+  # see `Lua.VM.ProtectedCall.adopt_carried/4`. With a file system held in memory,
+  # what was written is nowhere but in that value, and there is no asking it for
+  # the changes only. So a trace sent to another process costs as much as the
+  # files held in memory.
+  @carried :"files a script has not saved"
+
+  @doc false
+  def carry(kind, reason, stacktrace, %{running: true, cold: %{files: %{} = files}} = state) do
+    case carried(stacktrace) do
+      {nil, _} ->
+        newer = %{
+          files: files,
+          userdata: Map.take(state.userdata, referred(files)),
+          next_id: state.next_id,
+          mark: state.cold.callback_mark
+        }
+
+        :erlang.raise(kind, reason, put_carried(stacktrace, newer))
+
+      # The one from further in is newer.
+      _ ->
+        :erlang.raise(kind, reason, stacktrace)
+    end
+  end
+
+  def carry(kind, reason, stacktrace, _state), do: :erlang.raise(kind, reason, stacktrace)
+
+  # The ids of the userdata the files refer to: the open ones, and the default
+  # input and output, which stay the default once closed.
+  defp referred(%{handles: handles, input: {:udref, input}, output: {:udref, output}}),
+    do: [input, output | Map.keys(handles)]
+
+  @doc false
+  # `state` with what `carry/4` put in a stack trace. `state` must be one the
+  # stopped Lua started from. Ids are handed out in order, so two runs from one
+  # state give the same ids to different objects, and what one of them made
+  # would replace what the other did. A state that cannot be such a start, for
+  # having handed out more ids or holding something else at one of these, is
+  # returned as it was. That catches most misuse and not all of it: callers must
+  # still pick the right state.
+  def adopt(%{cold: cold} = state, %{files: files, userdata: userdata, next_id: next_id}) do
+    if next_id >= state.next_id and Enum.all?(userdata, &fits?(&1, state.userdata)) do
+      %{state | userdata: Map.merge(state.userdata, userdata), next_id: next_id, cold: %{cold | files: files}}
+    else
+      state
+    end
+  end
+
+  defp fits?({id, value}, held), do: Map.get(held, id, value) == value
+
+  @doc false
+  # For leaving a function that was handed a state marked `mark`: what it ran
+  # further in is from here on what `state` ran, see
+  # `Lua.VM.ProtectedCall.adopt_carried/4`.
+  def hand_out(stacktrace, %{cold: %{files: nil}}, _mark), do: stacktrace
+
+  def hand_out(stacktrace, %{cold: %{callback_mark: outer}}, mark) do
+    case carried(stacktrace) do
+      {%{mark: ^mark} = newer, rest} -> put_carried(rest, %{newer | mark: outer})
+      _ -> stacktrace
+    end
+  end
+
+  defp put_carried(stacktrace, newer), do: [{__MODULE__, @carried, [fn -> newer end], []} | stacktrace]
+
+  @doc false
+  # What `carry/4` put in a stack trace, or `nil`, and the trace without it.
+  def carried(stacktrace) do
+    case Enum.split_with(stacktrace, &match?({__MODULE__, @carried, _, _}, &1)) do
+      {[{_, _, [newer], _} | _], rest} -> {newer.(), rest}
+      {[], rest} -> {nil, rest}
+    end
+  end
+
   # Runs `fun` with no budget and no deadline: a save is not cut in half.
   defp unlimited(state, fun) do
     %{max_instructions: max, deadline: deadline} = state
@@ -1185,7 +1269,8 @@ defmodule Lua.VM.Files do
     pos = from + offset
 
     cond do
-      pos < 0 ->
+      # A position is a Lua integer.
+      pos < 0 or pos > @max_position ->
         {:error, :einval, state}
 
       handle.type == :write and handle.append? ->

@@ -420,7 +420,7 @@ defmodule Lua.Doc do
   def compatibility(name, %{source: :stdlib, compatibility: compatibility}) do
     path = String.split(name, ".")
 
-    if Enum.any?(Lua.default_sandbox_paths(), &List.starts_with?(path, &1)) do
+    if Enum.any?(Lua.default_sandbox_names(), &List.starts_with?(path, &1)) do
       Map.put(compatibility, :default_sandbox, :blocked)
     else
       compatibility
