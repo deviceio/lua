@@ -456,6 +456,10 @@ defmodule Website.LuaSandbox do
   # up, but keep the buffer fixed.
   defp collect({_, _, _, true} = kept, _text, _ending), do: kept
 
+  # Nothing to keep, and no size to hold it to: `io.write('')` in a loop would
+  # otherwise grow the buffer until this process ran out of heap.
+  defp collect(kept, "", ""), do: kept
+
   # A printed line counts as one. What `io.write` sends counts the lines it
   # ends, so that writing a character at a time is held to the byte cap and not
   # cut at #{@max_output_lines} calls.

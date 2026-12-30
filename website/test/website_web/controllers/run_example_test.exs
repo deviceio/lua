@@ -105,6 +105,20 @@ defmodule DemoWeb.RunExampleTest do
     assert byte_size(output) < 5_100
   end
 
+  test "keeps nothing for an empty write, and every byte of many small ones", %{conn: conn} do
+    empty = "for i = 1, 200000 do io.write('') end return 1"
+
+    assert %{"status" => "ok", "output" => "", "returns" => ["1"]} =
+             conn |> run("io.write", empty) |> json_response(200)
+
+    full = "for i = 1, 100000 do io.write('#') end"
+
+    assert %{"status" => "ok", "output" => output} =
+             conn |> run("io.write", full) |> json_response(200)
+
+    assert byte_size(output) == 100_000
+  end
+
   test "reports huge writes as truncated output, as print does", %{conn: conn} do
     for write <- ["io.write", "print"] do
       source = "local s = ('x'):rep(16 * 1024 * 1024) for i = 1, 10 do #{write}(s) end"
