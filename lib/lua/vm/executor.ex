@@ -715,10 +715,13 @@ defmodule Lua.VM.Executor do
     :erlang.put(@position_key, {line, proto.source})
 
     # Matches the interpreter: a direct native call from Lua is not charged.
+    # Only an error waiting for a line is caught, so that one which has its
+    # place, as `error` gives its own, is not raised a second time.
     try do
       call_function_uncharged(nf, args, state)
-    rescue
-      e -> reraise Position.place(e, line, proto.source), __STACKTRACE__
+    catch
+      :error, %{position: waiting} = e when waiting in [:caller, :operator] ->
+        :erlang.raise(:error, Position.place(e, line, proto.source), __STACKTRACE__)
     after
       case prev_pos do
         :undefined -> :erlang.erase(@position_key)
