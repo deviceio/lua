@@ -2,6 +2,7 @@ defmodule DemoWeb.Plugs.BodyLimitTest do
   # The server tests start a real listener in front of the endpoint.
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
   import Plug.Conn
   import Plug.Test
 
@@ -10,8 +11,13 @@ defmodule DemoWeb.Plugs.BodyLimitTest do
   defmodule Router do
     use Phoenix.Router
 
+    alias DemoWeb.Plugs.BodyLimit
+
     pipeline :json_body do
-      plug Plug.Parsers, parsers: [:json], json_decoder: Jason
+      plug Plug.Parsers,
+        parsers: [:json],
+        body_reader: {BodyLimit, :read_stored_body, []},
+        json_decoder: Jason
     end
 
     scope "/" do
@@ -132,6 +138,49 @@ defmodule DemoWeb.Plugs.BodyLimitTest do
 
       assert {:ok, response} = :gen_tcp.recv(socket, 0, 2_000)
       assert response =~ "HTTP/1.1 101"
+    end
+
+    # A byte every 50 ms never lets a single read time out, so this is the
+    # limit on the whole body.
+    test "a body that trickles in is given up on, and holds no place", %{socket: socket} do
+      Application.put_env(:website, :body_timeout_ms, 400)
+      on_exit(fn -> Application.delete_env(:website, :body_timeout_ms) end)
+
+      :ok =
+        :gen_tcp.send(socket, """
+        POST /reference/stdlib/run HTTP/1.1\r
+        host: localhost\r
+        fly-client-ip: 198.51.100.40\r
+        content-type: application/json\r
+        content-length: 1000\r
+        \r
+        """)
+
+      started = System.monotonic_time(:millisecond)
+
+      trickle =
+        spawn_link(fn ->
+          Enum.each(1..200, fn _ ->
+            _ = :gen_tcp.send(socket, "x")
+            Process.sleep(50)
+          end)
+        end)
+
+      Process.sleep(200)
+
+      key =
+        DemoWeb.Plugs.Visitor.key(
+          put_req_header(conn(:get, "/"), "fly-client-ip", "198.51.100.40")
+        )
+
+      assert Website.RunGate.open(Website.RunGate, key).request == 0
+
+      {response, _log} = with_log(fn -> receive_until_closed(socket, "") end)
+
+      assert response =~ "HTTP/1.1 408"
+      assert System.monotonic_time(:millisecond) - started < 2_000
+      Process.unlink(trickle)
+      Process.exit(trickle, :kill)
     end
 
     test "a request without a body keeps the connection", %{socket: socket} do

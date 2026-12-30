@@ -39,6 +39,7 @@ defmodule DemoWeb.Router do
     # the parsed parameters.
     plug Plug.Parsers,
       parsers: [:json],
+      body_reader: {DemoWeb.Plugs.BodyLimit, :read_stored_body, []},
       json_decoder: Phoenix.json_library(),
       length: @run_max_body_bytes
 
@@ -49,6 +50,7 @@ defmodule DemoWeb.Router do
 
   scope "/", DemoWeb do
     get "/health", PageController, :health
+    get "/full", PageController, :full
   end
 
   scope "/", DemoWeb do

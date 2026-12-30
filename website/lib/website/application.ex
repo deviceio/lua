@@ -20,7 +20,7 @@ defmodule Demo.Application do
       ] ++
         Website.GcSession.children() ++
         [
-          Website.RunGate,
+          {Website.RunGate, Application.get_env(:website, :run_gate, [])},
           # Start to serve requests, typically the last entry
           DemoWeb.Endpoint
         ]
