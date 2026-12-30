@@ -252,6 +252,16 @@ defmodule Lua do
     instructions and changes of the failed call are dropped. So are they when the host
     function rescues the error and returns.
 
+    An exception is an error to the script, and `pcall` and `xpcall` catch it. A `throw` or
+    an `exit` is not one: it goes through them to your code, so a script cannot keep
+    running past it. This includes the `exit` of a `GenServer.call/3` that times out or
+    has no process to reach. To give the script an error instead, catch it in your function
+    and use `Lua.API.runtime_exception!/1` or return `{:error, reason}`.
+
+        iex> lua = Lua.set!(Lua.new(), [:stop], fn _ -> throw(:stop) end)
+        iex> catch_throw(Lua.eval!(lua, "pcall(stop)"))
+        :stop
+
     What the script's `pcall` gets depends on which exception leaves the host function.
     With `reraise/2` or `raise Lua.RuntimeException, e` it is the error value as the failed
     code raised it, whatever its type, and not the message the host reads from the

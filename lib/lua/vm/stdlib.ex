@@ -183,6 +183,7 @@ defmodule Lua.VM.Stdlib do
     {strings, _size, state} =
       Enum.reduce(args, {[], -1, state}, fn val, {acc, size, st} ->
         {str, st} = value_to_string_with_mt(val, st)
+        str = printable_string(str, st)
 
         # `size` starts at -1 so the tab before every piece but the first is
         # counted; the check runs before the line is assembled.
@@ -198,6 +199,13 @@ defmodule Lua.VM.Stdlib do
 
     {[], state}
   end
+
+  # A `__tostring` may give back anything. As `luaL_tolstring` does, print takes
+  # a string or a number and refuses the rest.
+  defp printable_string(str, _state) when is_binary(str), do: str
+  defp printable_string(number, _state) when is_lua_number(number), do: Value.to_string(number)
+
+  defp printable_string(_other, state), do: raise(RuntimeError, value: "'__tostring' must return a string", state: state)
 
   @doc false
   # Where everything a script prints goes: to the host's `:stdout` function

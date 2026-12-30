@@ -152,6 +152,8 @@ defmodule Lua.API do
 
   Call `runtime_exception!/1` or return `{:error, reason}` to give `pcall` a
   readable error. Other exceptions reach `pcall` as `"error in host function"`.
+  A `throw` or an `exit` is not caught by `pcall`: it goes through to the code
+  that ran the script.
 
   The `reason` is encoded like a returned value, so a map arrives as a table,
   an atom as a string, and a struct as its `Lua.Encoder` implementation says.
