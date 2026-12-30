@@ -38,6 +38,7 @@ defmodule Lua.Fragment do
   alias Lua.AST.Statement
   alias Lua.Fragment.Error
   alias Lua.Fragment.Fill
+  alias Lua.Fragment.Prepared
   alias Lua.Fragment.Template
   alias Lua.Lexer
   alias Lua.Parser
@@ -53,7 +54,7 @@ defmodule Lua.Fragment do
   """
   @type t :: %__MODULE__{kind: :expr | :block | :splice, ast: term()}
 
-  defstruct [:kind, :ast]
+  defstruct [:kind, :ast, :prepared]
 
   @doc """
   Parses Lua text that is only known at runtime, on its own: it can be a block
@@ -269,7 +270,7 @@ defmodule Lua.Fragment do
         node
     end
 
-    %{fragment | ast: Fill.deep(fragment.ast, put)}
+    %{fragment | ast: Fill.deep(fragment.ast, put), prepared: nil}
   end
 
   @doc """
@@ -339,6 +340,18 @@ defmodule Lua.Fragment do
   # `limits` are the state's: the program meets the ones its text would, and the
   # text is only printed when that takes it, or when it is compiled.
   @doc false
+  def to_chunk(piece, source, limits)
+
+  # A template compiled with its module, when the state's limits allow what it
+  # allows: its values are written over the constants that stood for them.
+  def to_chunk(%__MODULE__{prepared: {%{size: %{depth: depth, blocks: blocks}} = prepared, values}}, nil, %{
+        max_source_bytes: :infinity,
+        max_nesting_depth: max_depth
+      })
+      when max_depth == :infinity or (depth * 2 <= max_depth and blocks <= max_depth) do
+    %Lua.Chunk{prototype: Prepared.prototype(prepared, values)}
+  end
+
   def to_chunk(piece, source, limits) do
     %{max_source_bytes: max_bytes, max_nesting_depth: max_depth} = limits
 
@@ -354,6 +367,13 @@ defmodule Lua.Fragment do
       {:error, {:limit, reason}} -> raise Lua.CompilerException, reason
       {:error, error} -> raise error
     end
+  end
+
+  # How large a program the tree of a fragment is.
+  @doc false
+  def size(%__MODULE__{ast: ast}) do
+    {:ok, size} = measure(ast, :infinity)
+    size
   end
 
   defp unlimited({:error, {:limit, reason}}), do: {:error, %Error{reason: reason}}

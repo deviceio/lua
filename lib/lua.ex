@@ -921,8 +921,17 @@ defmodule Lua do
           {quoted, Macro.escape(position)}
         end)
 
-      quote do
-        Lua.Fragment.Fill.fill(unquote(Macro.escape(template)), unquote(values))
+      # Where every hole takes a value, the template is compiled here, once.
+      case Lua.Fragment.Prepared.build(template, length(holes)) do
+        nil ->
+          quote do
+            Lua.Fragment.Fill.fill(unquote(Macro.escape(template)), unquote(values))
+          end
+
+        prepared ->
+          quote do
+            Lua.Fragment.Prepared.fill(unquote(Macro.escape(template)), unquote(Macro.escape(prepared)), unquote(values))
+          end
       end
     end
   end
@@ -1289,6 +1298,15 @@ defmodule Lua do
                 identifies where this script came from (e.g. `"my_script.lua"`). When the script
                 is a pre-compiled `t:Lua.Chunk.t/0`, `:source` is accepted but ignored — the
                 chunk already carries the source name it was compiled with.
+  * `:args` - (default `[]`) Values the script reads with `...`, encoded as
+              `call_function/3` encodes its arguments. A script compiled once
+              with `load_chunk!/2` can run with different values:
+
+                  iex> {chunk, lua} = Lua.load_chunk!(Lua.new(), "local a, b = ... return a + b")
+                  iex> {values, _lua} = Lua.eval!(lua, chunk, args: [40, 2])
+                  iex> values
+                  [42]
+
   """
   @spec eval!(script()) :: {[term()], t()}
   @spec eval!(t() | script(), script() | keyword()) :: {[term()], t()}
@@ -1308,9 +1326,10 @@ defmodule Lua do
   end
 
   def eval!(%__MODULE__{state: state} = lua, script, opts) when is_binary(script) do
-    opts = Keyword.validate!(opts, decode: true, source: "<eval>")
+    opts = Keyword.validate!(opts, decode: true, source: "<eval>", args: [])
 
     proto = compile_source!(state, script, opts[:source])
+    {proto, state} = with_args(lua, state, proto, check_args!(opts[:args]))
     {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
 
     {wrapped, %{lua | state: collect_after_call(lua, saved, results)}}
@@ -1345,8 +1364,8 @@ defmodule Lua do
     # `:source` is accepted for symmetry with the string clause but ignored: a
     # chunk was already compiled with its source name baked into the prototype,
     # and that name wins. Pass `:source` at `load_chunk!/2`/compile time to set it.
-    opts = Keyword.validate!(opts, decode: true, source: nil)
-    proto = current_prototype(chunk)
+    opts = Keyword.validate!(opts, decode: true, source: nil, args: [])
+    {proto, state} = with_args(lua, state, current_prototype(chunk), check_args!(opts[:args]))
 
     {results, saved, wrapped} = run_prototype(state, proto, opts[:decode])
 
@@ -1416,18 +1435,38 @@ defmodule Lua do
       when is_binary(script) or is_struct(script, Lua.Chunk) or is_struct(script, Lua.Fragment) or
              is_struct(script, Lua.Program) do
     # Outside the rescues below: a bad option is the caller's mistake, not the script's.
-    opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"))
+    opts = Keyword.validate!(opts, decode: true, source: if(is_binary(script), do: "<eval>"), args: [])
+    args = check_args!(opts[:args])
     lua = forget_file_error(lua)
 
     try do
-      eval_chunk(lua.state, script, opts[:source])
+      chunk = eval_chunk(lua.state, script, opts[:source])
+      {proto, state} = with_args(lua, lua.state, current_prototype(chunk), args)
+      {chunk, proto, %{lua | state: state}}
     rescue
       e -> finish_call(lua, {:error, e, lua.state})
     else
-      chunk ->
-        with {:error, error, lua} <- eval_protected(lua, current_prototype(chunk), opts[:decode]) do
+      {chunk, proto, lua} ->
+        with {:error, error, lua} <- eval_protected(lua, proto, opts[:decode]) do
           {:error, Lua.Fragment.locate_error(error, chunk), lua}
         end
+    end
+  end
+
+  defp check_args!(args) when is_list(args), do: args
+  defp check_args!(args), do: raise(ArgumentError, "the :args option takes a list, got: #{inspect(args)}")
+
+  # The arguments of a script, which it reads with `...`.
+  defp with_args(_lua, state, proto, []), do: {proto, state}
+
+  defp with_args(%__MODULE__{measured: hint}, state, proto, args) when is_list(args) do
+    if Util.list_encoded?(args) do
+      {%{proto | varargs: args}, state}
+    else
+      case encode_arguments(args, state, hint) do
+        {:ok, args, state} -> {%{proto | varargs: args}, state}
+        {:error, exception} -> raise exception
+      end
     end
   end
 
