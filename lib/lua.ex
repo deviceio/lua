@@ -14,6 +14,7 @@ defmodule Lua do
   alias Lua.VM.AssertionError
   alias Lua.VM.Bootstrap
   alias Lua.VM.Display
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.Files
   alias Lua.VM.FunctionSize
@@ -1885,36 +1886,37 @@ defmodule Lua do
          args,
          %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
        ) do
-    entry = host_floor(%{state | running: true}, state.running)
-    {results, new_state} = Executor.call_function_uncharged(function, args, entry)
-    {:ok, results, %{new_state | call_floor: state.call_floor, running: state.running}}
+    {results, new_state} = Executor.call_function_uncharged(function, args, %{state | running: true})
+    {:ok, results, %{new_state | running: state.running}}
   rescue
-    e -> {:error, e, %{recover_state(e, state) | running: state.running}}
+    e ->
+      e = leave_host_call(e, state)
+      {:error, e, %{recover_state(e, state) | running: state.running}}
   end
 
   defp charge_and_call(function, args, %State{running: running} = state) do
     entry = if running, do: state, else: %{state | instruction_count: 0, running: true}
 
     try do
-      called = State.charge_call!(entry)
-      {results, new_state} = Executor.call_function_uncharged(function, args, host_floor(called, running))
-
-      {:ok, results,
-       %{
-         new_state
-         | call_depth: entry.call_depth,
-           host_depth: entry.host_depth,
-           call_floor: entry.call_floor,
-           running: running
-       }}
+      {results, new_state} = Executor.call_function_uncharged(function, args, State.charge_call!(entry))
+      {:ok, results, %{new_state | call_depth: entry.call_depth, running: running}}
     rescue
-      e -> {:error, e, %{recover_state(e, entry) | running: running}}
+      e ->
+        e = leave_host_call(e, state)
+        {:error, e, %{recover_state(e, entry) | running: running}}
     end
   end
 
-  # A call made while Lua is running: see `State.call_floor`.
-  defp host_floor(state, false), do: state
-  defp host_floor(state, true), do: %{state | call_floor: {State.frame_count(state), :library}}
+  # A call made while Lua is running gets no call frame: see `Lua.VM.ErrorLevel`.
+  # `state` is the one the host called with.
+  defp leave_host_call(exception, %State{running: false}), do: exception
+
+  defp leave_host_call(exception, state) do
+    ErrorLevel.stop(exception, state.call_stack, :library)
+  rescue
+    # Adding the prefix is charged, and may spend the budget.
+    spent -> spent
+  end
 
   # This is a protected-call boundary like pcall: trapping the error
   # unwinds control state, but heap effects the callee made before raising

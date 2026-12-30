@@ -19,14 +19,15 @@ defmodule Lua.VM.BaseLibraryChargesTest do
   # one element, and 16 units are one instruction.
   @cases [
     {"error at level 2 deep in the stack",
-     "deep(50000, function() for _ = 1, 1000 do pcall(function() error('x', 2) end) end end)", 1_000},
+     "deep(50000, function() for _ = 1, 100 do pcall(function() error('x', 2) end) end end)", div(100 * 50_000, 16)},
     {"error called by pcall at a level far down the stack",
      "deep(50000, function() for _ = 1, 200 do pcall(error, 'x', 40000) end end)", 200},
     {"error at a level far down the frames it may count",
-     "deep(50000, function() for _ = 1, 200 do pcall(deep, 30000, function() error('x', 25000) end) end end)",
-     div(200 * 24_998, 16)},
+     "deep(50000, function() for _ = 1, 20 do pcall(deep, 30000, function() error('x', 25000) end) end end)",
+     div(20 * 80_000, 16)},
     {"error at a level past the stack",
-     "deep(50000, function() for _ = 1, 1000 do pcall(function() error('x', 1000000000) end) end end)", 1_000},
+     "deep(50000, function() for _ = 1, 100 do pcall(function() error('x', 1000000000) end) end end)",
+     div(100 * 50_000, 16)},
     {"a long message which gains a position",
      "local s = string.rep('x', 100000) for _ = 1, 20 do pcall(function() error(s) end) end", div(20 * 100_000, 16)},
     {"a long load mode", "local m = string.rep('t', 100000) for _ = 1, 20 do load('', 'c', m) end",
@@ -77,6 +78,31 @@ defmodule Lua.VM.BaseLibraryChargesTest do
 
       assert lua.state.instruction_count >= unquote(floor)
     end
+  end
+
+  test "a budget spent adding a position is returned to a host callback" do
+    test = self()
+
+    lua =
+      [sandboxed: [], max_instructions: 100]
+      |> Lua.new()
+      |> Lua.set!(["run"], fn [function, message], lua ->
+        send(test, Lua.call_function(lua, function, [message]))
+        []
+      end)
+
+    script = "return function(message) run(function(m) error(m, 3) end, message) end"
+    {[outer], lua} = Lua.eval!(lua, script, decode: false)
+    Lua.call_function(lua, outer, [String.duplicate("x", 2_000)])
+
+    assert_received {:error, %Lua.RuntimeException{value: "instruction budget exceeded"}, _}
+  end
+
+  test "load refuses a chunk before it looks at the mode" do
+    script = "local m = string.rep('b', 100000) return pcall(load, {}, nil, m)"
+    lua = Lua.new(sandboxed: [], max_instructions: 8_000)
+
+    assert {[false, "bad argument #1 to 'load'" <> _], _} = Lua.eval!(lua, script)
   end
 
   test "a level of error finds the same frame whatever the limits are" do

@@ -10,6 +10,7 @@ defmodule Lua.VM do
   """
 
   alias Lua.Compiler.Prototype
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.State
 
@@ -59,7 +60,7 @@ defmodule Lua.VM do
     # starting a fresh one. The previous value is restored on the way out, so a
     # nested evaluation inside a callback leaves its caller still marked.
     was_running = state.running
-    %{call_depth: entry_depth, host_depth: entry_host_depth} = state
+    entry_depth = state.call_depth
 
     # An evaluation nested in a running one is a call: it costs one instruction
     # and one level of `call_depth`, like any host call into Lua, so a chunk
@@ -67,20 +68,21 @@ defmodule Lua.VM do
     state = if was_running, do: State.charge_call!(state), else: state
 
     # Execute the prototype instructions
-    entry_floor = state.call_floor
-    floor = if was_running, do: {State.frame_count(state), :library}, else: entry_floor
+    {results, final_state} = run(proto, registers, %{state | running: true}, was_running)
 
-    {results, _final_regs, final_state} =
-      Executor.execute(proto.instructions, registers, [], proto, %{state | running: true, call_floor: floor})
+    {:ok, results, %{final_state | running: was_running, call_depth: entry_depth}}
+  end
 
-    final_state = %{
-      final_state
-      | running: was_running,
-        call_depth: entry_depth,
-        host_depth: entry_host_depth,
-        call_floor: entry_floor
-    }
+  # An evaluation nested in a running one gets no call frame: see
+  # `Lua.VM.ErrorLevel`.
+  defp run(proto, registers, state, false), do: run(proto, registers, state)
 
-    {:ok, results, final_state}
+  defp run(proto, registers, state, true) do
+    ErrorLevel.from_library(state, &run(proto, registers, &1))
+  end
+
+  defp run(proto, registers, state) do
+    {results, _final_regs, final_state} = Executor.execute(proto.instructions, registers, [], proto, state)
+    {results, final_state}
   end
 end

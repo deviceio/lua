@@ -30,6 +30,7 @@ defmodule Lua.VM.Stdlib.Table do
   import Lua.VM.Special, only: [is_lua_number: 1]
 
   alias Lua.VM.ArgumentError
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.Limits
   alias Lua.VM.Numeric
@@ -321,7 +322,7 @@ defmodule Lua.VM.Stdlib.Table do
 
     # The comparator is called by sort, not by a line of the script, so `error`
     # with a level finds no position past it.
-    State.above_floor(state, fn state ->
+    ErrorLevel.from_library(state, fn state ->
       if table.metatable == nil do
         sort_plain(id, table, len, comp, state)
       else
