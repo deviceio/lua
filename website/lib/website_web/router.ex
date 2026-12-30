@@ -11,6 +11,10 @@ defmodule DemoWeb.Router do
     plug DemoWeb.Plugs.Visitor
   end
 
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
   # Run sends a name and a source. A browser writes a byte of the source as six
   # at most (`\u0001`), and sends no more than one character over the source
   # limit, so that the server can say it is too long. The rest is the name and
@@ -36,10 +40,6 @@ defmodule DemoWeb.Router do
     plug :protect_from_forgery
     plug :put_secure_browser_headers
     plug DemoWeb.Plugs.Visitor
-  end
-
-  pipeline :api do
-    plug :accepts, ["json"]
   end
 
   scope "/", DemoWeb do
