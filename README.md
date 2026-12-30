@@ -370,6 +370,10 @@ Open any of them in Livebook, or read them rendered under **Examples** on
   guide covers compile-time validation and tooling.
 - The [Security and sandboxing](guides/sandboxing.md) guide covers the sandbox,
   allocation guards, recursion limits, and bounding CPU and memory.
+- The [Running untrusted scripts](guides/untrusted-scripts.md) guide builds a
+  host for many tenants, up to
+  [one process for each tenant](guides/untrusted-scripts.md#one-process-for-each-tenant)
+  with a deadline for the whole request.
 - The [`require` and third-party libraries](guides/require-and-libraries.md)
   guide covers modules on disk or in your own store, and using pure-Lua
   libraries.
