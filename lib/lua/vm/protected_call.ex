@@ -106,7 +106,7 @@ defmodule Lua.VM.ProtectedCall do
   # the callback. Both travel on the wrapper. The state is behind a function so
   # that a host which logs the wrapper does not print the heap.
   def carry_over(wrapper, cause, %State{running: true}) do
-    wrapper = Map.put(wrapper, :__lua_tally__, tally(cause))
+    wrapper = put_tally(wrapper, tally(cause), @original_depth)
 
     case raised_state(cause) do
       nil -> wrapper
@@ -115,6 +115,35 @@ defmodule Lua.VM.ProtectedCall do
   end
 
   def carry_over(wrapper, _cause, _state), do: wrapper
+
+  # A `throw` holds no state, so the count goes on its stack trace, for a
+  # `deflua` function that turns the throw into an error of its own.
+  @spent :"instructions spent"
+
+  def mark_throw(:throw, stacktrace, %State{max_instructions: max, instruction_count: count}) when max != :infinity,
+    do: [{__MODULE__, @spent, [max(count, thrown_count(stacktrace))], []} | stacktrace]
+
+  def mark_throw(_kind, stacktrace, _state), do: stacktrace
+
+  def thrown_count(stacktrace),
+    do:
+      Enum.reduce(stacktrace, 0, fn
+        {__MODULE__, @spent, [count], _}, most -> max(count, most)
+        _, most -> most
+      end)
+
+  def put_count(exception, count), do: put_tally(exception, count, @original_depth)
+
+  # For `Lua.charge/2`: `state` with what `exception` says was spent.
+  def charge(%State{} = state, exception),
+    do: %{state | instruction_count: max(state.instruction_count, tally(exception))}
+
+  # A host function can raise what the wrapper holds in `:original` without the
+  # wrapper around it, so each of those carries the count too.
+  defp put_tally(%{original: %_{} = original} = exception, count, depth) when depth > 0 and is_exception(original),
+    do: Map.put(%{exception | original: put_tally(original, count, depth - 1)}, :__lua_tally__, count)
+
+  defp put_tally(exception, count, _depth), do: Map.put(exception, :__lua_tally__, count)
 
   # The wrapper's state is the latest, and one is enough: copying the exception
   # to another process would repeat the heap for each one left underneath.
