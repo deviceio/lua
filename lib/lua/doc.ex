@@ -1,10 +1,11 @@
 defmodule Lua.Doc do
   @moduledoc """
-  The documentation of one Elixir function that Lua code can call.
+  The documentation of one function or constant that Lua code can call.
 
   `Lua.docs/1` returns these for a Lua state, and `Lua.API.docs/2` for a module,
-  both sorted by `name`. They are built from the `@doc` and the argument names of
-  `deflua` functions.
+  both sorted by `name`. Those of your functions are built from the `@doc` and
+  the argument names of `deflua` functions. Those of the standard library are
+  written beside its implementation, and are plain text.
 
   ## Fields
 
@@ -16,12 +17,29 @@ defmodule Lua.Doc do
     * `:variadic?` - whether it takes any number of arguments
     * `:doc` - the text of `@doc`, as markdown, or `nil` when there is none
     * `:summary` - the first paragraph of `:doc` on one line, or `nil`
-    * `:examples` - the code of each fenced block of `:doc` marked `lua`
-    * `:status` - `:sandboxed` when `Lua.sandbox/2` has blocked the function on
-      this state, otherwise `:available`
+    * `:examples` - Lua that shows the function at work. For yours, the code of
+      each fenced block of `:doc` marked `lua`. For the standard library, one
+      short example, where each `-->` comment is a line it prints; there is none
+      for most of what the library does not have
+    * `:status` - what the state does with the name: `:available`, `:sandboxed`
+      when the sandbox has closed it, `:removed` when the host or a script took
+      it away, or `:unavailable` when the library does not have it or it needs a
+      file system and the state has none
+    * `:source` - whose it is. `:host` is an Elixir function the host provides,
+      `:stdlib` the standard library's, and `:script` a Lua function, or another
+      of the library's functions, put under a standard library name. A plain
+      value put under such a name says nothing of who put it, and stays
+      `:stdlib`, with a `:doc` which says it was changed
+    * `:compatibility` - for the standard library only, with the keys that apply:
+      `:differs`, how it differs from PUC Lua 5.3; `:partial`, what part of it is
+      missing; `:limits`; `:filesystem`, `true` when it needs a file system; and
+      `:default_sandbox`, `:blocked` when `Lua.new/1` closes it unless told
+      otherwise
   """
 
   alias Lua.VM.State
+  alias Lua.VM.Stdlib.Docs
+  alias Lua.VM.Stdlib.Io
 
   @enforce_keys [:name, :signatures]
   defstruct [
@@ -31,7 +49,9 @@ defmodule Lua.Doc do
     :summary,
     variadic?: false,
     examples: [],
-    status: :available
+    status: :available,
+    source: :host,
+    compatibility: %{}
   ]
 
   @type param :: %{name: String.t(), optional?: boolean()}
@@ -45,7 +65,19 @@ defmodule Lua.Doc do
           doc: String.t() | nil,
           summary: String.t() | nil,
           examples: [String.t()],
-          status: :available | :sandboxed
+          status: status(),
+          source: :stdlib | :host | :script,
+          compatibility: compatibility()
+        }
+
+  @type status :: :available | :sandboxed | :removed | :unavailable
+
+  @type compatibility :: %{
+          optional(:differs) => String.t(),
+          optional(:partial) => String.t(),
+          optional(:limits) => String.t(),
+          optional(:filesystem) => true,
+          optional(:default_sandbox) => :blocked
         }
 
   # What a module keeps for one function. All that can be worked out from `@doc`
@@ -162,34 +194,86 @@ defmodule Lua.Doc do
     Enum.map(listed(state), fn {name, entry, status} -> build(name, entry, status) end)
   end
 
-  # What a script can call by now, sorted by name. The work is in proportion to
-  # `count/1`.
+  # What a script can call or could, sorted by name: the functions of the loaded
+  # APIs and the standard library. The work is in proportion to `count/1`.
   @doc false
-  @spec listed(State.t()) :: [{String.t(), entry(), :available | :sandboxed}]
-  def listed(%{cold: %{apis: apis}} = state) do
-    apis
-    |> Enum.reduce(%{}, fn {{module, scope}, records}, found ->
+  @spec listed(State.t()) :: [{String.t(), entry(), status()}]
+  def listed(state) do
+    host = loaded(state)
+    hidden = hidden(state)
+    base = Lua.base_state()
+
+    stdlib =
+      for {name, entry} <- Docs.entries(), not Map.has_key?(host, name), not MapSet.member?(hidden, name) do
+        builtin(state, base, name, entry)
+      end
+
+    Enum.sort_by(Map.values(host) ++ stdlib, &elem(&1, 0))
+  end
+
+  defp loaded(%{cold: %{apis: apis}} = state) do
+    Enum.reduce(apis, %{}, fn {{module, scope}, records}, found ->
       entries = module_entries(module)
 
       Enum.reduce(records, found, fn {function, record}, found ->
         path = scope ++ [function]
+        name = Enum.join(path, ".")
 
-        with false <- Map.has_key?(found, path),
+        with false <- Map.has_key?(found, name),
              status when status != nil <- status(state, path, record),
              %{^function => entry} <- entries do
-          Map.put(found, path, {Enum.join(path, "."), entry, status})
+          Map.put(found, name, {name, entry, status})
         else
           _ -> found
         end
       end)
     end)
-    |> Map.values()
-    |> Enum.sort_by(&elem(&1, 0))
   end
 
-  # One function by the name a script calls it, without reading the others.
+  # The names which hold a function its API module keeps out of the docs. One
+  # put over a standard library function is not listed under that name either.
+  defp hidden(%{cold: %{apis: apis}} = state) do
+    MapSet.new(
+      for {{module, scope}, records} <- apis,
+          {function, _} <- hidden_functions(module),
+          holds?(state, scope, records, function) do
+        Enum.join(scope ++ [function], ".")
+      end
+    )
+  end
+
+  # The same for one name, without walking any module's functions.
+  defp hidden?(%{cold: %{apis: apis}} = state, name) do
+    Enum.any?(apis, fn {{module, scope}, records} ->
+      prefix = Enum.map_join(scope, &(&1 <> "."))
+      size = byte_size(prefix)
+
+      case name do
+        <<^prefix::binary-size(^size), function::binary>> ->
+          is_map_key(hidden_functions(module), function) and holds?(state, scope, records, function)
+
+        _ ->
+          false
+      end
+    end)
+  end
+
+  defp holds?(state, scope, records, function) do
+    case records do
+      %{^function => record} -> status(state, scope ++ [function], record) != nil
+      _ -> false
+    end
+  end
+
+  # A module of an earlier version keeps no docs, and hides nothing.
+  defp hidden_functions(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :__lua_api_hidden__, 0),
+      do: module.__lua_api_hidden__(),
+      else: %{}
+  end
+
   @doc false
-  @spec lookup(State.t(), String.t()) :: {String.t(), entry(), :available | :sandboxed} | nil
+  @spec lookup(State.t(), String.t()) :: {String.t(), entry(), status()} | nil
   def lookup(%{cold: %{apis: apis}} = state, name) do
     Enum.find_value(apis, fn {{module, scope}, records} ->
       prefix = Enum.map_join(scope, &(&1 <> "."))
@@ -203,27 +287,163 @@ defmodule Lua.Doc do
       else
         _ -> nil
       end
+    end) || lookup_builtin(state, name)
+  end
+
+  defp lookup_builtin(state, name) do
+    case Docs.entries() do
+      %{^name => entry} ->
+        if not hidden?(state, name), do: builtin(state, Lua.base_state(), name, entry)
+
+      _ ->
+        nil
+    end
+  end
+
+  # A method of files has no global name to look at.
+  defp builtin(state, _base, "file:" <> method = name, entry) do
+    cond do
+      # The methods are the `io` library's: a script without it has no file.
+      stubbed?(state, ["io"]) -> {name, entry, :sandboxed}
+      state.cold.files == nil -> {name, entry, :unavailable}
+      value_at(state, ["io"]) == nil -> {name, entry, :removed}
+      value = file_method(state, method) -> file_method(name, entry, value)
+      true -> {name, entry, :removed}
+    end
+  end
+
+  defp builtin(state, base, name, entry) do
+    path = String.split(name, ".")
+    value = value_at(state, path)
+    no_files? = entry.filesystem? and state.cold.files == nil
+    stubbed? = stubbed?(state, path)
+    own? = value != nil and (stubbed? or own?(value, base, name, path))
+
+    cond do
+      entry.missing? and (value == nil or own?) ->
+        {name, entry, :unavailable}
+
+      stubbed? ->
+        {name, entry, :sandboxed}
+
+      value == nil ->
+        {name, entry, if(no_files?, do: :unavailable, else: :removed)}
+
+      own? or (entry.constant? and configured?(name, value)) ->
+        {name, entry, if(no_files?, do: :unavailable, else: :available)}
+
+      true ->
+        {name, replaced(name, entry, value), :available}
+    end
+  end
+
+  # What a script gets for `file:name` now.
+  defp file_method(state, method) do
+    case state.metatables do
+      %{"FILE*" => metatable} -> data(state, data(state, metatable)["__index"])[method]
+      _ -> nil
+    end
+  end
+
+  defp file_method(name, entry, value) do
+    if value === Io.reference(name),
+      do: {name, entry, :available},
+      else: {name, replaced(name, entry, value), :available}
+  end
+
+  # A constant which a state has its own value of: the host sets the search
+  # path, and each filesystem makes its own three streams.
+  defp configured?("package.path", value), do: is_binary(value)
+  defp configured?("io." <> stream, {:udref, _}), do: stream in ["stdin", "stdout", "stderr"]
+  defp configured?(_name, _value), do: false
+
+  defp own?(value, base, name, path) do
+    value === value_at(base, path) or (name in Lua.Sandbox.file_functions() and value === Io.reference(name))
+  end
+
+  # Whether the name, or the library it is in, holds what `Lua.sandbox/2` put.
+  defp stubbed?(%{cold: %{sandbox_stubs: []}}, _path), do: false
+
+  defp stubbed?(%{cold: %{sandbox_stubs: stubs}} = state, path) do
+    Enum.any?(1..length(path), fn size ->
+      value = value_at(state, Enum.take(path, size))
+      value != nil and Enum.any?(stubs, &(&1 === value))
     end)
   end
 
-  # How many functions `listed/1` looks at.
-  @doc false
-  @spec count(State.t()) :: non_neg_integer()
-  def count(%{cold: %{apis: apis}}), do: Enum.reduce(apis, 0, fn {_, records}, sum -> sum + map_size(records) end)
+  # What a name of the standard library is when it holds something else. Only a
+  # function tells who put it there: a plain value leaves the entry the
+  # library's, and says that it was changed.
+  defp replacement({:native_func, fun}) do
+    case Atom.to_string(Function.info(fun)[:module]) do
+      "Elixir.Lua.VM." <> _ -> {:script, "Another function of the library was put under this name."}
+      _ -> {:host, "A function of the host was put under this name."}
+    end
+  end
 
-  # Remembers what `Lua.load_api/3` has just set, which is how a later replacement
-  # or removal is told apart. A scope's table is new at this point, so it holds
-  # nothing else and is kept as it is. Among the globals the module's own are
-  # picked out.
+  defp replacement({kind, _, _}) when kind in [:lua_closure, :compiled_closure],
+    do: {:script, "Not the standard library's: Lua code put its own function under this name."}
+
+  defp replacement(_value),
+    do: {:stdlib, "Not the standard library's value: the host or a script put its own under this name."}
+
+  defp replaced(name, entry, value) do
+    function? =
+      match?({:native_func, _}, value) or match?({kind, _, _} when kind in [:lua_closure, :compiled_closure], value)
+
+    {source, doc} = replacement(value)
+
+    %{
+      entry
+      | arities: if(function?, do: [%{arguments: "...", params: []}], else: []),
+        variadic?: function?,
+        doc: doc,
+        summary: doc,
+        search: String.downcase(name <> "\n" <> doc, :ascii),
+        constant?: not function?,
+        source: source,
+        examples: [],
+        compatibility: %{}
+    }
+  end
+
+  @doc false
+  # How many functions `listed/1` looks at.
+  @spec count(State.t()) :: non_neg_integer()
+  def count(%{cold: %{apis: apis}}) do
+    Enum.reduce(apis, map_size(Docs.entries()), fn {_, records}, sum -> sum + map_size(records) end)
+  end
+
+  @doc false
+  # What the entry says of itself, with whether `Lua.new/0` closes the name.
+  @spec compatibility(String.t(), entry()) :: compatibility()
+  def compatibility(name, %{source: :stdlib, compatibility: compatibility}) do
+    path = String.split(name, ".")
+
+    if Enum.any?(Lua.default_sandbox_names(), &List.starts_with?(path, &1)) do
+      Map.put(compatibility, :default_sandbox, :blocked)
+    else
+      compatibility
+    end
+  end
+
+  def compatibility(_name, _entry), do: %{}
+
+  @doc false
+  @spec source(entry()) :: :stdlib | :host | :script
+  def source(entry), do: Map.get(entry, :source, :host)
+
   @doc false
   @spec record([api()], State.t(), module(), [String.t()]) :: [api()]
   def record(apis, state, module, scope) do
     records = table_data(state, scope)
-    records = if scope == [], do: Map.take(records, Map.keys(module_entries(module))), else: records
+    records = if scope == [], do: Map.take(records, functions(module)), else: records
     key = {module, scope}
 
     [{key, records} | List.keydelete(apis, key, 0)]
   end
+
+  defp functions(module), do: Enum.map(module.__lua_functions__(), &Atom.to_string(elem(&1, 0)))
 
   # Marks what `Lua.sandbox/2` blocks, given the state before and after it put its
   # function at `path`. What a script could not call before the block is dropped.
@@ -270,7 +490,9 @@ defmodule Lua.Doc do
   defp status(state, path, value), do: if(value_at(state, path) === value, do: :available)
 
   # Raw reads: what a metamethod would supply is not the function loaded.
-  defp value_at(state, path) do
+  @doc false
+  # The value a script reads at a path, without metamethods.
+  def value_at(state, path) do
     {scope, [key]} = Enum.split(path, -1)
     Map.get(table_data(state, scope), key)
   end
@@ -304,12 +526,16 @@ defmodule Lua.Doc do
       doc: entry.doc,
       summary: entry.summary,
       examples: entry.examples,
-      status: status
+      status: status,
+      source: source(entry),
+      compatibility: compatibility(name, entry)
     }
   end
 
   @doc false
   @spec signatures(String.t(), entry()) :: [signature()]
+  def signatures(name, %{constant?: true}), do: [%{signature: name, params: []}]
+
   def signatures(name, entry) do
     Enum.map(entry.arities, &%{signature: "#{name}(#{&1.arguments})", params: &1.params})
   end

@@ -88,7 +88,19 @@ defmodule Website.LuaSandbox do
   slot before it starts. With `notify: {pid, tag}`, `pid` is sent
   `{:lua_queued, tag}` if it has to wait, and `{:lua_started, tag}` once it has
   its slot, from which point its time is counted.
+
+  `profile:` says which standard library the script gets, for the examples of
+  the reference page. See `t:profile/0`; the default is what `Lua.new/0` gives.
+  With `bytecode: false` the result carries no listing. `timeout_ms:` is how
+  long the script may run once it has its slot, when that is less than the
+  backstop `run/1` has of its own.
   """
+  @typedoc """
+  `:default` is a `Lua.new/0` state. `:files` adds to it an empty file system
+  held in memory, and opens nothing that reaches this server.
+  """
+  @type profile :: :default | :files
+
   @type result :: %{
           status: :ok | :error | :timeout,
           output: String.t(),
@@ -100,7 +112,28 @@ defmodule Website.LuaSandbox do
 
   @spec run(String.t(), term(), keyword()) :: result()
   def run(source, visitor \\ nil, opts \\ []) when is_binary(source),
-    do: do_run(source, visitor, opts[:notify])
+    do: do_run(source, visitor, Map.new(opts))
+
+  @doc """
+  How long a page lets a script run: the Playground and the reference page's
+  Run both stop it then.
+  """
+  @spec page_timeout_ms() :: pos_integer()
+  def page_timeout_ms, do: 1_500
+
+  # What a script of an example may keep in its file system.
+  @file_limits [
+    max_total_bytes: 1_000_000,
+    max_files: 32,
+    max_open: 16,
+    max_path_bytes: 256,
+    max_path_depth: 8
+  ]
+
+  defp sandbox_options(:default), do: []
+
+  defp sandbox_options(:files),
+    do: [sandbox: Lua.Sandbox.files(Lua.Sandbox.default(), %{}, @file_limits)]
 
   # ~64 MB per-run memory ceiling, in heap words (8 bytes/word on 64-bit).
   # include_shared_binaries makes off-heap binaries count — without it a
@@ -109,14 +142,15 @@ defmodule Website.LuaSandbox do
 
   # Standalone safety timeout, counted from when the run gets its slot, so
   # `run/1` always returns even for a non-terminating snippet
-  # (`while true do end`). The LiveView sets a shorter UI timeout (1.5s) and
-  # cancels first; this is the backstop for any other caller.
+  # (`while true do end`). The pages stop a run sooner, at `page_timeout_ms/0`;
+  # this is the backstop for any other caller.
   @run_timeout_ms 2_000
 
   # Past the gate's own wait, so that the gate is the one to give up.
   @gate_margin_ms 1_000
 
-  defp do_run(source, visitor, notify) do
+  defp do_run(source, visitor, opts) do
+    notify = opts[:notify]
     started = System.monotonic_time(:microsecond)
     parent = self()
     visitor = visitor || parent
@@ -151,7 +185,7 @@ defmodule Website.LuaSandbox do
               # Collector is linked to the worker (not us), so its normal exit
               # never lands in our mailbox to be mistaken for a cancellation.
               output_pid = start_output_collector()
-              eval(source, output_pid, System.monotonic_time(:microsecond))
+              eval(source, output_pid, System.monotonic_time(:microsecond), opts)
 
             {:error, :busy} ->
               busy_result(started)
@@ -161,16 +195,17 @@ defmodule Website.LuaSandbox do
       end)
 
     try do
-      await(worker, started, RunGate.limits().wait_ms + @gate_margin_ms)
+      run_ms = Map.get(opts, :timeout_ms, @run_timeout_ms)
+      await(worker, started, RunGate.limits().wait_ms + @gate_margin_ms, run_ms)
     after
       Process.flag(:trap_exit, prev_trap)
     end
   end
 
-  defp await(worker, started, timeout_ms) do
+  defp await(worker, started, timeout_ms, run_ms) do
     receive do
       {:eval_started, ^worker} ->
-        await(worker, started, @run_timeout_ms)
+        await(worker, started, run_ms, run_ms)
 
       {:eval_result, result} ->
         # The worker has delivered its result but its exit-time GC can
@@ -210,7 +245,7 @@ defmodule Website.LuaSandbox do
         # so cut the link before returning rather than racing it.
         Process.exit(worker, :kill)
         unlink_worker(worker)
-        timeout_result(started)
+        timeout_result(started, run_ms)
     end
   end
 
@@ -228,12 +263,12 @@ defmodule Website.LuaSandbox do
     end
   end
 
-  defp timeout_result(started) do
+  defp timeout_result(started, run_ms) do
     %{
       status: :timeout,
       output: "",
       returns: [],
-      error: "Execution timed out after #{@run_timeout_ms}ms",
+      error: "Execution timed out after #{run_ms}ms",
       duration_us: System.monotonic_time(:microsecond) - started,
       bytecode: []
     }
@@ -273,9 +308,18 @@ defmodule Website.LuaSandbox do
     }
   end
 
-  defp eval(source, output_pid, started) do
+  defp eval(source, output_pid, started, opts) do
+    profile = Map.get(opts, :profile, :default)
+
+    # With a file system a script can write to standard output through `io`,
+    # which would otherwise be this server's own.
+    if profile == :files, do: Process.group_leader(self(), output_pid)
+
+    limits = [max_call_depth: @max_call_depth, max_string_bytes: @lua_max_string_bytes]
+
     lua =
-      Lua.new(max_call_depth: @max_call_depth, max_string_bytes: @lua_max_string_bytes)
+      (limits ++ sandbox_options(profile))
+      |> Lua.new()
       |> Lua.set!([:print], fn args ->
         # One byte over the cap is enough for the collector to see that the
         # line does not fit.
@@ -291,7 +335,7 @@ defmodule Website.LuaSandbox do
       # source so the error path still raises the usual CompilerException.
       {bytecode, runnable} =
         case Lua.parse_chunk(source) do
-          {:ok, %Lua.Chunk{prototype: proto} = chunk} -> {disassemble(proto), chunk}
+          {:ok, %Lua.Chunk{prototype: proto} = chunk} -> {listing(proto, opts), chunk}
           _ -> {[], source}
         end
 
@@ -327,6 +371,9 @@ defmodule Website.LuaSandbox do
         }
     end
   end
+
+  defp listing(_proto, %{bytecode: false}), do: []
+  defp listing(proto, _opts), do: disassemble(proto)
 
   # An error message carries whatever value the script raised, so it is cut
   # before anything else reads it.
@@ -364,31 +411,82 @@ defmodule Website.LuaSandbox do
         include_shared_binaries: true
       })
 
-      collect_loop([], 0, 0, false)
+      collect_loop({[], 0, 0, false})
     end)
   end
 
-  defp collect_loop(acc, lines, bytes, truncated) do
+  # What is kept, as `{chunks, lines, bytes, truncated}`.
+  defp collect_loop({acc, _lines, _bytes, truncated} = kept) do
     receive do
-      {:line, _line} when truncated ->
-        # Already over the cap — drain and discard so the producer's sends
-        # don't pile up, but keep the buffer fixed.
-        collect_loop(acc, lines, bytes, true)
-
       {:line, line} ->
-        lines = lines + 1
-        bytes = bytes + byte_size(line)
+        kept |> collect(line, "\n") |> collect_loop()
 
-        if lines > @max_output_lines or bytes > @max_output_bytes do
-          collect_loop(acc, lines, bytes, true)
-        else
-          collect_loop([line | acc], lines, bytes, false)
+      # What `io.write` sends, when the collector stands in for standard output.
+      {:io_request, from, reply_as, request} ->
+        case request do
+          {:put_chars, _encoding, chars} ->
+            chars = IO.iodata_to_binary(chars)
+            large? = byte_size(chars) > @max_output_bytes
+            kept = collect(kept, chars, "")
+
+            # `io.write` sends a string whole, however long. One that is not
+            # kept is let go before the script can send the next, or a few of
+            # them would fill this process's heap.
+            if large?, do: :erlang.garbage_collect()
+
+            send(from, {:io_reply, reply_as, :ok})
+            collect_loop(kept)
+
+          :getopts ->
+            # Bytes are taken as they are, so a string that is not UTF-8 arrives.
+            send(from, {:io_reply, reply_as, [encoding: :latin1]})
+            collect_loop(kept)
+
+          _ ->
+            send(from, {:io_reply, reply_as, {:error, :request}})
+            collect_loop(kept)
         end
 
       {:dump, from} ->
-        out = Enum.reverse(acc)
-        out = if truncated, do: out ++ ["… output truncated"], else: out
-        send(from, {:lines, out})
+        send(from, {:output, output_text(Enum.reverse(acc), truncated)})
+    end
+  end
+
+  # Already over the cap: drain and discard so the producer's sends don't pile
+  # up, but keep the buffer fixed.
+  defp collect({_, _, _, true} = kept, _text, _ending), do: kept
+
+  # Nothing to keep, and no size to hold it to: `io.write('')` in a loop would
+  # otherwise grow the buffer until this process ran out of heap.
+  defp collect(kept, "", ""), do: kept
+
+  # A printed line counts as one. What `io.write` sends counts the lines it
+  # ends, so that writing a character at a time is held to the byte cap and not
+  # cut at #{@max_output_lines} calls.
+  defp collect({acc, lines, bytes, false}, text, ending) do
+    bytes = bytes + byte_size(text)
+
+    # The size is looked at first: finding every newline of a huge string
+    # would itself take more memory than this process has.
+    if bytes > @max_output_bytes do
+      {acc, lines, bytes, true}
+    else
+      lines = lines + if(ending == "\n", do: 1, else: length(:binary.matches(text, "\n")))
+
+      if lines > @max_output_lines,
+        do: {acc, lines, bytes, true},
+        else: {[[text, ending] | acc], lines, bytes, false}
+    end
+  end
+
+  # The newline that ends the last line is left off.
+  defp output_text(chunks, truncated) do
+    text = IO.iodata_to_binary(chunks)
+
+    cond do
+      not truncated -> String.replace_suffix(text, "\n", "")
+      text == "" or String.ends_with?(text, "\n") -> text <> "… output truncated"
+      true -> text <> "\n… output truncated"
     end
   end
 
@@ -396,7 +494,7 @@ defmodule Website.LuaSandbox do
     send(pid, {:dump, self()})
 
     receive do
-      {:lines, lines} -> Enum.join(lines, "\n")
+      {:output, text} -> text
     after
       50 -> ""
     end
@@ -407,16 +505,9 @@ defmodule Website.LuaSandbox do
   defp to_lua_string(false), do: "false"
   defp to_lua_string(s) when is_binary(s), do: s
   defp to_lua_string(n) when is_integer(n), do: Integer.to_string(n)
-  # Infinity and NaN, which Elixir floats cannot hold.
-  defp to_lua_string(n) when n in [:inf, :neg_inf, :nan], do: Lua.VM.Value.to_string(n)
-
-  defp to_lua_string(n) when is_float(n) do
-    if n == trunc(n) and abs(n) < 1.0e15 do
-      "#{trunc(n)}.0"
-    else
-      Float.to_string(n)
-    end
-  end
+  # Floats as Lua prints them, infinity and NaN among them.
+  defp to_lua_string(n) when is_float(n) or n in [:inf, :neg_inf, :nan],
+    do: Lua.VM.Value.to_string(n)
 
   defp to_lua_string({:tref, id}), do: "table: 0x#{Integer.to_string(id, 16)}"
   defp to_lua_string(other), do: inspect(other)

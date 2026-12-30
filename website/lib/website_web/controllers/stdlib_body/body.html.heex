@@ -1,0 +1,172 @@
+<div id="stdlib" class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-10">
+  <div class="grid lg:grid-cols-[260px_1fr] gap-10">
+    <aside class="min-w-0 lg:sticky lg:top-20 lg:self-start lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto space-y-4 lg:p-1">
+      <h2 class="text-xs uppercase tracking-[0.18em] font-bold text-base-content/50">
+        Modules
+      </h2>
+      <input
+        type="search"
+        data-stdlib-filter
+        placeholder="Filter, e.g. gsub or file system"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="Filter the standard library"
+        class="input input-sm input-bordered w-full"
+      />
+      <nav aria-label="Modules">
+        <ul class="flex flex-wrap gap-1 lg:block lg:space-y-0.5">
+          <li :for={module <- @modules} data-stdlib-module-link={module.id}>
+            <a
+              href={"#" <> module.id}
+              class="flex items-center justify-between gap-2 rounded-field border border-base-300/50 lg:border-0 px-2.5 py-1 text-sm text-base-content/70 hover:text-primary hover:bg-base-200"
+            >
+              <span class="font-mono">{module.key}</span>
+              <span data-count class="text-xs text-base-content/40 tabular-nums">
+                {length(module.entries)}
+              </span>
+            </a>
+          </li>
+        </ul>
+      </nav>
+    </aside>
+
+    <article class="min-w-0 scroll-mt-20">
+      <header data-stdlib-intro class="mb-10 space-y-3">
+        <h1 class="text-3xl sm:text-4xl font-bold tracking-tight">Standard library</h1>
+        <p class="text-base-content/70 max-w-2xl">
+          Every function and value of the Lua standard library that this library knows about:
+          what a script can call, what is closed to it, and where it behaves differently from
+          Lua 5.3. The page is built from the library's own <code class="font-mono text-sm">Lua.docs/1</code>.
+        </p>
+        <p class="text-base-content/70 max-w-2xl">
+          An entry with no mark works in a state made with <code class="font-mono text-sm">Lua.new()</code>, which is what the Playground runs.
+          Examples can be edited and run where they are.
+        </p>
+        <dl class="flex flex-col gap-2 text-sm text-base-content/70">
+          <div
+            :for={
+              {mark, meaning} <- [
+                sandboxed: "a script gets an error until the host allows it",
+                filesystem: "the host has to give the state a file system",
+                differs: "it works, but not quite as in PUC Lua",
+                partial: "only part of what Lua 5.3 describes is here",
+                not_available: "this library does not have it"
+              ]
+            }
+            class="flex flex-wrap items-center gap-2"
+          >
+            <dt><.stdlib_mark mark={mark} /></dt>
+            <dd>{meaning}</dd>
+          </div>
+        </dl>
+      </header>
+
+      <p data-stdlib-empty hidden class="py-16 text-center text-base-content/50">
+        <.icon name="hero-magnifying-glass" class="size-8 mx-auto mb-3 block" />
+        Nothing matches that filter.
+      </p>
+
+      <section
+        :for={module <- @modules}
+        id={module.id}
+        data-stdlib-module
+        class="mb-12 scroll-mt-20"
+      >
+        <h2 class="group flex items-baseline gap-2 text-xl font-semibold tracking-tight mb-4">
+          <span class={module.key not in ["base", "file"] && "font-mono"}>{module.title}</span>
+          <a
+            href={"#" <> module.id}
+            aria-label={"Link to " <> module.title}
+            class="text-base-content/30 hover:text-primary"
+          >
+            #
+          </a>
+        </h2>
+        <p :if={!module.available?} class="-mt-2 mb-4 text-sm text-base-content/60">
+          None of these are available.
+        </p>
+
+        <div class="space-y-3">
+          <div
+            :for={entry <- module.entries}
+            id={entry.id}
+            data-stdlib-fn={entry.search}
+            class="rounded-box border border-base-300/50 bg-base-200/40 p-4 scroll-mt-24 target:ring-2 target:ring-primary/60"
+          >
+            <div class="flex items-start justify-between gap-3">
+              <h3 class="min-w-0 font-mono text-sm font-semibold break-words">
+                <span :for={signature <- entry.signatures} class="block">{signature}</span>
+              </h3>
+              <a
+                href={"#" <> entry.id}
+                aria-label={"Link to " <> entry.name}
+                class="text-base-content/30 hover:text-primary"
+              >
+                #
+              </a>
+            </div>
+            <div :if={entry.marks != []} class="mt-2 flex flex-wrap gap-1.5">
+              <.stdlib_mark :for={mark <- entry.marks} mark={mark} />
+            </div>
+            <p
+              :for={{paragraph, index} <- Enum.with_index(entry.paragraphs)}
+              class={[
+                "mt-2 break-words",
+                index == 0 && "text-sm text-base-content/85",
+                index > 0 && "text-xs text-base-content/60"
+              ]}
+            >
+              {paragraph}
+            </p>
+            <dl :if={entry.notes != []} class="mt-2 space-y-1 text-xs text-base-content/60">
+              <div :for={{kind, text} <- entry.notes} data-note={kind} class="break-words">
+                <dt class="inline font-semibold">{Stdlib.note_label(kind)}:</dt>
+                <dd class="inline">{text}</dd>
+              </div>
+            </dl>
+            <div :if={entry.example} data-example={entry.name} class="mt-3">
+              <pre
+                data-example-view
+                class="highlight rounded-field border border-base-300/50 bg-base-100 p-3 font-mono text-xs leading-5 overflow-x-auto"
+              ><code>{entry.highlighted}</code></pre>
+              <p
+                :if={entry.run not in [nil, :default]}
+                class="mt-1 text-xs text-base-content/50"
+              >
+                {run_note(entry.run)}
+              </p>
+              <p :if={!entry.run} class="mt-1 text-xs text-base-content/50">
+                Not run here: the example needs something the default sandbox blocks.
+              </p>
+              <div class="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  :if={entry.run}
+                  type="button"
+                  data-example-run
+                  class="btn btn-xs btn-primary"
+                >
+                  Run<span class="sr-only">the example of {entry.name}</span>
+                </button>
+                <button :if={entry.run} type="button" data-example-edit class="btn btn-xs">
+                  Edit<span class="sr-only">the example of {entry.name}</span>
+                </button>
+                <button type="button" data-example-reset hidden class="btn btn-xs btn-ghost">
+                  Reset<span class="sr-only">the example of {entry.name}</span>
+                </button>
+                <a
+                  :if={entry.playground}
+                  href={entry.playground}
+                  class="ml-auto inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                >
+                  Open in Playground <.icon name="hero-arrow-right-micro" class="size-4" />
+                  <span class="sr-only">with the example of {entry.name}</span>
+                </a>
+              </div>
+              <div data-example-result hidden role="status" class="mt-2"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </article>
+  </div>
+</div>

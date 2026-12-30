@@ -56,10 +56,14 @@ defmodule Lua.VM.State do
               # default, searches no files.
               module_paths: "",
               # What the host lets scripts call, for `Lua.Sandbox.of/1`: what the
-              # state started as (`:trusted` or a `Lua.Sandbox`) and the paths
-              # `Lua.sandbox/2` has blocked since. A record only; the functions in
-              # `tables` are what a script gets.
+              # state started as (`:trusted`, `{:defaults, count}` for the default
+              # paths, or a `Lua.Sandbox`) and the paths `Lua.sandbox/2` has
+              # blocked since. A record only; the functions in `tables` are what a
+              # script gets.
               sandbox: {:trusted, []},
+              # The functions `Lua.sandbox/2` put in place of those it closed, for
+              # the docs to know them by.
+              sandbox_stubs: [],
               # The file system and the open files, a `Lua.VM.Files`, when the
               # sandbox gives scripts one. See `Lua.Sandbox.files/3`.
               files: nil,
@@ -176,7 +180,8 @@ defmodule Lua.VM.State do
           callback_mark: reference() | nil,
           rand_state: :rand.state() | nil,
           module_paths: String.t(),
-          sandbox: {:trusted | Lua.Sandbox.t(), [term()]},
+          sandbox: {:trusted | {:defaults, non_neg_integer()} | Lua.Sandbox.t(), [term()]},
+          sandbox_stubs: [term()],
           files: struct() | nil,
           stdout: (binary() -> term()) | nil,
           apis: [Lua.Doc.api()],
@@ -451,8 +456,16 @@ defmodule Lua.VM.State do
          apis: apis
        }), do: entry
 
-  defp carried_cold(entry, raised),
-    do: %{entry | rand_state: raised.rand_state, sandbox: raised.sandbox, files: raised.files, apis: raised.apis}
+  defp carried_cold(entry, raised) do
+    %{
+      entry
+      | rand_state: raised.rand_state,
+        sandbox: raised.sandbox,
+        sandbox_stubs: raised.sandbox_stubs,
+        files: raised.files,
+        apis: raised.apis
+    }
+  end
 
   defp kept_deadline(_entry, :passed), do: :passed
   defp kept_deadline(entry, _raised), do: entry

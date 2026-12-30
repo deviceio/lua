@@ -12,6 +12,20 @@ defmodule Lua.VM.Stdlib.FileNames do
   alias Lua.VM.Table
   alias Lua.VM.Value
 
+  @doc false
+  def docs do
+    lfs = "lfs is the LuaFileSystem library, not part of PUC Lua."
+
+    [
+      {"lfs.attributes", "filepath [, attribute]", "Returns facts about a file or directory, or nil and a message.",
+       fs: true, differs: lfs, partial: "Only mode, size and modification are given."},
+      {"lfs.currentdir", "", "Returns the current directory, which is always \"/\".", fs: true, differs: lfs},
+      {"lfs.dir", "[path]", "Returns an iterator over the names in a directory.", fs: true, differs: lfs},
+      {"lfs.mkdir", "dirname", "Makes a directory.", fs: true, differs: lfs},
+      {"lfs.rmdir", "dirname", "Removes an empty directory.", fs: true, differs: lfs}
+    ]
+  end
+
   def run("os.remove", args, state) do
     path = string!("remove", args, 1, state)
     done(Files.remove(state, path), path)

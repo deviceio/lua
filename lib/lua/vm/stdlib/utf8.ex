@@ -36,6 +36,21 @@ defmodule Lua.VM.Stdlib.Utf8 do
   @impl true
   def lib_name, do: "utf8"
 
+  @doc false
+  def docs do
+    [
+      {"utf8.char", "...", "Returns the UTF-8 string of the given code points.", limits: "max_string_bytes"},
+      {"utf8.charpattern", nil, "A pattern that matches one UTF-8 character.", []},
+      {"utf8.codepoint", "s [, i [, j]]", "Returns the code points of the characters from byte i to j.",
+       limits: "max_table_elements"},
+      {"utf8.codes", "s", "Returns an iterator over the positions and code points of s.", []},
+      {"utf8.len", "s [, i [, j]]", "Returns the number of characters, or nil and the position of an invalid byte.",
+       limits: "the instruction budget"},
+      {"utf8.offset", "s, n [, i]", "Returns the byte position where the n-th character starts.",
+       limits: "the instruction budget"}
+    ]
+  end
+
   @impl true
   def install(state) do
     utf8_table = %{

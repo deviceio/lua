@@ -4,6 +4,8 @@ defmodule Lua.VM.Stdlib.Io do
   # `io` over the file system of a state, as in Lua 5.3 §6.8. It is installed
   # only for a sandbox built with `Lua.Sandbox.files/3`.
 
+  import Lua.VM.Special, only: [is_lua_number: 1]
+
   alias Lua.Sandbox
   alias Lua.VM.ArgumentError
   alias Lua.VM.Files
@@ -15,6 +17,47 @@ defmodule Lua.VM.Stdlib.Io do
   alias Lua.VM.Value
 
   @methods ~w(close flush lines read seek setvbuf write)
+
+  # What a Lua integer can hold.
+  @min_integer -0x8000000000000000
+  @max_integer 0x7FFFFFFFFFFFFFFF
+
+  @doc false
+  def docs do
+    formats = ~s(Formats are "n", "l", "L", "a" or a byte count.)
+
+    [
+      {"io.close", "[file]", "Closes a file, or the default output file.", fs: true},
+      {"io.flush", "", "Writes out what is buffered for the default output file.", fs: true},
+      {"io.input", "[file]", "Sets the default input file, from a name or a file, and returns it.", fs: true},
+      {"io.lines", "[filename, ...]", "Returns an iterator over the lines of a file. " <> formats, fs: true,
+       limits: "the file limits of the file system"},
+      {"io.open", "filename [, mode]", "Opens a file of the state's file system, or returns nil and a message.", fs: true,
+       limits: "the file limits of the file system"},
+      {"io.output", "[file]", "Sets the default output file, from a name or a file, and returns it.", fs: true},
+      {"io.popen", "prog [, mode]", "Runs a program and returns a file to read or write it.", missing: true},
+      {"io.read", "...", "Reads from the default input file. " <> formats, fs: true,
+       limits: "the file limits of the file system"},
+      {"io.stderr", nil, "The standard error file.", fs: true},
+      {"io.stdin", nil, "The standard input file.", fs: true},
+      {"io.stdout", nil, "The standard output file.", fs: true},
+      {"io.tmpfile", "", "Returns a new temporary file, open to read and write.", fs: true},
+      {"io.type", "obj", ~s(Returns "file", "closed file", or nil if obj is not a file.), fs: true},
+      {"io.write", "...", "Writes strings and numbers to the default output file.", fs: true,
+       limits: "the file limits of the file system"},
+      {"file:close", "", "Closes the file.", fs: true},
+      {"file:flush", "", "Writes out what is buffered for the file.", fs: true},
+      {"file:lines", "...", "Returns an iterator that reads the file. " <> formats, fs: true},
+      {"file:read", "...", "Reads from the file. " <> formats, fs: true,
+       limits: "the file limits of the file system; a number is at most 199 characters"},
+      {"file:seek", "[whence [, offset]]", ~s(Moves to a position, from "set", "cur" or "end", and returns it.),
+       fs: true},
+      {"file:setvbuf", "mode [, size]", "Sets the buffering mode of the file.", fs: true,
+       partial: "It changes nothing and returns true."},
+      {"file:write", "...", "Writes strings and numbers to the file and returns the file.", fs: true,
+       limits: "the file limits of the file system"}
+    ]
+  end
 
   @doc "Puts the file system of a sandbox in a new state, and the functions that use it."
   def attach(state, %Sandbox{files: nil}), do: state
@@ -37,6 +80,10 @@ defmodule Lua.VM.Stdlib.Io do
 
     loaded(state, "lfs")
   end
+
+  @doc false
+  # The value `attach/2` puts under a name, which the docs compare a state with.
+  def reference(name), do: native(name)
 
   # So that `require` gives the library too.
   defp loaded(state, library) do
@@ -153,16 +200,24 @@ defmodule Lua.VM.Stdlib.Io do
     end
 
     case integer(offset) do
-      {:ok, offset} ->
+      {:ok, offset} when offset >= @min_integer and offset <= @max_integer ->
         case Files.seek(state, id, whence, offset) do
           {:ok, position, state} -> {[position], state}
           {:error, kind, state} -> {Files.failure(kind), state}
         end
 
-      _not_an_integer ->
+      _ ->
+        if numeral?(offset) do
+          raise ArgumentError, function_name: "seek", arg_num: 2, details: "number has no integer representation"
+        end
+
         raise ArgumentError.type_error("seek", 2, "number", Value.type_name(offset))
     end
   end
+
+  defp numeral?(value) when is_lua_number(value), do: true
+  defp numeral?(value) when is_binary(value) and byte_size(value) <= 200, do: Value.parse_number(value) != nil
+  defp numeral?(_value), do: false
 
   defp close(state, {:udref, id} = file) do
     case Files.fetch(state, file) do
@@ -193,7 +248,7 @@ defmodule Lua.VM.Stdlib.Io do
     args
     |> Enum.with_index(1)
     |> Enum.reduce_while({[file], state}, fn {value, n}, {_, state} ->
-      if !(is_binary(value) or is_number(value)) do
+      if !(is_binary(value) or is_lua_number(value)) do
         raise %{ArgumentError.type_error("write", n, "string", Value.type_name(value)) | state: state}
       end
 

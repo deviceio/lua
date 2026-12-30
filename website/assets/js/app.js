@@ -678,6 +678,45 @@ liveSocket.connect()
 // >> liveSocket.disableLatencySim()
 window.liveSocket = liveSocket
 
+// The filter of the standard library reference. The whole list is in the page,
+// so filtering only hides what does not match every word typed.
+const filterStdlib = input => {
+  const page = input.closest("#stdlib")
+  const words = input.value.toLowerCase().split(/\s+/).filter(Boolean)
+  let matches = 0
+
+  page.querySelectorAll("[data-stdlib-module]").forEach(section => {
+    let shown = 0
+    section.querySelectorAll("[data-stdlib-fn]").forEach(card => {
+      card.hidden = !words.every(word => card.dataset.stdlibFn.includes(word))
+      if (!card.hidden) shown += 1
+    })
+    section.hidden = shown === 0
+    const link = page.querySelector(`[data-stdlib-module-link="${section.id}"]`)
+    link.hidden = shown === 0
+    link.querySelector("[data-count]").textContent = shown
+    matches += shown
+  })
+
+  page.querySelector("[data-stdlib-empty]").hidden = matches > 0
+  // The introduction steps aside so that the matches show under the box, also on a phone.
+  page.querySelector("[data-stdlib-intro]").hidden = words.length > 0
+
+  // Someone who typed from further down the page is brought to the first match.
+  const results = page.querySelector("article")
+  if (results.getBoundingClientRect().top < 0) results.scrollIntoView()
+}
+
+document.addEventListener("input", e => {
+  if (e.target.matches("[data-stdlib-filter]")) filterStdlib(e.target)
+})
+
+// A browser going back to the page puts the typed words back in the box.
+window.addEventListener("pageshow", () => {
+  const input = document.querySelector("[data-stdlib-filter]")
+  if (input?.value) filterStdlib(input)
+})
+
 // The lines below enable quality of life phoenix_live_reload
 // development features:
 //
@@ -712,3 +751,123 @@ if (process.env.NODE_ENV === "development") {
     window.liveReloader = reloader
   })
 }
+
+// The examples of the standard library page. Each is text until Edit swaps it
+// for a textarea, and nothing is sent until Run. One result is shown at a time,
+// so the page holds no more than that however many examples have been run.
+let exampleRunning = false
+
+function exampleSource(box) {
+  const editor = box.querySelector("textarea")
+  return editor ? editor.value : box.querySelector("[data-example-view]").textContent
+}
+
+function editExample(box) {
+  if (box.querySelector("textarea")) return
+  const view = box.querySelector("[data-example-view]")
+  const editor = document.createElement("textarea")
+  editor.value = view.textContent
+  editor.rows = editor.value.split("\n").length + 1
+  editor.spellcheck = false
+  editor.setAttribute("autocapitalize", "off")
+  editor.setAttribute("autocomplete", "off")
+  editor.setAttribute("aria-label", "Example of " + box.dataset.example)
+  editor.className =
+    "textarea textarea-bordered w-full font-mono text-base sm:text-xs leading-5 whitespace-pre"
+  view.before(editor)
+  view.hidden = true
+  box.querySelector("[data-example-edit]").hidden = true
+  box.querySelector("[data-example-reset]").hidden = false
+  editor.focus()
+}
+
+function resetExample(box) {
+  box.querySelector("textarea")?.remove()
+  box.querySelector("[data-example-view]").hidden = false
+  box.querySelector("[data-example-edit]").hidden = false
+  box.querySelector("[data-example-reset]").hidden = true
+  clearResult(box.querySelector("[data-example-result]"))
+}
+
+function clearResult(result) {
+  result.replaceChildren()
+  result.hidden = true
+}
+
+function showResult(result, parts) {
+  result.replaceChildren(
+    ...parts.map(([text, kind]) => {
+      const line = document.createElement("pre")
+      line.dataset.kind = kind
+      line.textContent = text
+      line.className =
+        "rounded-field bg-base-300/40 p-3 mt-1 font-mono text-xs leading-5 whitespace-pre-wrap break-words max-h-64 overflow-auto " +
+        (kind === "error" ? "text-error" : kind === "pass" ? "text-success" : kind === "note" ? "text-base-content/60" : "")
+      return line
+    })
+  )
+  result.hidden = false
+}
+
+// A `-->` comment in an example is a line it prints. Spacing is not compared.
+function printsWhatItSays(source, output) {
+  const words = (line) => line.split(/\s+/).filter(Boolean).join(" ")
+  const said = [...source.matchAll(/-->(.*)$/gm)].map((match) => words(match[1]))
+  const printed = output.split("\n").filter(Boolean).map(words)
+  return said.length > 0 && said.join("\n") === printed.join("\n")
+}
+
+async function runExample(box) {
+  if (exampleRunning) return
+  exampleRunning = true
+  const buttons = document.querySelectorAll("[data-example-run]")
+  buttons.forEach((button) => (button.disabled = true))
+  document.querySelectorAll("[data-example-result]").forEach(clearResult)
+  const result = box.querySelector("[data-example-result]")
+  const source = exampleSource(box)
+  showResult(result, [["Running...", "note"]])
+  try {
+    const response = await fetch("/reference/stdlib/run", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-csrf-token": document.querySelector("meta[name='csrf-token']").content,
+      },
+      // The server takes 20,000 bytes. One character past that is enough for
+      // it to say a script is too long, whatever its length.
+      body: JSON.stringify({name: box.dataset.example, source: source.slice(0, 20001)}),
+    })
+    if (!response.ok) throw new Error(response.status)
+    const ran = await response.json()
+    const parts = []
+    if (ran.output) parts.push([ran.output, "output"])
+    if (ran.returns.length) parts.push(["Returned: " + ran.returns.join(", "), "returns"])
+    if (ran.error) parts.push([ran.error, "error"])
+    if (ran.status === "ok" && printsWhatItSays(source, ran.output)) {
+      parts.push(["Output matches the --> comments.", "pass"])
+    }
+    showResult(result, parts.length ? parts : [["No output.", "note"]])
+  } catch (_error) {
+    showResult(result, [["The script could not be sent. Reload the page and try again.", "error"]])
+  } finally {
+    exampleRunning = false
+    buttons.forEach((button) => (button.disabled = false))
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button")
+  const box = button?.closest("[data-example]")
+  if (!box) return
+  if (button.hasAttribute("data-example-run")) runExample(box)
+  if (button.hasAttribute("data-example-edit")) editExample(box)
+  if (button.hasAttribute("data-example-reset")) resetExample(box)
+})
+
+document.addEventListener("keydown", (event) => {
+  const box = event.target.closest?.("[data-example]")
+  if (!box || event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return
+  event.preventDefault()
+  runExample(box)
+})

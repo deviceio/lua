@@ -107,6 +107,9 @@ defmodule Lua.ApiDocsTest do
     deflua(main(), do: 1)
   end
 
+  # What the host loaded, without the standard library's own entries.
+  defp host_docs(lua), do: Enum.filter(Lua.docs(lua), &(&1.source == :host))
+
   defp signatures(docs), do: Enum.flat_map(docs, &lines/1)
   defp lines(doc), do: Enum.map(doc.signatures, & &1.signature)
 
@@ -234,15 +237,15 @@ defmodule Lua.ApiDocsTest do
 
   describe "Lua.docs/1" do
     test "is empty for a new state" do
-      assert Lua.docs(Lua.new()) == []
-      assert Lua.docs(Lua.new(sandboxed: [])) == []
-      assert Lua.docs(Lua.new(exclude: [[:require]])) == []
+      assert host_docs(Lua.new()) == []
+      assert host_docs(Lua.new(sandboxed: [])) == []
+      assert host_docs(Lua.new(exclude: [[:require]])) == []
     end
 
     test "names functions under the scope they were loaded with" do
       lua = Lua.load_api(Lua.new(), Pages, scope: ["manual"])
 
-      assert signatures(Lua.docs(lua)) == [
+      assert signatures(host_docs(lua)) == [
                "manual.count(...)",
                "manual.ping(opts)",
                "manual.search(query [, limit])"
@@ -252,20 +255,20 @@ defmodule Lua.ApiDocsTest do
     test "leaves out a module with docs: false" do
       lua = Lua.new() |> Lua.load_api(Quiet) |> Lua.load_api(Override)
 
-      assert signatures(Lua.docs(lua)) == ["docs.other()"]
+      assert signatures(host_docs(lua)) == ["docs.other()"]
     end
 
     test "lists a module loaded twice once" do
       lua = Lua.new() |> Lua.load_api(Override) |> Lua.load_api(Override)
 
-      assert signatures(Lua.docs(lua)) == ["docs.other()"]
+      assert signatures(host_docs(lua)) == ["docs.other()"]
     end
 
     test "drops what a later load of the same scope replaced, as the VM does" do
       lua = Lua.new() |> Lua.load_api(Pages) |> Lua.load_api(Override)
 
       assert {["nil"], _} = Lua.eval!(lua, "return type(docs.search)")
-      assert signatures(Lua.docs(lua)) == ["docs.other()"]
+      assert signatures(host_docs(lua)) == ["docs.other()"]
     end
 
     test "drops a table of functions which a global function replaced" do
@@ -279,20 +282,20 @@ defmodule Lua.ApiDocsTest do
       lua = Lua.new() |> Lua.load_api(Pages) |> Lua.load_api(Named)
 
       assert {["function"], _} = Lua.eval!(lua, "return type(docs)")
-      assert signatures(Lua.docs(lua)) == ["docs()"]
+      assert signatures(host_docs(lua)) == ["docs()"]
     end
 
     test "keeps the functions of other global modules" do
       lua = Lua.new() |> Lua.load_api(Shapes) |> Lua.load_api(Pages, scope: [])
 
-      assert by_name(Lua.docs(lua), "fetch")
-      assert by_name(Lua.docs(lua), "search")
+      assert by_name(host_docs(lua), "fetch")
+      assert by_name(host_docs(lua), "search")
     end
 
     test "does not list what install/3 or set!/3 sets" do
       lua = Lua.new() |> Lua.load_api(Installs) |> Lua.set!([:mine], fn _ -> [] end)
 
-      assert signatures(Lua.docs(lua)) == ["installs.main()"]
+      assert signatures(host_docs(lua)) == ["installs.main()"]
     end
 
     test "is kept through an evaluation, and reaches a function called by Lua" do
@@ -300,12 +303,12 @@ defmodule Lua.ApiDocsTest do
         @moduledoc false
         use Lua.API
 
-        deflua(how_many(), state, do: {length(Lua.docs(state)), state})
+        deflua(how_many(), state, do: {Enum.count(Lua.docs(state), &(&1.source == :host)), state})
       end
 
       lua = Lua.new() |> Lua.load_api(Counts) |> Lua.load_api(Pages)
       assert {[4], lua} = Lua.eval!(lua, "return how_many()")
-      assert length(Lua.docs(lua)) == 4
+      assert length(host_docs(lua)) == 4
     end
   end
 
@@ -313,28 +316,28 @@ defmodule Lua.ApiDocsTest do
     test "is :sandboxed for a path blocked after the load" do
       lua = Lua.new() |> Lua.load_api(Pages) |> Lua.sandbox([:docs, :search])
 
-      assert by_name(Lua.docs(lua), "docs.search").status == :sandboxed
-      assert by_name(Lua.docs(lua), "docs.ping").status == :available
+      assert by_name(host_docs(lua), "docs.search").status == :sandboxed
+      assert by_name(host_docs(lua), "docs.ping").status == :available
       assert {[false, _], _} = Lua.eval!(lua, "return pcall(docs.search, 'a')")
     end
 
     test "is :sandboxed for every function of a blocked scope" do
       lua = Lua.new() |> Lua.load_api(Pages) |> Lua.sandbox(["docs"])
 
-      assert Enum.all?(Lua.docs(lua), &(&1.status == :sandboxed))
+      assert Enum.all?(host_docs(lua), &(&1.status == :sandboxed))
     end
 
     test "is :available when the function was loaded over the block" do
       lua = Lua.new() |> Lua.sandbox([:docs, :search]) |> Lua.load_api(Pages)
 
-      assert by_name(Lua.docs(lua), "docs.search").status == :available
+      assert by_name(host_docs(lua), "docs.search").status == :available
       assert {[_], _} = Lua.eval!(lua, "return docs.search('a')")
     end
 
     test "is not changed by blocking a library function" do
       lua = Lua.new() |> Lua.load_api(Pages) |> Lua.sandbox([:string, :rep])
 
-      assert Enum.all?(Lua.docs(lua), &(&1.status == :available))
+      assert Enum.all?(host_docs(lua), &(&1.status == :available))
     end
   end
 
@@ -352,7 +355,7 @@ defmodule Lua.ApiDocsTest do
     test "searches names and text, ignoring case", %{lua: lua} do
       code = """
       local names = {}
-      for _, f in ipairs(help.search(...)) do names[#names + 1] = f.name end
+      for _, f in ipairs(help.search(...)) do if f.source == "host" then names[#names + 1] = f.name end end
       return table.concat(names, " ")
       """
 
@@ -449,7 +452,7 @@ defmodule Lua.ApiDocsTest do
       refute budget.([Huge, Help], "return help.get('huge.big')")
       refute budget.([Huge, Help], "return help.search('nothing like it')")
       assert budget.([Huge, Help], "return help.get('huge.nothing')")
-      assert budget.([Help], "return help.search('')")
+      assert budget.([Help], "return help.get('help.get')")
     end
 
     test "what pcall catches is still paid for" do
@@ -478,7 +481,8 @@ defmodule Lua.ApiDocsTest do
 
       assert {[false, message], _} = Lua.eval!(lua, "return pcall(help.search, '')")
       assert message =~ "too many results"
-      assert {[2], _} = Lua.eval!(lua, "return #help.search('huge')")
+      # The two of the module, and math.huge.
+      assert {[3], _} = Lua.eval!(lua, "return #help.search('huge')")
     end
   end
 
@@ -494,7 +498,7 @@ defmodule Lua.ApiDocsTest do
       """
 
       assert {["install", "available"], lua} = Lua.eval!(lua, code)
-      assert "docs.search" in Enum.map(Lua.docs(lua), & &1.name)
+      assert "docs.search" in Enum.map(host_docs(lua), & &1.name)
     end
 
     test "lists a function blocked and loaded again inside it", %{lua: lua} do
@@ -520,7 +524,7 @@ defmodule Lua.ApiDocsTest do
       %{lua: Lua.new() |> Lua.load_api(Pages) |> Lua.load_api(Help)}
     end
 
-    defp names(lua), do: Enum.map(Lua.docs(lua), & &1.name)
+    defp names(lua), do: Enum.map(host_docs(lua), & &1.name)
 
     test "leaves out what set!/3 removed or replaced", %{lua: lua} do
       for changed <- [
@@ -554,7 +558,7 @@ defmodule Lua.ApiDocsTest do
       lua = lua |> Lua.set!([:docs, :search], nil) |> Lua.sandbox([:docs])
 
       assert names(lua) == ["docs.count", "docs.ping", "help.get", "help.search"]
-      assert Enum.map(Lua.docs(lua), & &1.status) == [:sandboxed, :sandboxed, :available, :available]
+      assert Enum.map(host_docs(lua), & &1.status) == [:sandboxed, :sandboxed, :available, :available]
     end
 
     test "keeps an earlier block through a block of the whole scope", %{lua: lua} do
@@ -579,8 +583,8 @@ defmodule Lua.ApiDocsTest do
       return table.concat(keys, " "), f.status, #help.search("title contains"), help.search("docs.search")[1].summary
       """
 
-      assert {["name status", "sandboxed", 0, nil], _} = Lua.eval!(lua, code)
-      assert %{doc: "Finds pages" <> _} = Enum.find(Lua.docs(lua), &(&1.name == "docs.search"))
+      assert {["name source status", "sandboxed", 0, nil], _} = Lua.eval!(lua, code)
+      assert %{doc: "Finds pages" <> _} = Enum.find(host_docs(lua), &(&1.name == "docs.search"))
     end
   end
 
@@ -661,7 +665,7 @@ defmodule Lua.ApiDocsTest do
       :code.delete(module)
       true = Code.prepend_path(dir)
 
-      assert [%{name: "survive"}] = Lua.docs(lua)
+      assert [%{name: "survive"}] = host_docs(lua)
       Code.delete_path(dir)
 
       :code.purge(module)
