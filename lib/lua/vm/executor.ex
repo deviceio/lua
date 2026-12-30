@@ -20,6 +20,7 @@ defmodule Lua.VM.Executor do
   import Lua.VM.Special, only: [is_special: 1, is_lua_number: 1]
 
   alias Lua.VM.Dispatcher
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.GC
   alias Lua.VM.InternalError
   alias Lua.VM.Limits
@@ -176,9 +177,16 @@ defmodule Lua.VM.Executor do
 
   defp call_from_script(callee, args, state, _caller), do: call_function(callee, args, state)
 
-  defp call_at_floor(callee, args, %State{call_floor: floor} = state, caller) do
-    {results, new_state} = charge_and_call(callee, args, %{state | call_floor: {State.frame_count(state), caller}})
-    {results, %{new_state | call_floor: floor}}
+  # The callee gets no call frame: see `Lua.VM.ErrorLevel`. A call which
+  # returns pays nothing for that: the frames are counted when it raises.
+  defp call_at_floor(callee, args, state, caller) do
+    charge_and_call(callee, args, state)
+  catch
+    :error, %{error_level: %{}} = error ->
+      :erlang.raise(:error, ErrorLevel.stop(error, state.call_stack, caller), __STACKTRACE__)
+
+    :error, %{error_level: :first} = error when caller == :native ->
+      :erlang.raise(:error, ErrorLevel.direct(error, callee), __STACKTRACE__)
   end
 
   # For a native function that calls back many times and keeps no table, closure
@@ -194,10 +202,10 @@ defmodule Lua.VM.Executor do
       )
       when tag in [:lua_closure, :compiled_closure], do: enter_closure(closure, args, state, floor)
 
-  def call_callback({tag, _, _} = closure, args, %State{call_depth: depth, host_depth: host} = state, floor)
+  def call_callback({tag, _, _} = closure, args, %State{call_depth: depth} = state, floor)
       when tag in [:lua_closure, :compiled_closure] do
     {results, new_state} = enter_closure(closure, args, State.charge_call!(state), floor)
-    {results, %{new_state | call_depth: depth, host_depth: host}}
+    {results, %{new_state | call_depth: depth}}
   end
 
   def call_callback(callee, args, state, _floor), do: call_function(callee, args, state)
@@ -306,13 +314,11 @@ defmodule Lua.VM.Executor do
          %State{max_instructions: :infinity, deadline: :infinity, max_call_depth: :infinity} = state
        ), do: call_function_uncharged(function, args, state)
 
-  defp charge_and_call(function, args, %State{call_depth: depth, host_depth: host} = state) do
+  defp charge_and_call(function, args, %State{call_depth: depth} = state) do
     {results, new_state} = call_function_uncharged(function, args, State.charge_call!(state))
-    {results, %{new_state | call_depth: depth, host_depth: host}}
+    {results, %{new_state | call_depth: depth}}
   end
 
-  # A function called from here gets no call frame, so `error` must know what
-  # called it: see `State.call_floor`.
   defp call_resolving_call_metamethod({tag, _, _} = closure, args, state, _)
        when tag in [:lua_closure, :compiled_closure], do: call_at_floor(closure, args, state, :library)
 
@@ -3555,9 +3561,8 @@ defmodule Lua.VM.Executor do
     do: call_from_script(closure, args, state, {line, proto.source})
 
   defp call_value({:native_func, _} = native, args, proto, %State{call_depth: depth} = state, line, hops) when hops > 0 do
-    %{host_depth: host} = state
     {results, new_state} = call_value(native, args, proto, State.charge_call!(state), line, 0)
-    {results, %{new_state | call_depth: depth, host_depth: host}}
+    {results, %{new_state | call_depth: depth}}
   end
 
   defp call_value({:native_func, fun}, args, proto, state, line, _hops) do

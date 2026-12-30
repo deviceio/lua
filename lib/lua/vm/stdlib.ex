@@ -11,6 +11,7 @@ defmodule Lua.VM.Stdlib do
   alias Lua.Numeral
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
+  alias Lua.VM.ErrorLevel
   alias Lua.VM.Executor
   alias Lua.VM.FileHandle
   alias Lua.VM.GC
@@ -290,14 +291,14 @@ defmodule Lua.VM.Stdlib do
   defp lua_error([message | rest], state) do
     {line, source} = Executor.current_position()
     level = Args.opt_integer([message | rest], 2, "error", 1)
-    state = Limits.charge!(state, frames_walked(level, state))
-    {prefix_line, prefix_source} = level_position(script_position(state), {line, source}, level, state)
-    prefixed = position_prefixed(message, level, prefix_line, prefix_source)
+    state = Limits.charge!(state, ErrorLevel.frames_walked(level, state))
+    {prefixed, at} = ErrorLevel.raised(message, level, {line, source}, state)
     state = charge_prefixed(state, message, prefixed)
 
     raise RuntimeError,
       value: message,
       lua_value: prefixed,
+      error_level: at,
       line: line,
       source: source,
       state: state
@@ -308,77 +309,14 @@ defmodule Lua.VM.Stdlib do
     raise RuntimeError, value: nil, line: line, source: source, state: state
   end
 
-  # The position of the script's own call of the running library function, or
-  # none when a library function called it (`pcall(error, "m")`).
-  defp script_position(%{call_floor: {_frames, :native}}), do: {nil, nil}
-  defp script_position(_state), do: Executor.current_position()
-
-  # The frame of a level above 2 is reached by walking the ones above it.
-  # Whether there is such a frame is known without walking.
-  defp frames_walked(level, %{call_floor: {floor, _caller}} = state) do
-    skipped = level - 2
-    if skipped > 0 and skipped < State.frame_count(state) - floor, do: skipped, else: 0
-  end
-
-  # Where the function at `level` is running: 1 is the caller of `error`, 2 is
-  # that function's caller, and so on (Lua 5.3 §6.1). A level that reaches a
-  # library function or the host has no position. One that goes past a
-  # metamethod, whose caller's line is not known, keeps the line of `error`.
-  #
-  # A library function called `error` (`pcall(error, "m", 2)`): level 1 is that
-  # function, and level 2 is the line which called it.
-  defp level_position({nil, _}, current, 2, _state), do: current
-  defp level_position({nil, _}, _current, _level, _state), do: {nil, nil}
-
-  defp level_position(position, _current, level, _state) when level < 2, do: position
-
-  defp level_position(_position, current, level, %{call_stack: stack, call_floor: {floor, caller}} = state) do
-    skipped = level - 2
-    above = State.frame_count(state) - floor
-
-    cond do
-      skipped < above ->
-        [frame | _] = Enum.drop(stack, skipped)
-        frame_position(frame, current)
-
-      # The frames end at a function which something other than a script line
-      # called: see `State.call_floor`.
-      skipped == above and caller == :library ->
-        {nil, nil}
-
-      skipped == above and is_tuple(caller) ->
-        caller
-
-      caller != :none and skipped <= State.frame_count(state) + 1 ->
-        current
-
-      true ->
-        {nil, nil}
-    end
-  end
-
-  # A chunk compiled by an earlier version has no line for its calls.
-  defp frame_position(frame, current) do
-    case Executor.frame_line(frame) do
-      0 -> current
-      line -> {line, Executor.frame_source(frame)}
-    end
-  end
-
-  # §6.1 position prefix: only string messages, only when `level ~= 0`, and
-  # only when the executor recorded a usable position. A `{nil, _}` position
-  # (native call inside a compiled closure — the dispatcher does not plumb
-  # per-call lines yet) omits the prefix rather than emit a wrong line.
-  defp position_prefixed(message, level, line, source)
-       when is_binary(message) and level != 0 and is_integer(line) and is_binary(source) do
-    "#{source}:#{line}: #{message}"
-  end
-
-  defp position_prefixed(message, _level, _line, _source), do: message
-
   # Adding the prefix copies the message.
   defp charge_prefixed(state, message, message), do: state
   defp charge_prefixed(state, _message, prefixed), do: Limits.charge!(state, byte_size(prefixed))
+
+  @doc false
+  # Whether `callee` is a function which gives its message a position.
+  def positioned?({:native_func, fun}), do: fun == (&lua_error/2) or fun == (&lua_assert/2)
+  def positioned?(_callee), do: false
 
   # assert(v [, message]) — raises if v is falsy
   defp lua_assert([value | rest], state) do
@@ -390,11 +328,16 @@ defmodule Lua.VM.Stdlib do
         end
 
       {line, source} = Executor.current_position()
-      {prefix_line, prefix_source} = script_position(state)
-      prefixed = position_prefixed(message, 1, prefix_line, prefix_source)
+      {prefixed, at} = ErrorLevel.raised(message, 1, {line, source}, state)
       state = charge_prefixed(state, message, prefixed)
 
-      raise AssertionError, value: message, lua_value: prefixed, line: line, source: source, state: state
+      raise AssertionError,
+        value: message,
+        lua_value: prefixed,
+        error_level: at,
+        line: line,
+        source: source,
+        state: state
     else
       {[value | rest], state}
     end
@@ -724,10 +667,7 @@ defmodule Lua.VM.Stdlib do
   defp load_from_reader(reader, options, state) do
     # Only strings come out of the reader, so what one call leaves behind the
     # next may free.
-    result =
-      State.above_floor(state, fn state ->
-        collect_reader_chunks(reader, state.next_id, state, options.text?, [], 0)
-      end)
+    result = collect_reader_chunks(reader, state.next_id, state, options.text?, [], 0)
 
     case result do
       {{:ok, source}, state} -> compile_loaded_chunk(source, options.chunkname || "=(load)", options, state)
@@ -746,6 +686,7 @@ defmodule Lua.VM.Stdlib do
     {:ok, Executor.call_callback(reader, [], state, floor)}
   rescue
     exception ->
+      exception = ErrorLevel.stop(exception, state.call_stack, :library)
       state = ProtectedCall.unwind(state, exception)
 
       {value, state} =
@@ -1353,11 +1294,12 @@ defmodule Lua.VM.Stdlib do
   # `luaL_error` does.
   defp raise_script_error(message, state) do
     {line, source} = Executor.current_position()
-    {prefix_line, prefix_source} = script_position(state)
+    {prefixed, at} = ErrorLevel.raised(message, 1, {line, source}, state)
 
     raise RuntimeError,
       value: message,
-      lua_value: position_prefixed(message, 1, prefix_line, prefix_source),
+      lua_value: prefixed,
+      error_level: at,
       line: line,
       source: source,
       state: state
