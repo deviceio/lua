@@ -418,6 +418,8 @@ defmodule Lua.VM.Stdlib.DocExamples do
     local total = 0
     for name, count in pairs(stock) do total = total + count end
     print(total) --> 8
+    local proxy = setmetatable({}, {__pairs = function() return next, {kiwi = 2} end})
+    for name, count in pairs(proxy) do print(name, count) end --> kiwi 2
     """,
     "pcall" => ~S"""
     print(pcall(function(a, b) return a // b end, 7, 2)) --> true 3
