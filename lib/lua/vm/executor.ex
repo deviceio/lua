@@ -3157,7 +3157,7 @@ defmodule Lua.VM.Executor do
   defp table_value(%{tables: tables} = state, id) do
     case tables do
       %{^id => table} -> table
-      _ -> State.dangling_table!(state)
+      _ -> State.dangling_table!(state, id)
     end
   end
 

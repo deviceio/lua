@@ -558,7 +558,7 @@ defmodule Lua.VM.State do
   The table with `id`, raising if a collection has freed it.
 
   Every read of `state.tables` by id goes through a match that raises through
-  `dangling_table!/1`: the default `KeyError` would print the whole heap.
+  `dangling_table!/2`: the default `KeyError` would print the whole heap.
   """
   @spec fetch_table!(t(), non_neg_integer()) :: Table.t()
   # Inlined so that `get_table/2` and `update_table/3`, on the path of every
@@ -567,7 +567,7 @@ defmodule Lua.VM.State do
   def fetch_table!(%__MODULE__{tables: tables} = state, id) do
     case tables do
       %{^id => table} -> table
-      _ -> dangling_table!(state)
+      _ -> dangling_table!(state, id)
     end
   end
 
@@ -614,17 +614,29 @@ defmodule Lua.VM.State do
   a table reference does, so this is raised only when it keeps no cell there.
   """
   @spec dangling_cell!(t()) :: no_return()
-  def dangling_cell!(%__MODULE__{} = state), do: dangling!(state, "a function whose captured variables are")
+  def dangling_cell!(%__MODULE__{} = state), do: collected!(state, "a function whose captured variables are")
 
   @doc """
   Raises for a table reference with no table in the heap. See `dangling_cell!/1`.
   """
-  @spec dangling_table!(t()) :: no_return()
-  def dangling_table!(%__MODULE__{} = state), do: dangling!(state, "a table that is")
+  @spec dangling_table!(t(), integer()) :: no_return()
+  def dangling_table!(%__MODULE__{} = state, id), do: dangling!(state, "a table that is", id)
 
-  # The message must hold however the value went missing, and must say nothing
-  # about what the heap holds: a host logs it.
-  defp dangling!(state, what) do
+  # An id below zero was held back from a failed call. Any other was freed.
+  # The message must say nothing about what the heap holds: a host logs it.
+  @spec dangling!(t(), String.t(), integer()) :: no_return()
+  defp dangling!(state, what, id) when id < 0 do
+    raise RuntimeError,
+      value:
+        "cannot use #{what} not in this Lua state: it was made by a call that failed. " <>
+          "To hand it on, make that call with Lua.call_function/3 and return the state it gives you",
+      state: state
+  end
+
+  defp dangling!(state, what, _id), do: collected!(state, what)
+
+  @spec collected!(t(), String.t()) :: no_return()
+  defp collected!(state, what) do
     raise RuntimeError,
       value:
         "cannot use #{what} not in this Lua state: a collection frees what the script cannot reach " <>
@@ -696,7 +708,7 @@ defmodule Lua.VM.State do
   def get_userdata(state, {:udref, id}) do
     case state.userdata do
       %{^id => value} -> value
-      _ -> dangling!(state, "userdata that is")
+      _ -> dangling!(state, "userdata that is", id)
     end
   end
 
