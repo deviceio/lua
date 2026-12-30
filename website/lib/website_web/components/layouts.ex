@@ -511,6 +511,9 @@ defmodule DemoWeb.Layouts do
       >
         {gettext("Attempting to reconnect")}
         <.icon name="hero-arrow-path" class="ml-1 size-3 motion-safe:animate-spin" />
+        <span class="mt-1 block">
+          {gettext("If this stays, your network may be blocking WebSockets.")}
+        </span>
       </.flash>
 
       <.flash
@@ -523,6 +526,9 @@ defmodule DemoWeb.Layouts do
       >
         {gettext("Attempting to reconnect")}
         <.icon name="hero-arrow-path" class="ml-1 size-3 motion-safe:animate-spin" />
+        <span class="mt-1 block">
+          {gettext("If this stays, your network may be blocking WebSockets.")}
+        </span>
       </.flash>
     </div>
     """

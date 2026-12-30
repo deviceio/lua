@@ -134,6 +134,16 @@ defmodule DemoWeb.ClientInputTest do
     assert websocket[:max_fragmented_message_size] == 262_144
   end
 
+  # The notice is in the page from the start; the browser reveals it when the
+  # socket fails.
+  test "the reconnect notice says that websockets may be blocked", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/playground/hello")
+
+    for id <- ["#client-error", "#server-error"] do
+      assert has_element?(view, id, "your network may be blocking WebSockets")
+    end
+  end
+
   describe "a request body" do
     test "of undeclared length is refused", %{conn: conn} do
       conn =
