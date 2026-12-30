@@ -90,7 +90,9 @@ defmodule Website.RunGate do
     # How many of one block's places its use of them keeps open. Enough for the
     # people at work behind one address, and few enough that keeping the whole
     # site's places takes many blocks.
-    protected: 10
+    protected: 10,
+    # How long a page told there is room to come back has it kept for it.
+    return_ms: 5_000
   ]
 
   @type kind :: :request | :socket | :page
@@ -194,7 +196,9 @@ defmodule Website.RunGate do
 
   @doc """
   Whether the site has places to spare for a page and its socket, so that one
-  that was closed can come back without another being closed for it.
+  that was closed can come back without another being closed for it. A yes
+  holds a place's worth of the spare for `:return_ms`, so that many pages
+  asking at once are not all sent back to the last of it.
   """
   @spec room?(GenServer.server()) :: boolean()
   def room?(gate \\ __MODULE__) do
@@ -241,7 +245,8 @@ defmodule Website.RunGate do
        checking?: false,
        places: %{},
        entered: %{},
-       counts: %{}
+       counts: %{},
+       returning: []
      })}
   end
 
@@ -284,15 +289,19 @@ defmodule Website.RunGate do
       else: admit(enter, from, state)
   end
 
-  # A little under the limits, so that the pages coming back do not meet at the
-  # last place. The memory is read last, being slow while the machine is busy.
+  # A little under the limits, so that pages coming back leave a newcomer some.
+  # The memory is not read: anyone can ask this, it is slow to read while the
+  # machine is busy, and entering reads it anyway.
   def handle_call(:room?, _from, state) do
+    since = now() - state.return_ms
+    held = Enum.take_while(state.returning, &(&1 > since))
+
     spare? =
       Enum.all?([:page, :socket], fn kind ->
-        count(state, kind, :all) * 20 < state.max_open[kind].total * 19
+        (count(state, kind, :all) + length(held)) * 20 < state.max_open[kind].total * 19
       end)
 
-    {:reply, spare? and state.memory.() <= state.open_bytes, state}
+    {:reply, spare?, %{state | returning: if(spare?, do: [now() | held], else: held)}}
   end
 
   def handle_call({:open, key}, _from, state) do

@@ -228,6 +228,30 @@ defmodule Website.RunGatePlacesTest do
     refute RunGate.room?(gate)
   end
 
+  test "pages asking to come back are not all sent to the same spare places" do
+    limit = %{total: 20}
+    memory = fn -> flunk("the memory was read") end
+
+    gate =
+      gate(
+        max_open: %{request: limit, socket: limit, page: limit},
+        return_ms: 500,
+        memory: memory
+      )
+
+    assert RunGate.room?(gate)
+    :sys.replace_state(gate, &%{&1 | returning: [], memory: fn -> 0 end})
+    for _ <- 1..17, do: enter(gate, :page, :a)
+    :sys.replace_state(gate, &%{&1 | memory: memory})
+
+    assert RunGate.room?(gate)
+    assert RunGate.room?(gate)
+    refute RunGate.room?(gate)
+
+    Process.sleep(600)
+    assert RunGate.room?(gate)
+  end
+
   test "a gate that does not answer holds nobody up" do
     gate = gate()
     :sys.suspend(gate)
