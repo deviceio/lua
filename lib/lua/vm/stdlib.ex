@@ -425,8 +425,10 @@ defmodule Lua.VM.Stdlib do
     {[false, List.first(handler_results)], state}
   rescue
     e ->
+      # `caught_value/1`, not `error_value/1`: the handler may call a host
+      # function, which can raise any exception.
       message =
-        case ProtectedCall.error_value(e) do
+        case ProtectedCall.caught_value(e) do
           limit when limit in ["instruction budget exceeded", "deadline exceeded"] -> limit
           _ -> "error in error handling"
         end
@@ -618,7 +620,12 @@ defmodule Lua.VM.Stdlib do
     chunkname = Args.opt_string(args, 2, "load", nil)
     mode = Args.opt_string(args, 3, "load", nil)
 
-    load_chunk(args, %{chunkname: chunkname, mode: mode || "bt", env: load_env_arg(args, state)}, state)
+    mode = mode || "bt"
+    # The mode is a string of the script's, and may be a long one.
+    state = Limits.charge!(state, byte_size(mode))
+    options = %{chunkname: chunkname, mode: mode, text?: String.contains?(mode, "t"), env: load_env_arg(args, state)}
+
+    load_chunk(args, options, state)
   end
 
   defp load_chunk([chunk | _], options, state) when is_binary(chunk) do
@@ -649,7 +656,9 @@ defmodule Lua.VM.Stdlib do
     # Only strings come out of the reader, so what one call leaves behind the
     # next may free.
     result =
-      State.above_floor(state, fn state -> collect_reader_chunks(reader, state.next_id, state, [], 0) end)
+      State.above_floor(state, fn state ->
+        collect_reader_chunks(reader, state.next_id, state, options.text?, [], 0)
+      end)
 
     case result do
       {{:ok, source}, state} -> compile_loaded_chunk(source, options.chunkname || "=(load)", options, state)
@@ -672,14 +681,16 @@ defmodule Lua.VM.Stdlib do
       {:error, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state), state}
   end
 
-  defp collect_reader_chunks(reader, floor, state, acc, size) do
+  defp collect_reader_chunks(reader, floor, state, text?, acc, size) do
     case call_reader(reader, floor, state) do
-      {:ok, {results, state}} -> take_reader_chunk(results, reader, floor, state, acc, size)
+      {:ok, {results, state}} -> take_reader_chunk(results, reader, floor, state, text?, acc, size)
       {:error, value, state} -> {{:error, value}, state}
     end
   end
 
-  defp take_reader_chunk(results, reader, floor, state, acc, size) do
+  # When the mode refuses a text chunk the first piece settles it, and the reader
+  # is not called again.
+  defp take_reader_chunk(results, reader, floor, state, text?, acc, size) do
     case results do
       [] ->
         {{:ok, IO.iodata_to_binary(Enum.reverse(acc))}, state}
@@ -705,7 +716,10 @@ defmodule Lua.VM.Stdlib do
         case Limits.check_source_size(size, state.cold.max_source_bytes) do
           :ok ->
             Limits.check_string_size!(size, state.max_string_bytes)
-            collect_reader_chunks(reader, floor, state, [piece | acc], size)
+
+            if text?,
+              do: collect_reader_chunks(reader, floor, state, text?, [piece | acc], size),
+              else: {{:ok, piece}, state}
 
           {:error, msg} ->
             {{:error, msg}, state}
@@ -717,12 +731,15 @@ defmodule Lua.VM.Stdlib do
   end
 
   # This library has no binary chunks, so a mode without "t" loads nothing.
-  defp compile_loaded_chunk(source, chunkname, %{mode: mode, env: env}, state) do
-    with true <- String.contains?(mode, "t"),
-         :ok <- Limits.check_source_size(byte_size(source), state.cold.max_source_bytes) do
-      compile_chunk(source, chunk_id(chunkname), env, Limits.charge_compile!(state, source))
-    else
-      false -> {[nil, "attempt to load a text chunk (mode is '#{mode}')"], state}
+  defp compile_loaded_chunk(_source, _chunkname, %{text?: false, mode: mode}, state) do
+    # The message copies the mode.
+    state = Limits.charge!(state, byte_size(mode))
+    {[nil, "attempt to load a text chunk (mode is '#{mode}')"], state}
+  end
+
+  defp compile_loaded_chunk(source, chunkname, %{env: env}, state) do
+    case Limits.check_source_size(byte_size(source), state.cold.max_source_bytes) do
+      :ok -> compile_chunk(source, chunk_id(chunkname), env, Limits.charge_compile!(state, source))
       {:error, msg} -> {[nil, msg], state}
     end
   end
@@ -1180,7 +1197,7 @@ defmodule Lua.VM.Stdlib do
 
       {:tref, id} ->
         case metafield(state, id, "__tostring") do
-          nil -> {named_string(value, metafield(state, id, "__name")), state}
+          nil -> named_string(value, metafield(state, id, "__name"), state)
           metamethod -> call_tostring(metamethod, value, state)
         end
 
@@ -1197,12 +1214,17 @@ defmodule Lua.VM.Stdlib do
     end
   end
 
-  defp named_string(value, name) when is_binary(name) do
+  # The name is a string of the script's and the result copies it, so it is held
+  # to the string limit and charged, before it is built.
+  defp named_string(value, name, state) when is_binary(name) do
     [_type, address] = :binary.split(Value.to_string(value), ": ")
-    "#{name}: #{address}"
+    size = byte_size(name) + 2 + byte_size(address)
+    Limits.check_string_size!(size, state.max_string_bytes)
+    state = Limits.charge!(state, size)
+    {"#{name}: #{address}", state}
   end
 
-  defp named_string(value, _name), do: Value.to_string(value)
+  defp named_string(value, _name, state), do: {Value.to_string(value), state}
 
   defp metafield(state, id, name) do
     case State.fetch_table!(state, id).metatable do

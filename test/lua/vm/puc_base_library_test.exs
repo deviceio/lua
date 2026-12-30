@@ -234,6 +234,55 @@ defmodule Lua.VM.PucBaseLibraryTest do
     end
   end
 
+  describe "the library's limits" do
+    test "a long __name is held to the string limit and charged" do
+      code = ~S[return tostring(setmetatable({}, {__name = string.rep("n", 90)}))]
+
+      assert_raise Lua.RuntimeException, ~r/string length overflow|too large/, fn ->
+        run(code, Lua.new(max_string_bytes: 100))
+      end
+
+      lua = Lua.new(max_instructions: 100_000)
+      {[_], lua} = Lua.eval!(lua, ~S[mt = {__name = string.rep("n", 64000)} return mt.__name])
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        Lua.eval!(lua, ~S[for _ = 1, 20000 do tostring(setmetatable({}, mt)) end])
+      end
+    end
+
+    test "a long load mode is charged" do
+      lua = Lua.new(sandboxed: [], max_instructions: 100_000)
+
+      assert_raise Lua.RuntimeException, ~r/instruction budget exceeded/, fn ->
+        run(
+          ~S[
+          local mode = string.rep("b", 64000)
+          for _ = 1, 20000 do load("", nil, mode) end
+        ],
+          lua
+        )
+      end
+    end
+
+    test "a host function which raises inside an xpcall handler is an error in error handling" do
+      lua = Lua.set!(Lua.new(), [:host], fn _ -> raise "boom" end)
+
+      assert run(~S[return xpcall(error, host, "first")], lua) == [false, "error in error handling"]
+    end
+
+    test "a mode which refuses text stops a reader after its first piece" do
+      assert run(~S[
+        local calls = 0
+        local f, message = load(function()
+          calls = calls + 1
+          if calls == 1 then return "return 1" end
+          error("called again")
+        end, nil, "b")
+        return f, message, calls
+      ]) == [nil, "attempt to load a text chunk (mode is 'b')", 1]
+    end
+  end
+
   describe "package.loaded" do
     test "holds the global table" do
       assert run(~S[return package.loaded._G == _G, require("_G") == _G]) == [true, true]
