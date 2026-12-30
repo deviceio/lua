@@ -13,7 +13,9 @@ defmodule Lua.Fragment.Template do
   @misplaced "a \#{} hole is inside a Lua string, comment or name; use .. to join strings"
 
   # Returns `{text_with_placeholders, holes}`, where each hole is
-  # `%{quoted, code, line, offset, length}`. `line` counts from 1 in the text.
+  # `%{quoted, code, line, offset, length, from_end}`. `line` counts from 1 in the
+  # text, `offset` is where the placeholder starts, and `from_end` is how many
+  # bytes of the text are left where the hole starts.
   def scan(text), do: scan(text, "", [], 1, 0)
 
   defp scan(<<"\\\#{", rest::binary>>, out, holes, line, slashes) when rem(slashes, 2) == 0,
@@ -32,7 +34,8 @@ defmodule Lua.Fragment.Template do
           code: code,
           line: line,
           offset: byte_size(out),
-          length: byte_size(name)
+          length: byte_size(name),
+          from_end: byte_size(rest) + byte_size(code) + 3
         }
 
         scan(rest, out <> placeholder, [hole | holes], line + newlines, 0)
@@ -49,6 +52,24 @@ defmodule Lua.Fragment.Template do
   defp scan(<<"\n", rest::binary>>, out, holes, line, _), do: scan(rest, out <> "\n", holes, line + 1, 0)
   defp scan(<<byte, rest::binary>>, out, holes, line, _), do: scan(rest, out <> <<byte>>, holes, line, 0)
   defp scan("", out, holes, _line, _), do: {out, Enum.reverse(holes)}
+
+  # Where a hole is written: in the Elixir file, and in the line of the template
+  # that an error quotes.
+  def position(text, hole, first_line, column) do
+    before = binary_part(text, 0, byte_size(text) - hole.from_end)
+    lines = String.split(before, "\n")
+    at = String.length(List.last(lines)) + 1
+    source = text |> String.split("\n") |> Enum.at(length(lines) - 1) |> String.trim_trailing("\r")
+
+    %{
+      text: String.trim(hole.code),
+      line: first_line + hole.line - 1,
+      column: column.(hole.line, at),
+      excerpt: source,
+      at: at,
+      width: hole.length
+    }
+  end
 
   # The shortest prefix ending at a `}` that reads as Elixir.
   defp take_code(rest, from) do

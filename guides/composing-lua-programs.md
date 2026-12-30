@@ -110,8 +110,29 @@ A runtime error from a program names a line of `program.source`.
 `Lua.Program.origin/2` turns that line into the label, file and line of the
 template it came from.
 
-Lua run without compiling reports the template's own lines. Columns are not
-reported.
+Lua run without compiling reports the template's own lines.
+
+## When a value cannot be used
+
+A value with no Lua form raises `Lua.Fragment.Error` as the template is filled.
+It names the hole, the way to the value, and the file, line and column:
+
+```text
+cannot put #PID<0.331.0> in a Lua template: a pid has no Lua form
+    hole:  \#{options}   at options.pid
+    in:    lib/my_app/steps.ex:12:15
+
+  12 │ ask("why?", \#{options})
+                   ^^^^^^^^^^
+```
+
+Tables may nest 200 deep, as parsed Lua may.
+
+## With the options of a state
+
+A filled template runs like any other program: `:stdout`, `:sandbox`, the files
+and the limits of the state apply to it. `:max_source_bytes` is measured on the
+program's text.
 
 ## With Styler
 

@@ -13,8 +13,11 @@ defmodule Lua.Fragment.Fill do
   @min_integer -0x8000000000000000
   @max_integer 0x7FFFFFFFFFFFFFFF
 
-  # `holes` is a list of `{value, hole_text, line}`, indexed like the template's
-  # holes.
+  # How deep a value may nest, as `:max_nesting_depth` allows by default. Deeper
+  # tables make a program that no Lua compiler takes.
+  @max_depth 200
+
+  # `holes` is a list of `{value, position}`, indexed like the template's holes.
   def fill(%{kind: kind, ast: ast, file: file}, holes) do
     env = %{holes: List.to_tuple(holes), file: file}
     %Fragment{kind: kind, ast: walk(ast, env)}
@@ -125,13 +128,14 @@ defmodule Lua.Fragment.Fill do
   defp walk(%Statement.Assign{} = node, env) do
     targets = walk(node.targets, env)
 
-    if Enum.all?(targets, &(is_struct(&1, Expr.Var) or is_struct(&1, Expr.Property) or is_struct(&1, Expr.Index))) do
-      %{node | targets: targets, values: walk(node.values, env)}
-    else
-      raise Fragment.Error,
-        reason: "only a name, a field or an index can be assigned to",
-        file: env.file,
-        line: node.meta && node.meta.start && node.meta.start.line
+    case Enum.find(Enum.zip(node.targets, targets), fn {_, target} -> not assignable?(target) end) do
+      nil ->
+        %{node | targets: targets, values: walk(node.values, env)}
+
+      # The template parsed, so a target that cannot be assigned to is a hole.
+      {%Expr.Var{name: {:hole, i}}, _} ->
+        {value, _, _} = hole = hole(env, i)
+        fail(hole, value, "only a name, a field or an index can be assigned to")
     end
   end
 
@@ -139,6 +143,8 @@ defmodule Lua.Fragment.Fill do
   defp walk(list, env) when is_list(list), do: Enum.map(list, &walk(&1, env))
   defp walk(tuple, env) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> walk(env) |> List.to_tuple()
   defp walk(other, _env), do: other
+
+  defp assignable?(%kind{}), do: kind in [Expr.Var, Expr.Property, Expr.Index]
 
   defp generic(node, env, skip) do
     node
@@ -148,8 +154,8 @@ defmodule Lua.Fragment.Fill do
   end
 
   defp hole(env, i) do
-    {value, text, line} = elem(env.holes, i)
-    {value, %{text: text, file: env.file, line: line}, []}
+    {value, position} = elem(env.holes, i)
+    {value, Map.put(position, :file, env.file), []}
   end
 
   # Positions
@@ -308,6 +314,7 @@ defmodule Lua.Fragment.Fill do
         %Expr.String{value: Atom.to_string(atom)}
 
       list when is_list(list) ->
+        check_depth(hole)
         table(list, info, path, hole)
 
       %struct{} = data ->
@@ -318,11 +325,16 @@ defmodule Lua.Fragment.Fill do
         end
 
       map when is_map(map) ->
+        check_depth(hole)
         %Expr.Table{fields: record_fields(Enum.sort(map), info, path)}
 
       _ ->
         fail(hole, value, "#{kind(value)} has no Lua form")
     end
+  end
+
+  defp check_depth({value, _, path} = hole) do
+    if length(path) >= @max_depth, do: fail(hole, value, "it is nested more than #{@max_depth} tables deep")
   end
 
   defp table(list, info, path, hole) do
@@ -364,7 +376,9 @@ defmodule Lua.Fragment.Fill do
       hole: info.text,
       path: [info.text | Enum.reverse(path)],
       file: info.file,
-      line: info.line
+      line: info.line,
+      column: info.column,
+      excerpt: {info.excerpt, info.at, info.width}
   end
 
   defp kind(value) when is_pid(value), do: "a pid"

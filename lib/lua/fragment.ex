@@ -42,6 +42,7 @@ defmodule Lua.Fragment do
   alias Lua.Lexer
   alias Lua.Parser
   alias Lua.Program
+  alias Lua.VM.Limits
 
   @typedoc """
   A piece of a program. `:kind` says where it can go: `:expr` where a value
@@ -261,14 +262,24 @@ defmodule Lua.Fragment do
   end
 
   # Compiles straight from the tree, without going through text, so that error
-  # lines are the templates' own.
+  # lines are the templates' own. A state's `:max_source_bytes` is measured on
+  # the program's text, which is only printed when there is a limit.
   @doc false
-  def to_chunk(piece, source \\ nil) do
+  def to_chunk(piece, source \\ nil, max_source_bytes \\ :infinity) do
     with {:ok, block} <- assemble(piece),
+         :ok <- check_size(block, max_source_bytes),
          {:ok, proto} <- compile_block(block, block, source || chunk_name(block)) do
       %Lua.Chunk{prototype: proto}
     else
       {:error, error} -> raise error
+    end
+  end
+
+  defp check_size(_block, :infinity), do: :ok
+
+  defp check_size(block, max) do
+    with {:error, message} <- Limits.check_source_size(byte_size(print(block)), max) do
+      raise Lua.CompilerException, message
     end
   end
 

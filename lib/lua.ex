@@ -215,7 +215,8 @@ defmodule Lua do
     not read past the limit, and a `load` reader is stopped at
     the first piece that passes it, before the pieces are joined. It does not apply to
     `Lua.parse_chunk/1` or the `~LUA` sigil, which take no state, or to a chunk that is
-    already compiled. Accepts a positive integer or `:infinity` for no limit.
+    already compiled. A `Lua.Fragment` or `Lua.Program`, whose text is often built from
+    data, is measured on its text when it is evaluated or loaded. Accepts a positive integer or `:infinity` for no limit.
 
         iex> lua = Lua.new(max_source_bytes: 32, sandboxed: [])
         iex> {[result, message], _lua} = Lua.eval!(lua, "return load(('x'):rep(33))")
@@ -900,19 +901,21 @@ defmodule Lua do
     # A heredoc's text starts on the line after the sigil.
     first_line = if meta[:indentation], do: __CALLER__.line + 1, else: __CALLER__.line
     file = Path.relative_to_cwd(__CALLER__.file)
-    {text, holes} = Template.scan(text)
+    {scanned, holes} = Template.scan(text)
 
     if holes == [] do
-      Macro.escape(constant_template(text, file, first_line))
+      Macro.escape(constant_template(scanned, file, first_line))
     else
-      {kind, ast} = Template.parse!(text, holes)
+      {kind, ast} = Template.parse!(scanned, holes)
       template = %{kind: kind, ast: Template.locate(ast, file, first_line), file: file}
+
+      column = template_column(meta)
 
       values =
         Enum.map(holes, fn hole ->
-          line = first_line + hole.line - 1
-          quoted = Code.string_to_quoted!(hole.code, line: line, file: file)
-          {:{}, [], [quoted, String.trim(hole.code), line]}
+          position = Template.position(text, hole, first_line, column)
+          quoted = Code.string_to_quoted!(hole.code, line: position.line, file: file)
+          {quoted, Macro.escape(position)}
         end)
 
       quote do
@@ -928,6 +931,16 @@ defmodule Lua do
   end
 
   # A template without holes: a chunk, or a fragment when it is one expression.
+  # From a line and column of a sigil's text to the column of the Elixir file.
+  # A heredoc's lines are indented; other sigils start after `~LUA` and the
+  # delimiter, and their later lines at the start of the file's.
+  defp template_column(meta) do
+    case meta[:indentation] do
+      nil -> fn line, at -> if line == 1, do: (meta[:column] || 1) + 4 + at, else: at end
+      indentation -> fn _line, at -> indentation + at end
+    end
+  end
+
   defp constant_template(text, file, first_line) do
     case Lua.Parser.parse(text) do
       {:ok, ast} ->
@@ -1306,12 +1319,12 @@ defmodule Lua do
       reraise wrap_error(e, lua), prune_lua_internals(__STACKTRACE__, lua.debug)
   end
 
-  def eval!(%__MODULE__{} = lua, %Lua.Program{chunk: chunk}, opts), do: eval!(lua, chunk, opts)
+  def eval!(%__MODULE__{} = lua, %Lua.Program{} = program, opts), do: eval!(lua, checked_chunk!(lua.state, program), opts)
 
   # A fragment is compiled from its tree, so error lines are its templates' own.
   def eval!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment, opts) do
     {source, opts} = Keyword.pop(opts, :source)
-    eval!(lua, Lua.Fragment.to_chunk(fragment, source), opts)
+    eval!(lua, Lua.Fragment.to_chunk(fragment, source, lua.state.cold.max_source_bytes), opts)
   end
 
   def eval!(%__MODULE__{state: state} = lua, %Lua.Chunk{} = chunk, opts) do
@@ -1510,12 +1523,24 @@ defmodule Lua do
 
   defp eval_prototype(state, script, source) when is_binary(script), do: compile_source!(state, script, source)
   defp eval_prototype(_state, %Lua.Chunk{} = chunk, _source), do: current_prototype(chunk)
-  defp eval_prototype(state, %Lua.Program{chunk: chunk}, source), do: eval_prototype(state, chunk, source)
+
+  defp eval_prototype(state, %Lua.Program{} = program, source),
+    do: eval_prototype(state, checked_chunk!(state, program), source)
 
   defp eval_prototype(state, %Lua.Fragment{} = fragment, source) do
-    eval_prototype(state, Lua.Fragment.to_chunk(fragment, source), source)
+    eval_prototype(state, Lua.Fragment.to_chunk(fragment, source, state.cold.max_source_bytes), source)
   rescue
     error in [Lua.Fragment.Error] -> reraise Lua.CompilerException, Exception.message(error), __STACKTRACE__
+  end
+
+  # A program's text is often built from data, so it is measured against the
+  # state that runs it.
+  defp checked_chunk!(%State{} = state, %Lua.Program{source: source, chunk: chunk}) do
+    with {:error, msg} <- Limits.check_source_size(byte_size(source), state.cold.max_source_bytes) do
+      raise Lua.CompilerException, msg
+    end
+
+    chunk
   end
 
   defp compile_source!(%State{} = state, script, source) do
@@ -1678,10 +1703,10 @@ defmodule Lua do
     {chunk, lua}
   end
 
-  def load_chunk!(%__MODULE__{} = lua, %Lua.Program{chunk: chunk}), do: {chunk, lua}
+  def load_chunk!(%__MODULE__{} = lua, %Lua.Program{} = program), do: {checked_chunk!(lua.state, program), lua}
 
   def load_chunk!(%__MODULE__{} = lua, %Lua.Fragment{} = fragment) do
-    {Lua.Fragment.to_chunk(fragment), lua}
+    {Lua.Fragment.to_chunk(fragment, nil, lua.state.cold.max_source_bytes), lua}
   end
 
   @doc """

@@ -10,11 +10,14 @@ defmodule Lua.Fragment.Error do
     * `:value` - the value that could not be used, if one was
     * `:hole` - the text of the hole, such as `"options"`
     * `:path` - the way from the hole to the value, such as `["options", :pid]`
-    * `:file` and `:line` - where the template is written, when known
+    * `:file`, `:line` and `:column` - where the hole, or the statement, is
+      written, when known
+    * `:excerpt` - for a hole, the line of the template, with the column and
+      width of the hole in it
     * `:label` - the name given with `Lua.Fragment.label/2`, if any
   """
 
-  defexception [:reason, :value, :hole, :path, :file, :line, :label]
+  defexception [:reason, :value, :hole, :path, :file, :line, :column, :excerpt, :label]
 
   @type t :: %__MODULE__{
           reason: String.t(),
@@ -23,6 +26,8 @@ defmodule Lua.Fragment.Error do
           path: [term()] | nil,
           file: String.t() | nil,
           line: pos_integer() | nil,
+          column: pos_integer() | nil,
+          excerpt: {String.t(), pos_integer(), pos_integer()} | nil,
           label: term()
         }
 
@@ -40,10 +45,26 @@ defmodule Lua.Fragment.Error do
         location(error)
       ]
 
-    Enum.join([headline | Enum.filter(details, & &1)], "\n")
+    Enum.join([headline | Enum.filter(details, & &1)] ++ excerpt(error), "\n")
   end
 
-  defp path([root, _ | _] = path), do: "   at " <> Enum.reduce(tl(path), to_string(root), &segment/2)
+  # The template's line with the hole underlined, as parse errors show theirs.
+  defp excerpt(%{excerpt: {source, at, width}, line: line}) do
+    number = line |> Integer.to_string() |> String.pad_leading(4)
+    # Tabs stay, so that the marks are under the hole however wide a tab is.
+    indent = source |> String.slice(0, at - 1) |> String.replace(~r/[^\t]/u, " ")
+    gutter = String.duplicate(" ", String.length(number))
+
+    ["", "#{number} │ #{source}", "#{gutter}   #{indent}#{String.duplicate("^", width)}"]
+  end
+
+  defp excerpt(_), do: []
+
+  defp path([root, _ | _] = path) do
+    full = Enum.reduce(tl(path), to_string(root), &segment/2)
+    "   at " <> if String.length(full) > 80, do: String.slice(full, 0, 77) <> "...", else: full
+  end
+
   defp path(_), do: ""
 
   defp segment(key, acc) when is_integer(key), do: "#{acc}[#{key}]"
@@ -52,5 +73,6 @@ defmodule Lua.Fragment.Error do
 
   defp location(%{line: nil}), do: nil
   defp location(%{file: nil, line: line}), do: "    in:    line #{line}"
-  defp location(%{file: file, line: line}), do: "    in:    #{file}:#{line}"
+  defp location(%{file: file, line: line, column: nil}), do: "    in:    #{file}:#{line}"
+  defp location(%{file: file, line: line, column: column}), do: "    in:    #{file}:#{line}:#{column}"
 end
