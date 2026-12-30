@@ -1608,7 +1608,8 @@ defmodule Lua.Parser do
   defp describe_token({:number, _, _}), do: "a number"
   defp describe_token({:identifier, name, _}), do: "'#{name}'"
   defp describe_token({:keyword, word, _}), do: "'#{word}'"
-  defp describe_token({_, name, _}), do: "'#{Map.fetch!(@symbols, name)}'"
+  defp describe_token({_, name, _}) when is_map_key(@symbols, name), do: "'#{@symbols[name]}'"
+  defp describe_token(_token), do: "an unexpected token"
 
   # Error conversion helpers
 
