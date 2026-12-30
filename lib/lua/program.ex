@@ -44,3 +44,12 @@ defmodule Lua.Program do
     end)
   end
 end
+
+defimpl Inspect, for: Lua.Program do
+  def inspect(%{source: source, chunk: chunk}, _opts) do
+    count = source |> String.split("\n", trim: true) |> length()
+    lines = if count == 1, do: "line", else: "lines"
+
+    "#Lua.Program<#{Kernel.inspect(chunk.prototype.source)}, #{count} #{lines}>"
+  end
+end

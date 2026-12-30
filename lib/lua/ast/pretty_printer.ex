@@ -37,6 +37,9 @@ defmodule Lua.AST.PrettyPrinter do
 
   @min_integer -0x8000_0000_0000_0000
 
+  # A table longer than this is written with a field to a line.
+  @width 80
+
   @statements [
     Statement.Assign,
     Statement.Local,
@@ -133,7 +136,7 @@ defmodule Lua.AST.PrettyPrinter do
             "#{key_str} = #{value_str}"
         end)
 
-      "{#{Enum.join(field_strs, ", ")}}"
+      print_fields(field_strs, level, indent_size)
     end
   end
 
@@ -335,6 +338,21 @@ defmodule Lua.AST.PrettyPrinter do
   # Helpers
 
   # `indent_size` is `:inline` while a statement is printed on one line.
+  # A table that does not fit on a line, or holds a function, is written with a
+  # field to a line.
+  defp print_fields(fields, level, indent_size) do
+    one_line = "{#{Enum.join(fields, ", ")}}"
+
+    if is_integer(indent_size) and indent_size > 0 and
+         (String.contains?(one_line, "\n") or level * indent_size + String.length(one_line) > @width) do
+      inner = indent(level + 1, indent_size)
+
+      "{\n" <> Enum.map_join(fields, ",\n", &(inner <> &1)) <> "\n" <> indent(level, indent_size) <> "}"
+    else
+      one_line
+    end
+  end
+
   defp indent(_level, :inline), do: ""
   defp indent(level, indent_size), do: String.duplicate(" ", level * indent_size)
 
@@ -365,12 +383,19 @@ defmodule Lua.AST.PrettyPrinter do
   defp print_following_stmt(stmt, previous, level, indent_size) do
     printed = do_print(stmt, level, indent_size)
 
-    if needs_separator?(stmt, previous, indent_size) do
-      "#{indent(level, indent_size)};#{nl(indent_size)}#{printed}"
-    else
-      printed
-    end
+    printed =
+      if needs_separator?(stmt, previous, indent_size) do
+        "#{indent(level, indent_size)};#{nl(indent_size)}#{printed}"
+      else
+        printed
+      end
+
+    # A blank line between the statements of two labelled steps.
+    if is_integer(indent_size) and step(stmt) != step(previous), do: nl(indent_size) <> printed, else: printed
   end
+
+  defp step(%{meta: %{start: %{label: label}}}), do: label
+  defp step(_stmt), do: nil
 
   defp needs_separator?(_stmt, %Statement.Return{values: []}, _indent_size), do: true
 

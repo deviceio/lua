@@ -12,3 +12,18 @@ defmodule Lua.Chunk do
   # `Lua.Fragment` can put it into a larger program.
   defstruct [:prototype, :ast, format: 2]
 end
+
+defimpl Inspect, for: Lua.Chunk do
+  # A chunk written with `~LUA` keeps its syntax tree and is shown as Lua. One
+  # parsed from a string only has its name and its lines.
+  def inspect(chunk, _opts) do
+    case Map.get(chunk, :ast) do
+      nil ->
+        %{source: source, lines: {_, last}} = chunk.prototype
+        "#Lua.Chunk<#{Kernel.inspect(source)}, #{last} #{if last == 1, do: "line", else: "lines"}>"
+
+      _ast ->
+        "#Lua.Chunk<#{Lua.Fragment.Preview.describe(chunk, "statements")}>"
+    end
+  end
+end

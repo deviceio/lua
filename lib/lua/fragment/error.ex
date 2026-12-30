@@ -33,10 +33,7 @@ defmodule Lua.Fragment.Error do
 
   @impl Exception
   def message(%__MODULE__{} = error) do
-    headline =
-      if error.path,
-        do: "cannot put #{shown(error.value)} in a Lua template: #{error.reason}",
-        else: error.reason
+    headline = headline(error)
 
     details =
       [
@@ -47,6 +44,20 @@ defmodule Lua.Fragment.Error do
 
     Enum.join([headline | Enum.filter(details, & &1)] ++ excerpt(error), "\n")
   end
+
+  defp headline(%{path: nil, reason: reason}), do: reason
+
+  # Lua where a value goes is shown as the Lua it is.
+  defp headline(%{value: %struct{} = value, reason: "statements cannot stand where a value goes"})
+       when struct in [Lua.Fragment, Lua.Chunk] do
+    case Lua.Fragment.Preview.lines(value) do
+      {:ok, line, 1} -> "cannot put the statements `#{line}` where a value goes"
+      {:ok, line, count} -> "cannot put #{count} lines of statements, `#{line}` and on, where a value goes"
+      :error -> "cannot put statements where a value goes"
+    end
+  end
+
+  defp headline(%{value: value, reason: reason}), do: "cannot put #{shown(value)} in a Lua template: #{reason}"
 
   # A struct Lua may not see is named, and its fields are left out.
   defp shown(%module{} = value) when module not in [Lua.Fragment, Lua.Program] do

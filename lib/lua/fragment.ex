@@ -721,6 +721,12 @@ defmodule Lua.Fragment do
   defp fragment!(%__MODULE__{} = fragment), do: fragment
   defp fragment!(%Lua.Chunk{} = chunk), do: block(statements!(chunk))
 
+  defp fragment!(other) do
+    raise ArgumentError,
+          "expected a fragment or a chunk written with ~LUA, got: #{inspect(other, limit: 3)}. " <>
+            "Lua.Fragment.join/1 makes one fragment of a list"
+  end
+
   defp statements!(nil), do: []
 
   defp statements!(piece) do
@@ -740,4 +746,21 @@ defmodule Lua.Fragment do
   end
 
   defp name!(name), do: raise(ArgumentError, "#{inspect(name)} is not a Lua name")
+end
+
+defimpl Inspect, for: Lua.Fragment do
+  def inspect(%{kind: :splice, ast: items}, opts) do
+    items = if is_list(items), do: Enum.take(items, 6), else: [items]
+
+    shown =
+      Enum.map_join(items, ", ", &Kernel.inspect(&1, limit: 5, printable_limit: 40, custom_options: opts.custom_options))
+
+    "#Lua.Fragment<splice: #{shown}>"
+  end
+
+  def inspect(%{kind: kind} = fragment, _opts) do
+    noun = if kind == :expr, do: "expression", else: "statements"
+
+    "#Lua.Fragment<#{Lua.Fragment.Preview.describe(fragment, noun)}>"
+  end
 end
