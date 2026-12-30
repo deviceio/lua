@@ -35,7 +35,7 @@ defmodule Lua.Fragment.Error do
   def message(%__MODULE__{} = error) do
     headline =
       if error.path,
-        do: "cannot put #{inspect(error.value, limit: 5, printable_limit: 60)} in a Lua template: #{error.reason}",
+        do: "cannot put #{shown(error.value)} in a Lua template: #{error.reason}",
         else: error.reason
 
     details =
@@ -47,6 +47,15 @@ defmodule Lua.Fragment.Error do
 
     Enum.join([headline | Enum.filter(details, & &1)] ++ excerpt(error), "\n")
   end
+
+  # A struct Lua may not see is named, and its fields are left out.
+  defp shown(%module{} = value) when module not in [Lua.Fragment, Lua.Program] do
+    if Lua.Encoder.impl_for(value),
+      do: inspect(value, limit: 5, printable_limit: 60),
+      else: "a %#{inspect(module)}{} struct"
+  end
+
+  defp shown(value), do: inspect(value, limit: 5, printable_limit: 60)
 
   # The template's line with the hole underlined, as parse errors show theirs.
   defp excerpt(%{excerpt: {source, at, width}, line: line}) do

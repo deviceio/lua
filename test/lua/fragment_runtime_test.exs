@@ -172,3 +172,38 @@ defmodule Lua.FragmentRuntimeTest do
     end
   end
 end
+
+defmodule Lua.FragmentValueErrorsTest do
+  @moduledoc "Values with no Lua source form raise the library's own error."
+  use ExUnit.Case, async: true
+
+  import Lua
+
+  defmodule Secret do
+    @moduledoc false
+    defstruct [:token]
+  end
+
+  defp message(value) do
+    Exception.message(assert_raise(Lua.Fragment.Error, fn -> ~LUA"return #{value}" end))
+  end
+
+  test "a struct without an encoder is named, and its fields are not shown" do
+    message = message(%Secret{token: "hunter2"})
+
+    assert message =~ "cannot put a %Lua.FragmentValueErrorsTest.Secret{} struct in a Lua template"
+    assert message =~ "@derive {Lua.Encoder, only: [...]}"
+    assert message =~ "hole:  \#{value}"
+    refute message =~ "hunter2"
+  end
+
+  test "a value of a running state says so" do
+    {[table], _} = Lua.eval!("return {}", decode: false)
+
+    assert message(table) =~ "it belongs to a running Lua state"
+  end
+
+  test "a tuple says what to use" do
+    assert message([{1, 2, 3}]) =~ "a tuple has no Lua form. Use a list, or a map"
+  end
+end

@@ -317,7 +317,26 @@ defmodule Lua.Fragment.Fill do
         check_depth(hole)
         table(list, info, path, hole)
 
+      %display{}
+      when display in [Lua.VM.Display.Table, Lua.VM.Display.Userdata, Lua.VM.Display.Closure, Lua.VM.Display.NativeFunc] ->
+        state_value(hole, value)
+
+      {tag, _} when tag in [:tref, :udref] ->
+        state_value(hole, value)
+
+      {:lua_closure, _, _} ->
+        state_value(hole, value)
+
       %struct{} = data ->
+        if !Lua.Encoder.impl_for(data) do
+          fail(
+            hole,
+            value,
+            "#{inspect(struct)} has no Lua.Encoder implementation. Derive one above its defstruct, " <>
+              "naming the fields Lua may see:\n\n    @derive {Lua.Encoder, only: [...]}\n"
+          )
+        end
+
         case Lua.Encoder.to_lua(data) do
           {:userdata, _} -> fail(hole, value, "userdata has no Lua source form")
           %^struct{} -> fail(hole, value, "its Lua.Encoder implementation returns another #{inspect(struct)}")
@@ -328,9 +347,16 @@ defmodule Lua.Fragment.Fill do
         check_depth(hole)
         %Expr.Table{fields: record_fields(Enum.sort(map), info, path)}
 
+      tuple when is_tuple(tuple) ->
+        fail(hole, value, "a tuple has no Lua form. Use a list, or a map for a table with string keys")
+
       _ ->
         fail(hole, value, "#{kind(value)} has no Lua form")
     end
+  end
+
+  defp state_value(hole, value) do
+    fail(hole, value, "it belongs to a running Lua state, and has no Lua source. Decode it first")
   end
 
   defp check_depth({value, _, path} = hole) do
@@ -385,6 +411,5 @@ defmodule Lua.Fragment.Fill do
   defp kind(value) when is_function(value), do: "a function"
   defp kind(value) when is_reference(value), do: "a reference"
   defp kind(value) when is_port(value), do: "a port"
-  defp kind(value) when is_tuple(value), do: "a tuple"
   defp kind(_), do: "this value"
 end
