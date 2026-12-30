@@ -29,7 +29,12 @@ defmodule Lua.Program do
       %{label: "load", file: "steps.lua", line: 2}
   """
   @spec origin(t(), pos_integer()) :: origin() | nil
-  def origin(%__MODULE__{origins: origins}, line) do
+  def origin(%__MODULE__{origins: origins}, line), do: find_origin(origins, line)
+
+  # For a chunk, which keeps a program's origins without its text.
+  @doc false
+  @spec find_origin([{pos_integer(), origin()}], pos_integer()) :: origin() | nil
+  def find_origin(origins, line) do
     Enum.reduce_while(origins, nil, fn
       {at, origin}, _ when at <= line -> {:cont, origin}
       _, found -> {:halt, found}

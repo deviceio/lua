@@ -69,10 +69,10 @@ defmodule Lua.FragmentPropertyTest do
     check all(string <- hostile_string()) do
       fragment = ~LUA"""
       -- every position a value can take
-      local t = {#{string}, k = #{string}, [#{string}] = 1}
+      local t = {#{string}, field_name = #{string}, [#{string}] = 1}
       local u = {#{string} = 2}
       assert(t[#{string}] == 1 and u[#{string}] == 2)
-      return t[1], t.k, #{string}, (#{string}):len()
+      return t[1], t.field_name, #{string}, (#{string}):len()
       """
 
       expected = [string, string, string, byte_size(string)]

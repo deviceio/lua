@@ -335,7 +335,7 @@ defmodule Lua.Fragment do
       when is_integer(line) do
     with [_ | _] = origins <- Map.get(chunk, :origins),
          ^source <- chunk.prototype.source,
-         %{} = origin <- Program.origin(%Program{origins: origins}, line) do
+         %{} = origin <- Program.find_origin(origins, line) do
       %{error | origin: origin}
     else
       _ -> error

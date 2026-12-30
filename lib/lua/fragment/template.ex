@@ -75,6 +75,7 @@ defmodule Lua.Fragment.Template do
 
   # No `}` after a `#{` closes it around Elixir. When the braces do pair up, the
   # code between them is at fault, and Elixir's own parser says how.
+  @spec unclosed!(map(), non_neg_integer(), binary()) :: no_return()
   defp unclosed!(site, offset, rest) do
     before = binary_part(site.text, 0, offset)
     lines = String.split(before, "\n")
@@ -153,6 +154,7 @@ defmodule Lua.Fragment.Template do
 
   # Raises what the ordinary parser says about a text which is not Lua, at its
   # place in the Elixir file.
+  @spec syntax_error!(term(), term(), map()) :: no_return()
   def syntax_error!(scanned, holes, site) do
     case Parser.parse_structured(scanned) do
       {:error, [%{position: position} = error | _]} ->
@@ -169,6 +171,7 @@ defmodule Lua.Fragment.Template do
     end
   end
 
+  @spec misplaced!(term(), term(), term(), map()) :: no_return()
   defp misplaced!(scanned, hole, holes, site) do
     around =
       case Lexer.tokenize(scanned) do

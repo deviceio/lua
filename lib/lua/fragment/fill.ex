@@ -355,6 +355,7 @@ defmodule Lua.Fragment.Fill do
     end
   end
 
+  @spec state_value(term(), term()) :: no_return()
   defp state_value(hole, value) do
     fail(hole, value, "it belongs to a running Lua state, and has no Lua source. Decode it first")
   end
