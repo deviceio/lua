@@ -117,9 +117,11 @@ defmodule Lua.VM.ArgumentError do
   end
 
   defp build_base(function_name, arg_num, expected, got, details) do
+    function_name = text(function_name)
+
     base =
       if arg_num do
-        "bad argument ##{arg_num} to '#{function_name}'"
+        "bad argument ##{text(arg_num)} to '#{function_name}'"
       else
         "bad argument to '#{function_name}'"
       end
@@ -130,18 +132,26 @@ defmodule Lua.VM.ArgumentError do
           nil
 
         {exp, nil} ->
-          "(#{exp} expected)"
+          "(#{text(exp)} expected)"
 
         {exp, got_val} ->
-          "(#{exp} expected, got #{got_val})"
+          "(#{text(exp)} expected, got #{text(got_val)})"
       end
 
     case {expectation, details} do
       {nil, nil} -> base
       {exp, nil} -> "#{base} #{exp}"
-      {nil, detail} -> "#{base} (#{detail})"
-      {_exp, detail} -> "#{base} (#{detail})"
+      {_exp, detail} -> "#{base} (#{text(detail)})"
     end
+  end
+
+  # A host function can build this exception out of any terms. Rendering one that
+  # has no text of its own must not raise in the middle of a `pcall`, and must not
+  # spell out host data in a message the script reads.
+  defp text(term) when is_binary(term) or is_atom(term) or is_number(term), do: term
+
+  defp text(term) do
+    if is_list(term) and List.ascii_printable?(term), do: term, else: "?"
   end
 
   @doc """

@@ -6,7 +6,9 @@ defmodule Lua.VM.ProtectedCall do
   # passes through verbatim.
   #
   # `caught_value/1` replaces host exception messages, which can quote host
-  # data, with `"error in host function"`.
+  # data, with `"error in host function"`. A host function can also raise one of
+  # the VM's own exceptions with any Elixir term as its value; a script gets a
+  # fixed message in its place.
   #
   # `error_value/1` clause ordering is load-bearing:
   # 1. A Lua-facing view in `RuntimeError.lua_value`: the encoded reason of a
@@ -19,6 +21,7 @@ defmodule Lua.VM.ProtectedCall do
   #    `:value` slot, so it gets its own clause that returns the raw
   #    `"bad argument #N to 'F' ..."` string — never the terminal-rendered
   #    `Exception.message/1` (ANSI + location header).
+  alias Lua.Util
   alias Lua.VM.ArgumentError
   alias Lua.VM.AssertionError
   alias Lua.VM.Files
@@ -29,6 +32,7 @@ defmodule Lua.VM.ProtectedCall do
   @vm_errors [RuntimeError, AssertionError, TypeError, ArgumentError]
 
   @host_error_message "error in host function"
+  @foreign_value_message "error value raised by a host function is not a Lua value"
   @unplaced_value_message "error value was raised without the Lua state it belongs to; " <>
                             "to pass a value of this state to pcall, return {:error, value, lua}"
 
@@ -41,7 +45,11 @@ defmodule Lua.VM.ProtectedCall do
   # What a script gets for a host failure whose own message it may not see.
   def host_error_message, do: @host_error_message
 
-  def caught_value(exception), do: caught_value(exception, raised_for_script?(exception))
+  def caught_value(exception), do: lua_value_only(caught_value(exception, raised_for_script?(exception)))
+
+  # Refused rather than encoded: a map or a struct can hold host data that was
+  # never meant for the script. The exception keeps the term for the host.
+  defp lua_value_only(value), do: if(Util.encoded?(value), do: value, else: @foreign_value_message)
 
   defp caught_value(%module{} = vm_error, true) when module in @vm_errors, do: error_value(vm_error)
 

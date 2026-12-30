@@ -260,6 +260,17 @@ defmodule Lua do
     rescued one is in its `:original` field. This holds for a limit error, such as
     `instruction budget exceeded`, as for any other.
 
+    A script only ever gets Lua values. A host function that raises one of the VM's
+    exceptions with any other term, such as a map, a tuple or an atom, gives the script a
+    fixed message, and the host still finds the term on the exception:
+
+        iex> lua = Lua.set!(Lua.new(), [:lookup], fn _args ->
+        ...>   raise Lua.VM.RuntimeError, value: %{token: "secret"}
+        ...> end)
+        iex> {[false, message], _lua} = Lua.eval!(lua, "return pcall(lookup)")
+        iex> message
+        "error value raised by a host function is not a Lua value"
+
     To rescue the error and hand its value on yourself, use `call_function/3`, which
     returns the state the value belongs to. A table, function or userdata in an error value
     from `call_function!/3` belongs to no state the host function holds, on its own or
