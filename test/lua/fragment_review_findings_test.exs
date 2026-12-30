@@ -141,4 +141,11 @@ defmodule Lua.FragmentReviewFindingsTest do
     label = Fragment.parse!("::a::", file: "rule.lua")
     assert {:error, %{file: "rule.lua", line: 1}} = Fragment.compile(Fragment.join([label, label]))
   end
+
+  test "the `do` which scope/1 adds maps to what it wraps" do
+    {:ok, program} =
+      Fragment.compile(Fragment.join([~LUA[x = #{1}], Fragment.scope(~LUA[y = #{2}])]))
+
+    assert Lua.Program.origin(program, 2) == Lua.Program.origin(program, 3)
+  end
 end

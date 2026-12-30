@@ -91,7 +91,7 @@ defmodule Lua.AST.PrettyPrinter do
 
   defp do_print(%Expr.Number{} = number, _level, _indent_size), do: format_number(number)
 
-  defp do_print(%Expr.String{value: s}, _level, _indent_size), do: "\"#{escape_string(s, [])}\""
+  defp do_print(%Expr.String{value: s}, _level, _indent_size), do: "\"#{escape_string(s, "")}\""
 
   defp do_print(%Expr.Vararg{}, _level, _indent_size), do: "..."
 
@@ -483,19 +483,19 @@ defmodule Lua.AST.PrettyPrinter do
 
   # Control bytes and bytes that are not UTF-8 are written as three-digit
   # decimal escapes, so that a digit following one is not read as part of it.
-  defp escape_string(<<>>, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
-  defp escape_string(<<?\\, rest::binary>>, acc), do: escape_string(rest, ["\\\\" | acc])
-  defp escape_string(<<?", rest::binary>>, acc), do: escape_string(rest, ["\\\"" | acc])
-  defp escape_string(<<?\n, rest::binary>>, acc), do: escape_string(rest, ["\\n" | acc])
-  defp escape_string(<<?\r, rest::binary>>, acc), do: escape_string(rest, ["\\r" | acc])
-  defp escape_string(<<?\t, rest::binary>>, acc), do: escape_string(rest, ["\\t" | acc])
+  defp escape_string(<<>>, acc), do: acc
+  defp escape_string(<<?\\, rest::binary>>, acc), do: escape_string(rest, acc <> "\\\\")
+  defp escape_string(<<?", rest::binary>>, acc), do: escape_string(rest, acc <> "\\\"")
+  defp escape_string(<<?\n, rest::binary>>, acc), do: escape_string(rest, acc <> "\\n")
+  defp escape_string(<<?\r, rest::binary>>, acc), do: escape_string(rest, acc <> "\\r")
+  defp escape_string(<<?\t, rest::binary>>, acc), do: escape_string(rest, acc <> "\\t")
 
   defp escape_string(<<char::utf8, rest::binary>>, acc) when char >= 0x20 and char != 0x7F,
-    do: escape_string(rest, [<<char::utf8>> | acc])
+    do: escape_string(rest, <<acc::binary, char::utf8>>)
 
   defp escape_string(<<byte, rest::binary>>, acc) do
     digits = byte |> Integer.to_string() |> String.pad_leading(3, "0")
-    escape_string(rest, ["\\" <> digits | acc])
+    escape_string(rest, <<acc::binary, ?\\, digits::binary>>)
   end
 
   defp format_binop(op) do

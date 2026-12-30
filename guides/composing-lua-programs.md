@@ -40,6 +40,10 @@ A hole inside a Lua string or comment is a compile error. Join with `..`:
 To write `#{` as Lua, escape it: `\#{`. Note that `#{...}` used to be Lua's
 length operator applied to a table constructor. Write that as `# {...}`.
 
+Inside a Lua long string (`[[...]]`) there is no way to write exactly one
+backslash before `#{`: `[[\#{]]` is the text `#{`, and `[[\\#{]]` is a backslash
+followed by a hole. Use a quoted string for that text.
+
 ## Values
 
 | Elixir | Lua |
@@ -168,6 +172,8 @@ lua = Lua.set!(Lua.new(), [:price], 10)
 ## When a value cannot be used
 
 A value with no Lua form raises `Lua.Fragment.Error` as the template is filled.
+`Lua.eval!/3` lets that exception through, while `Lua.eval/3`, which returns its
+errors, gives a `Lua.CompilerException` with the same message.
 It names the hole, the way to the value, and the file, line and column:
 
 ```text
@@ -191,5 +197,6 @@ a string, so a value that nests deeply takes its levels too.
 ## With Styler
 
 Styler rewrites `f(~LUA[x]) |> g()` into a pipeline that starts with the sigil's
-text, which a template with holes cannot survive. Bind the template to a
-variable first.
+text, which a template with holes cannot survive. It also rewrites
+`~LUA"""...""" |> run(lua)` into code that does not compile. Bind the template
+to a variable first.

@@ -661,13 +661,22 @@ defmodule Lua.Fragment do
   # Sorted by line, because a `repeat` loop's condition is visited before its body.
   defp origins(original, printed) do
     origins =
-      for {%{meta: %Meta{start: %{line: line} = from}}, %{meta: %Meta{start: %{line: at}}}} <-
-            Enum.zip(all_statements(original), all_statements(printed)) do
-        {at, %{label: from[:label], file: from[:file], line: from[:file_line] || line}}
+      for {statement, %{meta: %Meta{start: %{line: at}}}} <-
+            Enum.zip(all_statements(original), all_statements(printed)),
+          origin = origin_of(statement) do
+        {at, origin}
       end
 
     Enum.sort_by(origins, &elem(&1, 0))
   end
+
+  defp origin_of(%{meta: %Meta{start: %{line: line} = from}}),
+    do: %{label: from[:label], file: from[:file], line: from[:file_line] || line}
+
+  # The `do` which `scope/1` adds was written nowhere: it takes the place of
+  # what it wraps.
+  defp origin_of(%Statement.Do{body: body}), do: Enum.find_value(all_statements(body), &origin_of/1)
+  defp origin_of(_statement), do: nil
 
   # Pieces
 

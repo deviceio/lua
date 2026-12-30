@@ -111,13 +111,19 @@ defmodule Lua.FragmentPropertyTest do
     check all(string <- one_of([hostile_string(), string(:ascii, max_length: 8)])) do
       template = fn -> ~LUA[local #{string} = 1; local t = {}; t.#{string} = 2; return #{string}] end
 
-      if Lua.Lexer.name?(string) do
-        fragment = template.()
-        assert [_, _] = both_ways(fragment)
-        assert [[1], [1]] = both_ways(~LUA[local #{string} = 1; return #{Fragment.var(string)}])
-      else
-        assert_raise Error, template
-        assert_raise ArgumentError, fn -> Fragment.var(string) end
+      cond do
+        # The template writes `t` itself, which a value may not take over.
+        string == "t" ->
+          assert_raise Error, template
+
+        Lua.Lexer.name?(string) ->
+          fragment = template.()
+          assert [_, _] = both_ways(fragment)
+          assert [[1], [1]] = both_ways(~LUA[local #{string} = 1; return #{Fragment.var(string)}])
+
+        true ->
+          assert_raise Error, template
+          assert_raise ArgumentError, fn -> Fragment.var(string) end
       end
     end
   end
