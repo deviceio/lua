@@ -901,20 +901,22 @@ defmodule Lua do
     # A heredoc's text starts on the line after the sigil.
     first_line = if meta[:indentation], do: __CALLER__.line + 1, else: __CALLER__.line
     file = Path.relative_to_cwd(__CALLER__.file)
-    {scanned, holes} = Template.scan(text)
+    site = %{text: text, file: file, first_line: first_line, column: template_column(meta)}
+    {scanned, holes} = Template.scan(site)
 
     if holes == [] do
-      Macro.escape(constant_template(scanned, file, first_line))
+      Macro.escape(constant_template(scanned, site))
     else
-      {kind, ast} = Template.parse!(scanned, holes)
+      {kind, ast} = Template.parse!(scanned, holes, site)
       template = %{kind: kind, ast: Template.locate(ast, file, first_line), file: file}
-
-      column = template_column(meta)
 
       values =
         Enum.map(holes, fn hole ->
-          position = Template.position(text, hole, first_line, column)
-          quoted = Code.string_to_quoted!(hole.code, line: position.line, file: file)
+          position = Template.position(text, hole, first_line, site.column)
+
+          quoted =
+            Code.string_to_quoted!(hole.code, line: position.line, column: position.column + 2, columns: true, file: file)
+
           {quoted, Macro.escape(position)}
         end)
 
@@ -941,7 +943,9 @@ defmodule Lua do
     end
   end
 
-  defp constant_template(text, file, first_line) do
+  defp constant_template(text, site) do
+    %{file: file, first_line: first_line} = site
+
     case Lua.Parser.parse(text) do
       {:ok, ast} ->
         %Lua.Chunk{
@@ -949,12 +953,12 @@ defmodule Lua do
           ast: Template.locate(ast.block, file, first_line)
         }
 
-      {:error, message} ->
+      {:error, _} ->
         with {:ok, tokens} <- Lua.Lexer.tokenize(text),
              {:ok, :expr, ast} <- Lua.Parser.parse_template(tokens) do
           %Lua.Fragment{kind: :expr, ast: Template.locate(ast, file, first_line)}
         else
-          _ -> raise Lua.CompilerException, message
+          _ -> Template.syntax_error!(text, [], site)
         end
     end
   end
