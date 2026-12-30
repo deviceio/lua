@@ -173,6 +173,13 @@ defmodule Lua.VM.PucBaseLibraryTest do
       assert run(~S[return xpcall(error, setmetatable({}, {__call = function(_, m) return m end}), "boom")]) ==
                [false, "boom"]
     end
+
+    test "takes a string as the handler when strings are callable" do
+      assert run(~S[
+               getmetatable("").__call = function(self, m) return self .. ":" .. m end
+               return xpcall(error, "h", "boom")
+             ]) == [false, "h:boom"]
+    end
   end
 
   describe "tostring" do

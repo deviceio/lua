@@ -438,11 +438,9 @@ defmodule Lua.VM.Stdlib do
   defp check_message_handler!({kind, _, _}, _state) when kind in [:lua_closure, :compiled_closure], do: :ok
   defp check_message_handler!({:native_func, _}, _state), do: :ok
 
-  defp check_message_handler!({:tref, id} = handler, state) do
-    if metafield(state, id, "__call") == nil, do: not_a_message_handler!(handler)
+  defp check_message_handler!(handler, state) do
+    if !Executor.call_metamethod?(handler, state), do: not_a_message_handler!(handler)
   end
-
-  defp check_message_handler!(handler, _state), do: not_a_message_handler!(handler)
 
   defp not_a_message_handler!(handler),
     do: raise(ArgumentError.type_error("xpcall", 2, "function", Value.type_name(handler)))
@@ -749,7 +747,11 @@ defmodule Lua.VM.Stdlib do
   rescue
     exception ->
       state = ProtectedCall.unwind(state, exception)
-      {:error, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state), state}
+
+      {value, state} =
+        charge_message(state, exception, ProtectedCall.resolvable(ProtectedCall.caught_value(exception), state))
+
+      {:error, value, state}
   end
 
   defp collect_reader_chunks(reader, floor, state, text?, acc, size) do

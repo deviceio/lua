@@ -35,6 +35,9 @@ defmodule Lua.VM.BaseLibraryChargesTest do
      div(20 * 2 * 100_000, 16)},
     {"a long __name", "local t = setmetatable({}, {__name = string.rep('n', 100000)}) for _ = 1, 20 do tostring(t) end",
      div(20 * 100_000, 16)},
+    {"a long message a load reader raises",
+     "local name = string.rep('f', 100000) local reader = load('local t = {} return function() t.' .. name .. '() end')() " <>
+       "for _ = 1, 20 do load(reader) end", 4 * div(20 * 100_000, 16)},
     {"__pairs called many times",
      "local t = setmetatable({}, {__pairs = function() return next, {} end}) for _ = 1, 1000 do pairs(t) end", 1_000}
   ]

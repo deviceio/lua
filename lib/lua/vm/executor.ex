@@ -156,6 +156,10 @@ defmodule Lua.VM.Executor do
   @spec call_function(term(), list(), State.t()) :: {list(), State.t()}
   def call_function(callee, args, state), do: call_resolving_call_metamethod(callee, args, state, 0)
 
+  @doc false
+  # Whether a value which is not a function can be called through `__call`.
+  def call_metamethod?(value, state), do: lookup_metamethod(value, "__call", state) != nil
+
   # A `__call` which is a Lua function, or one which resolves through another.
   defp call_metamethod_of_call({tag, _, _} = closure, args, state, caller) when tag in [:lua_closure, :compiled_closure],
     do: call_at_floor(closure, args, state, caller)
