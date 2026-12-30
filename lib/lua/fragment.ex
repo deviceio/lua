@@ -396,12 +396,18 @@ defmodule Lua.Fragment do
 
   # A template compiled with its module, when the state's limits allow what it
   # allows: its values are written over the constants that stood for them.
-  def to_chunk(%__MODULE__{prepared: {%{size: %{depth: depth, blocks: blocks}} = prepared, values}}, nil, %{
-        max_source_bytes: :infinity,
+  def to_chunk(%__MODULE__{prepared: {%{size: size} = prepared, values, {extra_depth, extra_parts}}} = fragment, nil, %{
+        max_source_bytes: max_bytes,
         max_nesting_depth: max_depth
-      })
-      when max_depth == :infinity or (depth * 2 <= max_depth and blocks <= max_depth) do
-    %Lua.Chunk{prototype: Prepared.prototype(prepared, values)}
+      }) do
+    depth = size.depth + extra_depth
+
+    if max_bytes == :infinity and size.nodes + extra_parts <= @max_nodes and
+         (max_depth == :infinity or (depth * 2 <= max_depth and size.blocks <= max_depth)) do
+      %Lua.Chunk{prototype: Prepared.prototype(prepared, values)}
+    else
+      to_chunk(%{fragment | prepared: nil}, nil, %{max_source_bytes: max_bytes, max_nesting_depth: max_depth})
+    end
   end
 
   def to_chunk(piece, source, limits) do

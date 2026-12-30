@@ -985,6 +985,14 @@ defmodule Lua.VM.Executor do
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
   end
 
+  # ── load_table ─────────────────────────────────────────────────────────────
+
+  defp do_execute([{:load_table, dest, spec} | rest], regs, upvalues, proto, state, cont, frames, line, instruction_count) do
+    {tref, state, instruction_count} = Lua.VM.Literal.load(spec, state, instruction_count)
+    regs = put_elem(regs, dest, tref)
+    check_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
+  end
+
   # ── load_boolean ───────────────────────────────────────────────────────────
 
   defp do_execute(

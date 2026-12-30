@@ -24,6 +24,9 @@ defmodule Lua.Fragment.Fill do
     %Fragment{kind: kind, ast: walk(ast, env)}
   end
 
+  # The node one hole fills a value position with.
+  def value_at(%{file: file}, holes, i), do: value(hole(%{holes: holes, file: file}, i))
+
   # The variable names the template writes itself. A name hole filled with a
   # string may not be one of them: the string is data, and must not come to mean
   # a local of the template.

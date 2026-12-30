@@ -47,7 +47,9 @@ defmodule Lua.FragmentPreparedTest do
       integer(),
       float(),
       string(:printable, max_length: 8),
-      binary(max_length: 8)
+      binary(max_length: 8),
+      list_of(integer(), max_length: 3),
+      member_of([:inf, :neg_inf, :nan, :atom])
     ])
   end
 
@@ -77,12 +79,121 @@ defmodule Lua.FragmentPreparedTest do
     assert Enum.all?(templates(1, "a"), & &1.prepared)
   end
 
-  test "a value that is no constant is compiled with the template" do
-    a = [1, 2]
+  # Everything a program can see of what it returned.
+  defp contents(fragment_or_chunk, lua) do
+    {values, _lua} = Lua.eval!(lua, fragment_or_chunk)
+    values
+  end
+
+  defp both(fragment, opts) do
+    prepared = Fragment.to_chunk(fragment, nil, @unlimited)
+    filled = Fragment.to_chunk(%{fragment | prepared: nil}, nil, @unlimited)
+
+    for chunk <- [prepared, interpreted(prepared), filled, interpreted(filled)] do
+      try do
+        {:ok, contents(chunk, Lua.new(opts))}
+      rescue
+        error in [Lua.RuntimeException] -> {:error, Exception.message(error)}
+      end
+    end
+  end
+
+  # The same program, run by the interpreter and not the dispatcher.
+  defp interpreted(%Lua.Chunk{prototype: prototype} = chunk), do: %{chunk | prototype: strip(prototype)}
+
+  defp strip(prototype), do: %{prototype | bytecode: nil, prototypes: Enum.map(prototype.prototypes, &strip/1)}
+
+  defp same!(fragment, opts \\ []) do
+    [first | rest] = both(fragment, opts)
+    for other <- rest, do: assert(other === first)
+    first
+  end
+
+  defp tables do
+    tree(one_of([constant(nil), boolean(), integer(), float(), string(:printable, max_length: 4)]), fn inner ->
+      one_of([
+        list_of(inner, max_length: 4),
+        map_of(string(:alphanumeric, min_length: 1, max_length: 4), inner, max_length: 4)
+      ])
+    end)
+  end
+
+  property "a table in a hole runs as the constructor it stands for does" do
+    check all(t <- filter(tables(), &(is_list(&1) or is_map(&1)))) do
+      same!(~LUA"""
+      local t, keys = #{t}, {}
+      for k, v in pairs(t) do keys[#keys + 1] = k end
+      return #t, keys, t, select("#", table.unpack(t))
+      """)
+    end
+  end
+
+  test "tables of every shape are prepared" do
+    for t <- [[], %{}, [1, nil, 3], [nil], Enum.to_list(1..173), %{"a" => %{"b" => [1, [2]]}}, [:atom, :inf]] do
+      fragment = ~LUA|local t = #{t} return #t, t, next(t)|
+      assert fragment.prepared
+      assert {:ok, _values} = same!(fragment)
+    end
+  end
+
+  test "each run of the constructor makes a new table" do
+    t = %{"seen" => [0]}
+    assert ~LUA|return #{t}|.prepared
+
+    assert {:ok, [false, false, 1, 1, 1]} =
+             same!(~LUA"""
+             local made = {}
+             for i = 1, 3 do
+               local t = #{t}
+               t.seen[1] = t.seen[1] + 1
+               made[i] = t
+             end
+             return made[1] == made[2], made[1].seen == made[2].seen,
+                    made[1].seen[1], made[2].seen[1], made[3].seen[1]
+             """)
+
+    assert {:ok, [false, false]} = same!(~LUA|local a, b = #{t}, #{t} return a == b, a.seen == b.seen|)
+  end
+
+  test "tables made this way live through collections" do
+    t = %{"a" => [%{"b" => [1, 2, 3]}]}
+
+    assert {:ok, [60_000]} =
+             same!(~LUA"""
+             local held, sum = #{t}, 0
+             for i = 1, 10000 do
+               local t = #{t}
+               sum = sum + t.a[1].b[3] + held.a[1].b[3]
+             end
+             return sum
+             """)
+  end
+
+  test "a table costs the instruction budget what its constructor does" do
+    long = Enum.to_list(1..500)
+    nested = [long, %{"k" => long}]
+
+    for t <- [long, nested], budget <- [1, 10, 50, 100, 500, 1_000, 1_500, 2_000, 5_000] do
+      same!(~LUA|local t = #{t} for i = 1, 20 do end return #t|, max_instructions: budget)
+    end
+  end
+
+  # An instruction that holds its constant cannot hold a table, so a template
+  # that compares with one is compiled when filled. The result is the same.
+  test "a table that the template uses in an expression" do
+    t = [1]
+    refute ~LUA|local u = ... return u == #{t}|.prepared
+    same!(~LUA|return pcall(function() return -#{t} end)|)
+    same!(~LUA|return pcall(function() return #{t} + 1 end)|)
+    same!(~LUA|local u = #{t} return u == #{t}, not #{t}, #{t} and 1|)
+  end
+
+  test "a value that holds code is compiled with the template" do
+    a = [~LUA|1 + 1|, 2]
     fragment = ~LUA|return #{a}|
 
     refute fragment.prepared
-    assert {[[{1, 1}, {2, 2}]], _lua} = Lua.eval!(Lua.new(), fragment)
+    assert {[[{1, 2}, {2, 2}]], _lua} = Lua.eval!(Lua.new(), fragment)
   end
 
   test "a hole that does not take a value is not prepared" do

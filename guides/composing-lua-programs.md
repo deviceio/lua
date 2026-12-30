@@ -372,11 +372,25 @@ Or run it, against a state holding stand-ins for your functions.
 | compile any other filled template | each time it is run | grows with the size of the program |
 
 A template is compiled with your module when every hole is in a value position
-and is given `nil`, a boolean, a number or a string. Anything else is compiled
-when it is run: a table, list, map, struct or atom in a hole, a fragment, a name,
-a splice, a key, a function being called, and a program given a label, a
-`source:` or run in a state with `:max_source_bytes`. The result is the same
-either way; only the time differs.
+and is given a value: `nil`, a boolean, a number, a string, an atom, or a list,
+map or struct of these. A table is still a new table every time the line that
+holds it runs, as `{...}` is in Lua.
+
+Some things cannot be put in after compiling, so a template using one is
+compiled when it is run:
+
+| In a hole | Why |
+|---|---|
+| a fragment or chunk, alone or inside a list or map | it is code |
+| a `{:splice, ...}` of statements | it is code |
+| a variable name, function name or assignment target | the compiler decides what each name refers to |
+| a key: `t[#{key}]`, `{[#{key}] = 1}` | a constant key is part of the instruction, and is named in errors |
+| a table or boolean that is compared or calculated with, as in `x == #{v}` | the compiler puts the constant inside that instruction, and there is none for a table or boolean |
+
+So is every template given a label or a `source:`, one run in a state with
+`:max_source_bytes`, and one whose values nest deeper than the state's
+`:max_nesting_depth` allows. The result is the same either way; only the time
+differs.
 
 For a sense of scale, these are medians of one run on one busy machine, for a
 five line script with one call into Elixir:

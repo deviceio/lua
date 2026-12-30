@@ -5,26 +5,27 @@ defmodule Lua.Fragment.Prepared do
   # keeps the values, and running it writes them over the constants, which gives
   # the prototype that compiling the filled template would have given.
   #
-  # The values that take this path are `nil`, booleans, numbers and strings:
-  # they are constants, and add nothing to a program's depth. Anything else is
+  # The values that take this path are those with nothing but values in them:
+  # `nil`, booleans, numbers, strings and tables of these. A table is made by one
+  # instruction, `Lua.VM.Literal`, anew each time it runs. A hole holding code is
   # filled and compiled as every other template is.
 
   alias Lua.AST.Block
   alias Lua.AST.Expr
   alias Lua.AST.Statement
+  alias Lua.Compiler.Bytecode
   alias Lua.Compiler.Prototype
   alias Lua.Fragment
   alias Lua.Fragment.Fill
 
-  @min_integer -0x8000000000000000
-  @max_integer 0x7FFFFFFFFFFFFFFF
-  @op_load_constant Lua.Compiler.Bytecode.op_load_constant()
+  @op_load_constant Bytecode.op_load_constant()
+  @op_load_table Bytecode.op_load_table()
 
   @type t :: %{
           paths: [[term()]],
           proto: Prototype.t(),
           size: map(),
-          no_booleans: [non_neg_integer()]
+          fixed: [non_neg_integer()]
         }
 
   # What can be prepared of a parsed template, or nil. `paths` leads to each
@@ -38,9 +39,7 @@ defmodule Lua.Fragment.Prepared do
          paths = found |> Enum.sort() |> Enum.map(&elem(&1, 1)),
          true <- Enum.map(Enum.sort(found), &elem(&1, 0)) == Enum.to_list(0..(holes - 1)),
          {:ok, proto, size} <- compile(kind, put_all(ast, paths, &%Expr.Number{value: {:lua_param, &1}})) do
-      # A boolean has an instruction of its own. Where its constant was folded
-      # into another instruction, it takes the path that compiles the template.
-      %{paths: paths, proto: proto, size: size, no_booleans: proto |> folded([]) |> Enum.uniq()}
+      %{paths: paths, proto: proto, size: size, fixed: proto |> folded([]) |> Enum.uniq()}
     else
       _ -> nil
     end
@@ -48,30 +47,86 @@ defmodule Lua.Fragment.Prepared do
 
   # The filled template, as `Lua.Fragment.Fill.fill/2` would give it.
   def fill(%{kind: kind, ast: ast} = template, prepared, holes) do
-    if constants?(holes, prepared.no_booleans, 0) do
-      values = holes |> Enum.map(&elem(&1, 0)) |> List.to_tuple()
-      ast = put_all(ast, prepared.paths, &node_for(elem(values, &1)))
-      %Fragment{kind: kind, ast: ast, prepared: {prepared, values}}
-    else
-      Fill.fill(template, holes)
+    case values(template, prepared, holes) do
+      {:ok, found} ->
+        nodes = found |> Enum.map(&elem(&1, 0)) |> List.to_tuple()
+        values = found |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
+        measure = Enum.reduce(found, {0, 0}, fn {_, _, depth, count}, {d, c} -> {max(d, depth), c + count} end)
+        ast = put_all(ast, prepared.paths, &elem(nodes, &1))
+        %Fragment{kind: kind, ast: ast, prepared: {prepared, values, measure}}
+
+      :error ->
+        Fill.fill(template, holes)
     end
   end
 
   # The prototype of a filled template.
   def prototype(%{proto: proto}, values), do: write(proto, values)
 
-  defp constants?([], _no_booleans, _i), do: true
+  # Each hole's node, what is written over its constant, and how deep and how
+  # many parts it adds. `:error` if a hole holds code.
+  defp values(template, %{fixed: fixed}, holes) do
+    tuple = List.to_tuple(holes)
 
-  defp constants?([{value, _} | holes], no_booleans, i),
-    do: constant?(value) and not (is_boolean(value) and i in no_booleans) and constants?(holes, no_booleans, i + 1)
+    holes
+    |> Enum.with_index()
+    |> Enum.reduce_while([], fn {{value, _}, i}, found ->
+      with false <- code?(value),
+           node = Fill.value_at(template, tuple, i),
+           {:ok, constant, depth, count} <- constant(node),
+           # A boolean and a table have instructions of their own. Where the
+           # hole's constant was folded into another instruction, they cannot.
+           false <- (is_boolean(constant) or depth > 0) and i in fixed do
+        {:cont, [{node, constant, depth, count} | found]}
+      else
+        _ -> {:halt, :error}
+      end
+    end)
+    |> case do
+      :error -> :error
+      found -> {:ok, Enum.reverse(found)}
+    end
+  end
 
-  defp constant?(value) when is_nil(value) or is_boolean(value) or is_binary(value) or is_float(value), do: true
-  defp constant?(value), do: is_integer(value) and value >= @min_integer and value <= @max_integer
+  defp code?(%Fragment{}), do: true
+  defp code?(%Lua.Chunk{}), do: true
+  defp code?(_), do: false
 
-  defp node_for(nil), do: %Expr.Nil{}
-  defp node_for(value) when is_boolean(value), do: %Expr.Bool{value: value}
-  defp node_for(value) when is_number(value), do: %Expr.Number{value: value}
-  defp node_for(value) when is_binary(value), do: %Expr.String{value: value}
+  # What a node of nothing but values is as a constant, with a table as the
+  # description `Lua.VM.Literal` takes.
+  defp constant(%Expr.Nil{}), do: {:ok, nil, 0, 0}
+  defp constant(%Expr.Bool{value: value}), do: {:ok, value, 0, 0}
+  defp constant(%Expr.Number{value: value}), do: {:ok, value, 0, 0}
+  defp constant(%Expr.String{value: value}), do: {:ok, value, 0, 0}
+
+  defp constant(%Expr.Table{fields: [{:record, _, _} | _] = fields}), do: table(:record, fields)
+  defp constant(%Expr.Table{fields: fields}), do: table(:list, fields)
+  defp constant(_code), do: :error
+
+  defp table(kind, fields) do
+    fields
+    |> Enum.reduce_while({[], 0, 1}, fn field, {entries, depth, count} ->
+      case entry(field) do
+        {:ok, entry, inner, parts} -> {:cont, {[entry | entries], max(depth, inner), count + parts + 1}}
+        :error -> {:halt, :error}
+      end
+    end)
+    |> case do
+      :error -> :error
+      {entries, depth, count} -> {:ok, {kind, Enum.reverse(entries)}, depth + 1, count}
+    end
+  end
+
+  defp entry({:list, node}), do: constant(node)
+
+  defp entry({:record, key, value}) do
+    with {:ok, key, 0, _} <- constant(key),
+         {:ok, value, depth, count} <- constant(value) do
+      {:ok, {key, value}, depth, count + 1}
+    else
+      _ -> :error
+    end
+  end
 
   defp compile(kind, ast) do
     fragment = %Fragment{kind: kind, ast: ast}
@@ -161,6 +216,13 @@ defmodule Lua.Fragment.Prepared do
   defp put(%_{} = node, [key | path], new), do: %{node | key => put(Map.fetch!(node, key), path, new)}
 
   # Writes the values over the constants that stand for them.
+  defp write({op, dest, {:lua_param, i}}, values) when op in [:load_constant, @op_load_constant] do
+    case elem(values, i) do
+      {kind, _} = spec when kind in [:list, :record] -> {load_table(op), dest, spec}
+      value -> {op, dest, value}
+    end
+  end
+
   defp write({:lua_param, i}, values), do: elem(values, i)
 
   defp write(%Prototype{} = proto, values) do
@@ -178,4 +240,7 @@ defmodule Lua.Fragment.Prepared do
   defp write(tuple, values) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> write(values) |> List.to_tuple()
 
   defp write(other, _values), do: other
+
+  defp load_table(:load_constant), do: :load_table
+  defp load_table(@op_load_constant), do: @op_load_table
 end
