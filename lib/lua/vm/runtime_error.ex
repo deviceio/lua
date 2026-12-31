@@ -49,9 +49,10 @@ defmodule Lua.VM.RuntimeError do
     }
   end
 
-  # Plain, single-line, ANSI-free body — safe to log and consumed by the public
-  # `Lua.RuntimeException` wrapper. The rich multi-line render (location, stack
-  # trace, ANSI on a TTY) lives in `format/1`.
+  # Plain body with no location or ANSI, consumed by the public
+  # `Lua.RuntimeException` wrapper, which escapes it for logging. The rich
+  # multi-line render (location, stack trace, ANSI on a TTY) lives in
+  # `format/1`.
   @impl true
   def message(%__MODULE__{value: value}), do: stringify(value)
 

@@ -6,10 +6,12 @@ defmodule Lua.RuntimeException do
 
   `Exception.message/1` returns a plain, single-line, ANSI-free string — the
   error body plus a compact ` (at source:line)` suffix — safe to drop into a
-  `Logger` call or an error tracker. There is no `:message` struct field; the
-  message is composed lazily from `:original` (and the semantic fields below),
-  so there is no field that reads back `nil` for the common case of a wrapped
-  VM error.
+  `Logger` call or an error tracker. Control characters and invalid UTF-8 in
+  the body, which a script controls through `error()`, are escaped Lua-style
+  (`\\n`, `\\027`), and a body over 2 KB is truncated. There is no `:message`
+  struct field; the message is composed lazily from `:original` (and the
+  semantic fields below), so there is no field that reads back `nil` for the
+  common case of a wrapped VM error.
 
   For a rich, human-readable report (location header, stack trace, suggestions,
   and ANSI color on a TTY) use `Lua.format_exception/1` — this is what
@@ -47,6 +49,7 @@ defmodule Lua.RuntimeException do
   alias Lua.VM.TypeError
 
   @runtime_prefix "Lua runtime error: "
+  @max_message_bytes 2048
 
   @type kind :: :error | :type | :argument | :assertion | :internal
 
@@ -104,27 +107,39 @@ defmodule Lua.RuntimeException do
   # source location so a log line carries the "where" without a multi-line
   # block. The rich render lives in `format/1`.
   @impl true
-  def message(%__MODULE__{original: %__MODULE__{} = inner} = e), do: wrapped_message(inner, [location_suffix(e)])
-
-  def message(%__MODULE__{original: original} = e) when is_exception(original) do
-    prefix_message(Exception.message(original)) <> location_suffix(e)
+  def message(%__MODULE__{} = exception) do
+    {body, suffix} = parts(exception, [])
+    log_safe(body) <> escape(suffix)
   end
 
-  def message(%__MODULE__{original: list}) when is_list(list) do
-    prefix_message("#{format_function(list[:scope], list[:function])} failed, #{list[:message]}")
+  @doc false
+  # The same text unescaped and uncut, as `pcall` hands it back to a script.
+  @spec raw_message(t()) :: String.t()
+  def raw_message(%__MODULE__{} = exception) do
+    {body, suffix} = parts(exception, [])
+    prefix_message(body) <> suffix
   end
 
-  def message(%__MODULE__{original: binary}) when is_binary(binary) do
-    prefix_message(String.trim(binary))
-  end
+  # Nested host callbacks wrap one of these in another at every level, and each
+  # wrapper only adds its location. Rendering level by level would copy the
+  # whole message once per level, so collect the locations and join them once.
+  defp parts(%__MODULE__{original: %__MODULE__{} = inner} = exception, suffixes),
+    do: parts(inner, [location_suffix(exception) | suffixes])
 
-  def message(%__MODULE__{original: {tag, _, _} = term}) when tag in [:badarith, :illegal_index] do
-    prefix_message(Util.format_error(term))
-  end
+  defp parts(%__MODULE__{original: original} = exception, suffixes) when is_exception(original),
+    do: {Exception.message(original), IO.iodata_to_binary([location_suffix(exception) | suffixes])}
 
-  def message(%__MODULE__{original: original}) do
-    prefix_message(inspect(original))
-  end
+  defp parts(%__MODULE__{} = exception, suffixes), do: {body(exception), IO.iodata_to_binary(suffixes)}
+
+  defp body(%__MODULE__{original: list}) when is_list(list),
+    do: "#{format_function(list[:scope], list[:function])} failed, #{list[:message]}"
+
+  defp body(%__MODULE__{original: binary}) when is_binary(binary), do: String.trim(binary)
+
+  defp body(%__MODULE__{original: {tag, _, _} = term}) when tag in [:badarith, :illegal_index],
+    do: Util.format_error(term)
+
+  defp body(%__MODULE__{original: original}), do: inspect(original)
 
   @doc """
   Renders the rich, multi-line report for this error — location header, stack
@@ -139,7 +154,7 @@ defmodule Lua.RuntimeException do
     prefix_message(rich(original))
   end
 
-  def format(%__MODULE__{} = e), do: message(e)
+  def format(%__MODULE__{} = exception), do: raw_message(exception)
 
   @doc """
   Returns a wire-safe structured map — `message`, `source`, `line`,
@@ -183,20 +198,40 @@ defmodule Lua.RuntimeException do
     }
   end
 
-  # Nested host callbacks wrap one of these in another at every level, and each
-  # wrapper only adds its location. Rendering level by level would copy the
-  # whole message once per level, so collect the locations and join them once.
-  defp wrapped_message(%__MODULE__{original: %__MODULE__{} = inner} = e, suffixes),
-    do: wrapped_message(inner, [location_suffix(e) | suffixes])
-
-  defp wrapped_message(innermost, suffixes), do: IO.iodata_to_binary([Exception.message(innermost) | suffixes])
-
   defp location_suffix(%__MODULE__{source: source, line: line}) when not is_nil(source) and not is_nil(line),
     do: " (at #{source}:#{line})"
 
   defp location_suffix(%__MODULE__{source: source}) when not is_nil(source), do: " (at #{source})"
   defp location_suffix(%__MODULE__{line: line}) when not is_nil(line), do: " (at line #{line})"
   defp location_suffix(_), do: ""
+
+  # Cut before prefixing, so a body as large as `max_string_bytes` is not copied.
+  defp log_safe(body) when byte_size(body) > @max_message_bytes do
+    escape(prefix_message(binary_part(body, 0, @max_message_bytes))) <>
+      "... (#{byte_size(body) - @max_message_bytes} more bytes)"
+  end
+
+  defp log_safe(body), do: escape(prefix_message(body))
+
+  defp escape(text), do: escape(text, "")
+
+  defp escape(<<>>, acc), do: acc
+  defp escape(<<?\n, rest::binary>>, acc), do: escape(rest, acc <> "\\n")
+  defp escape(<<?\r, rest::binary>>, acc), do: escape(rest, acc <> "\\r")
+  defp escape(<<?\t, rest::binary>>, acc), do: escape(rest, acc <> "\\t")
+  defp escape(<<byte, rest::binary>>, acc) when byte < 0x20 or byte == 0x7F, do: escape(rest, acc <> decimal_escape(byte))
+
+  # C1 controls (U+0080–U+009F) include NEL and the 8-bit CSI some terminals
+  # honor; U+2028 and U+2029 end a line for Unicode-aware log viewers.
+  defp escape(<<char::utf8, rest::binary>>, acc) when char in 0x80..0x9F or char in [0x2028, 0x2029],
+    do: escape(rest, acc <> escape_bytes(<<char::utf8>>))
+
+  defp escape(<<char::utf8, rest::binary>>, acc), do: escape(rest, <<acc::binary, char::utf8>>)
+  defp escape(<<byte, rest::binary>>, acc), do: escape(rest, acc <> decimal_escape(byte))
+
+  defp escape_bytes(bytes), do: for(<<byte <- bytes>>, into: "", do: decimal_escape(byte))
+
+  defp decimal_escape(byte), do: "\\" <> String.pad_leading(Integer.to_string(byte), 3, "0")
 
   defp prefix_message(@runtime_prefix <> _ = msg), do: msg
   defp prefix_message(msg), do: @runtime_prefix <> msg

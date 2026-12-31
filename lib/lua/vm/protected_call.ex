@@ -51,7 +51,7 @@ defmodule Lua.VM.ProtectedCall do
   defp caught_value(%Lua.RuntimeException{} = exception, true) do
     case raised_value(exception) do
       {:ok, value} -> value
-      :message -> Exception.message(exception)
+      :message -> Lua.RuntimeException.raw_message(exception)
     end
   end
 

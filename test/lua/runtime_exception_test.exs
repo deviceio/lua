@@ -1,5 +1,6 @@
 defmodule Lua.RuntimeExceptionTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Lua.RuntimeException
   alias Lua.VM.Executor
@@ -192,7 +193,7 @@ defmodule Lua.RuntimeExceptionTest do
       assert exception.state == nil
     end
 
-    test "handles multi-line binary error" do
+    test "escapes the newlines of a multi-line binary error" do
       error_message = """
       multi-line error
       with details
@@ -200,7 +201,7 @@ defmodule Lua.RuntimeExceptionTest do
 
       exception = RuntimeException.exception(error_message)
 
-      assert Exception.message(exception) == "Lua runtime error: multi-line error\nwith details"
+      assert Exception.message(exception) == "Lua runtime error: multi-line error\\nwith details"
       assert exception.original == "multi-line error\nwith details"
       assert exception.state == nil
     end
@@ -412,6 +413,58 @@ defmodule Lua.RuntimeExceptionTest do
         )
 
       assert Exception.message(exception) =~ "a.b.c.method() failed"
+    end
+  end
+
+  describe "log-safe message" do
+    defp script_error_message(code) do
+      Lua.eval!(Lua.new(), code)
+      flunk("expected #{code} to raise")
+    rescue
+      e in RuntimeException -> Exception.message(e)
+    end
+
+    test "escapes control characters a script puts in an error" do
+      assert script_error_message(~S|error("x\n[error] forged\27[31m\r\t\0\127", 0)|) ==
+               ~S"Lua runtime error: x\n[error] forged\027[31m\r\t\000\127 (at <eval>:1)"
+    end
+
+    test "escapes C1 controls and invalid UTF-8 but keeps other text" do
+      assert script_error_message(~S|error("é \194\155 \255", 0)|) ==
+               ~S"Lua runtime error: é \194\155 \255 (at <eval>:1)"
+    end
+
+    test "escapes Unicode line and paragraph separators" do
+      assert script_error_message(~s|error("a\u2028b\u2029c", 0)|) ==
+               ~S"Lua runtime error: a\226\128\168b\226\128\169c (at <eval>:1)"
+    end
+
+    property "never contains a control character or invalid UTF-8, and stays bounded" do
+      check all(body <- one_of([binary(), binary(min_length: 2040, max_length: 3000)])) do
+        message = Exception.message(RuntimeException.exception(%Lua.VM.RuntimeError{value: body, line: 1, source: "s"}))
+
+        assert String.valid?(message)
+        refute message =~ ~r/[\x00-\x1F\x7F\x{80}-\x{9F}\x{2028}\x{2029}]/u
+        assert byte_size(message) <= 4 * 2048 + 100
+      end
+    end
+
+    test "pcall still hands a script the verbatim message" do
+      lua = Lua.set!(Lua.new(), [:boom], fn _ -> raise RuntimeException, "l1\nl2 " <> String.duplicate("x", 3000) end)
+
+      assert {[false, "Lua runtime error: l1\nl2 " <> rest], _} = Lua.eval!(lua, "return pcall(boom)")
+      assert rest == String.duplicate("x", 3000)
+    end
+
+    test "format_exception keeps a host-raised message verbatim" do
+      assert Lua.format_exception(RuntimeException.exception("multi\nline")) == "Lua runtime error: multi\nline"
+    end
+
+    test "truncates a long error but keeps its location" do
+      message = script_error_message(~S|error(string.rep("a", 600000), 0)|)
+
+      assert byte_size(message) < 2200
+      assert message =~ ~r/a\.\.\. \(\d+ more bytes\) \(at <eval>:1\)$/
     end
   end
 
