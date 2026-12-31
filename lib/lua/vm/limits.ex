@@ -134,7 +134,8 @@ defmodule Lua.VM.Limits do
 
   The engines call it for each batch of at least `constructor_batch/0` values;
   a shorter one is free. A constructor is straight-line code, so nothing else
-  checks the budget or the deadline while a long one runs.
+  checks the budget or the deadline while a long one runs. A `...` expansion
+  is charged the same way for the values it copies.
   """
   @spec charge_constructor!(State.t(), non_neg_integer(), non_neg_integer()) :: non_neg_integer()
   def charge_constructor!(%{deadline: :infinity} = state, tally, count), do: charge_built!(state, tally, count)

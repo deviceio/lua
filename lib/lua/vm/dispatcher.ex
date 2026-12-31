@@ -2018,7 +2018,16 @@ defmodule Lua.VM.Dispatcher do
 
       {@op_vararg, base, 0} ->
         varargs = proto.varargs
-        {regs, n} = write_varargs(regs, base, varargs, 0)
+        n = length(varargs)
+
+        # A `...` expansion copies every value, so it is charged as a
+        # constructor batch is, before the copy.
+        instruction_count =
+          if n >= Limits.constructor_batch(),
+            do: Limits.charge_constructor!(sync(state, cs, cd), instruction_count, n),
+            else: instruction_count
+
+        regs = write_values(regs, base, varargs, n)
         state = %{state | multi_return_count: n}
         dispatch(code, pc + 1, regs, upvalues, proto, state, cont, frames, instruction_count, cs, cd, ou)
 
@@ -3212,18 +3221,6 @@ defmodule Lua.VM.Dispatcher do
   defp build_upvalues([{:parent_upvalue, index, _name} | rest], regs, upvalues, state, open_upvalues, acc) do
     cell_ref = :erlang.element(index + 1, upvalues)
     build_upvalues(rest, regs, upvalues, state, open_upvalues, [cell_ref | acc])
-  end
-
-  # `:vararg` count=0 form: write every vararg into regs[base..]
-  # and return the count for `state.multi_return_count` update.
-  # Grows the regs tuple if base + length exceeds current size — the
-  # codegen sizes `max_registers` for the syntactic call site, but a
-  # vararg expansion can outrun that statically reserved range
-  # (e.g. `f(...)` where the variadic call site has more args than
-  # the caller's other locals require).
-  defp write_varargs(regs, base, varargs, _n) do
-    count = length(varargs)
-    {write_values(regs, base, varargs, count), count}
   end
 
   # `:vararg` count>0 form: write the first `n` varargs, pad with nil.

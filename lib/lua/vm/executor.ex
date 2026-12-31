@@ -1705,24 +1705,25 @@ defmodule Lua.VM.Executor do
   defp do_execute([{:vararg, base, count} | rest], regs, upvalues, proto, state, cont, frames, line, instruction_count) do
     varargs = Map.get(proto, :varargs, [])
 
-    {regs, state} =
+    {regs, state, instruction_count} =
       if count == 0 do
         # Unbounded vararg expansion: `length(varargs)` is runtime-dynamic and
         # can exceed the statically reserved register window, so grow lazily
-        # before writing — the same contract the dispatcher's `write_varargs/4`
+        # before writing — the same contract the dispatcher's `write_values/4`
         # honors now that no fixed register buffer absorbs the overflow.
         n = length(varargs)
+        {instruction_count, state} = charge_set_list(state, instruction_count, n)
         regs = ensure_regs_capacity(regs, base + n)
         regs = write_many_to_regs(regs, base, varargs, n)
 
-        {regs, %{state | multi_return_count: n}}
+        {regs, %{state | multi_return_count: n}, instruction_count}
       else
         regs =
           Enum.reduce(0..(count - 1), regs, fn i, r ->
             put_elem(r, base + i, Enum.at(varargs, i))
           end)
 
-        {regs, state}
+        {regs, state, instruction_count}
       end
 
     do_execute(rest, regs, upvalues, proto, state, cont, frames, line, instruction_count)
@@ -3114,7 +3115,8 @@ defmodule Lua.VM.Executor do
     raise InternalError, value: "unimplemented instruction: #{inspect(instr)}"
   end
 
-  # Charges a full batch of constructor values before storing it; see
+  # Charges a full batch of constructor values before storing it, or the
+  # values of a `...` expansion before copying them; see
   # `Lua.VM.Limits.charge_constructor!/3`. The charge is stamped at once, as
   # `concat_strings` does.
   defp charge_set_list(state, instruction_count, total) do

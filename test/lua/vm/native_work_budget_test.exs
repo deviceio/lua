@@ -2,7 +2,7 @@ defmodule Lua.VM.NativeWorkBudgetTest do
   @moduledoc "Pins the instruction budget's charge for work done inside stdlib calls."
   use ExUnit.Case, async: true
 
-  import Lua.Test.Bounded, only: [eval: 2]
+  import Lua.Test.Bounded, only: [eval: 2, eval: 3]
 
   # The inputs come from the host, so the call named is the one the budget meets.
   @single_call_bombs [
@@ -143,6 +143,47 @@ defmodule Lua.VM.NativeWorkBudgetTest do
             ~S|table.move(t, 1, #t, 2)|
           ] do
         assert_charged_before_work(lua, call)
+      end
+    end
+  end
+
+  describe "a `...` expansion is charged for the values it copies" do
+    # Each call copies 20,000 values. Uncharged, the loop ends within the budget.
+    for {name, force} <- [
+          {"in a compiled function", ""},
+          # A short-circuit keeps a function body interpreted.
+          {"in an interpreted function", "local _q = true and 1 or 2"}
+        ] do
+      test "passed to a function, #{name}" do
+        code = ~s"""
+        local function first(a) return a end
+        local function f(...)
+          #{unquote(force)}
+          for i = 1, 1000 do
+            first(...)
+          end
+        end
+        f(string.byte(string.rep("x", 20000), 1, -1))
+        """
+
+        assert budget_error?(eval(budgeted(), code, timeout_ms: 5_000))
+      end
+
+      test "a short one is free, #{name}" do
+        code = ~s"""
+        local function first(a) return a end
+        local function f(...)
+          #{unquote(force)}
+          local n = 0
+          for i = 1, 500 do
+            n = n + first(...)
+          end
+          return n
+        end
+        return f(string.byte(string.rep("x", 40), 1, -1))
+        """
+
+        assert {:ok, [60_000]} = eval(budgeted(), code, timeout_ms: 5_000)
       end
     end
   end
