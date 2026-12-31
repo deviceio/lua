@@ -44,16 +44,19 @@ defmodule Lua.VM.Stdlib.String.Pack do
 
   # ---- public entry points ------------------------------------------------
 
+  @doc "Parses a string.pack format into the operations `pack_ops/3` and `consumed_args/2` take."
+  def parse_format(fmt) when is_binary(fmt), do: parse(fmt)
+
   @doc """
-  Implements string.pack(fmt, ...).
+  Implements string.pack(fmt, ...) for a parsed format.
 
   `max_bytes` is the string ceiling (a state's `max_string_bytes`); a
   result that would outgrow it raises "resulting string too large".
   """
-  def pack(fmt, args, max_bytes) when is_binary(fmt) do
-    ops = parse(fmt)
-    do_pack(ops, args, 2, <<>>, max_bytes)
-  end
+  def pack_ops(ops, args, max_bytes) when is_list(ops), do: do_pack(ops, args, 2, <<>>, max_bytes)
+
+  @doc "The leading `args` the operations read; `pack_ops/3` ignores the rest."
+  def consumed_args(ops, args), do: Enum.take(args, Enum.count(ops, &value_op?/1))
 
   @doc """
   Implements string.unpack(fmt, s [, pos]).

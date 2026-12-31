@@ -2,7 +2,7 @@ defmodule Lua.VM.NativeWorkBudgetTest do
   @moduledoc "Pins the instruction budget's charge for work done inside stdlib calls."
   use ExUnit.Case, async: true
 
-  import Lua.Test.Bounded, only: [eval: 2]
+  import Lua.Test.Bounded, only: [eval: 2, eval: 3]
 
   # The inputs come from the host, so the call named is the one the budget meets.
   @single_call_bombs [
@@ -145,6 +145,78 @@ defmodule Lua.VM.NativeWorkBudgetTest do
         assert_charged_before_work(lua, call)
       end
     end
+  end
+
+  describe "string operands converted to numbers are charged" do
+    # `d` parses to 7 and costs about an eighth of the budget to build and
+    # again to convert, so a few conversions trip it; uncharged, the loop ends.
+    for {name, prefix, body} <- [
+          {"arithmetic", "", "s = s + (d + 0)"},
+          {"unary minus", "", "s = s + -d"},
+          {"a bitwise operator", "", "s = s + (d | 0)"},
+          {"a shift with the string on the right", "", "s = s + (1 << d)"},
+          {"an arithmetic error caught by pcall", "local e = d .. 'x'", "pcall(function() return e + 0 end)"},
+          {"a non-callable metamethod", "local t = setmetatable({}, {__add = 1})", "pcall(function() return d + t end)"},
+          {"a non-callable string metamethod", "getmetatable('').__unm = 0", "s = s + -d"},
+          {"a numeric for", "", "for j = d, 0 do end"}
+        ] do
+      test "#{name} at top level" do
+        code = ~s"""
+        local d = string.rep("0", 20000) .. "7"
+        #{unquote(prefix)}
+        local s = 0
+        for i = 1, 1500 do
+          #{unquote(body)}
+        end
+        """
+
+        assert budget_error?(eval(budgeted(), code, timeout_ms: 5_000))
+      end
+
+      test "#{name} in a function" do
+        code = ~s"""
+        return (function()
+          local d = string.rep("0", 20000) .. "7"
+          #{unquote(prefix)}
+          local s = 0
+          for i = 1, 1500 do
+            #{unquote(body)}
+          end
+        end)()
+        """
+
+        assert budget_error?(eval(budgeted(), code, timeout_ms: 5_000))
+      end
+    end
+  end
+
+  test "string.pack charges the string arguments it parses" do
+    code = ~S"""
+    local z = string.rep("0", 20000) .. "7"
+    for i = 1, 1500 do
+      string.pack("i4i4i4i4", z, z, z, z)
+    end
+    """
+
+    assert budget_error?(eval(budgeted(), code, timeout_ms: 5_000))
+
+    failing = ~S"""
+    local b = string.rep("0", 20000) .. "x"
+    for i = 1, 1500 do
+      pcall(string.pack, "i4", b)
+    end
+    """
+
+    assert budget_error?(eval(budgeted(), failing, timeout_ms: 5_000))
+  end
+
+  test "string.pack does not charge arguments its format never reads" do
+    code = ~S"""
+    local unread = string.rep("x", 100000)
+    return #string.pack("i4", 1, unread)
+    """
+
+    assert {:ok, [4]} = eval(budgeted(), code, timeout_ms: 5_000)
   end
 
   test "charges accumulate across calls" do

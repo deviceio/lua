@@ -1240,15 +1240,36 @@ defmodule Lua.VM.Stdlib.String do
 
   # string.pack(fmt, v1, v2, ...) — pack values per fmt
   # Padding and `c<n>` make the result's size unknown until it is built.
+  # A string argument the format reads is parsed as a number or copied, both
+  # linear in its size.
   defp string_pack([fmt | args], state) when is_binary(fmt) do
     state = Limits.charge!(state, byte_size(fmt))
-    packed = Pack.pack(fmt, args, state.max_string_bytes)
+    ops = with_state(state, fn -> Pack.parse_format(fmt) end)
+    state = charge_consumed_args(state, ops, args)
+    packed = with_state(state, fn -> Pack.pack_ops(ops, args, state.max_string_bytes) end)
     {[packed], Limits.charge!(state, byte_size(packed))}
   end
 
   defp string_pack(args, state) do
     string_pack([Args.string(args, 1, "string.pack") | Enum.drop(args, 1)], state)
   end
+
+  defp charge_consumed_args(%{max_instructions: :infinity} = state, _ops, _args), do: state
+
+  defp charge_consumed_args(state, ops, args) do
+    consumed_bytes = ops |> Pack.consumed_args(args) |> Enum.reduce(0, &(string_bytes(&1) + &2))
+    Limits.charge!(state, consumed_bytes)
+  end
+
+  # Pack raises without a state, so a failure caught by `pcall` keeps the charge.
+  defp with_state(state, pack_fun) do
+    pack_fun.()
+  rescue
+    e in [ArgumentError, Lua.VM.RuntimeError] -> reraise %{e | state: state}, __STACKTRACE__
+  end
+
+  defp string_bytes(value) when is_binary(value), do: byte_size(value)
+  defp string_bytes(_value), do: 0
 
   # string.unpack(fmt, s [, pos]) — unpack values; returns vN..., next_pos
   defp string_unpack([fmt, s | rest], state) when is_binary(fmt) and is_binary(s) do

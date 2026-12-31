@@ -1788,7 +1788,7 @@ defmodule Lua.VM.Dispatcher do
       # re-enters the body or pops back to `outer_pc`.
 
       {@op_numeric_for, base, loop_var, body_bc} ->
-        {counter, limit, step} =
+        {counter, limit, step, state} =
           Executor.dispatcher_coerce_numeric_for_controls(
             :erlang.element(base + 1, regs),
             :erlang.element(base + 2, regs),

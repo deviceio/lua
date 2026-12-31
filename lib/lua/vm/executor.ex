@@ -588,7 +588,7 @@ defmodule Lua.VM.Executor do
 
   @doc false
   @spec dispatcher_coerce_numeric_for_controls(term(), term(), term(), State.t()) ::
-          {Lua.lua_number(), Lua.lua_number(), Lua.lua_number()}
+          {Lua.lua_number(), Lua.lua_number(), Lua.lua_number(), State.t()}
   def dispatcher_coerce_numeric_for_controls(init, limit, step, state) do
     coerce_numeric_for_controls(init, limit, step, state)
   end
@@ -1300,7 +1300,7 @@ defmodule Lua.VM.Executor do
     # either is a float, all three are promoted to floats. Coerce once at
     # loop start and write the canonical numbers back into the control
     # registers so subsequent iterations work on numbers.
-    {counter, limit, step} =
+    {counter, limit, step, state} =
       coerce_numeric_for_controls(elem(regs, base), elem(regs, base + 1), elem(regs, base + 2), state)
 
     regs =
@@ -4015,12 +4015,39 @@ defmodule Lua.VM.Executor do
     end
   end
 
-  defp try_binary_metamethod(metamethod_name, a, b, state, default_fn) do
-    metamethod =
-      lookup_metamethod(a, metamethod_name, state) ||
-        lookup_metamethod(b, metamethod_name, state)
+  @coercing_metamethods ~w(__add __sub __mul __div __mod __pow __idiv __band __bor __bxor __shl __shr __unm __bnot)
 
-    invoke_metamethod(metamethod, [a, b], state, default_fn)
+  defguardp callable_metamethod?(value)
+            when is_tuple(value) and elem(value, 0) in [:native_func, :lua_closure, :compiled_closure]
+
+  # Anything but a function, a missing metamethod included, runs the default.
+  defp try_binary_metamethod(metamethod_name, a, b, state, default_fn) do
+    case lookup_metamethod(a, metamethod_name, state) || lookup_metamethod(b, metamethod_name, state) do
+      metamethod when callable_metamethod?(metamethod) ->
+        invoke_metamethod(metamethod, [a, b], state, default_fn)
+
+      _ when (is_binary(a) or is_binary(b)) and metamethod_name in @coercing_metamethods ->
+        coerce_charged(charge_coercion(state, string_bytes(a) + string_bytes(b)), default_fn)
+
+      _ ->
+        {default_fn.(), state}
+    end
+  end
+
+  # Lua 5.3 §3.4.3 string coercion is linear in the string. It is charged like
+  # `tonumber`, before the parse.
+  @compile {:inline, charge_coercion: 2, string_bytes: 1}
+  defp charge_coercion(%State{max_instructions: :infinity} = state, _bytes), do: state
+  defp charge_coercion(state, bytes), do: Limits.charge!(state, bytes)
+
+  defp string_bytes(value) when is_binary(value), do: byte_size(value)
+  defp string_bytes(_value), do: 0
+
+  # The default function raises with the state from before the charge.
+  defp coerce_charged(state, default_fn) do
+    {default_fn.(), state}
+  rescue
+    e in [TypeError, RuntimeError] -> reraise %{e | state: state}, __STACKTRACE__
   end
 
   # a < b on operands that are not both numbers or both strings. Also the
@@ -4072,8 +4099,16 @@ defmodule Lua.VM.Executor do
 
   # As in PUC-Lua, a unary metamethod receives its operand twice.
   defp try_unary_metamethod(metamethod_name, a, state, default_fn) do
-    metamethod = lookup_metamethod(a, metamethod_name, state)
-    invoke_metamethod(metamethod, [a, a], state, default_fn)
+    case lookup_metamethod(a, metamethod_name, state) do
+      metamethod when callable_metamethod?(metamethod) ->
+        invoke_metamethod(metamethod, [a, a], state, default_fn)
+
+      _ when is_binary(a) and metamethod_name in @coercing_metamethods ->
+        coerce_charged(charge_coercion(state, byte_size(a)), default_fn)
+
+      _ ->
+        {default_fn.(), state}
+    end
   end
 
   # Per Lua 5.3 §3.4.4, __eq is only consulted when both operands have the
@@ -4332,15 +4367,16 @@ defmodule Lua.VM.Executor do
   # init is promoted to float (limit stays as whatever number it parsed
   # to — counter/limit comparison works numerically across int/float).
   defp coerce_numeric_for_controls(init, limit, step, state) do
+    state = charge_coercion(state, string_bytes(init) + string_bytes(limit) + string_bytes(step))
     init_n = coerce_for_value(init, "'for' initial value must be a number", state)
     limit_n = coerce_for_value(limit, "'for' limit must be a number", state)
     step_n = coerce_for_value(step, "'for' step must be a number", state)
 
     if is_integer(init_n) and is_integer(step_n) do
       limit_n = if is_special(limit_n), do: Special.for_int_limit(init_n, limit_n, step_n), else: limit_n
-      {init_n, limit_n, step_n}
+      {init_n, limit_n, step_n, state}
     else
-      {Special.to_float(init_n), limit_n, Special.to_float(step_n)}
+      {Special.to_float(init_n), limit_n, Special.to_float(step_n), state}
     end
   end
 
