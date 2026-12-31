@@ -335,9 +335,11 @@ defmodule Lua do
         true
 
   * `:max_decode_nodes` - (default 5,000,000) caps the expanded size of a result decoded to
-    Elixir, counting the value and every table entry as one node. Past it, decoding raises
-    `Lua.RuntimeException`. On by default, so a result of more than 5,000,000 nodes raises
-    unless the host raises the cap. Accepts a positive integer, or `:infinity` for no limit.
+    Elixir, counting the value and every table entry as one node, a string as one more per 64
+    bytes, and a shared table or string again in each place it appears. Past it, decoding
+    raises `Lua.RuntimeException`. On by default, so a result of more than 5,000,000 nodes
+    raises unless the host raises the cap. Accepts a positive integer, or `:infinity` for no
+    limit.
 
         iex> lua = Lua.new(max_decode_nodes: 100)
         iex> Lua.eval!(lua, "local t = {} for i = 1, 20 do t = {t, t} end return t")

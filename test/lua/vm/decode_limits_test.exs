@@ -133,6 +133,89 @@ defmodule Lua.VM.DecodeLimitsTest do
       assert_too_large(fn -> Lua.eval!(Lua.new(max_decode_nodes: 1), code) end)
     end
 
+    test "a string counts one more node per 64 bytes, once per place" do
+      # 1 + 2 + 2 × (128 / 64)
+      code = ~S"""
+      local s = string.rep("x", 128)
+      return {s, s}
+      """
+
+      assert {[[{1, s}, {2, s}]], _} = Lua.eval!(Lua.new(max_decode_nodes: 7), code)
+      assert byte_size(s) == 128
+      assert_too_large(fn -> Lua.eval!(Lua.new(max_decode_nodes: 6), code) end)
+    end
+
+    test "a string key counts like a string value" do
+      # 1 + 1 + 64 / 64
+      code = ~S|return {[string.rep("k", 64)] = true}|
+
+      assert {[[{_, true}]], _} = Lua.eval!(Lua.new(max_decode_nodes: 3), code)
+      assert_too_large(fn -> Lua.eval!(Lua.new(max_decode_nodes: 2), code) end)
+    end
+
+    test "a top-level string and a string beside a sub-table count too" do
+      assert {[_], _} = Lua.eval!(Lua.new(max_decode_nodes: 3), ~S|return string.rep("x", 128)|)
+      assert_too_large(fn -> Lua.eval!(Lua.new(max_decode_nodes: 2), ~S|return string.rep("x", 128)|) end)
+
+      # 1 + 1 + 64 / 64 + 0
+      code = ~S|return {[string.rep("k", 64)] = {}}|
+      assert {[_], _} = Lua.eval!(Lua.new(max_decode_nodes: 3), code)
+      assert_too_large(fn -> Lua.eval!(Lua.new(max_decode_nodes: 2), code) end)
+    end
+
+    test "only whole multiples of 64 bytes count" do
+      code = ~S"""
+      local a, b = string.rep("x", 63), string.rep("x", 65)
+      return {a, [a] = a, b}
+      """
+
+      # 1 + 3 + 1
+      assert {[_], _} = Lua.eval!(Lua.new(max_decode_nodes: 5), code)
+      assert_too_large(fn -> Lua.eval!(Lua.new(max_decode_nodes: 4), code) end)
+    end
+
+    test "a shared table counts its strings again in each place" do
+      # 1 + 2 + 2 × (1 + 128 / 64)
+      code = ~S"""
+      local t = {string.rep("x", 128)}
+      return {t, t}
+      """
+
+      assert {[_], _} = Lua.eval!(Lua.new(max_decode_nodes: 9), code)
+      assert_too_large(fn -> Lua.eval!(Lua.new(max_decode_nodes: 8), code) end)
+    end
+
+    test "one large string shared by many entries is refused under the default limit" do
+      code = ~S"""
+      local s = string.rep("x", 1000000)
+      local t = {}
+      for i = 1, 1000 do
+        t[i] = s
+      end
+      return t
+      """
+
+      assert_too_large(fn -> Lua.eval!(Lua.new(), code) end)
+    end
+
+    test "a string of the default maximum size fits the default limit" do
+      assert div(Limits.max_string_bytes(), Limits.decode_bytes_per_node()) + 1 < Limits.max_decode_nodes()
+    end
+
+    test ":infinity does not count strings" do
+      code = ~S"""
+      local s = string.rep("x", 1000000)
+      local t = {}
+      for i = 1, 1000 do
+        t[i] = s
+      end
+      return t
+      """
+
+      assert {[decoded], _} = Lua.eval!(Lua.new(max_decode_nodes: :infinity), code)
+      assert length(decoded) == 1000
+    end
+
     test "the limit spans all values an eval returns" do
       # 3 × (1 + 3)
       code = "local s = {1, 2, 3} return s, s, s"
@@ -305,6 +388,55 @@ defmodule Lua.VM.DecodeLimitsTest do
       assert facts.bytes < 10_000
     end
 
+    test "decode: false counts strings like decoding does" do
+      # 1 + 4 + 4 × 128 / 64
+      code = ~S"""
+      local s = string.rep("x", 128)
+      return {s, s, s, s}
+      """
+
+      assert {[%DTable{peek: [_, _, _, _]}], _} = Lua.eval!(Lua.new(max_decode_nodes: 13), code, decode: false)
+      assert {[%DTable{peek: :truncated}], _} = Lua.eval!(Lua.new(max_decode_nodes: 12), code, decode: false)
+    end
+
+    test "decode: false skips an over-budget table in each later place without walking it" do
+      code = """
+      local b = {}
+      for i = 1, 50000 do
+        b[i] = i
+      end
+      local a = {}
+      for i = 1, 2000 do
+        a[i] = b
+      end
+      return a
+      """
+
+      assert {:ok, {[%DTable{peek: peek}], _}} =
+               bounded(fn -> Lua.eval!(Lua.new(max_decode_nodes: 50_000), code, decode: false) end)
+
+      assert Enum.all?(peek, &match?(%DTable{peek: :truncated}, &1))
+
+      # Fits by entry count, overflows on its strings.
+      strings = ~S"""
+      local s = string.rep("x", 64)
+      local b = {}
+      for i = 1, 20000 do
+        b[i] = s
+      end
+      local a = {}
+      for i = 1, 2000 do
+        a[i] = b
+      end
+      return a
+      """
+
+      assert {:ok, {[%DTable{peek: peek}], _}} =
+               bounded(fn -> Lua.eval!(Lua.new(max_decode_nodes: 30_000), strings, decode: false) end)
+
+      assert Enum.all?(peek, &match?(%DTable{peek: :truncated}, &1))
+    end
+
     test "decode: false shares peeks and truncates at the exact budget" do
       # 1 + 2 + 1 × 2
       code = "local s = {1} return {s, s}"
@@ -392,10 +524,12 @@ defmodule Lua.VM.DecodeLimitsTest do
 
   defp peek_nodes(_), do: 0
 
-  defp expanded_nodes(decoded), do: 1 + nodes_below(decoded)
+  defp expanded_nodes(decoded), do: 1 + Limits.string_decode_nodes(decoded) + nodes_below(decoded)
 
   defp nodes_below(table) when is_list(table) do
-    Enum.reduce(table, 0, fn {_key, value}, count -> count + 1 + nodes_below(value) end)
+    Enum.reduce(table, 0, fn {key, value}, count ->
+      count + 1 + Limits.string_decode_nodes(key) + Limits.string_decode_nodes(value) + nodes_below(value)
+    end)
   end
 
   defp nodes_below(_), do: 0
@@ -458,8 +592,16 @@ defmodule Lua.VM.DecodeLimitsTest do
 
   # Each entry is a scalar or a `{:ref, seed}` that `build_graph/2` resolves to a table.
   defp graph_gen do
-    key = one_of([integer(1..6), string(:alphanumeric, min_length: 1, max_length: 3)])
-    entry = one_of([tuple({constant(:scalar), integer()}), tuple({constant(:ref), non_negative_integer()})])
+    long_string = map(member_of([63, 64, 65, 128, 200]), &String.duplicate("s", &1))
+    key = one_of([integer(1..6), string(:alphanumeric, min_length: 1, max_length: 3), long_string])
+
+    entry =
+      one_of([
+        tuple({constant(:scalar), integer()}),
+        tuple({constant(:scalar), long_string}),
+        tuple({constant(:ref), non_negative_integer()})
+      ])
+
     list_of(map_of(key, entry, max_length: 4), min_length: 1, max_length: 8)
   end
 

@@ -47,6 +47,10 @@ defmodule Lua.VM.Limits do
   # consumer walking the expanded result.
   @max_decode_nodes 5_000_000
 
+  # About one node's size and the BEAM heap-binary threshold. The default
+  # budget fits about 300 MB of strings.
+  @decode_bytes_per_node 64
+
   # A hash of a million words takes a few milliseconds.
   @max_shared_function_words 1_000_000
 
@@ -216,6 +220,15 @@ defmodule Lua.VM.Limits do
   @doc "The ceiling on the expanded size of a value decoded to Elixir, in nodes."
   @spec max_decode_nodes() :: pos_integer()
   def max_decode_nodes, do: @max_decode_nodes
+
+  @doc "Bytes of a decoded string counted as one more node against `max_decode_nodes`."
+  @spec decode_bytes_per_node() :: pos_integer()
+  def decode_bytes_per_node, do: @decode_bytes_per_node
+
+  @doc "Nodes a string counts against `max_decode_nodes` beyond its own entry; 0 for other values."
+  @spec string_decode_nodes(term()) :: non_neg_integer()
+  def string_decode_nodes(value) when is_binary(value), do: div(byte_size(value), @decode_bytes_per_node)
+  def string_decode_nodes(_value), do: 0
 
   @doc "Adds `nodes` to `nodes_used`, or returns `:exhausted` past `max_nodes`."
   @spec reserve_decode_nodes(non_neg_integer(), non_neg_integer(), pos_integer() | :infinity) ::

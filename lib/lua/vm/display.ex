@@ -113,7 +113,7 @@ defmodule Lua.VM.Display do
   # Budgeted like `Lua.VM.Value.decode_list/2`, but truncates instead of
   # raising, so a result whose own node no longer fits is still wrapped.
   defp peek_result(value, state, {memo, nodes_used} = walk) do
-    case Limits.reserve_decode_nodes(nodes_used, 1, state.cold.max_decode_nodes) do
+    case Limits.reserve_decode_nodes(nodes_used, 1 + Limits.string_decode_nodes(value), state.cold.max_decode_nodes) do
       {:ok, nodes_used} -> peek_value(value, state, {memo, nodes_used})
       :exhausted -> peek_value(value, state, walk)
     end
@@ -121,6 +121,7 @@ defmodule Lua.VM.Display do
 
   defp peek_value({:tref, id} = ref, state, {memo, _nodes_used} = walk) do
     case memo do
+      %{^id => :over_budget} -> {wrap_table(ref, :truncated), walk}
       %{^id => {peeked_table, subtree_nodes}} -> reuse_peek(peeked_table, subtree_nodes, state, walk)
       %{^id => :in_progress} -> {wrap_table(ref, :circular), walk}
       %{} -> peek_table(ref, state, walk)
@@ -152,18 +153,29 @@ defmodule Lua.VM.Display do
   # not have to know about live VM state.
   defp peek_table({:tref, id} = ref, state, {memo, nodes_used} = walk) do
     with {:ok, table} <- Map.fetch(state.tables, id),
+         entry_count = Table.entry_count(table),
+         # Checked before `to_map` copies an oversized table.
+         {:ok, _nodes_used} <- Limits.reserve_decode_nodes(nodes_used, entry_count, state.cold.max_decode_nodes),
+         entries = Table.to_map(table),
          {:ok, nodes_used_with_entries} <-
-           Limits.reserve_decode_nodes(nodes_used, Table.entry_count(table), state.cold.max_decode_nodes) do
+           Limits.reserve_decode_nodes(nodes_used, entry_nodes(entry_count, entries), state.cold.max_decode_nodes) do
       {peek, {memo, nodes_used_after}} =
-        peek_entries(Table.to_map(table), state, {Map.put(memo, id, :in_progress), nodes_used_with_entries})
+        peek_entries(entries, state, {Map.put(memo, id, :in_progress), nodes_used_with_entries})
 
       peeked_table = wrap_table(ref, peek)
       {peeked_table, {Map.put(memo, id, {peeked_table, nodes_used_after - nodes_used}), nodes_used_after}}
     else
       # Stale or detached reference: the `id` is enough to identify it.
       :error -> {wrap_table(ref, []), walk}
-      :exhausted -> {wrap_table(ref, :truncated), walk}
+      # The budget only shrinks, so later places skip the table without a walk.
+      :exhausted -> {wrap_table(ref, :truncated), {Map.put(memo, id, :over_budget), nodes_used}}
     end
+  end
+
+  defp entry_nodes(entry_count, entries) do
+    Enum.reduce(entries, entry_count, fn {key, value}, nodes ->
+      nodes + Limits.string_decode_nodes(key) + Limits.string_decode_nodes(value)
+    end)
   end
 
   defp reuse_peek(peeked_table, subtree_nodes, state, {memo, nodes_used} = walk) do

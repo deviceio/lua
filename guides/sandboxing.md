@@ -726,8 +726,9 @@ What this does not promise:
   so one large library call can pass it first. It is a limit for each process:
   twenty jobs may use twenty times as much, and how many run at once is yours to
   decide.
-* **The size of a reply.** `:max_decode_nodes` counts values, not bytes. One
-  string can be used in many places of a reply, and writing it out repeats it.
+* **The exact size of a reply.** `:max_decode_nodes` counts values, and a string
+  as one more per 64 bytes in each place it is used. That bounds a reply written
+  out as JSON to a few hundred MB at the default, not to a size you chose.
 * **Elapsed time.** `:max_instructions` counts work a script does, not seconds,
   and not the compiling of the source you hand to `Lua.eval!/2`, nor the
   collections `gc: :auto` makes on its own. A deadline is checked between steps. Only killing the process from outside is a hard limit.

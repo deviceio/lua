@@ -368,7 +368,9 @@ defmodule Lua.VM.Value do
   through as-is. Each table is decoded once and reused; a reference back to
   a table still being decoded stays a `{:tref, id}`.
 
-  Raises `Lua.RuntimeException` past `state.cold.max_decode_nodes`.
+  Raises `Lua.RuntimeException` past `state.cold.max_decode_nodes`. The value
+  and every table entry count as one node, a shared table once per place, and
+  a string one more node per #{Limits.decode_bytes_per_node()} bytes.
   """
   @spec decode(term(), State.t()) :: term()
   def decode(value, %State{} = state) do
@@ -389,7 +391,8 @@ defmodule Lua.VM.Value do
   defp decode_results([], _state, _memo, _used), do: []
 
   defp decode_results([value | rest], state, memo, used) do
-    {decoded, memo, used} = decode_value(value, state, %{}, memo, reserve_nodes!(used, 1, state))
+    used = reserve_nodes!(used, 1 + Limits.string_decode_nodes(value), state)
+    {decoded, memo, used} = decode_value(value, state, %{}, memo, used)
     [decoded | decode_results(rest, state, memo, used)]
   end
 
@@ -418,6 +421,8 @@ defmodule Lua.VM.Value do
         {[], memo, used}
 
       entries ->
+        used = reserve_string_nodes!(used, entries, state)
+
         # Entries with no table or userdata value are already decoded.
         {decoded, memo, used} =
           if references?(entries),
@@ -449,6 +454,16 @@ defmodule Lua.VM.Value do
     do: decode_entries(rest, state, open, memo, used, [entry | acc])
 
   defp decode_entries([], _state, _open, memo, used, acc), do: {:lists.reverse(acc), memo, used}
+
+  # The decoded term shares a string wherever it appears, but a host that
+  # serializes it (JSON) copies it once per place.
+  defp reserve_string_nodes!(used, _entries, %State{cold: %{max_decode_nodes: :infinity}}), do: used
+  defp reserve_string_nodes!(used, entries, state), do: reserve_nodes!(used, string_nodes(entries, 0), state)
+
+  defp string_nodes([{key, value} | rest], nodes),
+    do: string_nodes(rest, nodes + Limits.string_decode_nodes(key) + Limits.string_decode_nodes(value))
+
+  defp string_nodes([], nodes), do: nodes
 
   defp reserve_nodes!(used, nodes, %State{cold: %{max_decode_nodes: max_decode_nodes}}) do
     case Limits.reserve_decode_nodes(used, nodes, max_decode_nodes) do
