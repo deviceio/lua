@@ -17,7 +17,7 @@ In this guide, *host* means your Elixir code, and *instructions* are the steps c
 | You do arithmetic in Elixir on numbers from a script | Infinity and NaN arrive as atoms. [Details](#if-you-calculate-with-numbers-from-a-script) |
 | You store or compare numbers a script turned into text | `0.1 + 0.2` prints as `0.3`. [Details](#if-you-store-or-compare-numbers-as-text) |
 | Scripts call your Elixir functions | Atoms, maps and structs are converted. [Details](#if-scripts-call-your-elixir-functions) |
-| You pass maps, structs or tuples to `Lua.call_function/3` | They are converted, or refused. [Details](#if-you-pass-values-to-lua-call_function-3) |
+| You pass maps, structs or tuples to `Lua.call_function/3` | They are converted, or refused. [Details](#if-you-pass-values-to-luacall_function3) |
 | You match on what a script returns | A bare `return` gives `[]`, not `[nil]`. [Details](#if-you-match-on-what-a-script-returns) |
 | You match on error text | Some messages changed. [Details](#if-you-match-on-error-messages) |
 | You save compiled scripts | They cannot go back to 1.1.0. [Details](#if-you-save-compiled-scripts) |
